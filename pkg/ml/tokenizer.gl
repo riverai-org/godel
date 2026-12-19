@@ -1,0 +1,1210 @@
+//! Byte-level BPE and Viterbi DP Unigram subword tokenizers (`ml.tokenizer`).
+//!
+//! - `BpeTokenizer`: 256 base byte tokens (`0..255`) for lossless round-trips on
+//!   arbitrary binary/UTF-8 input, open-addressed merge hash table with 2x
+//!   rehashing, O(N log N) priority-linked merge engine, and special-token
+//!   splitting (`encode_with_special_tokens`, `decode`, `count_tokens`).
+//! - `UnigramTokenizer`: hash-indexed piece vocabulary + Viterbi DP lattice
+//!   maximizing total integer log-probability score (`i64` micro-nats).
+//! - All encoders prove every emitted token ID satisfies `id < tok.vocab_size`.
+//!
+//! ```godel
+//! import ml.tokenizer.{BpeTokenizer}
+//!
+//! let bpe = BpeTokenizer.new()
+//! let ids = bpe.encode("hello".as_bytes)
+//! assert_eq(ids.len, 5 as usize)
+//! assert_ok(bpe.decode(ids))
+//! ```
+module ml.tokenizer
+import std.bits
+import std.seq
+import std.slice.*
+import std.vec.*
+
+// 1. Errors & Shared Helpers
+/// Errors returned by tokenizer construction and decoding.
+pub enum TokErr {
+  TokInvalidId
+  TokInvalidMerge
+  TokEmptyPiece
+  TokVocabOverflow
+} deriving(Eq, Show)
+
+inline const TOK_NONE: usize = 0xffffffff
+inline const TOK_INIT_HASH_CAP: usize = 1024
+inline const UNIGRAM_BYTE_SCORE: i64 = -1000000
+inline const UNIGRAM_NEG_INF: i64 = -4611686018427387904
+
+/// Result of looking up a BPE merge pair `(left, right)`.
+struct MergeEntry {
+  rank: u32
+  merged_id: u32
+} deriving(Eq)
+
+impl MergeEntry {
+  fn of(rank: u32, merged_id: u32) -> MergeEntry
+    ensures exact: result.rank == rank and result.merged_id == merged_id
+  { { rank, merged_id } }
+}
+
+/// Candidate merge entry stored in the `O(N log N)` binary min-heap.
+struct HeapItem {
+  rank: u32
+  pos: usize
+  left_sym: u32
+  right_sym: u32
+} deriving(Eq)
+
+/// Clamp `id` into `0..vocab_size` without introducing branch splits in quantified loops.
+fn tok_clamp_id(id: u32, vocab_size: u32) -> u32
+  requires vocab_size >= 256
+  ensures lt: result < vocab_size
+{
+  if id < vocab_size { id } else { 0 }
+}
+
+/// Advance a circular hash-table slot modulo `cap` without branch splits in probe loops.
+fn tok_next_slot(slot: usize, cap: usize) -> usize
+  requires slot < cap
+  ensures lt: result < cap
+{
+  if slot + 1 == cap { 0 } else { slot + 1 }
+}
+
+/// Minimum of two `usize` values (collapses inline `ite` in DP bounds).
+fn tok_min_usize(a: usize, b: usize) -> usize
+  ensures le: result <= a and result <= b
+{
+  if a < b { a } else { b }
+}
+
+/// Copy validated token IDs (`< vocab_size`) into a freshly sized `Vec<u32>` with a
+/// machine-checked `forall k < result.len ==> result[k] < vocab_size` postcondition.
+fn tok_finalize_valid(raw: Slice<u32>, vocab_size: u32) -> Vec<u32> ! Alloc
+  requires vocab_size >= 256
+  ensures valid_ids: forall (k: usize) => k < result.len ==> result[k] < vocab_size
+  ensures len_eq: result.len == raw.len
+{
+  let m = raw.len
+  var out: Vec<u32> = Vec.filled(m, 0)
+  for j in 0..m
+      invariant hlen: out.len == m
+      invariant hval: forall (k: usize) => k < j ==> out[k] < vocab_size {
+    out[j] = tok_clamp_id(raw[j], vocab_size)
+  }
+  out
+}
+
+/// Reverse a slice of token IDs into a freshly sized `Vec<u32>` with a machine-checked
+/// `forall k < result.len ==> result[k] < vocab_size` postcondition.
+fn tok_reverse_valid(rev: Slice<u32>, vocab_size: u32) -> Vec<u32> ! Alloc
+  requires vocab_size >= 256
+  ensures valid_ids: forall (k: usize) => k < result.len ==> result[k] < vocab_size
+  ensures len_eq: result.len == rev.len
+{
+  let m = rev.len
+  var out: Vec<u32> = Vec.filled(m, 0)
+  for j in 0..m
+      invariant hlen: out.len == m
+      invariant hval: forall (k: usize) => k < j ==> out[k] < vocab_size {
+    out[j] = tok_clamp_id(rev[m - 1 - j], vocab_size)
+  }
+  out
+}
+
+/// Mix a pair `(left, right)` of 32-bit token IDs into a well-distributed hash slot `< cap`.
+fn tok_hash_pair(left: u32, right: u32, cap: usize) -> usize
+  requires cap > 0
+  ensures lt: result < cap
+{
+  let k: u64 = ((left as u64) << 32) | (right as u64)
+  let m: u64 = (k ^ (k >> 33)) *% 0xff51afd7ed558ccd
+  let h: u64 = (m ^ (m >> 33)) *% 0xc4ceb9fe1a85ec53
+  (h ^ (h >> 33) as usize) % cap
+}
+
+/// FNV-1a 64-bit byte-slice hash mapped into `< cap`.
+fn tok_hash_bytes(s: Slice<u8>, cap: usize) -> usize
+  requires cap > 0
+  ensures lt: result < cap
+{
+  let h = s.fold(0xcbf29ce484222325, (acc, b) => (acc ^ (b as u64)) *% 0x100000001b3)
+  (h as usize) % cap
+}
+
+// 2. Binary Min-Heap for `O(N log N)` Priority-Linked BPE Merging
+fn heap_less(a: HeapItem, b: HeapItem) -> bool {
+  a.rank < b.rank or a.rank == b.rank and a.pos < b.pos
+}
+
+/// Push `item` onto the min-heap `h` and restore the heap invariant.
+fn heap_push(mut h: Vec<HeapItem>, item: HeapItem) ! Alloc {
+  h.push(item)
+  var idx = h.len - 1
+  while idx > 0
+      invariant hi: idx < h.len
+      decreases idx {
+    let parent = (idx - 1) / 2
+    if heap_less(h[idx], h[parent]) {
+      let tmp = h[parent]
+      h[parent] = h[idx]
+      h[idx] = tmp
+      idx = parent
+    } else {
+      return ()
+    }
+  }
+}
+
+fn heap_pick_child(h: Slice<HeapItem>, idx: usize, new_n: usize) -> usize
+  requires idx < new_n and idx * 2 + 1 < new_n and h.len == new_n
+  ensures valid: idx < result and result < new_n
+{
+  let left = idx * 2 + 1
+  let right = left + 1
+  if right < new_n and heap_less(h[right], h[left]) { right } else { left }
+}
+
+fn heap_pop_min(mut h: Vec<HeapItem>) -> HeapItem? {
+  let n = h.len
+  if n == 0 {
+    return None
+  }
+  let top = h[0]
+  let last_opt = Vec.pop(&h)
+  let new_n = h.len
+  if new_n == 0 {
+    return Some(top)
+  }
+  match last_opt {
+    Some(last) => {
+      h[0] = last
+    }
+    None => ()
+  }
+  var idx: usize = 0
+  while idx < new_n
+      invariant hi: idx < new_n and h.len == new_n
+      decreases new_n - idx {
+    if idx * 2 + 1 >= new_n {
+      return Some(top)
+    }
+    let best = heap_pick_child(h, idx, new_n)
+    if heap_less(h[best], h[idx]) {
+      let tmp = h[idx]
+      h[idx] = h[best]
+      h[best] = tmp
+      idx = best
+    } else {
+      return Some(top)
+    }
+  }
+  Some(top)
+}
+
+// 3. Byte-Level `BpeTokenizer`
+/// Byte-level Byte-Pair Encoding tokenizer with flat hash-indexed merge table.
+pub struct BpeTokenizer {
+  vocab_size: u32
+  vocab_bytes: Vec<u8>
+  tok_starts: Vec<usize>
+  tok_ends: Vec<usize>
+  merge_cap: usize
+  merge_used: Vec<u8>
+  merge_left: Vec<u32>
+  merge_right: Vec<u32>
+  merge_rank: Vec<u32>
+  merge_out: Vec<u32>
+  merge_count: u32
+  special_bytes: Vec<u8>
+  special_starts: Vec<usize>
+  special_ends: Vec<usize>
+  special_ids: Vec<u32>
+}
+
+impl BpeTokenizer {
+  /// Create a new byte-level `BpeTokenizer` initialized with the 256 single-byte tokens (`0..255`).
+  pub fn new() -> BpeTokenizer ! Alloc
+    ensures valid_vocab: result.vocab_size == 256
+  {
+    var vocab_bytes: Vec<u8> = Vec.with_capacity(512)
+    var tok_starts: Vec<usize> = Vec.with_capacity(512)
+    var tok_ends: Vec<usize> = Vec.with_capacity(512)
+    for b in 0..256 {
+      let st = vocab_bytes.len
+      vocab_bytes.push(b as% u8)
+      tok_starts.push(st)
+      tok_ends.push(st + 1)
+    }
+    {
+      vocab_size: 256,
+      vocab_bytes,
+      tok_starts,
+      tok_ends,
+      merge_cap: TOK_INIT_HASH_CAP,
+      merge_used: Vec.filled(TOK_INIT_HASH_CAP, 0),
+      merge_left: Vec.filled(TOK_INIT_HASH_CAP, 0),
+      merge_right: Vec.filled(TOK_INIT_HASH_CAP, 0),
+      merge_rank: Vec.filled(TOK_INIT_HASH_CAP, 0),
+      merge_out: Vec.filled(TOK_INIT_HASH_CAP, 0),
+      merge_count: 0,
+      special_bytes: Vec.new(),
+      special_starts: Vec.new(),
+      special_ends: Vec.new(),
+      special_ids: Vec.new(),
+    }
+  }
+
+  /// Write one entry into a BPE open-addressing merge table slot, preserving all 5 lengths.
+  fn write_slot(
+    mut used: Vec<u8>,
+    mut mleft: Vec<u32>,
+    mut mright: Vec<u32>,
+    mut mrank: Vec<u32>,
+    mut mout: Vec<u32>,
+    slot: usize,
+    left: u32,
+    right: u32,
+    rank: u32,
+    out_id: u32,
+  )
+    requires slot < used.len and
+      mleft.len == used.len and
+        mright.len == used.len and mrank.len == used.len and mout.len == used.len
+    ensures lens: used.len == old(used).len and
+      mleft.len == old(mleft).len and
+        mright.len == old(mright).len and mrank.len == old(mrank).len and mout.len == old(mout).len
+  {
+    used[slot] = 1
+    mleft[slot] = left
+    mright[slot] = right
+    mrank[slot] = rank
+    mout[slot] = out_id
+  }
+
+  /// Insert `(left, right) -> (rank, out_id)` into a pre-sized open-addressing table.
+  fn table_insert(
+    mut used: Vec<u8>,
+    mut mleft: Vec<u32>,
+    mut mright: Vec<u32>,
+    mut mrank: Vec<u32>,
+    mut mout: Vec<u32>,
+    cap: usize,
+    left: u32,
+    right: u32,
+    rank: u32,
+    out_id: u32,
+  )
+    requires cap > 0 and
+      used.len == cap and
+        mleft.len == cap and mright.len == cap and mrank.len == cap and mout.len == cap
+    ensures lens: used.len == cap and
+      mleft.len == cap and mright.len == cap and mrank.len == cap and mout.len == cap
+  {
+    var slot = tok_hash_pair(left, right, cap)
+    for _probe in 0..cap
+        invariant hp: slot < cap and
+          used.len == cap and
+            mleft.len == cap and mright.len == cap and mrank.len == cap and mout.len == cap {
+      if used[slot] == 0 or mleft[slot] == left and mright[slot] == right {
+        BpeTokenizer.write_slot(
+          &used,
+          &mleft,
+          &mright,
+          &mrank,
+          &mout,
+          slot,
+          left,
+          right,
+          rank,
+          out_id,
+        )
+        return ()
+      }
+      slot = tok_next_slot(slot, cap)
+    }
+  }
+
+  /// Double the flat hash merge table capacity and rehash all active entries.
+  fn rehash_merges(mut tok: BpeTokenizer) ! Alloc {
+    let old_cap = tok.merge_cap
+    if old_cap == 0 or old_cap > 16777216 {
+      return ()
+    }
+    let new_cap = old_cap * 2
+    var n_used: Vec<u8> = Vec.filled(new_cap, 0)
+    var n_left: Vec<u32> = Vec.filled(new_cap, 0)
+    var n_right: Vec<u32> = Vec.filled(new_cap, 0)
+    var n_rank: Vec<u32> = Vec.filled(new_cap, 0)
+    var n_out: Vec<u32> = Vec.filled(new_cap, 0)
+    let lim = tok.merge_used.len
+    if lim == old_cap and
+      tok.merge_left.len == old_cap and
+        tok.merge_right.len == old_cap and
+          tok.merge_rank.len == old_cap and tok.merge_out.len == old_cap {
+      for i in 0..old_cap
+          invariant hi: n_used.len == new_cap and
+            n_left.len == new_cap and
+              n_right.len == new_cap and n_rank.len == new_cap and n_out.len == new_cap {
+        if tok.merge_used[i] != 0 {
+          BpeTokenizer.table_insert(
+            &n_used,
+            &n_left,
+            &n_right,
+            &n_rank,
+            &n_out,
+            new_cap,
+            tok.merge_left[i],
+            tok.merge_right[i],
+            tok.merge_rank[i],
+            tok.merge_out[i],
+          )
+        }
+      }
+    }
+    tok.merge_cap = new_cap
+    tok.merge_used = n_used
+    tok.merge_left = n_left
+    tok.merge_right = n_right
+    tok.merge_rank = n_rank
+    tok.merge_out = n_out
+  }
+
+  /// Append the byte spelling of token `id` into `out` (returning `Err(TokInvalidId)` if OOB).
+  fn append_token_bytes(self, id: u32, mut out: Vec<u8>) -> Result<Unit, TokErr> ! Alloc {
+    let idx = id as usize
+    if id >= self.vocab_size or idx >= self.tok_starts.len or idx >= self.tok_ends.len {
+      return Err(TokInvalidId)
+    }
+    let st = self.tok_starts[idx]
+    let en = self.tok_ends[idx]
+    if st > en or en > self.vocab_bytes.len {
+      return Err(TokInvalidId)
+    }
+    out.extend_from_slice(self.vocab_bytes[st..en])
+    Ok()
+  }
+
+  /// Register a new BPE merge rule `(left, right)` at the next priority rank, returning its new
+  /// token ID.
+  pub fn add_merge(mut self, left: u32, right: u32) -> Result<u32, TokErr> ! Alloc {
+    if left >= self.vocab_size or right >= self.vocab_size {
+      return Err(TokInvalidMerge)
+    }
+    if self.vocab_size >= 16777216 or self.merge_count >= 16777216 {
+      return Err(TokVocabOverflow)
+    }
+    let new_id = self.vocab_size
+    let rank = self.merge_count
+    var piece: Vec<u8> = Vec.new()
+    BpeTokenizer.append_token_bytes(self, left, &piece)?
+    BpeTokenizer.append_token_bytes(self, right, &piece)?
+    let st = self.vocab_bytes.len
+    self.vocab_bytes.extend_from_slice(piece)
+    self.tok_starts.push(st)
+    self.tok_ends.push(self.vocab_bytes.len)
+    self.vocab_size = new_id + 1
+    self.merge_count = rank + 1
+    if (self.merge_count as usize) * 2 >= self.merge_cap { BpeTokenizer.rehash_merges(&self) }
+    let cap = self.merge_cap
+    if cap > 0 and
+      self.merge_used.len == cap and
+        self.merge_left.len == cap and
+          self.merge_right.len == cap and self.merge_rank.len == cap and self.merge_out.len == cap {
+      BpeTokenizer.table_insert(
+        &self.merge_used,
+        &self.merge_left,
+        &self.merge_right,
+        &self.merge_rank,
+        &self.merge_out,
+        cap,
+        left,
+        right,
+        rank,
+        new_id,
+      )
+    }
+    Ok(new_id)
+  }
+
+  /// Register a special token literal (e.g. `"<|endoftext|>"`), returning its assigned token ID.
+  pub fn add_special_token(mut self, text: str) -> Result<u32, TokErr> ! Alloc {
+    let raw = text.as_bytes
+    if raw.is_empty {
+      return Err(TokEmptyPiece)
+    }
+    if self.vocab_size >= 16777216 {
+      return Err(TokVocabOverflow)
+    }
+    let new_id = self.vocab_size
+    let vst = self.vocab_bytes.len
+    self.vocab_bytes.extend_from_slice(raw)
+    self.tok_starts.push(vst)
+    self.tok_ends.push(self.vocab_bytes.len)
+    self.vocab_size = new_id + 1
+    let sst = self.special_bytes.len
+    self.special_bytes.extend_from_slice(raw)
+    self.special_starts.push(sst)
+    self.special_ends.push(self.special_bytes.len)
+    self.special_ids.push(new_id)
+    Ok(new_id)
+  }
+
+  /// Validate a candidate merge entry ID against `vocab_size`.
+  fn make_valid_merge(rank: u32, mid: u32, vocab_size: u32) -> MergeEntry?
+    ensures valid: match result {
+      Some(e) => e.merged_id < vocab_size
+      None => true
+    }
+  {
+    if mid < vocab_size { Some(MergeEntry.of(rank, mid)) } else { None }
+  }
+
+  /// O(1) average lookup of `(left, right)` in the flat hash merge table, proved
+  /// `< tok.vocab_size`.
+  fn lookup_merge(tok: BpeTokenizer, left: u32, right: u32) -> MergeEntry?
+    ensures valid: match result {
+      Some(e) => e.merged_id < tok.vocab_size
+      None => true
+    }
+  {
+    let cap = tok.merge_cap
+    if cap == 0 or
+      tok.merge_used.len != cap or
+        tok.merge_left.len != cap or
+          tok.merge_right.len != cap or tok.merge_rank.len != cap or tok.merge_out.len != cap {
+      return None
+    }
+    var slot = tok_hash_pair(left, right, cap)
+    for _probe in 0..cap
+        invariant hp: slot < cap {
+      if tok.merge_used[slot] == 0 {
+        return None
+      }
+      if tok.merge_left[slot] == left and tok.merge_right[slot] == right {
+        return BpeTokenizer.make_valid_merge(
+          tok.merge_rank[slot],
+          tok.merge_out[slot],
+          tok.vocab_size,
+        )
+      }
+      slot = tok_next_slot(slot, cap)
+    }
+    None
+  }
+
+  /// Push candidate merge `(pos, next_pos)` onto `heap` if `(sym[pos], sym[next_pos])` is
+  /// mergeable.
+  fn maybe_push_pair(
+    self,
+    sym: Slice<u32>,
+    pos: usize,
+    next_pos: usize,
+    mut heap: Vec<HeapItem>,
+  ) ! Alloc {
+    if pos < sym.len and next_pos < sym.len {
+      let ls = sym[pos]
+      let rs = sym[next_pos]
+      match BpeTokenizer.lookup_merge(self, ls, rs) {
+        Some(e) => heap_push(&heap, { rank: e.rank, pos, left_sym: ls, right_sym: rs })
+        None => ()
+      }
+    }
+  }
+
+  /// Apply one popped BPE merge candidate `item` if both endpoints are still alive and unchanged.
+  fn apply_merge_item(
+    tok: BpeTokenizer,
+    n: usize,
+    item: HeapItem,
+    mut sym: Vec<u32>,
+    mut prev: Vec<usize>,
+    mut next: Vec<usize>,
+    mut alive: Vec<u8>,
+    mut heap: Vec<HeapItem>,
+  ) ! Alloc
+    requires sym.len == n and prev.len == n and next.len == n and alive.len == n
+    ensures lens: sym.len == n and prev.len == n and next.len == n and alive.len == n
+  {
+    let p = item.pos
+    if p >= n or alive[p] == 0 {
+      return ()
+    }
+    let r = next[p]
+    if r >= n or alive[r] == 0 or sym[p] != item.left_sym or sym[r] != item.right_sym {
+      return ()
+    }
+    let Some(me) = BpeTokenizer.lookup_merge(tok, item.left_sym, item.right_sym) else {
+      return ()
+    }
+    sym[p] = me.merged_id
+    alive[r] = 0
+    let rr = next[r]
+    next[p] = rr
+    if rr < n {
+      prev[rr] = p
+    }
+    let lp = prev[p]
+    if lp < n {
+      BpeTokenizer.maybe_push_pair(tok, sym, lp, p, &heap)
+    }
+    if rr < n {
+      BpeTokenizer.maybe_push_pair(tok, sym, p, rr, &heap)
+    }
+  }
+
+  /// Run the priority-queue BPE merge loop over initialized doubly-linked symbol lists.
+  fn run_merges(
+    tok: BpeTokenizer,
+    n: usize,
+    mut sym: Vec<u32>,
+    mut prev: Vec<usize>,
+    mut next: Vec<usize>,
+    mut alive: Vec<u8>,
+    mut heap: Vec<HeapItem>,
+  ) ! Alloc
+    requires sym.len == n and prev.len == n and next.len == n and alive.len == n
+    ensures lens: sym.len == n and alive.len == n
+  {
+    let budget = n * 3 + 4
+    for _step in 0..budget
+        invariant hl: sym.len == n and prev.len == n and next.len == n and alive.len == n {
+      match heap_pop_min(&heap) {
+        None => {
+          return ()
+        }
+        Some(item) => BpeTokenizer.apply_merge_item(tok, n, item, &sym, &prev, &next, &alive, &heap)
+      }
+    }
+  }
+
+  /// Encode `text` into byte-level BPE token IDs using `O(N log N)` priority-linked merging.
+  /// Machine-checked postcondition: every returned token ID is strictly `< tok.vocab_size`.
+  pub fn encode(tok: BpeTokenizer, text: Slice<u8>) -> Vec<u32> ! Alloc
+    requires tok.vocab_size >= 256
+    ensures valid_ids: forall (k: usize) => k < result.len ==> result[k] < tok.vocab_size
+  {
+    let n = text.len
+    if n == 0 {
+      return Vec.new()
+    }
+    if n == 1 {
+      var one: Vec<u32> = Vec.filled(1, 0)
+      one[0] = text[0] as u32
+      return one
+    }
+    var sym: Vec<u32> = Vec.with_capacity(n)
+    var prev: Vec<usize> = Vec.with_capacity(n)
+    var next: Vec<usize> = Vec.with_capacity(n)
+    var alive: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n
+        invariant hi: sym.len == i and prev.len == i and next.len == i and alive.len == i {
+      sym.push(text[i] as u32)
+      prev.push(if i == 0 { TOK_NONE } else { i - 1 })
+      next.push(if i + 1 == n { TOK_NONE } else { i + 1 })
+      alive.push(1)
+    }
+    var heap: Vec<HeapItem> = Vec.with_capacity(n)
+    for i in 0..n - 1 {
+      BpeTokenizer.maybe_push_pair(tok, sym, i, i + 1, &heap)
+    }
+    BpeTokenizer.run_merges(tok, n, &sym, &prev, &next, &alive, &heap)
+    var raw: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n
+        invariant hl2: sym.len == n and alive.len == n {
+      if alive[i] != 0 { raw.push(sym[i]) }
+    }
+    tok_finalize_valid(raw, tok.vocab_size)
+  }
+}
+
+/// Match any registered special token starting at `text[pos..]`, returning `(len, token_id)`.
+struct SpecialMatch {
+  match_len: usize
+  tok_id: u32
+} deriving(Eq)
+
+impl SpecialMatch {
+  fn of(match_len: usize, tok_id: u32) -> SpecialMatch
+    ensures exact: result.match_len == match_len and result.tok_id == tok_id
+  { { match_len, tok_id } }
+}
+
+impl BpeTokenizer {
+  /// Check whether special token entry `s` matches at `text[pos..]`.
+  fn try_special_idx(tok: BpeTokenizer, text: Slice<u8>, pos: usize, s: usize) -> SpecialMatch?
+    requires pos <= text.len and
+      s < tok.special_ids.len and
+        tok.special_starts.len == tok.special_ids.len and
+          tok.special_ends.len == tok.special_ids.len
+    ensures valid: match result {
+      Some(m) => m.match_len > 0 and pos + m.match_len <= text.len and m.tok_id < tok.vocab_size
+      None => true
+    }
+  {
+    let st = tok.special_starts[s]
+    let en = tok.special_ends[s]
+    let tid = tok.special_ids[s]
+    if st < en and en <= tok.special_bytes.len and tid < tok.vocab_size {
+      let slen = en - st
+      if slen <= text.len - pos and text[pos..pos + slen].eq(tok.special_bytes[st..en]) {
+        return Some(SpecialMatch.of(slen, tid))
+      }
+    }
+    None
+  }
+
+  fn match_special_at(tok: BpeTokenizer, text: Slice<u8>, pos: usize) -> SpecialMatch?
+    requires pos <= text.len
+    ensures valid: match result {
+      Some(m) => m.match_len > 0 and pos + m.match_len <= text.len and m.tok_id < tok.vocab_size
+      None => true
+    }
+  {
+    let ns = tok.special_ids.len
+    if tok.special_starts.len != ns or tok.special_ends.len != ns {
+      return None
+    }
+    for s in 0..ns {
+      match BpeTokenizer.try_special_idx(tok, text, pos, s) {
+        Some(m) => {
+          return Some(m)
+        }
+        None => ()
+      }
+    }
+    None
+  }
+
+  /// Encode a non-empty plain segment `text[seg_start..pos)` and append its token IDs to `raw`.
+  fn push_segment(
+    tok: BpeTokenizer,
+    text: Slice<u8>,
+    seg_start: usize,
+    pos: usize,
+    mut raw: Vec<u32>,
+  ) ! Alloc
+    requires tok.vocab_size >= 256 and seg_start <= pos and pos <= text.len
+  {
+    if seg_start < pos {
+      let chunk = BpeTokenizer.encode(tok, text[seg_start..pos])
+      raw.extend_from_slice(chunk)
+    }
+  }
+
+  /// Encode `text` while recognizing registered special tokens verbatim (e.g. `<|endoftext|>`).
+  /// Machine-checked postcondition: every returned token ID is strictly `< tok.vocab_size`.
+  pub fn encode_with_special_tokens(tok: BpeTokenizer, text: Slice<u8>) -> Vec<u32> ! Alloc
+    requires tok.vocab_size >= 256
+    ensures valid_ids: forall (k: usize) => k < result.len ==> result[k] < tok.vocab_size
+  {
+    let n = text.len
+    if tok.special_ids.len == 0 {
+      return BpeTokenizer.encode(tok, text)
+    }
+    var raw: Vec<u32> = Vec.with_capacity(n)
+    var seg_start: usize = 0
+    var pos: usize = 0
+    while pos < n
+        invariant hp: seg_start <= pos and pos <= n
+        decreases n - pos {
+      match BpeTokenizer.match_special_at(tok, text, pos) {
+        Some(sm) => {
+          BpeTokenizer.push_segment(tok, text, seg_start, pos, &raw)
+          raw.push(sm.tok_id)
+          pos = pos + sm.match_len
+          seg_start = pos
+        }
+        None => {
+          pos = pos + 1
+        }
+      }
+    }
+    BpeTokenizer.push_segment(tok, text, seg_start, n, &raw)
+    tok_finalize_valid(raw, tok.vocab_size)
+  }
+
+  /// Decode BPE token IDs back to exact UTF-8 / raw bytes (`Err(TokInvalidId)` on any ID
+  /// `>= vocab_size`).
+  pub fn decode(self, ids: Slice<u32>) -> Result<Vec<u8>, TokErr> ! Alloc {
+    var out: Vec<u8> = Vec.with_capacity(ids.len * 2)
+    for id in ids {
+      BpeTokenizer.append_token_bytes(self, id, &out)?
+    }
+    Ok(out)
+  }
+
+  /// Encode UTF-8 string `text` with BPE merges.
+  pub fn encode_str(tok: BpeTokenizer, text: str) -> Vec<u32> ! Alloc
+    requires tok.vocab_size >= 256
+    ensures valid_ids: forall (k: usize) => k < result.len ==> result[k] < tok.vocab_size
+  { BpeTokenizer.encode(tok, text.as_bytes) }
+
+  /// Encode UTF-8 string `text`, splitting on registered special tokens first.
+  pub fn encode_str_with_special_tokens(tok: BpeTokenizer, text: str) -> Vec<u32> ! Alloc
+    requires tok.vocab_size >= 256
+    ensures valid_ids: forall (k: usize) => k < result.len ==> result[k] < tok.vocab_size
+  {
+    BpeTokenizer.encode_with_special_tokens(tok, text.as_bytes)
+  }
+
+  /// Decode BPE token IDs back into an owned `String`.
+  pub fn decode_string(self, ids: Slice<u32>) -> Result<String, TokErr> ! Alloc {
+    let raw = BpeTokenizer.decode(self, ids)?
+    Ok({ bytes: raw })
+  }
+
+  /// Count the number of BPE tokens produced for `text`.
+  pub fn count_tokens(tok: BpeTokenizer, text: Slice<u8>) -> usize ! Alloc
+    requires tok.vocab_size >= 256
+  {
+    let ids = BpeTokenizer.encode(tok, text)
+    ids.len
+  }
+}
+
+// 4. SentencePiece-Style Viterbi DP `UnigramTokenizer`
+/// Unigram language-model subword tokenizer using Viterbi DP lattice decoding.
+pub struct UnigramTokenizer {
+  vocab_size: u32
+  piece_bytes: Vec<u8>
+  piece_starts: Vec<usize>
+  piece_ends: Vec<usize>
+  piece_scores: Vec<i64>
+  max_piece_len: usize
+  hash_cap: usize
+  hash_used: Vec<u8>
+  hash_tok: Vec<u32>
+}
+
+impl UnigramTokenizer {
+  /// Insert `tok_id` into the open-addressing piece hash table keyed by `piece`.
+  fn table_insert(
+    piece_bytes: Slice<u8>,
+    starts: Slice<usize>,
+    ends: Slice<usize>,
+    mut h_used: Vec<u8>,
+    mut h_tok: Vec<u32>,
+    cap: usize,
+    piece: Slice<u8>,
+    tok_id: u32,
+  )
+    requires cap > 0 and h_used.len == cap and h_tok.len == cap
+    ensures lens: h_used.len == cap and h_tok.len == cap
+  {
+    var slot = tok_hash_bytes(piece, cap)
+    for _probe in 0..cap
+        invariant hp: slot < cap and h_used.len == cap and h_tok.len == cap {
+      if h_used[slot] == 0 {
+        h_used[slot] = 1
+        h_tok[slot] = tok_id
+        return ()
+      }
+      let existing = h_tok[slot] as usize
+      if existing < starts.len and existing < ends.len {
+        let st = starts[existing]
+        let en = ends[existing]
+        if st <= en and en <= piece_bytes.len and piece_bytes[st..en].eq(piece) {
+          h_tok[slot] = tok_id
+          return ()
+        }
+      }
+      slot = tok_next_slot(slot, cap)
+    }
+  }
+
+  /// Create a new `UnigramTokenizer` seeded with 256 single-byte fallback pieces (`0..255`).
+  pub fn new() -> UnigramTokenizer ! Alloc
+    ensures valid_vocab: result.vocab_size == 256
+  {
+    var piece_bytes: Vec<u8> = Vec.with_capacity(512)
+    var piece_starts: Vec<usize> = Vec.with_capacity(512)
+    var piece_ends: Vec<usize> = Vec.with_capacity(512)
+    var piece_scores: Vec<i64> = Vec.with_capacity(512)
+    var hash_used: Vec<u8> = Vec.filled(TOK_INIT_HASH_CAP, 0)
+    var hash_tok: Vec<u32> = Vec.filled(TOK_INIT_HASH_CAP, 0)
+    for b in 0..256
+        invariant hb: hash_used.len == TOK_INIT_HASH_CAP and hash_tok.len == TOK_INIT_HASH_CAP {
+      let st = piece_bytes.len
+      piece_bytes.push(b as% u8)
+      piece_starts.push(st)
+      piece_ends.push(st + 1)
+      piece_scores.push(UNIGRAM_BYTE_SCORE)
+      let one = piece_bytes[st..st + 1]
+      UnigramTokenizer.table_insert(
+        piece_bytes,
+        piece_starts,
+        piece_ends,
+        &hash_used,
+        &hash_tok,
+        TOK_INIT_HASH_CAP,
+        one,
+        b as% u32,
+      )
+    }
+    {
+      vocab_size: 256,
+      piece_bytes,
+      piece_starts,
+      piece_ends,
+      piece_scores,
+      max_piece_len: 1,
+      hash_cap: TOK_INIT_HASH_CAP,
+      hash_used,
+      hash_tok,
+    }
+  }
+
+  fn rehash(mut tok: UnigramTokenizer) ! Alloc {
+    let old_cap = tok.hash_cap
+    if old_cap == 0 or old_cap > 16777216 {
+      return ()
+    }
+    let new_cap = old_cap * 2
+    var n_used: Vec<u8> = Vec.filled(new_cap, 0)
+    var n_tok: Vec<u32> = Vec.filled(new_cap, 0)
+    let nv = tok.piece_starts.len
+    if tok.piece_ends.len == nv {
+      for tid in 0..nv
+          invariant hi: n_used.len == new_cap and n_tok.len == new_cap {
+        let st = tok.piece_starts[tid]
+        let en = tok.piece_ends[tid]
+        if st <= en and en <= tok.piece_bytes.len {
+          UnigramTokenizer.table_insert(
+            tok.piece_bytes,
+            tok.piece_starts,
+            tok.piece_ends,
+            &n_used,
+            &n_tok,
+            new_cap,
+            tok.piece_bytes[st..en],
+            tid as% u32,
+          )
+        }
+      }
+    }
+    tok.hash_cap = new_cap
+    tok.hash_used = n_used
+    tok.hash_tok = n_tok
+  }
+
+  /// Add a subword piece with integer log-probability `score` (e.g. `-1200` for `-1.200` nats).
+  pub fn add_piece(mut self, piece: str, score: i64) -> Result<u32, TokErr> ! Alloc {
+    let raw = piece.as_bytes
+    if raw.is_empty {
+      return Err(TokEmptyPiece)
+    }
+    if self.vocab_size >= 16777216 {
+      return Err(TokVocabOverflow)
+    }
+    let new_id = self.vocab_size
+    let st = self.piece_bytes.len
+    self.piece_bytes.extend_from_slice(raw)
+    self.piece_starts.push(st)
+    self.piece_ends.push(self.piece_bytes.len)
+    self.piece_scores.push(score)
+    self.vocab_size = new_id + 1
+    if raw.len > self.max_piece_len {
+      self.max_piece_len = raw.len
+    }
+    if (self.vocab_size as usize) * 2 >= self.hash_cap { UnigramTokenizer.rehash(&self) }
+    let cap = self.hash_cap
+    if cap > 0 and self.hash_used.len == cap and self.hash_tok.len == cap {
+      UnigramTokenizer.table_insert(
+        self.piece_bytes,
+        self.piece_starts,
+        self.piece_ends,
+        &self.hash_used,
+        &self.hash_tok,
+        cap,
+        raw,
+        new_id,
+      )
+    }
+    Ok(new_id)
+  }
+}
+
+/// Result of looking up a piece in `UnigramTokenizer`.
+struct UnigramHit {
+  tok_id: u32
+  score: i64
+} deriving(Eq)
+
+impl UnigramHit {
+  fn of(tok_id: u32, score: i64) -> UnigramHit
+    ensures exact: result.tok_id == tok_id and result.score == score
+  { { tok_id, score } }
+}
+
+impl UnigramTokenizer {
+  /// Check whether hash slot `slot` holds `piece`, returning a proved-valid `UnigramHit`.
+  fn match_slot(tok: UnigramTokenizer, slot: usize, piece: Slice<u8>) -> UnigramHit?
+    requires slot < tok.hash_tok.len
+    ensures valid: match result {
+      Some(h) => h.tok_id < tok.vocab_size
+      None => true
+    }
+  {
+    let tid = tok.hash_tok[slot]
+    let tidx = tid as usize
+    if tid < tok.vocab_size and
+      tidx < tok.piece_starts.len and tidx < tok.piece_ends.len and tidx < tok.piece_scores.len {
+      let st = tok.piece_starts[tidx]
+      let en = tok.piece_ends[tidx]
+      if st <= en and en <= tok.piece_bytes.len and tok.piece_bytes[st..en].eq(piece) {
+        return Some(UnigramHit.of(tid, tok.piece_scores[tidx]))
+      }
+    }
+    None
+  }
+
+  /// O(1) average lookup of subword `piece` returning `(tok_id, score)` with
+  /// `tok_id < tok.vocab_size`.
+  fn lookup_piece(tok: UnigramTokenizer, piece: Slice<u8>) -> UnigramHit?
+    ensures valid: match result {
+      Some(h) => h.tok_id < tok.vocab_size
+      None => true
+    }
+  {
+    let cap = tok.hash_cap
+    if cap == 0 or tok.hash_used.len != cap or tok.hash_tok.len != cap {
+      return None
+    }
+    var slot = tok_hash_bytes(piece, cap)
+    for _probe in 0..cap
+        invariant hp: slot < cap {
+      if tok.hash_used[slot] == 0 {
+        return None
+      }
+      match UnigramTokenizer.match_slot(tok, slot, piece) {
+        Some(hit) => {
+          return Some(hit)
+        }
+        None => ()
+      }
+      slot = tok_next_slot(slot, cap)
+    }
+    None
+  }
+
+  /// Update Viterbi DP state at `dst` if `cand` improves on `best_score[dst]` (or `allow_uninit`
+  /// and unset).
+  fn relax_edge(
+    mut best_score: Vec<i64>,
+    mut best_prev: Vec<usize>,
+    mut best_tok: Vec<u32>,
+    dst: usize,
+    prev_i: usize,
+    cand: i64,
+    tok_id: u32,
+    allow_uninit: bool,
+  )
+    requires dst < best_score.len and
+      best_prev.len == best_score.len and best_tok.len == best_score.len
+    ensures lens: best_score.len == old(best_score).len and
+      best_prev.len == old(best_prev).len and best_tok.len == old(best_tok).len
+  {
+    let cur = best_score[dst]
+    if cand > cur or allow_uninit and cur == UNIGRAM_NEG_INF {
+      best_score[dst] = cand
+      best_prev[dst] = prev_i
+      best_tok[dst] = tok_id
+    }
+  }
+
+  /// Relax all Viterbi DP transitions originating from byte offset `i`.
+  fn relax_at(
+    tok: UnigramTokenizer,
+    text: Slice<u8>,
+    i: usize,
+    max_l: usize,
+    mut best_score: Vec<i64>,
+    mut best_prev: Vec<usize>,
+    mut best_tok: Vec<u32>,
+  )
+    requires i < text.len and max_l >= 1
+    requires best_score.len == text.len + 1 and
+      best_prev.len == text.len + 1 and best_tok.len == text.len + 1
+    ensures lens: best_score.len == text.len + 1 and
+      best_prev.len == text.len + 1 and best_tok.len == text.len + 1
+  {
+    let n = text.len
+    let base_sc = best_score[i]
+    if base_sc <= UNIGRAM_NEG_INF {
+      return ()
+    }
+    let lim = tok_min_usize(max_l, n - i)
+    UnigramTokenizer.relax_edge(
+      &best_score,
+      &best_prev,
+      &best_tok,
+      i + 1,
+      i,
+      base_sc +% UNIGRAM_BYTE_SCORE,
+      text[i] as u32,
+      true,
+    )
+    for l in 1..lim + 1
+        invariant hl: best_score.len == n + 1 and
+          best_prev.len == n + 1 and best_tok.len == n + 1 and i + lim <= n {
+      match UnigramTokenizer.lookup_piece(tok, text[i..i + l]) {
+        Some(hit) => {
+          UnigramTokenizer.relax_edge(
+            &best_score,
+            &best_prev,
+            &best_tok,
+            i + l,
+            i,
+            base_sc +% hit.score,
+            hit.tok_id,
+            false,
+          )
+        }
+        None => ()
+      }
+    }
+  }
+
+  /// Backtrack the optimal Viterbi token path from `best_prev`/`best_tok` slices (no `Vec.filled`
+  /// quantifiers).
+  fn backtrack(
+    vocab_size: u32,
+    text: Slice<u8>,
+    best_prev: Slice<usize>,
+    best_tok: Slice<u32>,
+  ) -> Vec<u32> ! Alloc
+    requires vocab_size >= 256 and best_prev.len == text.len + 1 and best_tok.len == text.len + 1
+    ensures valid_ids: forall (k: usize) => k < result.len ==> result[k] < vocab_size
+  {
+    let n = text.len
+    var rev: Vec<u32> = Vec.with_capacity(n)
+    var pos = n
+    while pos > 0
+        invariant hp: pos <= n
+        decreases pos {
+      let tid = best_tok[pos]
+      let prev_p = best_prev[pos]
+      rev.push(if tid < vocab_size { tid } else { text[pos - 1] as u32 })
+      pos = if prev_p < pos { prev_p } else { pos - 1 }
+    }
+    tok_reverse_valid(rev, vocab_size)
+  }
+
+  /// Viterbi DP Lattice tokenization maximizing total log-probability score.
+  /// Machine-checked postcondition: every returned token ID is strictly `< tok.vocab_size`.
+  pub fn encode(tok: UnigramTokenizer, text: Slice<u8>) -> Vec<u32> ! Alloc
+    requires tok.vocab_size >= 256
+    ensures valid_ids: forall (k: usize) => k < result.len ==> result[k] < tok.vocab_size
+  {
+    let n = text.len
+    if n == 0 {
+      return Vec.new()
+    }
+    var best_score: Vec<i64> = Vec.filled(n + 1, UNIGRAM_NEG_INF)
+    var best_prev: Vec<usize> = Vec.filled(n + 1, 0)
+    var best_tok: Vec<u32> = Vec.filled(n + 1, 0)
+    best_score[0] = 0
+    let max_l = if tok.max_piece_len > 0 { tok.max_piece_len } else { 1 }
+    for i in 0..n
+        invariant hi: best_score.len == n + 1 and best_prev.len == n + 1 and best_tok.len == n + 1 {
+      UnigramTokenizer.relax_at(tok, text, i, max_l, &best_score, &best_prev, &best_tok)
+    }
+    UnigramTokenizer.backtrack(tok.vocab_size, text, best_prev, best_tok)
+  }
+
+  /// Decode Unigram token IDs back to exact UTF-8 / raw bytes.
+  pub fn decode(self, ids: Slice<u32>) -> Result<Vec<u8>, TokErr> ! Alloc {
+    var out: Vec<u8> = Vec.with_capacity(ids.len * 2)
+    for id in ids {
+      let idx = id as usize
+      if id >= self.vocab_size or idx >= self.piece_starts.len or idx >= self.piece_ends.len {
+        return Err(TokInvalidId)
+      }
+      let st = self.piece_starts[idx]
+      let en = self.piece_ends[idx]
+      if st > en or en > self.piece_bytes.len {
+        return Err(TokInvalidId)
+      }
+      out.extend_from_slice(self.piece_bytes[st..en])
+    }
+    Ok(out)
+  }
+
+  /// Encode UTF-8 string `text` using Viterbi DP Unigram segmentation.
+  pub fn encode_str(tok: UnigramTokenizer, text: str) -> Vec<u32> ! Alloc
+    requires tok.vocab_size >= 256
+    ensures valid_ids: forall (k: usize) => k < result.len ==> result[k] < tok.vocab_size
+  { UnigramTokenizer.encode(tok, text.as_bytes) }
+
+  /// Decode Unigram token IDs back into an owned `String`.
+  pub fn decode_string(self, ids: Slice<u32>) -> Result<String, TokErr> ! Alloc {
+    let raw = UnigramTokenizer.decode(self, ids)?
+    Ok({ bytes: raw })
+  }
+}
+
+test "ml.tokenizer BPE and Unigram byte-level encode/decode round-trip" {
+  var bpe = BpeTokenizer.new()
+  assert_ok(bpe.add_special_token("<|endoftext|>"))
+  let msg = "hello world".as_bytes
+  let b_ids = bpe.encode_str("hello world")
+  assert_eq(b_ids.len, msg.len)
+  let b_dec = bpe.decode_string(b_ids)
+  assert_ok(b_dec)
+  if let Ok(out) = b_dec { assert_eq(out.as_bytes.eq(msg), true) }
+  var uni = UnigramTokenizer.new()
+  assert_ok(uni.add_piece("hello", -1000))
+  let u_ids = uni.encode_str("hello world")
+  let u_dec = uni.decode_string(u_ids)
+  assert_ok(u_dec)
+  if let Ok(out) = u_dec { assert_eq(out.as_bytes.eq(msg), true) }
+  let bad_ids: [u32; 1] = [9999]
+  assert_err(uni.decode(bad_ids))
+}
+
+test "ml.tokenizer BPE merge priority, special tokens, binary bytes, and Unigram Viterbi DP" {
+  var bpe = BpeTokenizer.new()
+  let ab = bpe.add_merge(b'a' as u32, b'b' as u32)
+  assert_eq(ab, Ok(256 as u32))
+  let bc = bpe.add_merge(b'b' as u32, b'c' as u32)
+  assert_eq(bc, Ok(257 as u32))
+  let abc = bpe.add_merge(256, b'c' as u32)
+  assert_eq(abc, Ok(258 as u32))
+  assert_err(bpe.add_merge(999, 0))
+  let ids_abc = bpe.encode_str("abc")
+  assert_eq(ids_abc.len, 1 as usize)
+  assert_eq(ids_abc[0], 258 as u32)
+  assert_eq(bpe.count_tokens("abcabc".as_bytes), 2 as usize)
+  let empty: [u8; 0] = []
+  assert_eq(bpe.encode(empty).len, 0 as usize)
+  let bin: [u8; 4] = [0, 128, 254, 255]
+  let bin_ids = bpe.encode(bin)
+  assert_eq(bin_ids.len, 4 as usize)
+  if let Ok(dec_bin) = bpe.decode(bin_ids) {
+    assert_eq(dec_bin.eq(bin), true)
+  } else {
+    assert false
+  }
+  let sp = bpe.add_special_token("<|eos|>")
+  assert_eq(sp, Ok(259 as u32))
+  assert_err(bpe.add_special_token(""))
+  let sp_ids = bpe.encode_str_with_special_tokens("abc<|eos|>abc")
+  assert_eq(sp_ids.len, 3 as usize)
+  assert_eq(sp_ids[0], 258 as u32)
+  assert_eq(sp_ids[1], 259 as u32)
+  assert_eq(sp_ids[2], 258 as u32)
+  var uni = UnigramTokenizer.new()
+  assert_err(uni.add_piece("", -100))
+  let p_ab = uni.add_piece("ab", -500)
+  let p_cd = uni.add_piece("cd", -500)
+  let p_abcd = uni.add_piece("abcd", -200)
+  assert_ok(p_ab)
+  assert_ok(p_cd)
+  assert_ok(p_abcd)
+  let u_ids = uni.encode_str("abcd")
+  assert_eq(u_ids.len, 1 as usize)
+  if let Ok(tid) = p_abcd { assert_eq(u_ids[0], tid) }
+  assert_eq(uni.encode(empty).len, 0 as usize)
+}

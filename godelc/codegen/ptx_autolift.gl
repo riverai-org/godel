@@ -1,0 +1,3680 @@
+//! AutoLift: Sound AST-Level GPU Kernel Lifting Passes (`@[gpu_kernel]` -> `@[gpu_kernel]`).
+//!
+//! Runs on a kernel `Decl` after the uniformity checker and before PTX emission
+//! (`compile_ptx_kernel_opt_devs`, `opt_level >= 2`, Blackwell targets). Every pass is a
+//! pattern-directed rewrite whose preconditions are checked syntactically on the kernel body;
+//! when any precondition fails the statement list is left untouched.
+//!
+//! L1 Exact-Trip Strided Loop Unrolling
+//! `var c = INIT  while c < N { BODY  c = c + S }` with `INIT in [lo, hi]` (from `x % K`,
+//! `x & M`, literals) and `ceil((N - hi) / S) == ceil((N - lo) / S) == T <= 16`
+//! -> `BODY; c = c + S` repeated `T` times (all `T` global loads in flight, no branches).
+//! L2 Partial Unrolling of Global-Streaming Loops (unknown or large trip count)
+//! `while c < N { BODY  c = c + S }` (constant `N`, `S`; `BODY` loads global memory, has no
+//! barrier / nested loop / early exit) -> `while c < N - (U-1)*S { (BODY; c = c + S) x U }`
+//! followed by the original loop as remainder (dropped when `INIT` is a literal and
+//! `(N - INIT) % (U*S) == 0`). The guard is computed in constants, so it never wraps.
+//! L3 CTA Shared-Memory Tree Reduction -> Warp-Shuffle Butterfly (`op in {+, max, min}`)
+//! `st_shared(tid, v)  sync  var s = B/2  while s > 0 { if tid < s { smem[tid] = op(smem[tid],
+//! smem[tid + s]) }  sync  s = s >> 1 }` with `tid = thread_x % B`
+//! -> 5 `shfl.sync.bfly` steps, 1 `st.shared` per warp, 1 `bar.sync`, `log2(B/32)` steps on
+//! the `B/32` warp partials in every warp. The consumers `ld_shared(0)` up to the next
+//! top-level `Block.sync()` (or kernel end) read the butterfly register instead; the rewrite
+//! only fires when that window has no other shared-memory access, so the next user barrier
+//! still orders every reuse of `smem[0 .. B/32)`. Emits `.reqntid B, 1, 1`.
+//! L4 Hillis-Steele Ping-Pong Shared Scan -> Warp Kogge-Stone (`shfl.sync.up`) + Warp Spine
+//! `st_shared(tid, x)  sync  var step = 0  var off = 1  while step < log2(B) { ... }`
+//! -> 5 `shfl.sync.up` steps, 1 `st.shared` per warp, 1 `bar.sync`, a `log2(B/32)`-step
+//! spine scan of warp totals in every warp, 1 `shfl.sync.idx` prefix pick. Consumers
+//! `ld_shared(tid)` read the register. Emits `.reqntid B, 1, 1`.
+module godelc.codegen.ptx_autolift
+import std.slice.*
+import std.text.{Text}
+import std.vec.*
+import godelc.front.parse.{default_block_words, parse_source}
+import godelc.front.syn.{
+  Block,
+  Contract,
+  Decl,
+  EkApp,
+  EkAscribe,
+  EkBin,
+  EkBlock,
+  EkDot,
+  EkId,
+  EkIf,
+  EkIndex,
+  EkLit,
+  EkParen,
+  EkRecord,
+  EkTuple,
+  EkUn,
+  EkUnit,
+  Expr,
+  ExprKind,
+  Ident,
+  LkFloat,
+  LkInt,
+  MbName,
+  Pattern,
+  PkVar,
+  SkAssign,
+  SkExpr,
+  SkFor,
+  SkGhost,
+  SkHave,
+  SkLet,
+  SkRequire,
+  SkVar,
+  SkWhile,
+  Span,
+  Stmt,
+  StmtKind,
+}
+
+struct AlRange {
+  name: Vec<u8>
+  lo: u32
+  hi: u32
+}
+
+struct AlTid {
+  name: Vec<u8>
+  modulus: u32
+}
+
+struct AlCx {
+  ranges: Vec<AlRange>
+  tids: Vec<AlTid>
+  uniq: u32
+  reqntid_x: u32
+  min_ctas: u32
+  notes: Vec<Vec<u8>>
+}
+
+/// Result of auto-lifting a surface function to a GPU kernel (transformed `Decl`, launch bounds,
+/// and notes).
+pub struct AutoliftOut {
+  decl: Decl
+  reqntid_x: u32
+  min_ctas: u32
+  notes: Vec<Vec<u8>>
+}
+
+struct AlFacts {
+  calls: Vec<Expr>
+  assigned: Vec<Vec<u8>>
+  has_ctrl: bool
+  has_index: bool
+  loops: u32
+  stmts: u32
+  ifs: u32
+}
+
+// 1. Syntactic helpers
+inline fn al_push_str(mut out: Vec<u8>, s: str) ! Alloc = out.extend_from_slice(s.as_bytes)
+
+fn al_push_bytes(mut out: Vec<u8>, bs: Vec<u8>) ! Alloc = out.extend_from_slice(bs)
+
+fn al_has_prefix(hay: Vec<u8>, pre: Vec<u8>) -> bool {
+  if hay.len < pre.len {
+    return false
+  }
+  for i in 0..pre.len {
+    if hay[i] != pre[i] {
+      return false
+    }
+  }
+  true
+}
+
+fn al_has_sub(hay: Vec<u8>, pat: Vec<u8>) -> bool {
+  if pat.is_empty or hay.len < pat.len {
+    return false
+  }
+  let lim = hay.len - pat.len + 1
+  for i in 0..lim {
+    var hit = true
+    for j in 0..pat.len {
+      if hit and hay[i + j] != pat[j] {
+        hit = false
+      }
+    }
+    if hit {
+      return true
+    }
+  }
+  false
+}
+
+fn al_push_u32(mut out: Vec<u8>, v0: u32) ! Alloc {
+  if v0 == 0 {
+    out.push(b'0')
+    return ()
+  }
+  var digits: Vec<u8> = Vec.new()
+  var v = v0
+  while v > 0
+      decreases v {
+    digits.push(b'0' +% v % 10 as% u8)
+    v = v / 10
+  }
+  var i = digits.len
+  while i > 0
+      invariant i <= digits.len
+      decreases i {
+    i = i - 1
+    out.push(digits[i])
+  }
+}
+
+/// Total name-table accessor (`[]` past the end; every table indexed here is built with exactly
+/// `rows` / `kc` entries, so the fallback never fires).
+fn al_at(v: Vec<Vec<u8>>, i: usize) -> Vec<u8> ! Alloc {
+  if i < v.len { v[i].clone() } else { Vec.new() }
+}
+
+fn al_peel(e: Expr) -> Expr ! Alloc {
+  match e.kind {
+    EkParen(inner) => al_peel(inner)
+    _ => e.clone()
+  }
+}
+
+fn al_dotted(e: Expr) -> Vec<u8>? ! Alloc {
+  match e.kind {
+    EkParen(inner) => al_dotted(inner)
+    EkId(x) => Some(x.clone())
+    EkDot(base, m) => {
+      match al_dotted(base), m {
+        Some(pre), MbName(id) => Some(Text.push_bytes(Text.push_byte(pre.clone(), b'.'), id.name))
+        _, _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+fn al_call_name(e: Expr) -> Vec<u8>? ! Alloc {
+  match al_peel(e).kind {
+    EkApp(f, _) => al_dotted(f)
+    _ => None
+  }
+}
+
+/// Arguments of `e` when it is a call to the dotted function `name`.
+fn al_call_args(e: Expr, name: str) -> Vec<Expr>? ! Alloc {
+  match al_peel(e).kind {
+    EkApp(f, args) => {
+      match al_dotted(f) {
+        Some(nm) => if nm.eq(name.as_bytes) { Some(args.clone) } else { None }
+        None => None
+      }
+    }
+    _ => None
+  }
+}
+
+fn al_call_args_dyn(e: Expr, name: Vec<u8>) -> Vec<Expr>? ! Alloc {
+  match al_peel(e).kind {
+    EkApp(f, args) => {
+      match al_dotted(f) {
+        Some(nm) => if nm.eq(name) { Some(args.clone) } else { None }
+        None => None
+      }
+    }
+    _ => None
+  }
+}
+
+fn al_stmt_call_args(st: Stmt, name: str) -> Vec<Expr>? ! Alloc {
+  match st.kind {
+    SkExpr(e) => al_call_args(e, name)
+    _ => None
+  }
+}
+
+fn al_is_sync_stmt(st: Stmt) -> bool ! Alloc {
+  match al_stmt_call_args(st, "Block.sync") {
+    Some(_) => true
+    None => false
+  }
+}
+
+fn al_parse_int(t: Vec<u8>) -> u32? {
+  if t.is_empty {
+    return None
+  }
+  var v: u64 = 0
+  var saw = false
+  if t.len > 2 and t[0] == b'0' and (t[1] == b'x' or t[1] == b'X') {
+    for i in 2..t.len {
+      let c = t[i]
+      if c >= b'0' and c <= b'9' {
+        v = v *% 16 +% (c - b'0' as u64)
+        saw = true
+      } else if c >= b'a' and c <= b'f' {
+        v = v *% 16 +% (c - b'a' as u64) +% 10
+        saw = true
+      } else if c >= b'A' and c <= b'F' {
+        v = v *% 16 +% (c - b'A' as u64) +% 10
+        saw = true
+      } else if c != b'_' {
+        return None
+      }
+      if v > 4294967295 {
+        return None
+      }
+    }
+  } else {
+    for i in 0..t.len {
+      let c = t[i]
+      if c >= b'0' and c <= b'9' {
+        v = v *% 10 +% (c - b'0' as u64)
+        saw = true
+      } else if c != b'_' {
+        return None
+      }
+      if v > 4294967295 {
+        return None
+      }
+    }
+  }
+  if saw { Some(v as% u32) } else { None }
+}
+
+fn al_lit(e: Expr) -> u32? ! Alloc {
+  match al_peel(e).kind {
+    EkLit(LkInt, t) => al_parse_int(t)
+    _ => None
+  }
+}
+
+fn al_id(e: Expr) -> Vec<u8>? ! Alloc {
+  match al_peel(e).kind {
+    EkId(x) => Some(x.clone())
+    _ => None
+  }
+}
+
+fn al_is_id(e: Expr, nm: Vec<u8>) -> bool ! Alloc {
+  match al_id(e) {
+    Some(x) => x.eq(nm)
+    None => false
+  }
+}
+
+fn al_is_lit(e: Expr, v: u32) -> bool ! Alloc {
+  match al_lit(e) {
+    Some(x) => x == v
+    None => false
+  }
+}
+
+/// `(op, l, r)` when `e` is a binary expression.
+fn al_bin(e: Expr) -> (Vec<u8>, Expr, Expr)? ! Alloc {
+  match al_peel(e).kind {
+    EkBin(op, l, r) => Some((op.clone(), l.clone(), r.clone()))
+    _ => None
+  }
+}
+
+fn al_is_bin_of(e: Expr, op: str, a: Vec<u8>, b: Vec<u8>) -> bool ! Alloc {
+  match al_bin(e) {
+    Some((o, l, r)) => o.eq(op.as_bytes) and al_is_id(l, a) and al_is_id(r, b)
+    None => false
+  }
+}
+
+/// `x + y` / `x +% y` where `{x, y} == {a, b}` as identifiers.
+fn al_is_add_ids(e: Expr, a: Vec<u8>, b: Vec<u8>) -> bool ! Alloc {
+  match al_bin(e) {
+    Some((o, l, r)) => {
+      (o.eq("+".as_bytes) or o.eq("+%".as_bytes)) and
+        (al_is_id(l, a) and al_is_id(r, b) or al_is_id(l, b) and al_is_id(r, a))
+    }
+    None => false
+  }
+}
+
+fn al_span0() -> Span = { line: 0, col: 0, start: 0, end: 0 }
+
+fn al_mk_id(nm: Vec<u8>) -> Expr ! Alloc = { kind: EkId(nm.clone()), span: al_span0() }
+
+fn al_mk_stmt(own k: StmtKind) -> Stmt ! Alloc {
+  { kind: k, span: al_span0(), mark: al_span0(), attrs: Vec.new() }
+}
+
+fn al_mk_let(nm: Vec<u8>, e: Expr) -> Stmt ! Alloc {
+  let p: Pattern = { kind: PkVar(nm.clone()), span: al_span0() }
+  al_mk_stmt(SkLet(p, None, e.clone()))
+}
+
+/// Unique template name `al<uniq>_<base>`.
+/// Move every statement out of an owned `Vec<Stmt>` into `dst` without cloning.
+fn al_append_owned_stmts(mut dst: Vec<Stmt>, own src0: Vec<Stmt>) ! Alloc {
+  var src = src0
+  let n_src = src.len
+  let start = dst.len
+  for _ in 0..n_src {
+    if let Some(st) = src.pop() { dst.push(st) }
+  }
+  var lo = start
+  var hi = dst.len
+  while lo + 1 < hi
+      invariant start <= lo and hi <= dst.len
+      decreases hi - lo {
+    hi = hi - 1
+    Slice.swap(&dst[..], lo, hi)
+    lo = lo + 1
+  }
+}
+
+fn al_nm(cx: AlCx, base: str) -> Vec<u8> ! Alloc {
+  var o = b"al".to_vec()
+  al_push_u32(&o, cx.uniq)
+  al_push_str(&o, "_")
+  al_push_str(&o, base)
+  o
+}
+
+fn al_nm_u(cx: AlCx, base: str, k: u32) -> Vec<u8> ! Alloc {
+  var o = al_nm(cx, base)
+  al_push_u32(&o, k)
+  o
+}
+
+/// Parse `stmts_text` as the body of a template function and return its statements.
+fn al_parse_stmts(stmts_text: Vec<u8>) -> Vec<Stmt>? ! Alloc {
+  var src = b"fn al_template() -> Unit {\n".to_vec()
+  al_push_bytes(&src, stmts_text)
+  al_push_str(&src, "}\n")
+  var chars: Vec<u32> = Vec.with_capacity(src.len)
+  for elem in src { chars.push(elem as u32) }
+  match parse_source(chars, false, default_block_words()) {
+    Ok(f) => {
+      if f.decls.len == 0 {
+        return None
+      }
+      match f.decls[0].body {
+        Some(b) => Some(b.stmts.clone)
+        None => None
+      }
+    }
+    Err(_) => None
+  }
+}
+
+// 2. Deep fact collection (calls, assigned names, early exits, loops)
+fn al_new_facts() -> AlFacts ! Alloc {
+  {
+    calls: Vec.new(),
+    assigned: Vec.new(),
+    has_ctrl: false,
+    has_index: false,
+    loops: 0,
+    stmts: 0,
+    ifs: 0,
+  }
+}
+
+fn al_facts_expr(mut fx: AlFacts, e: Expr) ! Alloc {
+  match e.kind {
+    EkApp(f, args) => {
+      fx.calls.push(e.clone())
+      al_facts_expr(&fx, f)
+      for i in 0..args.len { al_facts_expr(&fx, args[i]) }
+    }
+    EkBin(_, l, r) => {
+      al_facts_expr(&fx, l)
+      al_facts_expr(&fx, r)
+    }
+    EkUn(_, x) => al_facts_expr(&fx, x)
+    EkParen(x) => al_facts_expr(&fx, x)
+    EkDot(x, _) => al_facts_expr(&fx, x)
+    EkIndex(x, i) => {
+      fx.has_index = true
+      al_facts_expr(&fx, x)
+      al_facts_expr(&fx, i)
+    }
+    EkAscribe(x, _) => al_facts_expr(&fx, x)
+    EkTuple(es) => {
+      for i in 0..es.len { al_facts_expr(&fx, es[i]) }
+    }
+    EkRecord(fs) => {
+      for i in 0..fs.len { al_facts_expr(&fx, fs[i].value) }
+    }
+    EkIf(_, c, thn, els, _) => {
+      fx.ifs = fx.ifs +% 1
+      al_facts_expr(&fx, c)
+      al_facts_block(&fx, thn)
+      match els {
+        Some(eb) => al_facts_block(&fx, eb)
+        None => ()
+      }
+    }
+    EkBlock(b) => al_facts_block(&fx, b)
+    EkId(_) => ()
+    EkLit(_, _) => ()
+    EkUnit => ()
+    _ => {
+      fx.has_ctrl = true
+    }
+  }
+}
+
+fn al_facts_stmt(mut fx: AlFacts, st: Stmt) ! Alloc {
+  fx.stmts = fx.stmts +% 1
+  match st.kind {
+    SkLet(p, _, e) => {
+      match p.kind {
+        PkVar(x) => fx.assigned.push(x.clone())
+        _ => {
+          fx.has_ctrl = true
+        }
+      }
+      al_facts_expr(&fx, e)
+    }
+    SkVar(id, _, e) => {
+      fx.assigned.push(id.name.clone())
+      al_facts_expr(&fx, e)
+    }
+    SkAssign(lhs, _, rhs) => {
+      match al_id(lhs) {
+        Some(x) => fx.assigned.push(x)
+        None => al_facts_expr(&fx, lhs)
+      }
+      al_facts_expr(&fx, rhs)
+    }
+    SkExpr(e) => al_facts_expr(&fx, e)
+    SkWhile(c, _, b) => {
+      fx.loops = fx.loops +% 1
+      al_facts_expr(&fx, c)
+      al_facts_block(&fx, b)
+    }
+    SkFor(_, _, it, _, b) => {
+      fx.loops = fx.loops +% 1
+      al_facts_expr(&fx, it)
+      al_facts_block(&fx, b)
+    }
+    SkHave(_, _, _) => ()
+    SkGhost(_) => ()
+    SkRequire(_, _) => ()
+    _ => {
+      fx.has_ctrl = true
+    }
+  }
+}
+
+fn al_facts_block(mut fx: AlFacts, b: Block) ! Alloc {
+  for i in 0..b.stmts.len { al_facts_stmt(&fx, b.stmts[i]) }
+}
+
+fn al_facts_of_stmts(ss: Vec<Stmt>, lo: usize, hi: usize) -> AlFacts ! Alloc {
+  var fx = al_new_facts()
+  var i = lo
+  while i < hi and i < ss.len
+      decreases hi - i {
+    al_facts_stmt(&fx, ss[i])
+    i = i + 1
+  }
+  fx
+}
+
+fn al_facts_has_call_prefix(fx: AlFacts, pre: str) -> bool ! Alloc {
+  for i in 0..fx.calls.len {
+    match al_call_name(fx.calls[i]) {
+      Some(nm) => {
+        if al_has_prefix(nm, Vec.from_slice(pre.as_bytes)) {
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+fn al_facts_has_call(fx: AlFacts, name: str) -> bool ! Alloc {
+  for i in 0..fx.calls.len {
+    match al_call_name(fx.calls[i]) {
+      Some(nm) => {
+        if nm.eq(name.as_bytes) {
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+fn al_name_is_shared_access(nm: Vec<u8>) -> bool ! Alloc = al_has_sub(nm, b"shared".to_vec())
+
+fn al_name_is_barrier(nm: Vec<u8>) -> bool ! Alloc {
+  nm.eq("Block.sync".as_bytes) or
+    nm.eq("Gpu.sync_threads".as_bytes) or
+      nm.eq("Simt.sync".as_bytes) or nm.eq("TensorCore.mbar_wait_single".as_bytes)
+}
+
+fn al_facts_has_barrier(fx: AlFacts) -> bool ! Alloc {
+  for i in 0..fx.calls.len {
+    match al_call_name(fx.calls[i]) {
+      Some(nm) => {
+        if al_name_is_barrier(nm) {
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+fn al_facts_assigns(fx: AlFacts, nm: Vec<u8>) -> bool {
+  for i in 0..fx.assigned.len {
+    if fx.assigned[i].eq(nm) {
+      return true
+    }
+  }
+  false
+}
+
+fn al_facts_has_ld_shared(fx: AlFacts) -> bool ! Alloc {
+  for i in 0..fx.calls.len {
+    match al_call_name(fx.calls[i]) {
+      Some(nm) => {
+        if al_has_sub(nm, b"ld_shared".to_vec()) {
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+fn al_smem_safe_after(ss: Vec<Stmt>, wend: usize, tid: Vec<u8>) -> bool ! Alloc {
+  if wend >= ss.len {
+    return true
+  }
+  for k in wend + 1..ss.len {
+    let st_t = al_store_tid(ss[k])
+    if not st_t.is_empty and st_t.eq(tid) {
+      return true
+    }
+    let kfx = al_facts_of_stmts(ss, k, k + 1)
+    if al_facts_has_ld_shared(kfx) {
+      return false
+    }
+  }
+  true
+}
+
+/// Every shared-memory access in `fx` is `DevMem.ld_shared_f32(IDX)` with `IDX` matching
+/// (literal `want_lit`, or identifier `want_id` when non-empty); no barriers.
+fn al_facts_smem_only_reads(fx: AlFacts, want_lit: u32, want_id: Vec<u8>) -> bool ! Alloc {
+  for i in 0..fx.calls.len {
+    match al_call_name(fx.calls[i]) {
+      Some(nm) => {
+        if al_name_is_barrier(nm) {
+          return false
+        }
+        if al_name_is_shared_access(nm) {
+          if not nm.eq("DevMem.ld_shared_f32".as_bytes) {
+            return false
+          }
+          match al_call_args(fx.calls[i], "DevMem.ld_shared_f32") {
+            Some(args) => {
+              if args.len != 1 {
+                return false
+              }
+              let ok = if not want_id.is_empty {
+                al_is_id(args[0], want_id)
+              } else {
+                al_is_lit(args[0], want_lit)
+              }
+              if not ok {
+                return false
+              }
+            }
+            None => {
+              return false
+            }
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  true
+}
+
+// 3. Rewriting: replace `DevMem.ld_shared_f32(IDX)` by a register name
+fn al_is_target_ld(e: Expr, want_lit: u32, want_id: Vec<u8>) -> bool ! Alloc {
+  match al_call_args(e, "DevMem.ld_shared_f32") {
+    Some(args) => {
+      if args.len != 1 {
+        return false
+      }
+      if not want_id.is_empty { al_is_id(args[0], want_id) } else { al_is_lit(args[0], want_lit) }
+    }
+    None => false
+  }
+}
+
+fn al_rw_expr(e: Expr, want_lit: u32, want_id: Vec<u8>, repl: Vec<u8>) -> Expr ! Alloc {
+  if al_is_target_ld(e, want_lit, want_id) {
+    return al_mk_id(repl)
+  }
+  let k: ExprKind = match e.kind {
+    EkApp(f, args) => {
+      var na: Vec<Expr> = Vec.new()
+      for i in 0..args.len {
+        na.push(al_rw_expr(args[i], want_lit, want_id, repl))
+      }
+      EkApp(f.clone(), na)
+    }
+    EkBin(op, l, r) => {
+      EkBin(
+        op.clone(),
+        al_rw_expr(l, want_lit, want_id, repl),
+        al_rw_expr(r, want_lit, want_id, repl),
+      )
+    }
+    EkUn(op, x) => EkUn(op.clone(), al_rw_expr(x, want_lit, want_id, repl))
+    EkParen(x) => EkParen(al_rw_expr(x, want_lit, want_id, repl))
+    EkAscribe(x, t) => EkAscribe(al_rw_expr(x, want_lit, want_id, repl), t.clone())
+    EkIf(h, c, thn, els, is_st) => {
+      let ne: Block? = match els {
+        Some(eb) => Some(al_rw_block(eb, want_lit, want_id, repl))
+        None => None
+      }
+      EkIf(
+        h.clone,
+        al_rw_expr(c, want_lit, want_id, repl),
+        al_rw_block(thn, want_lit, want_id, repl),
+        ne,
+        is_st,
+      )
+    }
+    EkBlock(b) => EkBlock(al_rw_block(b, want_lit, want_id, repl))
+    _ => e.kind.clone
+  }
+  { kind: k, span: e.span.clone }
+}
+
+fn al_rw_stmt(st: Stmt, want_lit: u32, want_id: Vec<u8>, repl: Vec<u8>) -> Stmt ! Alloc {
+  let k: StmtKind = match st.kind {
+    SkLet(p, t, e) => SkLet(p.clone(), t.clone, al_rw_expr(e, want_lit, want_id, repl))
+    SkVar(id, t, e) => SkVar(id.clone(), t.clone, al_rw_expr(e, want_lit, want_id, repl))
+    SkAssign(l, op, r) => SkAssign(l.clone(), op.clone(), al_rw_expr(r, want_lit, want_id, repl))
+    SkExpr(e) => SkExpr(al_rw_expr(e, want_lit, want_id, repl))
+    SkWhile(c, cl, b) => {
+      SkWhile(
+        al_rw_expr(c, want_lit, want_id, repl),
+        cl.clone,
+        al_rw_block(b, want_lit, want_id, repl),
+      )
+    }
+    SkFor(h, p, it, cl, b) => {
+      SkFor(h.clone, p.clone(), it.clone(), cl.clone, al_rw_block(b, want_lit, want_id, repl))
+    }
+    _ => st.kind.clone
+  }
+  { kind: k, span: st.span.clone, mark: st.mark.clone, attrs: st.attrs.clone }
+}
+
+fn al_rw_block(b: Block, want_lit: u32, want_id: Vec<u8>, repl: Vec<u8>) -> Block ! Alloc {
+  var ss: Vec<Stmt> = Vec.new()
+  for i in 0..b.stmts.len {
+    ss.push(al_rw_stmt(b.stmts[i], want_lit, want_id, repl))
+  }
+  { stmts: ss, span: b.span.clone }
+}
+
+// 4. Value-range facts for immutable `let` bindings
+fn al_lookup_range(cx: AlCx, nm: Vec<u8>) -> (bool, u32, u32) {
+  var i = cx.ranges.len
+  while i > 0
+      invariant i <= cx.ranges.len
+      decreases i {
+    i = i - 1
+    if cx.ranges[i].name.eq(nm) {
+      return (true, cx.ranges[i].lo, cx.ranges[i].hi)
+    }
+  }
+  (false, 0, 0)
+}
+
+fn al_lookup_tid(cx: AlCx, nm: Vec<u8>) -> u32 {
+  var i = cx.tids.len
+  while i > 0
+      invariant i <= cx.tids.len
+      decreases i {
+    i = i - 1
+    if cx.tids[i].name.eq(nm) {
+      return cx.tids[i].modulus
+    }
+  }
+  0
+}
+
+/// Conservative `[lo, hi]` range of a `u32` expression (`(false, _, _)` when unknown).
+fn al_range_of(cx: AlCx, e: Expr) -> (bool, u32, u32) ! Alloc {
+  match al_lit(e) {
+    Some(v) => {
+      return (true, v, v)
+    }
+    None => ()
+  }
+  match al_id(e) {
+    Some(nm) => {
+      return al_lookup_range(cx, nm)
+    }
+    None => ()
+  }
+  match al_bin(e) {
+    Some((op, _, r)) => {
+      match al_lit(r) {
+        Some(k) => {
+          if op.eq("%".as_bytes) and k > 0 {
+            (true, 0, k - 1)
+          } else if op.eq("&".as_bytes) or op.eq("band".as_bytes) {
+            (true, 0, k)
+          } else {
+            (false, 0, 0)
+          }
+        }
+        None => (false, 0, 0)
+      }
+    }
+    None => (false, 0, 0)
+  }
+}
+
+/// Record range / thread-index facts for `let x = e`.
+fn al_note_let(mut cx: AlCx, st: Stmt) ! Alloc {
+  if let SkLet(p, _, e) = st.kind {
+    if let PkVar(nm) = p.kind {
+      let (ok, lo, hi) = al_range_of(cx, e)
+      if ok {
+        cx.ranges.push({ name: nm.clone(), lo, hi })
+      } else {
+        cx.ranges.push({ name: nm.clone(), lo: 0, hi: 4294967295 })
+      }
+      var md: u32 = 0
+      match al_bin(e) {
+        Some((op, l, r)) => {
+          if op.eq("%".as_bytes) {
+            match al_call_args(l, "Gpu.thread_x"), al_lit(r) {
+              Some(_), Some(k) => {
+                md = k
+              }
+              _, _ => ()
+            }
+          }
+        }
+        None => ()
+      }
+      cx.tids.push({ name: nm.clone(), modulus: md })
+    }
+  }
+}
+
+fn al_note(mut cx: AlCx, what: str, k: u32) ! Alloc {
+  var o = Vec.from_slice(what.as_bytes)
+  al_push_str(&o, "#")
+  al_push_u32(&o, k)
+  cx.notes.push(o)
+}
+
+// 5. L1 / L2: strided loop unrolling
+/// The trailing `c = c + S` (or `c += S`, `+%`) step of a loop body.
+fn al_iv_step(st: Stmt, iv: Vec<u8>) -> u32? ! Alloc {
+  match st.kind {
+    SkAssign(lhs, op, rhs) => {
+      if not al_is_id(lhs, iv) {
+        return None
+      }
+      if op.eq("+=".as_bytes) or op.eq("+%=".as_bytes) {
+        return al_lit(rhs)
+      }
+      if op.eq("=".as_bytes) or op.eq(":=".as_bytes) {
+        match al_bin(rhs) {
+          Some((o, l, r)) => {
+            if (o.eq("+".as_bytes) or o.eq("+%".as_bytes)) and al_is_id(l, iv) {
+              al_lit(r)
+            } else {
+              None
+            }
+          }
+          None => None
+        }
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+fn al_ceil_div(a: u32, b: u32) -> u32 {
+  if b == 0 { 0 } else { a / b + (if a % b == 0 { 0 } else { 1 }) }
+}
+
+@[allow(loop_clone)]
+fn al_repeat_body(body: Block, times: u32) -> Vec<Stmt> ! Alloc {
+  var out: Vec<Stmt> = Vec.new()
+  for _t in 0..times {
+    for j in 0..body.stmts.len { out.push(body.stmts[j].clone()) }
+  }
+  out
+}
+
+/// Unroll `var iv = init` + `while iv < N { ...; iv = iv + S }`; returns the statements that
+/// replace the `while` (the `var` is kept by the caller).
+fn al_try_unroll(mut cx: AlCx, var_st: Stmt, while_st: Stmt) -> Vec<Stmt>? ! Alloc {
+  let (iv, init_e) = match var_st.kind {
+    SkVar(id, _, e) => (id.name.clone(), e.clone())
+    _ => {
+      return None
+    }
+  }
+  if var_st.attrs.len > 0 {
+    return None
+  }
+  let (cond, body) = match while_st.kind {
+    SkWhile(c, _, b) => (c.clone(), b.clone())
+    _ => {
+      return None
+    }
+  }
+  let n_lim = match al_bin(cond) {
+    Some((op, l, r)) => {
+      if not op.eq("<".as_bytes) or not al_is_id(l, iv) {
+        return None
+      }
+      match al_lit(r) {
+        Some(v) => v
+        None => {
+          return None
+        }
+      }
+    }
+    None => {
+      return None
+    }
+  }
+  let blen = body.stmts.len
+  if blen < 2 {
+    return None
+  }
+  let Some(step) = al_iv_step(body.stmts[blen - 1], iv) else {
+    return None
+  }
+  if step == 0 or n_lim >= 2147483647 or step >= 2147483647 {
+    return None
+  }
+  let fx = al_facts_of_stmts(body.stmts, 0, blen - 1)
+  if fx.has_ctrl or fx.loops > 0 or al_facts_assigns(fx, iv) {
+    return None
+  }
+  let has_bar = al_facts_has_barrier(fx)
+  let (rok, lo, hi) = al_range_of(cx, init_e)
+  if rok and lo <= hi and hi < n_lim {
+    let tmax = al_ceil_div(n_lim - lo, step)
+    let tmin = al_ceil_div(n_lim - hi, step)
+    if tmin == tmax and
+      tmax >= 1 and
+        tmax <= 16 and tmax *% fx.stmts <= 256 and not al_facts_has_call(fx, "DevMem.div_rn_f32") {
+      al_note(&cx, "L1-unroll-exact", tmax)
+      return Some(al_repeat_body(body, tmax))
+    }
+  }
+  if has_bar or
+    fx.ifs == 0 or not al_facts_has_call_prefix(fx, "DevMem.ld_global") or fx.stmts > 48 {
+    return None
+  }
+  let u: u32 = 4
+  if step > n_lim / 3 {
+    return None
+  }
+  let guard_lim = n_lim - 3 * step
+  var txt = b"while ".to_vec()
+  al_push_bytes(&txt, iv)
+  al_push_str(&txt, " < ")
+  al_push_u32(&txt, guard_lim)
+  al_push_str(&txt, " {\n  ()\n}\n")
+  let Some(tmpl) = al_parse_stmts(txt) else {
+    return None
+  }
+  if tmpl.len != 1 {
+    return None
+  }
+  let gcond = match tmpl[0].kind {
+    SkWhile(c, _, _) => c.clone()
+    _ => {
+      return None
+    }
+  }
+  let ub: Block = { stmts: al_repeat_body(body, u), span: body.span.clone }
+  var out: Vec<Stmt> = Vec.new()
+  out.push(al_mk_stmt(SkWhile(gcond, Vec.new(), ub)))
+  let exact_tail = rok and lo == hi and lo <= n_lim and (n_lim - lo) % (u *% step) == 0
+  if not exact_tail { out.push(while_st.clone()) }
+  al_note(&cx, "L2-unroll-x4", n_lim)
+  Some(out)
+}
+
+// 6. L3: shared-memory tree reduction -> warp-shuffle butterfly
+/// Classify the combine of `a` and `b`: 1 = add, 2 = max, 3 = min, 0 = unknown.
+fn al_classify_combine(e: Expr, a: Vec<u8>, b: Vec<u8>) -> u32 ! Alloc {
+  if al_is_add_ids(e, a, b) {
+    return 1
+  }
+  match al_peel(e).kind {
+    EkIf(_, c, thn, els, _) => {
+      let te: Expr? = if thn.stmts.len == 1 {
+        match thn.stmts[0].kind {
+          SkExpr(x) => Some(x.clone())
+          _ => None
+        }
+      } else {
+        None
+      }
+      let ee: Expr? = match els {
+        Some(eb) => {
+          if eb.stmts.len == 1 {
+            match eb.stmts[0].kind {
+              SkExpr(x) => Some(x.clone())
+              _ => None
+            }
+          } else {
+            None
+          }
+        }
+        None => None
+      }
+      match te, ee {
+        Some(t), Some(f) => {
+          match al_bin(c) {
+            Some((op, l, r)) => {
+              let pick_l = al_id(t)
+              let pick_r = al_id(f)
+              match pick_l, pick_r {
+                Some(pl), Some(pr) => {
+                  let same = al_is_id(l, pl) and al_is_id(r, pr)
+                  let swapped = al_is_id(l, pr) and al_is_id(r, pl)
+                  let ab = pl.eq(a) and pr.eq(b) or pl.eq(b) and pr.eq(a)
+                  if not ab {
+                    return 0
+                  }
+                  if same and (op.eq(">".as_bytes) or op.eq(">=".as_bytes)) or
+                    swapped and (op.eq("<".as_bytes) or op.eq("<=".as_bytes)) {
+                    2
+                  } else if same and (op.eq("<".as_bytes) or op.eq("<=".as_bytes)) or
+                    swapped and (op.eq(">".as_bytes) or op.eq(">=".as_bytes)) {
+                    3
+                  } else {
+                    0
+                  }
+                }
+                _, _ => 0
+              }
+            }
+            None => 0
+          }
+        }
+        _, _ => 0
+      }
+    }
+    _ => {
+      match al_call_args(e, "DevMem.max_f32") {
+        Some(args) => {
+          if args.len == 2 and
+            (al_is_id(args[0], a) and al_is_id(args[1], b) or
+              al_is_id(args[0], b) and al_is_id(args[1], a)) {
+            return 2
+          }
+        }
+        None => ()
+      }
+      match al_call_args(e, "DevMem.min_f32") {
+        Some(args) => {
+          if args.len == 2 and
+            (al_is_id(args[0], a) and al_is_id(args[1], b) or
+              al_is_id(args[0], b) and al_is_id(args[1], a)) {
+            return 3
+          }
+        }
+        None => ()
+      }
+      0
+    }
+  }
+}
+
+/// Match the tree-reduction `if tid < s { ... }` body; returns the combine kind.
+fn al_match_tree_if(thn: Block, tid: Vec<u8>, s: Vec<u8>) -> u32 ! Alloc {
+  let n = thn.stmts.len
+  if n < 3 or n > 4 {
+    return 0
+  }
+  let (a_nm, a_ok) = match thn.stmts[0].kind {
+    SkLet(p, _, e) => {
+      match p.kind, al_call_args(e, "DevMem.ld_shared_f32") {
+        PkVar(x), Some(args) => (x.clone(), args.len == 1 and al_is_id(args[0], tid))
+        _, _ => (Vec.new(), false)
+      }
+    }
+    _ => (Vec.new(), false)
+  }
+  let (b_nm, b_ok) = match thn.stmts[1].kind {
+    SkLet(p, _, e) => {
+      match p.kind, al_call_args(e, "DevMem.ld_shared_f32") {
+        PkVar(x), Some(args) => (x.clone(), args.len == 1 and al_is_add_ids(args[0], tid, s))
+        _, _ => (Vec.new(), false)
+      }
+    }
+    _ => (Vec.new(), false)
+  }
+  if not a_ok or not b_ok or a_nm.eq(b_nm) {
+    return 0
+  }
+  let Some(st_args) = al_stmt_call_args(thn.stmts[n - 1], "DevMem.st_shared_f32") else {
+    return 0
+  }
+  if st_args.len != 2 or not al_is_id(st_args[0], tid) {
+    return 0
+  }
+  if n == 3 {
+    return al_classify_combine(st_args[1], a_nm, b_nm)
+  }
+  match thn.stmts[2].kind {
+    SkLet(p, _, e) => {
+      match p.kind {
+        PkVar(m) => if al_is_id(st_args[1], m) { al_classify_combine(e, a_nm, b_nm) } else { 0 }
+        _ => 0
+      }
+    }
+    _ => 0
+  }
+}
+
+fn al_log2(n: u32) -> u32? {
+  var k: u32 = 0
+  while k < 31
+      decreases 31 - k {
+    if (1 << k) == n {
+      return Some(k)
+    }
+    k = k + 1
+  }
+  None
+}
+
+fn al_is_pow2(n: u32) -> bool {
+  match al_log2(n) {
+    Some(_) => true
+    None => false
+  }
+}
+
+fn al_has_block(o: Block?) -> bool {
+  match o {
+    Some(_) => true
+    None => false
+  }
+}
+
+fn al_push_combine(mut t: Vec<u8>, kind: u32, acc: Vec<u8>, other: Vec<u8>) ! Alloc {
+  if kind == 1 {
+    al_push_bytes(&t, acc)
+    al_push_str(&t, " = ")
+    al_push_bytes(&t, acc)
+    al_push_str(&t, " + ")
+    al_push_bytes(&t, other)
+    al_push_str(&t, "\n")
+  } else {
+    al_push_str(&t, "if ")
+    al_push_bytes(&t, other)
+    al_push_str(&t, if kind == 2 { " > " } else { " < " })
+    al_push_bytes(&t, acc)
+    al_push_str(&t, " {\n")
+    al_push_bytes(&t, acc)
+    al_push_str(&t, " = ")
+    al_push_bytes(&t, other)
+    al_push_str(&t, "\n}\n")
+  }
+}
+
+/// Template for an in-register butterfly of `acc` over xor offsets `hi_off, hi_off/2, .., 1`.
+fn al_push_butterfly(
+  mut t: Vec<u8>,
+  cx: AlCx,
+  kind: u32,
+  acc: Vec<u8>,
+  tag: str,
+  hi_off: u32,
+) ! Alloc {
+  var o = hi_off
+  while o >= 1
+      decreases o {
+    let tmp = al_nm_u(cx, tag, o)
+    al_push_str(&t, "let ")
+    al_push_bytes(&t, tmp)
+    al_push_str(&t, " = Warp.shfl_xor(0xffffffff, ")
+    al_push_bytes(&t, acc)
+    al_push_str(&t, ", ")
+    al_push_u32(&t, o)
+    al_push_str(&t, ")\n")
+    al_push_combine(&t, kind, acc, tmp)
+    o = o >> 1
+  }
+}
+
+/// Index of the first top-level `Block.sync()` at or after `from`, or `ss.len`.
+fn al_next_sync(ss: Vec<Stmt>, from: usize) -> usize ! Alloc {
+  var j = from
+  while j < ss.len
+      decreases ss.len - j {
+    if al_is_sync_stmt(ss[j]) {
+      return j
+    }
+    j = j + 1
+  }
+  ss.len
+}
+
+/// Try L3 at `ss[i..i+4)`; on success returns (replacement, consumer window end).
+fn al_emit_tree_reduce_body(
+  mut cx: AlCx,
+  tid: Vec<u8>,
+  bsz: u32,
+  kind: u32,
+  val_e: Expr,
+  wend: usize,
+) -> (Vec<Stmt>, usize)? ! Alloc {
+  cx.uniq = cx.uniq +% 1
+  let nwarps = bsz / 32
+  let v_nm = al_nm(cx, "v")
+  let r_nm = al_nm(cx, "r")
+  let w_nm = al_nm(cx, "w")
+  var t = b"var ".to_vec()
+  al_push_bytes(&t, r_nm)
+  al_push_str(&t, ": f32 = ")
+  al_push_bytes(&t, v_nm)
+  al_push_str(&t, "\n")
+  al_push_butterfly(&t, cx, kind, r_nm, "x", 16)
+  al_push_str(&t, "if ")
+  al_push_bytes(&t, tid)
+  al_push_str(&t, " & 31 == 0 {\nDevMem.st_shared_f32(")
+  al_push_bytes(&t, tid)
+  al_push_str(&t, " >> 5, ")
+  al_push_bytes(&t, r_nm)
+  al_push_str(&t, ")\n}\nBlock.sync()\nvar ")
+  al_push_bytes(&t, w_nm)
+  al_push_str(&t, ": f32 = DevMem.ld_shared_f32(")
+  al_push_bytes(&t, tid)
+  al_push_str(&t, " & ")
+  al_push_u32(&t, nwarps - 1)
+  al_push_str(&t, ")\n")
+  al_push_butterfly(&t, cx, kind, w_nm, "y", nwarps / 2)
+  let Some(body) = al_parse_stmts(t) else {
+    return None
+  }
+  var out: Vec<Stmt> = Vec.new()
+  out.push(al_mk_let(v_nm, val_e))
+  al_append_owned_stmts(&out, body)
+  cx.reqntid_x = bsz
+  al_note(&cx, "L3-tree-reduce-shfl", kind)
+  Some((out, wend))
+}
+
+fn al_try_tree_reduce(mut cx: AlCx, ss: Vec<Stmt>, i: usize) -> (Vec<Stmt>, usize)? ! Alloc {
+  if i > ss.len or ss.len - i < 4 {
+    return None
+  }
+  let Some(st0) = al_stmt_call_args(ss[i], "DevMem.st_shared_f32") else {
+    return None
+  }
+  if st0.len != 2 {
+    return None
+  }
+  let Some(tid) = al_id(st0[0]) else {
+    return None
+  }
+  let bsz = al_lookup_tid(cx, tid)
+  if bsz < 64 or bsz > 1024 or not al_is_pow2(bsz) {
+    return None
+  }
+  if not al_is_sync_stmt(ss[i + 1]) {
+    return None
+  }
+  let s_nm = match ss[i + 2].kind {
+    SkVar(id, _, e) => {
+      if al_is_lit(e, bsz / 2) {
+        id.name.clone()
+      } else {
+        return None
+      }
+    }
+    _ => {
+      return None
+    }
+  }
+  let kind = match ss[i + 3].kind {
+    SkWhile(c, _, b) => {
+      if not al_is_bin_of(c, ">", s_nm, Vec.new()) {
+        match al_bin(c) {
+          Some((op, l, r)) => {
+            if not op.eq(">".as_bytes) or not al_is_id(l, s_nm) or not al_is_lit(r, 0) {
+              return None
+            }
+          }
+          None => {
+            return None
+          }
+        }
+      }
+      if b.stmts.len != 3 or not al_is_sync_stmt(b.stmts[1]) {
+        return None
+      }
+      let shr_ok = match b.stmts[2].kind {
+        SkAssign(l, op, r) => {
+          al_is_id(l, s_nm) and
+            (op.eq("=".as_bytes) or op.eq(":=".as_bytes)) and
+              (match al_bin(r) {
+                Some((o, x, y)) => o.eq(">>".as_bytes) and al_is_id(x, s_nm) and al_is_lit(y, 1)
+                None => false
+              })
+        }
+        _ => false
+      }
+      if not shr_ok {
+        return None
+      }
+      match b.stmts[0].kind {
+        SkExpr(ie) => {
+          match ie.kind {
+            EkIf(_, ic, thn, els, _) => {
+              if al_has_block(els) {
+                return None
+              }
+              match al_bin(ic) {
+                Some((op, l, r)) => {
+                  if not op.eq("<".as_bytes) or not al_is_id(l, tid) or not al_is_id(r, s_nm) {
+                    return None
+                  }
+                }
+                None => {
+                  return None
+                }
+              }
+              al_match_tree_if(thn, tid, s_nm)
+            }
+            _ => 0
+          }
+        }
+        _ => 0
+      }
+    }
+    _ => 0
+  }
+  if kind == 0 {
+    return None
+  }
+  let wend = al_next_sync(ss, i + 4)
+  if wend == i + 4 or not al_smem_safe_after(ss, wend, tid) {
+    return None
+  }
+  let wfx = al_facts_of_stmts(ss, i + 4, wend)
+  if not al_facts_smem_only_reads(wfx, 0, Vec.new()) {
+    return None
+  }
+  if cx.reqntid_x != 0 and cx.reqntid_x != bsz {
+    return None
+  }
+  al_emit_tree_reduce_body(&cx, tid, bsz, kind, st0[1], wend)
+}
+
+// 7. L4: Hillis-Steele ping-pong shared scan -> warp Kogge-Stone + spine
+fn al_is_let_of(st: Stmt) -> (Vec<u8>, Expr)? ! Alloc {
+  match st.kind {
+    SkLet(p, _, e) => {
+      match p.kind {
+        PkVar(x) => Some((x.clone(), e.clone()))
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+/// `(step & 1) *% B` (want_odd = false) or `((step +% 1) & 1) *% B` (want_odd = true).
+fn al_is_pingpong_base(e: Expr, step: Vec<u8>, bsz: u32, want_odd: bool) -> bool ! Alloc {
+  match al_bin(e) {
+    Some((op, l, r)) => {
+      if not (op.eq("*%".as_bytes) or op.eq("*".as_bytes)) or not al_is_lit(r, bsz) {
+        return false
+      }
+      match al_bin(l) {
+        Some((o2, x, y)) => {
+          if not (o2.eq("&".as_bytes) or o2.eq("band".as_bytes)) or not al_is_lit(y, 1) {
+            return false
+          }
+          if want_odd {
+            match al_bin(x) {
+              Some((o3, p, q)) => {
+                (o3.eq("+%".as_bytes) or o3.eq("+".as_bytes)) and
+                  al_is_id(p, step) and al_is_lit(q, 1)
+              }
+              None => false
+            }
+          } else {
+            al_is_id(x, step)
+          }
+        }
+        None => false
+      }
+    }
+    None => false
+  }
+}
+
+fn al_match_scan_loop_body(
+  b: Block,
+  tid: Vec<u8>,
+  src: Vec<u8>,
+  dst: Vec<u8>,
+  off: Vec<u8>,
+  step: Vec<u8>,
+) -> bool ! Alloc
+  requires b.stmts.len >= 8
+{
+  let (cur, cur_e) = match al_is_let_of(b.stmts[2]) {
+    Some(p) => p
+    None => {
+      return false
+    }
+  }
+  match al_call_args(cur_e, "DevMem.ld_shared_f32") {
+    Some(args) => {
+      if args.len != 1 or not al_is_add_ids(args[0], src, tid) {
+        return false
+      }
+    }
+    None => {
+      return false
+    }
+  }
+  let (nv, nv_e) = match al_is_let_of(b.stmts[3]) {
+    Some(p) => p
+    None => {
+      return false
+    }
+  }
+  let nv_ok = match al_peel(nv_e).kind {
+    EkIf(_, c, thn, els, _) => {
+      let c_ok = match al_bin(c) {
+        Some((op, l, r)) => op.eq(">=".as_bytes) and al_is_id(l, tid) and al_is_id(r, off)
+        None => false
+      }
+      let e_ok = match els {
+        Some(eb) => {
+          eb.stmts.len == 1 and
+            (match eb.stmts[0].kind {
+              SkExpr(x) => al_is_id(x, cur)
+              _ => false
+            })
+        }
+        None => false
+      }
+      let t_ok = thn.stmts.len == 1 and
+        (match thn.stmts[0].kind {
+          SkExpr(x) => {
+            match al_bin(x) {
+              Some((op, l, r)) => {
+                let (cur_side, ld_side) = if al_is_id(l, cur) {
+                  (true, r.clone())
+                } else if al_is_id(r, cur) {
+                  (true, l.clone())
+                } else {
+                  (false, l.clone())
+                }
+                op.eq("+".as_bytes) and
+                  cur_side and
+                    (match al_call_args(ld_side, "DevMem.ld_shared_f32") {
+                      Some(args) => {
+                        args.len == 1 and
+                          (match al_bin(args[0]) {
+                            Some((o2, p, q)) => {
+                              (o2.eq("+%".as_bytes) or o2.eq("+".as_bytes)) and
+                                al_is_id(p, src) and
+                                  (match al_bin(q) {
+                                    Some((o3, u, w)) => {
+                                      (o3.eq("-%".as_bytes) or o3.eq("-".as_bytes)) and
+                                        al_is_id(u, tid) and al_is_id(w, off)
+                                    }
+                                    None => false
+                                  })
+                            }
+                            None => false
+                          })
+                      }
+                      None => false
+                    })
+              }
+              None => false
+            }
+          }
+          _ => false
+        })
+      c_ok and e_ok and t_ok
+    }
+    _ => false
+  }
+  if not nv_ok {
+    return false
+  }
+  let st_ok = match al_stmt_call_args(b.stmts[4], "DevMem.st_shared_f32") {
+    Some(args) => args.len == 2 and al_is_add_ids(args[0], dst, tid) and al_is_id(args[1], nv)
+    None => false
+  }
+  let off_ok = match b.stmts[6].kind {
+    SkAssign(l, op, r) => {
+      al_is_id(l, off) and
+        (op.eq("=".as_bytes) or op.eq(":=".as_bytes)) and
+          (match al_bin(r) {
+            Some((o, x, y)) => o.eq("<<".as_bytes) and al_is_id(x, off) and al_is_lit(y, 1)
+            None => false
+          })
+    }
+    _ => false
+  }
+  let step_ok = match al_iv_step(b.stmts[7], step) {
+    Some(s) => s == 1
+    None => false
+  }
+  if not st_ok or not al_is_sync_stmt(b.stmts[5]) or not off_ok or not step_ok {
+    return false
+  }
+  true
+}
+
+fn al_emit_scan_kogge_stone(
+  mut cx: AlCx,
+  tid: Vec<u8>,
+  bsz: u32,
+  nwarps: u32,
+  val_e: Expr,
+  wend: usize,
+) -> (Vec<Stmt>, usize)? ! Alloc
+  requires nwarps >= 1 and nwarps <= 32
+{
+  cx.uniq = cx.uniq +% 1
+  let x_nm = al_nm(cx, "x")
+  let v_nm = al_nm(cx, "v")
+  let w_nm = al_nm(cx, "w")
+  let lane = al_nm(cx, "lane")
+  let wid = al_nm(cx, "wid")
+  let tot = al_nm(cx, "tot")
+  var t = Vec.from_slice("let ".as_bytes)
+  al_push_bytes(&t, lane)
+  al_push_str(&t, " = ")
+  al_push_bytes(&t, tid)
+  al_push_str(&t, " & 31\nlet ")
+  al_push_bytes(&t, wid)
+  al_push_str(&t, " = ")
+  al_push_bytes(&t, tid)
+  al_push_str(&t, " >> 5\nvar ")
+  al_push_bytes(&t, v_nm)
+  al_push_str(&t, ": f32 = ")
+  al_push_bytes(&t, x_nm)
+  al_push_str(&t, "\n")
+  var d: u32 = 1
+  while d <= 16
+      invariant d >= 1 and d <= 32
+      decreases 32 - d {
+    let u = al_nm_u(cx, "u", d)
+    al_push_str(&t, "let ")
+    al_push_bytes(&t, u)
+    al_push_str(&t, " = Warp.shfl_up(0xffffffff, ")
+    al_push_bytes(&t, v_nm)
+    al_push_str(&t, ", ")
+    al_push_u32(&t, d)
+    al_push_str(&t, ")\nif ")
+    al_push_bytes(&t, lane)
+    al_push_str(&t, " >= ")
+    al_push_u32(&t, d)
+    al_push_str(&t, " {\n")
+    al_push_bytes(&t, v_nm)
+    al_push_str(&t, " = ")
+    al_push_bytes(&t, v_nm)
+    al_push_str(&t, " + ")
+    al_push_bytes(&t, u)
+    al_push_str(&t, "\n}\n")
+    d = d * 2
+  }
+  al_push_str(&t, "if ")
+  al_push_bytes(&t, lane)
+  al_push_str(&t, " == 31 {\nDevMem.st_shared_f32(")
+  al_push_bytes(&t, wid)
+  al_push_str(&t, ", ")
+  al_push_bytes(&t, v_nm)
+  al_push_str(&t, ")\n}\nBlock.sync()\nvar ")
+  al_push_bytes(&t, w_nm)
+  al_push_str(&t, ": f32 = DevMem.ld_shared_f32(")
+  al_push_bytes(&t, lane)
+  al_push_str(&t, " & ")
+  al_push_u32(&t, nwarps - 1)
+  al_push_str(&t, ")\n")
+  var e: u32 = 1
+  while e < nwarps
+      invariant e >= 1 and e <= 64
+      decreases nwarps - e {
+    let q = al_nm_u(cx, "q", e)
+    al_push_str(&t, "let ")
+    al_push_bytes(&t, q)
+    al_push_str(&t, " = Warp.shfl_up(0xffffffff, ")
+    al_push_bytes(&t, w_nm)
+    al_push_str(&t, ", ")
+    al_push_u32(&t, e)
+    al_push_str(&t, ")\nif ")
+    al_push_bytes(&t, lane)
+    al_push_str(&t, " >= ")
+    al_push_u32(&t, e)
+    al_push_str(&t, " {\n")
+    al_push_bytes(&t, w_nm)
+    al_push_str(&t, " = ")
+    al_push_bytes(&t, w_nm)
+    al_push_str(&t, " + ")
+    al_push_bytes(&t, q)
+    al_push_str(&t, "\n}\n")
+    e = e * 2
+  }
+  al_push_str(&t, "let ")
+  al_push_bytes(&t, tot)
+  al_push_str(&t, " = Warp.shfl_idx(0xffffffff, ")
+  al_push_bytes(&t, w_nm)
+  al_push_str(&t, ", (")
+  al_push_bytes(&t, wid)
+  al_push_str(&t, " +% 31) & 31)\nif ")
+  al_push_bytes(&t, wid)
+  al_push_str(&t, " > 0 {\n")
+  al_push_bytes(&t, v_nm)
+  al_push_str(&t, " = ")
+  al_push_bytes(&t, v_nm)
+  al_push_str(&t, " + ")
+  al_push_bytes(&t, tot)
+  al_push_str(&t, "\n}\n")
+  let body = match al_parse_stmts(t) {
+    Some(bb) => bb
+    None => {
+      return None
+    }
+  }
+  var out: Vec<Stmt> = Vec.new()
+  out.push(al_mk_let(x_nm, val_e))
+  al_append_owned_stmts(&out, body)
+  cx.reqntid_x = bsz
+  al_note(&cx, "L4-scan-kogge-stone", bsz)
+  Some((out, wend))
+}
+
+fn al_try_scan(mut cx: AlCx, ss: Vec<Stmt>, i: usize) -> (Vec<Stmt>, usize)? ! Alloc {
+  if i > ss.len or ss.len - i < 5 {
+    return None
+  }
+  let Some(st0) = al_stmt_call_args(ss[i], "DevMem.st_shared_f32") else {
+    return None
+  }
+  if st0.len != 2 {
+    return None
+  }
+  let Some(tid) = al_id(st0[0]) else {
+    return None
+  }
+  let bsz = al_lookup_tid(cx, tid)
+  let Some(lg) = al_log2(bsz) else {
+    return None
+  }
+  if bsz < 64 or bsz > 1024 or lg % 2 != 0 or not al_is_sync_stmt(ss[i + 1]) {
+    return None
+  }
+  let step = match ss[i + 2].kind {
+    SkVar(id, _, e) => {
+      if al_is_lit(e, 0) {
+        id.name.clone()
+      } else {
+        return None
+      }
+    }
+    _ => {
+      return None
+    }
+  }
+  let off = match ss[i + 3].kind {
+    SkVar(id, _, e) => {
+      if al_is_lit(e, 1) {
+        id.name.clone()
+      } else {
+        return None
+      }
+    }
+    _ => {
+      return None
+    }
+  }
+  let (cond, b) = match ss[i + 4].kind {
+    SkWhile(c, _, bb) => (c.clone(), bb.clone())
+    _ => {
+      return None
+    }
+  }
+  match al_bin(cond) {
+    Some((op, l, r)) => {
+      if not op.eq("<".as_bytes) or not al_is_id(l, step) or not al_is_lit(r, lg) {
+        return None
+      }
+    }
+    None => {
+      return None
+    }
+  }
+  if b.stmts.len != 8 {
+    return None
+  }
+  let (src, src_e) = match al_is_let_of(b.stmts[0]) {
+    Some(p) => p
+    None => {
+      return None
+    }
+  }
+  let (dst, dst_e) = match al_is_let_of(b.stmts[1]) {
+    Some(p) => p
+    None => {
+      return None
+    }
+  }
+  if not al_is_pingpong_base(src_e, step, bsz, false) or
+    not al_is_pingpong_base(dst_e, step, bsz, true) {
+    return None
+  }
+  if not al_match_scan_loop_body(b, tid, src, dst, off, step) {
+    return None
+  }
+  let wend = al_next_sync(ss, i + 5)
+  if wend == i + 5 or not al_smem_safe_after(ss, wend, tid) {
+    return None
+  }
+  let wfx = al_facts_of_stmts(ss, i + 5, wend)
+  if not al_facts_smem_only_reads(wfx, 0, tid) {
+    return None
+  }
+  if cx.reqntid_x != 0 and cx.reqntid_x != bsz {
+    return None
+  }
+  let nwarps = bsz / 32
+  if nwarps > 32 {
+    return None
+  }
+  al_emit_scan_kogge_stone(&cx, tid, bsz, nwarps, st0[1], wend)
+}
+
+// 7b. L6: one-hot shared counting loop -> shared-memory histogram (`red.shared.add.u32`)
+fn al_is_shared_ld_u32(nm: Vec<u8>) -> bool {
+  nm.eq("TensorCore.ld_shared_u32".as_bytes) or nm.eq("DevMem.ld_shared_u32".as_bytes)
+}
+
+/// `cnt = cnt + 1` / `cnt = cnt +% 1` / `cnt += 1` / `cnt +%= 1`.
+fn al_is_incr1(st: Stmt, cnt: Vec<u8>) -> bool ! Alloc {
+  match al_iv_step(st, cnt) {
+    Some(k) => k == 1
+    None => false
+  }
+}
+
+/// Match `var j = 0  while j < S { if LD(j) == tid { cnt = cnt + 1 }  j = j + 1 }`; returns
+/// `(cnt, ld_name)`.
+fn al_match_count_loop(
+  var_st: Stmt,
+  while_st: Stmt,
+  tid: Vec<u8>,
+  sz: u32,
+) -> (Vec<u8>, Vec<u8>)? ! Alloc {
+  let j = match var_st.kind {
+    SkVar(id, _, e) => {
+      if al_is_lit(e, 0) {
+        id.name.clone()
+      } else {
+        return None
+      }
+    }
+    _ => {
+      return None
+    }
+  }
+  let (cond, b) = match while_st.kind {
+    SkWhile(c, _, bb) => (c.clone(), bb.clone())
+    _ => {
+      return None
+    }
+  }
+  match al_bin(cond) {
+    Some((op, l, r)) => {
+      if not op.eq("<".as_bytes) or not al_is_id(l, j) or not al_is_lit(r, sz) {
+        return None
+      }
+    }
+    None => {
+      return None
+    }
+  }
+  if b.stmts.len != 2 or
+    not match al_iv_step(b.stmts[1], j) {
+      Some(k) => k == 1
+      None => false
+    } {
+    return None
+  }
+  match b.stmts[0].kind {
+    SkExpr(ie) => {
+      match ie.kind {
+        EkIf(_, c, thn, els, _) => {
+          if al_has_block(els) or thn.stmts.len != 1 {
+            return None
+          }
+          let (lhs, rhs) = match al_bin(c) {
+            Some((op, l, r)) => {
+              if op.eq("=".as_bytes) or op.eq("==".as_bytes) {
+                (l, r)
+              } else {
+                return None
+              }
+            }
+            None => {
+              return None
+            }
+          }
+          let ld_nm = match al_call_name(lhs) {
+            Some(nm) => nm.clone()
+            None => {
+              return None
+            }
+          }
+          if not al_is_shared_ld_u32(ld_nm) or not al_is_id(rhs, tid) {
+            return None
+          }
+          let ld_args = match al_peel(lhs).kind {
+            EkApp(_, a) => a.clone
+            _ => Vec.new()
+          }
+          if ld_args.len != 1 or not al_is_id(ld_args[0], j) {
+            return None
+          }
+          let cnt = match thn.stmts[0].kind {
+            SkAssign(l, _, _) => {
+              match al_id(l) {
+                Some(x) => x.clone()
+                None => {
+                  return None
+                }
+              }
+            }
+            _ => {
+              return None
+            }
+          }
+          if not al_is_incr1(thn.stmts[0], cnt) {
+            return None
+          }
+          Some((cnt, ld_nm))
+        }
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+@[allow(loop_clone)]
+fn al_emit_histogram_body(
+  mut cx: AlCx,
+  ss: Vec<Stmt>,
+  i: usize,
+  tid: Vec<u8>,
+  bsz: u32,
+  st_nm: Vec<u8>,
+  ld_nm: Vec<u8>,
+  cnt: Vec<u8>,
+  b: Block,
+  k_st: usize,
+  n: usize,
+  st_val: Expr,
+  own cond: Expr,
+  own cl: Vec<Contract>,
+) -> Vec<Stmt>? ! Alloc
+  requires i < ss.len and n == b.stmts.len and n >= 7 and k_st == n - 6
+{
+  let rest = al_facts_of_stmts(ss, i + 1, ss.len)
+  for q in 0..rest.calls.len {
+    match al_call_name(rest.calls[q]) {
+      Some(nm) => {
+        if al_name_is_shared_access(nm) or al_name_is_barrier(nm) {
+          return None
+        }
+      }
+      None => ()
+    }
+  }
+  if cx.reqntid_x != 0 and cx.reqntid_x != bsz {
+    return None
+  }
+  cx.uniq = cx.uniq +% 1
+  let vtmp = al_nm(cx, "hv")
+  var pre = Vec.from_slice("".as_bytes)
+  al_push_bytes(&pre, st_nm)
+  al_push_str(&pre, "(")
+  al_push_bytes(&pre, tid)
+  al_push_str(&pre, ", 0)\nBlock.sync()\n")
+  var mid = Vec.from_slice("DevMem.red_add_shared_u32(".as_bytes)
+  al_push_bytes(&mid, vtmp)
+  al_push_str(&mid, ", 1)\n")
+  var post = Vec.from_slice("Block.sync()\n".as_bytes)
+  al_push_bytes(&post, cnt)
+  al_push_str(&post, " = ")
+  al_push_bytes(&post, cnt)
+  al_push_str(&post, " +% ")
+  al_push_bytes(&post, ld_nm)
+  al_push_str(&post, "(")
+  al_push_bytes(&post, tid)
+  al_push_str(&post, ")\n")
+  let pre_s = match al_parse_stmts(pre) {
+    Some(x) => x
+    None => {
+      return None
+    }
+  }
+  let mid_s = match al_parse_stmts(mid) {
+    Some(x) => x
+    None => {
+      return None
+    }
+  }
+  let post_s = match al_parse_stmts(post) {
+    Some(x) => x
+    None => {
+      return None
+    }
+  }
+  var nb: Vec<Stmt> = Vec.new()
+  for q in 0..k_st { nb.push(b.stmts[q].clone()) }
+  nb.push(al_mk_let(vtmp, st_val))
+  al_append_owned_stmts(&nb, mid_s)
+  nb.push(b.stmts[n - 1].clone())
+  var out: Vec<Stmt> = Vec.new()
+  al_append_owned_stmts(&out, pre_s)
+  out.push(al_mk_stmt(SkWhile(cond, cl, { stmts: nb, span: b.span.clone })))
+  al_append_owned_stmts(&out, post_s)
+  cx.reqntid_x = bsz
+  al_note(&cx, "L6-onehot-count-histogram", bsz)
+  Some(out)
+}
+
+fn al_try_histogram(mut cx: AlCx, ss: Vec<Stmt>, i: usize) -> Vec<Stmt>? ! Alloc {
+  if i >= ss.len {
+    return None
+  }
+  let SkWhile(c, cls, bb) = ss[i].kind else {
+    return None
+  }
+  let (cond, b, cl) = (c.clone(), bb.clone(), cls.clone())
+  let n = b.stmts.len
+  if n < 7 {
+    return None
+  }
+  let k_st = n - 6
+  let st_nm = if al_stmt_call_args(b.stmts[k_st], "TensorCore.st_shared_u32") != None {
+    b"TensorCore.st_shared_u32".to_vec()
+  } else if al_stmt_call_args(b.stmts[k_st], "DevMem.st_shared_u32") != None {
+    b"DevMem.st_shared_u32".to_vec()
+  } else {
+    return None
+  }
+  let st_args = match b.stmts[k_st].kind {
+    SkExpr(e) => {
+      match al_peel(e).kind {
+        EkApp(_, a) => a.clone
+        _ => Vec.new()
+      }
+    }
+    _ => Vec.new()
+  }
+  if st_args.len != 2 {
+    return None
+  }
+  let Some(tid) = al_id(st_args[0]) else {
+    return None
+  }
+  let bsz = al_lookup_tid(cx, tid)
+  if bsz < 32 or bsz > 1024 or not al_is_pow2(bsz) {
+    return None
+  }
+  if not al_is_sync_stmt(b.stmts[n - 5]) or not al_is_sync_stmt(b.stmts[n - 2]) {
+    return None
+  }
+  let iv = match b.stmts[n - 1].kind {
+    SkAssign(l, _, _) => {
+      match al_id(l) {
+        Some(x) => x.clone()
+        None => {
+          return None
+        }
+      }
+    }
+    _ => {
+      return None
+    }
+  }
+  match al_iv_step(b.stmts[n - 1], iv) {
+    Some(_) => ()
+    None => {
+      return None
+    }
+  }
+  let (cnt, ld_nm) = match al_match_count_loop(b.stmts[n - 4], b.stmts[n - 3], tid, bsz) {
+    Some(p) => p
+    None => {
+      return None
+    }
+  }
+  let pfx = al_facts_of_stmts(b.stmts, 0, k_st)
+  if pfx.has_ctrl or
+    pfx.loops > 0 or
+      al_facts_has_barrier(pfx) or
+        al_facts_assigns(pfx, cnt) or al_facts_assigns(pfx, iv) or al_facts_assigns(pfx, tid) {
+    return None
+  }
+  for q in 0..pfx.calls.len {
+    match al_call_name(pfx.calls[q]) {
+      Some(nm) => {
+        if al_name_is_shared_access(nm) {
+          return None
+        }
+      }
+      None => ()
+    }
+  }
+  let mut_rng_ok = {
+    var ok = false
+    let v_e = st_args[1].clone()
+    let (r0, lo0, hi0) = al_range_of(cx, v_e)
+    if r0 and hi0 < bsz {
+      ok = true
+      let _ = lo0
+    } else {
+      match al_id(v_e) {
+        Some(vn) => {
+          for q in 0..k_st {
+            match al_is_let_of(b.stmts[q]) {
+              Some((nm, e)) => {
+                if nm.eq(vn) {
+                  let (r1, _, hi1) = al_range_of(cx, e)
+                  ok = r1 and hi1 < bsz
+                }
+              }
+              None => ()
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    ok
+  }
+  if not mut_rng_ok {
+    return None
+  }
+  al_emit_histogram_body(&cx, ss, i, tid, bsz, st_nm, ld_nm, cnt, b, k_st, n, st_args[1], cond, cl)
+}
+
+// 7c. L5: thread-per-row dot product -> warp-cooperative coalesced `.v4` dot product
+fn al_name_in(xs: Vec<Vec<u8>>, nm: Vec<u8>) -> bool {
+  for elem in xs {
+    if elem.eq(nm) {
+      return true
+    }
+  }
+  false
+}
+
+fn al_sfx(nm: Vec<u8>, sfx: Vec<u8>) -> Vec<u8> ! Alloc {
+  var o = nm.clone()
+  al_push_bytes(&o, sfx)
+  o
+}
+
+/// Rename every identifier in `names` to `name ++ sfx` and replace `Gpu.thread_x()` by `tv`.
+fn al_ren_expr(
+  e: Expr,
+  names: Vec<Vec<u8>>,
+  sfx: Vec<u8>,
+  tv: Vec<u8>,
+  callnm: Vec<u8>,
+) -> Expr ! Alloc {
+  match al_call_args_dyn(e, callnm) {
+    Some(args) => {
+      let unit_arg = args.len == 1 and args[0].kind is EkUnit
+      if args.len == 0 or unit_arg {
+        return al_mk_id(tv)
+      }
+    }
+    None => ()
+  }
+  let k: ExprKind = match e.kind {
+    EkId(x) => if al_name_in(names, x) { EkId(al_sfx(x, sfx)) } else { EkId(x.clone()) }
+    EkApp(f, args) => {
+      var na: Vec<Expr> = Vec.new()
+      for i in 0..args.len {
+        na.push(al_ren_expr(args[i], names, sfx, tv, callnm))
+      }
+      EkApp(f.clone(), na)
+    }
+    EkBin(op, l, r) => {
+      EkBin(
+        op.clone(),
+        al_ren_expr(l, names, sfx, tv, callnm),
+        al_ren_expr(r, names, sfx, tv, callnm),
+      )
+    }
+    EkUn(op, x) => EkUn(op.clone(), al_ren_expr(x, names, sfx, tv, callnm))
+    EkParen(x) => EkParen(al_ren_expr(x, names, sfx, tv, callnm))
+    EkAscribe(x, t) => EkAscribe(al_ren_expr(x, names, sfx, tv, callnm), t.clone())
+    EkDot(x, m) => EkDot(al_ren_expr(x, names, sfx, tv, callnm), m.clone)
+    EkIf(h, c, thn, els, is_st) => {
+      let ne: Block? = match els {
+        Some(eb) => Some(al_ren_block(eb, names, sfx, tv, callnm))
+        None => None
+      }
+      EkIf(
+        h.clone,
+        al_ren_expr(c, names, sfx, tv, callnm),
+        al_ren_block(thn, names, sfx, tv, callnm),
+        ne,
+        is_st,
+      )
+    }
+    EkBlock(b) => EkBlock(al_ren_block(b, names, sfx, tv, callnm))
+    _ => e.kind.clone
+  }
+  { kind: k, span: e.span.clone }
+}
+
+fn al_ren_stmt(
+  st: Stmt,
+  names: Vec<Vec<u8>>,
+  sfx: Vec<u8>,
+  tv: Vec<u8>,
+  callnm: Vec<u8>,
+) -> Stmt ! Alloc {
+  let k: StmtKind = match st.kind {
+    SkLet(p, t, e) => {
+      let np: Pattern = match p.kind {
+        PkVar(x) => {
+          if al_name_in(names, x) {
+            { kind: PkVar(al_sfx(x, sfx)), span: p.span.clone }
+          } else {
+            p.clone()
+          }
+        }
+        _ => p.clone()
+      }
+      SkLet(np, t.clone, al_ren_expr(e, names, sfx, tv, callnm))
+    }
+    SkVar(id, t, e) => {
+      let nid: Ident = if al_name_in(names, id.name) {
+        { name: al_sfx(id.name, sfx), span: id.span.clone }
+      } else {
+        id.clone()
+      }
+      SkVar(nid, t.clone, al_ren_expr(e, names, sfx, tv, callnm))
+    }
+    SkAssign(l, op, r) => {
+      SkAssign(
+        al_ren_expr(l, names, sfx, tv, callnm),
+        op.clone(),
+        al_ren_expr(r, names, sfx, tv, callnm),
+      )
+    }
+    SkExpr(e) => SkExpr(al_ren_expr(e, names, sfx, tv, callnm))
+    SkWhile(c, cl, b) => {
+      SkWhile(
+        al_ren_expr(c, names, sfx, tv, callnm),
+        cl.clone,
+        al_ren_block(b, names, sfx, tv, callnm),
+      )
+    }
+    _ => st.kind.clone
+  }
+  { kind: k, span: st.span.clone, mark: st.mark.clone, attrs: st.attrs.clone }
+}
+
+fn al_ren_block(
+  b: Block,
+  names: Vec<Vec<u8>>,
+  sfx: Vec<u8>,
+  tv: Vec<u8>,
+  callnm: Vec<u8>,
+) -> Block ! Alloc {
+  var ss: Vec<Stmt> = Vec.new()
+  for i in 0..b.stmts.len {
+    ss.push(al_ren_stmt(b.stmts[i], names, sfx, tv, callnm))
+  }
+  { stmts: ss, span: b.span.clone }
+}
+
+fn al_ren_stmts(
+  ss: Vec<Stmt>,
+  lo: usize,
+  hi: usize,
+  names: Vec<Vec<u8>>,
+  sfx: Vec<u8>,
+  tv: Vec<u8>,
+  callnm: Vec<u8>,
+) -> Vec<Stmt> ! Alloc {
+  var out: Vec<Stmt> = Vec.new()
+  var i = lo
+  while i < hi and i < ss.len
+      decreases hi - i {
+    out.push(al_ren_stmt(ss[i], names, sfx, tv, callnm))
+    i = i + 1
+  }
+  out
+}
+
+/// Hole statement `al_hole(K)` -> K.
+fn al_hole_id(st: Stmt) -> u32? ! Alloc {
+  match al_stmt_call_args(st, "al_hole") {
+    Some(args) => if args.len == 1 { al_lit(args[0]) } else { None }
+    None => None
+  }
+}
+
+/// Replace every `al_hole(K)` statement (at any block depth) by `holes[K]`.
+fn al_splice_block(b: Block, holes: Vec<Vec<Stmt>>) -> Block ! Alloc {
+  { stmts: al_splice_stmts(b.stmts, holes), span: b.span.clone }
+}
+
+@[allow(loop_clone)]
+fn al_splice_stmts(ss: Vec<Stmt>, holes: Vec<Vec<Stmt>>) -> Vec<Stmt> ! Alloc {
+  var out: Vec<Stmt> = Vec.new()
+  for i in 0..ss.len {
+    var spliced = false
+    match al_hole_id(ss[i]) {
+      Some(k) => {
+        let ku = k as usize
+        if ku < holes.len {
+          for j in 0..holes[ku].len { out.push(holes[ku][j].clone()) }
+          spliced = true
+        }
+      }
+      None => ()
+    }
+    if not spliced {
+      let st = ss[i]
+      let k: StmtKind = match st.kind {
+        SkWhile(c, cl, b) => SkWhile(c.clone(), cl.clone, al_splice_block(b, holes))
+        SkExpr(e) => {
+          match e.kind {
+            EkIf(h, c, thn, els, is_st) => {
+              let ne: Block? = match els {
+                Some(eb) => Some(al_splice_block(eb, holes))
+                None => None
+              }
+              SkExpr({
+                kind: EkIf(h.clone, c.clone(), al_splice_block(thn, holes), ne, is_st),
+                span: e.span.clone,
+              })
+            }
+            _ => st.kind.clone
+          }
+        }
+        _ => st.kind.clone
+      }
+      out.push({ kind: k, span: st.span.clone, mark: st.mark.clone, attrs: st.attrs.clone })
+    }
+  }
+  out
+}
+
+/// A dot-product stream index: `k` (base empty) or `E + k` / `k + E` with `E` an identifier.
+fn al_stream_base(e: Expr, kv: Vec<u8>) -> (bool, Vec<u8>) ! Alloc {
+  if al_is_id(e, kv) {
+    return (true, Vec.new())
+  }
+  match al_bin(e) {
+    Some((op, l, r)) => {
+      if not (op.eq("+".as_bytes) or op.eq("+%".as_bytes)) {
+        return (false, Vec.new())
+      }
+      if al_is_id(r, kv) {
+        match al_id(l) {
+          Some(x) => (true, x.clone())
+          None => (false, Vec.new())
+        }
+      } else if al_is_id(l, kv) {
+        match al_id(r) {
+          Some(x) => (true, x.clone())
+          None => (false, Vec.new())
+        }
+      } else {
+        (false, Vec.new())
+      }
+    }
+    None => (false, Vec.new())
+  }
+}
+
+/// For a stream base identifier `E` bound by `let E = Y *% C` (`C % 4 == 0`), return `(Y, C / 4)`.
+@[allow(loop_clone)]
+fn al_base_v4(ss: Vec<Stmt>, lo: usize, hi: usize, base: Vec<u8>) -> (bool, Vec<u8>, u32) ! Alloc {
+  var i = lo
+  var res: (bool, Vec<u8>, u32) = (false, Vec.new(), 0)
+  while i < hi and i < ss.len
+      decreases hi - i {
+    match al_is_let_of(ss[i]) {
+      Some((nm, e)) => {
+        if nm.eq(base) {
+          res = match al_bin(e) {
+            Some((op, l, r)) => {
+              match al_id(l), al_lit(r) {
+                Some(y), Some(c) => {
+                  if (op.eq("*%".as_bytes) or op.eq("*".as_bytes)) and c % 4 == 0 and c > 0 {
+                    (true, y.clone(), c / 4)
+                  } else {
+                    (false, Vec.new(), 0)
+                  }
+                }
+                _, _ => (false, Vec.new(), 0)
+              }
+            }
+            None => (false, Vec.new(), 0)
+          }
+        }
+      }
+      None => ()
+    }
+    i = i + 1
+  }
+  res
+}
+
+fn al_push_v4_index(
+  mut t: Vec<u8>,
+  y: Vec<u8>,
+  ysfx: Vec<u8>,
+  c4: u32,
+  kvar: Vec<u8>,
+  off: u32,
+) ! Alloc {
+  if not y.is_empty {
+    al_push_bytes(&t, y)
+    al_push_bytes(&t, ysfx)
+    al_push_str(&t, " *% ")
+    al_push_u32(&t, c4)
+    al_push_str(&t, " +% ")
+  }
+  al_push_bytes(&t, kvar)
+  if off > 0 {
+    al_push_str(&t, " +% ")
+    al_push_u32(&t, off)
+  }
+}
+
+/// Template for one vectorized warp-strided dot loop over rows `rs` (row suffix list).
+fn al_push_dot_loop(
+  mut t: Vec<u8>,
+  cx: AlCx,
+  rows: u32,
+  ku: u32,
+  kq: u32,
+  pa: Vec<u8>,
+  px: Vec<u8>,
+  ya: Vec<u8>,
+  ca4: u32,
+  ya_ren: bool,
+  yx: Vec<u8>,
+  cx4: u32,
+  accs: Vec<Vec<u8>>,
+  row_sfx: Vec<Vec<u8>>,
+  kname: Vec<u8>,
+  lane: Vec<u8>,
+) ! Alloc {
+  al_push_str(&t, "var ")
+  al_push_bytes(&t, kname)
+  al_push_str(&t, ": u32 = ")
+  al_push_bytes(&t, lane)
+  al_push_str(&t, "\nwhile ")
+  al_push_bytes(&t, kname)
+  al_push_str(&t, " < ")
+  al_push_u32(&t, kq)
+  al_push_str(&t, " {\n")
+  for uu in 0..ku as usize {
+    let u = uu as u32
+    let xn = al_nm_u(cx, "x", u)
+    al_push_str(&t, "let ")
+    al_push_bytes(&t, xn)
+    al_push_str(&t, " = DevMem.ld_nc_v4_f32(")
+    al_push_bytes(&t, px)
+    al_push_str(&t, ", ")
+    al_push_v4_index(&t, yx, Vec.new(), cx4, kname, 32 *% u)
+    al_push_str(&t, ")\n")
+    for r in 0..rows {
+      var an = al_nm_u(cx, "a", r)
+      al_push_str(&an, "_")
+      al_push_u32(&an, u)
+      al_push_str(&t, "let ")
+      al_push_bytes(&t, an)
+      al_push_str(&t, " = DevMem.ld_nc_v4_f32(")
+      al_push_bytes(&t, pa)
+      al_push_str(&t, ", ")
+      al_push_v4_index(
+        &t,
+        ya,
+        if ya_ren { al_at(row_sfx, r as usize) } else { Vec.new() },
+        ca4,
+        kname,
+        32 *% u,
+      )
+      al_push_str(&t, ")\n")
+    }
+  }
+  for uu in 0..ku as usize {
+    let u = uu as u32
+    let xn = al_nm_u(cx, "x", u)
+    for r in 0..rows {
+      var an = al_nm_u(cx, "a", r)
+      al_push_str(&an, "_")
+      al_push_u32(&an, u)
+      let acc = al_at(accs, r as usize)
+      for c in 0..4 {
+        let comp = if c == 0 { ".x" } else if c == 1 { ".y" } else if c == 2 { ".z" } else { ".w" }
+        al_push_bytes(&t, acc)
+        al_push_str(&t, " = ")
+        al_push_bytes(&t, acc)
+        al_push_str(&t, " + ")
+        al_push_bytes(&t, an)
+        al_push_str(&t, comp)
+        al_push_str(&t, " * ")
+        al_push_bytes(&t, xn)
+        al_push_str(&t, comp)
+        al_push_str(&t, "\n")
+      }
+    }
+  }
+  al_push_bytes(&t, kname)
+  al_push_str(&t, " = ")
+  al_push_bytes(&t, kname)
+  al_push_str(&t, " + ")
+  al_push_u32(&t, 32 *% ku)
+  al_push_str(&t, "\n}\n")
+}
+
+fn al_push_hole(mut t: Vec<u8>, k: u32) ! Alloc {
+  al_push_str(&t, "al_hole(")
+  al_push_u32(&t, k)
+  al_push_str(&t, ")\n")
+}
+
+/// Try L5 on the whole kernel body.
+fn al_match_warp_dot_loop(
+  ss: Vec<Stmt>,
+  n: usize,
+  thn: Block,
+  w: usize,
+  lb: Block,
+  names: Vec<Vec<u8>>,
+  acc: Vec<u8>,
+  kv: Vec<u8>,
+  kk: u32,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>, u32, Vec<u8>, u32, bool)? ! Alloc
+  requires n >= 2 and n == ss.len and lb.stmts.len == 4
+  ensures match result {
+    Some(x) => x.3 <= 16777216 and x.5 <= 16777216
+    None => true
+  }
+{
+  let (an, ae) = match al_is_let_of(lb.stmts[0]) {
+    Some(p) => p
+    None => {
+      return None
+    }
+  }
+  let (xn, xe) = match al_is_let_of(lb.stmts[1]) {
+    Some(p) => p
+    None => {
+      return None
+    }
+  }
+  let a_args = match al_call_args(ae, "DevMem.ld_global_f32") {
+    Some(a) => a
+    None => {
+      return None
+    }
+  }
+  let x_args = match al_call_args(xe, "DevMem.ld_global_f32") {
+    Some(a) => a
+    None => {
+      return None
+    }
+  }
+  if a_args.len != 2 or x_args.len != 2 {
+    return None
+  }
+  let pa = match al_id(a_args[0]) {
+    Some(x) => x
+    None => {
+      return None
+    }
+  }
+  let px = match al_id(x_args[0]) {
+    Some(x) => x
+    None => {
+      return None
+    }
+  }
+  let mac_ok = match lb.stmts[2].kind {
+    SkAssign(l, op, r) => {
+      al_is_id(l, acc) and
+        (op.eq("=".as_bytes) or op.eq(":=".as_bytes)) and
+          (match al_bin(r) {
+            Some((o, p, q)) => {
+              o.eq("+".as_bytes) and
+                al_is_id(p, acc) and
+                  (match al_bin(q) {
+                    Some((o2, u, v)) => {
+                      o2.eq("*".as_bytes) and
+                        (al_is_id(u, an) and al_is_id(v, xn) or al_is_id(u, xn) and al_is_id(v, an))
+                    }
+                    None => false
+                  })
+            }
+            None => false
+          })
+    }
+    _ => false
+  }
+  let step_ok = match al_iv_step(lb.stmts[3], kv) {
+    Some(s) => s == 1
+    None => false
+  }
+  if not mac_ok or not step_ok {
+    return None
+  }
+  let (ok_a, base_a) = al_stream_base(a_args[1], kv)
+  let (ok_x, base_x) = al_stream_base(x_args[1], kv)
+  if not ok_a or not ok_x {
+    return None
+  }
+  var ya: Vec<u8> = Vec.new()
+  var ca4: u32 = 0
+  if base_a.len > 0 {
+    let (ok1, y1, c1) = al_base_v4(thn.stmts, 0, w, base_a)
+    let (ok0, y0, c0) = al_base_v4(ss, 0, n - 1, base_a)
+    if ok1 {
+      ya = y1
+      ca4 = c1
+    } else if ok0 {
+      ya = y0
+      ca4 = c0
+    } else {
+      return None
+    }
+  }
+  var yx: Vec<u8> = Vec.new()
+  var cx4: u32 = 0
+  if base_x.len > 0 {
+    let (ok1, y1, c1) = al_base_v4(thn.stmts, 0, w, base_x)
+    let (ok0, y0, c0) = al_base_v4(ss, 0, n - 1, base_x)
+    if ok1 {
+      yx = y1
+      cx4 = c1
+    } else if ok0 {
+      yx = y0
+      cx4 = c0
+    } else {
+      return None
+    }
+    if al_name_in(names, yx) {
+      return None
+    }
+  }
+  if ca4 > 16777216 or cx4 > 16777216 or kk > 16777216 {
+    return None
+  }
+  let ya_ren = al_name_in(names, ya)
+  Some((pa, px, ya, ca4, yx, cx4, ya_ren))
+}
+
+fn al_push_warp_dot_tail_rows(
+  mut t: Vec<u8>,
+  cx: AlCx,
+  rows: u32,
+  ku: u32,
+  kq: u32,
+  wb: Vec<u8>,
+  rr: Vec<u8>,
+  lane: Vec<u8>,
+  acc: Vec<u8>,
+  pa: Vec<u8>,
+  px: Vec<u8>,
+  ya: Vec<u8>,
+  ca4: u32,
+  ya_ren: bool,
+  yx: Vec<u8>,
+  cx4: u32,
+) ! Alloc
+  requires rows == 4 and ku == 4 and kq <= 4194304 and ca4 <= 16777216 and cx4 <= 16777216
+{
+  let q = al_nm(cx, "q")
+  let tvq = al_nm(cx, "tvq")
+  let gq = al_nm(cx, "gq")
+  let accq = al_nm(cx, "accq")
+  var sfxq = Vec.from_slice("_".as_bytes)
+  al_push_bytes(&sfxq, q)
+  al_push_str(&t, "} else {\nvar ")
+  al_push_bytes(&t, q)
+  al_push_str(&t, ": u32 = 0\nwhile ")
+  al_push_bytes(&t, q)
+  al_push_str(&t, " < ")
+  al_push_u32(&t, rows)
+  al_push_str(&t, " {\nlet ")
+  al_push_bytes(&t, tvq)
+  al_push_str(&t, " = ")
+  al_push_bytes(&t, wb)
+  al_push_str(&t, " +% ")
+  al_push_bytes(&t, rr)
+  al_push_str(&t, " +% ")
+  al_push_bytes(&t, q)
+  al_push_str(&t, "\n")
+  al_push_hole(&t, 3 * rows)
+  al_push_str(&t, "if ")
+  al_push_bytes(&t, gq)
+  al_push_str(&t, " {\n")
+  al_push_hole(&t, 3 * rows + 1)
+  al_push_str(&t, "var ")
+  al_push_bytes(&t, accq)
+  al_push_str(&t, ": f32 = 0.0\n")
+  var one_acc: Vec<Vec<u8>> = Vec.new()
+  one_acc.push(accq.clone())
+  var one_sfx: Vec<Vec<u8>> = Vec.new()
+  one_sfx.push(sfxq.clone())
+  al_push_dot_loop(
+    &t,
+    cx,
+    1,
+    1,
+    kq,
+    pa,
+    px,
+    ya,
+    ca4,
+    ya_ren,
+    yx,
+    cx4,
+    one_acc,
+    one_sfx,
+    al_nm(cx, "jq"),
+    lane,
+  )
+  al_push_butterfly(&t, cx, 1, accq, "t", 16)
+  al_push_str(&t, "if ")
+  al_push_bytes(&t, lane)
+  al_push_str(&t, " == 0 {\nlet ")
+  al_push_bytes(&t, al_sfx(acc, sfxq))
+  al_push_str(&t, " = ")
+  al_push_bytes(&t, accq)
+  al_push_str(&t, "\n")
+  al_push_hole(&t, 3 * rows + 2)
+  al_push_str(&t, "}\n}\n")
+  al_push_bytes(&t, q)
+  al_push_str(&t, " = ")
+  al_push_bytes(&t, q)
+  al_push_str(&t, " + 1\n}\n")
+  al_push_str(&t, "}\n")
+  al_push_bytes(&t, rr)
+  al_push_str(&t, " = ")
+  al_push_bytes(&t, rr)
+  al_push_str(&t, " + ")
+  al_push_u32(&t, rows)
+  al_push_str(&t, "\n}\n")
+}
+
+fn al_emit_warp_dot_code(
+  mut cx: AlCx,
+  ss: Vec<Stmt>,
+  n: usize,
+  thn: Block,
+  w: usize,
+  tn: usize,
+  g_e: Expr,
+  names: Vec<Vec<u8>>,
+  acc: Vec<u8>,
+  bsz: u32,
+  rows: u32,
+  ku: u32,
+  kk: u32,
+  pa: Vec<u8>,
+  px: Vec<u8>,
+  ya: Vec<u8>,
+  ca4: u32,
+  ya_ren: bool,
+  yx: Vec<u8>,
+  cx4: u32,
+) -> Vec<Stmt>? ! Alloc {
+  if n < 2 or
+    n != ss.len or
+      rows != 4 or
+        ku != 4 or kk > 16777216 or ca4 > 16777216 or cx4 > 16777216 or tn < 3 or w > tn - 3 {
+    return None
+  }
+  cx.uniq = cx.uniq +% 1
+  let lane = al_nm(cx, "lane")
+  let wb = al_nm(cx, "wb")
+  let rr = al_nm(cx, "rr")
+  let kq = kk / 4
+  var row_sfx: Vec<Vec<u8>> = Vec.new()
+  var tvs: Vec<Vec<u8>> = Vec.new()
+  var gs: Vec<Vec<u8>> = Vec.new()
+  var accs: Vec<Vec<u8>> = Vec.new()
+  for ru in 0..rows as usize {
+    let r = ru as u32
+    var sx = b"_".to_vec()
+    al_push_bytes(&sx, al_nm_u(cx, "r", r))
+    row_sfx.push(sx)
+    tvs.push(al_nm_u(cx, "tv", r))
+    gs.push(al_nm_u(cx, "g", r))
+    accs.push(al_nm_u(cx, "acc", r))
+  }
+  var holes: Vec<Vec<Stmt>> = Vec.new()
+  for ru in 0..rows as usize {
+    var h = al_ren_stmts(
+      ss,
+      0,
+      n - 1,
+      names,
+      al_at(row_sfx, ru),
+      al_at(tvs, ru),
+      b"Gpu.thread_x".to_vec(),
+    )
+    h.push(
+      al_mk_let(
+        al_at(gs, ru),
+        al_ren_expr(g_e, names, al_at(row_sfx, ru), al_at(tvs, ru), b"Gpu.thread_x".to_vec()),
+      ),
+    )
+    holes.push(h)
+  }
+  for ru in 0..rows as usize {
+    holes.push(
+      al_ren_stmts(
+        thn.stmts,
+        0,
+        w,
+        names,
+        al_at(row_sfx, ru),
+        al_at(tvs, ru),
+        b"Gpu.thread_x".to_vec(),
+      ),
+    )
+  }
+  for ru in 0..rows as usize {
+    holes.push(
+      al_ren_stmts(
+        thn.stmts,
+        w + 3,
+        tn,
+        names,
+        al_at(row_sfx, ru),
+        al_at(tvs, ru),
+        b"Gpu.thread_x".to_vec(),
+      ),
+    )
+  }
+  var sq = b"_".to_vec()
+  al_push_bytes(&sq, al_nm(cx, "q"))
+  var hq = al_ren_stmts(ss, 0, n - 1, names, sq, al_nm(cx, "tvq"), b"Gpu.thread_x".to_vec())
+  hq.push(
+    al_mk_let(
+      al_nm(cx, "gq"),
+      al_ren_expr(g_e, names, sq, al_nm(cx, "tvq"), b"Gpu.thread_x".to_vec()),
+    ),
+  )
+  holes.push(hq)
+  holes.push(al_ren_stmts(thn.stmts, 0, w, names, sq, al_nm(cx, "tvq"), b"Gpu.thread_x".to_vec()))
+  holes.push(
+    al_ren_stmts(thn.stmts, w + 3, tn, names, sq, al_nm(cx, "tvq"), b"Gpu.thread_x".to_vec()),
+  )
+  var t = b"let ".to_vec()
+  al_push_bytes(&t, lane)
+  al_push_str(&t, " = Gpu.thread_x() & 31\nlet ")
+  al_push_bytes(&t, wb)
+  al_push_str(&t, " = Gpu.thread_x() -% ")
+  al_push_bytes(&t, lane)
+  al_push_str(&t, "\nvar ")
+  al_push_bytes(&t, rr)
+  al_push_str(&t, ": u32 = 0\nwhile ")
+  al_push_bytes(&t, rr)
+  al_push_str(&t, " < 32 {\n")
+  for ru in 0..rows as usize {
+    let r = ru as u32
+    al_push_str(&t, "let ")
+    al_push_bytes(&t, al_at(tvs, ru))
+    al_push_str(&t, " = ")
+    al_push_bytes(&t, wb)
+    al_push_str(&t, " +% ")
+    al_push_bytes(&t, rr)
+    al_push_str(&t, " +% ")
+    al_push_u32(&t, r)
+    al_push_str(&t, "\n")
+    al_push_hole(&t, r)
+  }
+  al_push_str(&t, "if ")
+  for ru in 0..rows as usize {
+    if ru > 0 { al_push_str(&t, " and ") }
+    al_push_bytes(&t, al_at(gs, ru))
+  }
+  al_push_str(&t, " {\n")
+  for ru in 0..rows as usize {
+    let r = ru as u32
+    al_push_hole(&t, rows + r)
+    al_push_str(&t, "var ")
+    al_push_bytes(&t, al_at(accs, ru))
+    al_push_str(&t, ": f32 = 0.0\n")
+  }
+  al_push_dot_loop(
+    &t,
+    cx,
+    rows,
+    ku,
+    kq,
+    pa,
+    px,
+    ya,
+    ca4,
+    ya_ren,
+    yx,
+    cx4,
+    accs,
+    row_sfx,
+    al_nm(cx, "k4"),
+    lane,
+  )
+  for ru in 0..rows as usize {
+    let r = ru as u32
+    al_push_butterfly(&t, cx, 1, al_at(accs, ru), "s", 16)
+    al_push_str(&t, "if ")
+    al_push_bytes(&t, lane)
+    al_push_str(&t, " == 0 {\nlet ")
+    al_push_bytes(&t, al_sfx(acc, al_at(row_sfx, ru)))
+    al_push_str(&t, " = ")
+    al_push_bytes(&t, al_at(accs, ru))
+    al_push_str(&t, "\n")
+    al_push_hole(&t, 2 * rows + r)
+    al_push_str(&t, "}\n")
+  }
+  al_push_warp_dot_tail_rows(
+    &t,
+    cx,
+    rows,
+    ku,
+    kq,
+    wb,
+    rr,
+    lane,
+    acc,
+    pa,
+    px,
+    ya,
+    ca4,
+    ya_ren,
+    yx,
+    cx4,
+  )
+  let Some(tmpl) = al_parse_stmts(t) else {
+    return None
+  }
+  cx.reqntid_x = bsz
+  cx.min_ctas = 1
+  al_note(&cx, "L5-warp-coop-v4-dot", kk)
+  Some(al_splice_stmts(tmpl, holes))
+}
+
+@[allow(loop_clone)]
+fn al_match_warp_dot_prelude(ss: Vec<Stmt>) -> (Vec<Vec<u8>>, u32)? ! Alloc
+  ensures match result {
+    Some(_) => ss.len >= 2
+    None => true
+  }
+{
+  let n = ss.len
+  if n < 2 {
+    return None
+  }
+  let allf = al_facts_of_stmts(ss, 0, n)
+  if allf.has_ctrl {
+    return None
+  }
+  for q in 0..allf.calls.len {
+    let Some(nm) = al_call_name(allf.calls[q]) else {
+      return None
+    }
+    if not (nm.eq("Gpu.thread_x".as_bytes) or
+      nm.eq("Gpu.block_x".as_bytes) or
+        nm.eq("Gpu.block_y".as_bytes) or
+          nm.eq("DevMem.ld_global_f32".as_bytes) or nm.eq("DevMem.st_global_f32".as_bytes)) {
+      return None
+    }
+  }
+  var names: Vec<Vec<u8>> = Vec.new()
+  var bsz: u32 = 0
+  for i in 0..n - 1 {
+    let Some((nm, e)) = al_is_let_of(ss[i]) else {
+      return None
+    }
+    names.push(nm.clone())
+    let fx = al_facts_of_stmts(ss, i, i + 1)
+    if al_facts_has_call_prefix(fx, "DevMem.") {
+      return None
+    }
+    let b0 = al_find_tid_mod(e)
+    if b0 > 0 {
+      if bsz != 0 and bsz != b0 {
+        return None
+      }
+      bsz = b0
+    }
+  }
+  Some((names, bsz))
+}
+
+@[allow(loop_clone)]
+fn al_try_warp_dot(mut cx: AlCx, ss: Vec<Stmt>) -> Vec<Stmt>? ! Alloc {
+  let n = ss.len
+  let Some((names0, bsz)) = al_match_warp_dot_prelude(ss) else {
+    return None
+  }
+  var names = names0
+  if bsz < 32 or bsz > 1024 or bsz % 32 != 0 {
+    return None
+  }
+  let (g_e, thn) = match ss[n - 1].kind {
+    SkExpr(e) => {
+      match e.kind {
+        EkIf(_, c, t, els, _) => {
+          if al_has_block(els) {
+            return None
+          }
+          (c.clone(), t.clone())
+        }
+        _ => {
+          return None
+        }
+      }
+    }
+    _ => {
+      return None
+    }
+  }
+  let tn = thn.stmts.len
+  var w: usize = 0
+  while w < tn and al_is_let_of_bool(thn.stmts[w])
+      decreases tn - w {
+    match al_is_let_of(thn.stmts[w]) {
+      Some((nm, _)) => names.push(nm.clone())
+      None => ()
+    }
+    w = w + 1
+  }
+  if w > tn or tn - w < 3 {
+    return None
+  }
+  let acc = match thn.stmts[w].kind {
+    SkVar(id, _, e) => {
+      match al_peel(e).kind {
+        EkLit(LkFloat, t) => {
+          if t.eq("0.0".as_bytes) {
+            id.name.clone()
+          } else {
+            return None
+          }
+        }
+        _ => {
+          return None
+        }
+      }
+    }
+    _ => {
+      return None
+    }
+  }
+  let kv = match thn.stmts[w + 1].kind {
+    SkVar(id, _, e) => {
+      if al_is_lit(e, 0) {
+        id.name.clone()
+      } else {
+        return None
+      }
+    }
+    _ => {
+      return None
+    }
+  }
+  let (lc, lb) = match thn.stmts[w + 2].kind {
+    SkWhile(c, _, b) => (c.clone(), b.clone())
+    _ => {
+      return None
+    }
+  }
+  let kk = match al_bin(lc) {
+    Some((op, l, r)) => {
+      if not op.eq("<".as_bytes) or not al_is_id(l, kv) {
+        return None
+      }
+      match al_lit(r) {
+        Some(v) => v
+        None => {
+          return None
+        }
+      }
+    }
+    None => {
+      return None
+    }
+  }
+  let ku: u32 = 4
+  let rows: u32 = 4
+  if kk == 0 or kk % (128 * ku) != 0 or lb.stmts.len != 4 {
+    return None
+  }
+  let (pa, px, ya, ca4, yx, cx4, ya_ren) = match al_match_warp_dot_loop(
+    ss,
+    n,
+    thn,
+    w,
+    lb,
+    names,
+    acc,
+    kv,
+    kk,
+  ) {
+    Some(x) => x
+    None => {
+      return None
+    }
+  }
+  let epi = al_facts_of_stmts(thn.stmts, w + 3, tn)
+  if epi.has_ctrl or
+    epi.loops > 0 or al_facts_has_call_prefix(epi, "DevMem.ld_") or al_facts_assigns(epi, kv) {
+    return None
+  }
+  if cx.reqntid_x != 0 and cx.reqntid_x != bsz {
+    return None
+  }
+  names.push(acc.clone())
+  al_emit_warp_dot_code(
+    &cx,
+    ss,
+    n,
+    thn,
+    w,
+    tn,
+    g_e,
+    names,
+    acc,
+    bsz,
+    rows,
+    ku,
+    kk,
+    pa,
+    px,
+    ya,
+    ca4,
+    ya_ren,
+    yx,
+    cx4,
+  )
+}
+
+fn al_is_let_of_bool(st: Stmt) -> bool ! Alloc {
+  match al_is_let_of(st) {
+    Some(_) => true
+    None => false
+  }
+}
+
+/// `B` when `e` contains `Gpu.thread_x() % B`, else 0.
+fn al_find_tid_mod(e: Expr) -> u32 ! Alloc {
+  match e.kind {
+    EkParen(x) => al_find_tid_mod(x)
+    EkBin(op, l, r) => {
+      if op.eq("%".as_bytes) {
+        match al_call_args(l, "Gpu.thread_x"), al_lit(r) {
+          Some(_), Some(k) => {
+            return k
+          }
+          _, _ => ()
+        }
+      }
+      let a = al_find_tid_mod(l)
+      if a > 0 { a } else { al_find_tid_mod(r) }
+    }
+    _ => 0
+  }
+}
+
+// 7d. L7: CTA coarsening (x2 along `block_x`) with a hoisted global-load prologue
+fn al_stmt_is_shared_decl(st: Stmt) -> bool ! Alloc {
+  match st.kind {
+    SkVar(_, _, _) => {
+      for i in 0..st.attrs.len {
+        if st.attrs[i].name.name.eq("shared".as_bytes) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn al_facts_touch_smem(fx: AlFacts) -> bool ! Alloc {
+  for q in 0..fx.calls.len {
+    match al_call_name(fx.calls[q]) {
+      Some(nm) => {
+        if al_name_is_shared_access(nm) or al_name_is_barrier(nm) {
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+struct AlLet {
+  name: Vec<u8>
+  e: Expr
+}
+
+fn al_collect_lets_block(b: Block, mut out: Vec<AlLet>) ! Alloc {
+  for i in 0..b.stmts.len { al_collect_lets_stmt(b.stmts[i], &out) }
+}
+
+fn al_collect_lets_stmt(st: Stmt, mut out: Vec<AlLet>) ! Alloc {
+  match st.kind {
+    SkLet(p, _, e) => if let PkVar(x) = p.kind { out.push({ name: x.clone(), e: e.clone() }) }
+    SkVar(id, _, e) => out.push({ name: id.name.clone(), e: e.clone() })
+    SkExpr(e) => {
+      out.push({ name: Vec.new(), e: e.clone() })
+      if let EkIf(_, _, thn, els, _) = e.kind {
+        al_collect_lets_block(thn, &out)
+        match els {
+          Some(eb) => al_collect_lets_block(eb, &out)
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn al_expr_mentions(e: Expr, names: Vec<Vec<u8>>) -> bool ! Alloc {
+  match al_call_args(e, "Gpu.thread_x") {
+    Some(_) => {
+      return true
+    }
+    None => ()
+  }
+  match e.kind {
+    EkId(x) => al_name_in(names, x)
+    EkApp(_, args) => {
+      for i in 0..args.len {
+        if al_expr_mentions(args[i], names) {
+          return true
+        }
+      }
+      false
+    }
+    EkBin(_, l, r) => al_expr_mentions(l, names) or al_expr_mentions(r, names)
+    EkUn(_, x) => al_expr_mentions(x, names)
+    EkParen(x) => al_expr_mentions(x, names)
+    EkAscribe(x, _) => al_expr_mentions(x, names)
+    _ => false
+  }
+}
+
+/// Some `X * K` / `X *% K` (`K > 1`) with `X` depending on `thread_x` (outside `if` bodies).
+fn al_expr_tx_strided(e: Expr, txs: Vec<Vec<u8>>) -> bool ! Alloc {
+  match e.kind {
+    EkBin(op, l, r) => {
+      if op.eq("*".as_bytes) or op.eq("*%".as_bytes) {
+        let lk = match al_lit(r) {
+          Some(k) => k > 1 and al_expr_mentions(l, txs)
+          None => false
+        }
+        let rk = match al_lit(l) {
+          Some(k) => k > 1 and al_expr_mentions(r, txs)
+          None => false
+        }
+        if lk or rk {
+          return true
+        }
+      }
+      al_expr_tx_strided(l, txs) or al_expr_tx_strided(r, txs)
+    }
+    EkApp(_, args) => {
+      for i in 0..args.len {
+        if al_expr_tx_strided(args[i], txs) {
+          return true
+        }
+      }
+      false
+    }
+    EkUn(_, x) => al_expr_tx_strided(x, txs)
+    EkParen(x) => al_expr_tx_strided(x, txs)
+    EkAscribe(x, _) => al_expr_tx_strided(x, txs)
+    EkIf(_, c, _, _, _) => al_expr_tx_strided(c, txs)
+    _ => false
+  }
+}
+
+/// Memory accesses are coalesced along `thread_x`: no thread_x-dependent value is scaled by a
+/// constant stride (a strided store/load would turn coarsening into more scattered traffic).
+@[allow(loop_clone)]
+fn al_tx_unit_stride(ss: Vec<Stmt>) -> bool ! Alloc {
+  var lets: Vec<AlLet> = Vec.new()
+  for elem in ss { al_collect_lets_stmt(elem, &lets) }
+  var txs: Vec<Vec<u8>> = Vec.new()
+  var changed = true
+  var rounds: u32 = 0
+  while changed and rounds < 16
+      decreases 16 - rounds {
+    changed = false
+    for i in 0..lets.len {
+      if lets[i].name.len > 0 and
+        not al_name_in(txs, lets[i].name) and al_expr_mentions(lets[i].e, txs) {
+        txs.push(lets[i].name.clone())
+        changed = true
+      }
+    }
+    rounds = rounds + 1
+  }
+  for elem in lets {
+    if al_expr_tx_strided(elem.e, txs) {
+      return false
+    }
+  }
+  true
+}
+
+/// A barrier-free, shared-memory-free, loop-free 2D-grid kernel (one element per thread):
+/// each CTA moves only `blockDim` elements, too little to cover HBM latency.
+fn al_is_flat_2d_elementwise(ss: Vec<Stmt>) -> bool ! Alloc {
+  for elem in ss {
+    if al_stmt_is_shared_decl(elem) {
+      return false
+    }
+  }
+  let fx = al_facts_of_stmts(ss, 0, ss.len)
+  if fx.has_ctrl or fx.loops > 0 or al_facts_touch_smem(fx) {
+    return false
+  }
+  al_facts_has_call(fx, "Gpu.block_y") and
+    al_facts_has_call(fx, "Gpu.block_x") and al_tx_unit_stride(ss)
+}
+
+/// Kernels whose CTAs are large (`.reqntid >= 512`) can keep at most a few CTAs resident per
+/// SM, so each CTA's single global-load round trip is exposed. Each surviving CTA runs the body
+/// for virtual blocks `2*bx` and `2*bx+1` (CTAs with `2*bx >= gridDim.x` exit; odd grids keep
+/// the original mapping), issuing both copies' leading pure `let` prologues (including their
+/// `.nc` global loads) before either copy's first barrier.
+@[allow(loop_clone)]
+fn al_try_coarsen(mut cx: AlCx, ss: Vec<Stmt>) -> Vec<Stmt>? ! Alloc {
+  let n = ss.len
+  if n == 0 {
+    return None
+  }
+  var decls: Vec<Stmt> = Vec.new()
+  var body: Vec<Stmt> = Vec.new()
+  for i in 0..n {
+    if al_stmt_is_shared_decl(ss[i]) { decls.push(ss[i].clone()) } else { body.push(ss[i].clone()) }
+  }
+  let fx = al_facts_of_stmts(body, 0, body.len)
+  if fx.has_ctrl {
+    return None
+  }
+  var uses_bx = false
+  for q in 0..fx.calls.len {
+    match al_call_name(fx.calls[q]) {
+      Some(nm) => {
+        if nm.eq("Gpu.block_x".as_bytes) {
+          uses_bx = true
+        }
+        let x_allow = nm.eq("Gpu.block_x".as_bytes) or
+          nm.eq("Gpu.thread_x".as_bytes) or
+            nm.eq("Gpu.block_dim_x".as_bytes) or nm.eq("Gpu.lane_id".as_bytes)
+        let yz_allow = nm.eq("Gpu.block_y".as_bytes) or
+          nm.eq("Gpu.block_z".as_bytes) or
+            nm.eq("Gpu.thread_y".as_bytes) or
+              nm.eq("Gpu.thread_z".as_bytes) or
+                nm.eq("Gpu.block_dim_y".as_bytes) or
+                  nm.eq("Gpu.block_dim_z".as_bytes) or
+                    nm.eq("Gpu.grid_dim_y".as_bytes) or nm.eq("Gpu.grid_dim_z".as_bytes)
+        let geom_disallowed = al_has_sub(nm, b"Gpu.".to_vec()) and not x_allow and not yz_allow or
+          al_has_sub(nm, b"Simt.".to_vec()) or al_has_sub(nm, b"global_id".to_vec())
+        if geom_disallowed or
+          al_has_sub(nm, b"atom".to_vec()) or
+            al_has_sub(nm, b"red_add".to_vec()) or
+              al_has_sub(nm, b"tma".to_vec()) or al_has_sub(nm, b"mbar".to_vec()) {
+          return None
+        }
+      }
+      None => {
+        return None
+      }
+    }
+  }
+  if not uses_bx {
+    return None
+  }
+  let bfx = al_facts_of_stmts(body, 0, body.len)
+  var names: Vec<Vec<u8>> = Vec.new()
+  for i in 0..bfx.assigned.len { names.push(bfx.assigned[i].clone()) }
+  let uses_smem = al_facts_touch_smem(bfx)
+  var p: usize = 0
+  while p < body.len and
+    al_is_let_of_bool(body[p]) and not al_facts_touch_smem(al_facts_of_stmts(body, p, p + 1))
+      decreases body.len - p {
+    p = p + 1
+  }
+  if p == 0 {
+    return None
+  }
+  cx.uniq = cx.uniq +% 1
+  let gx = al_nm(cx, "gx")
+  let vb = al_nm(cx, "vb")
+  let callnm = b"Gpu.block_x".to_vec()
+  let kc: u32 = 4
+  var holes: Vec<Vec<Stmt>> = Vec.new()
+  var sfxs: Vec<Vec<u8>> = Vec.new()
+  var vbs: Vec<Vec<u8>> = Vec.new()
+  for ju in 0..kc as usize {
+    let j = ju as u32
+    var sx = b"_".to_vec()
+    al_push_bytes(&sx, al_nm_u(cx, "c", j))
+    sfxs.push(sx)
+    vbs.push(al_nm_u(cx, "vb", j))
+  }
+  for ju in 0..kc as usize {
+    holes.push(al_ren_stmts(body, 0, p, names, al_at(sfxs, ju), al_at(vbs, ju), callnm))
+  }
+  for ju in 0..kc as usize {
+    holes.push(al_ren_stmts(body, p, body.len, names, al_at(sfxs, ju), al_at(vbs, ju), callnm))
+  }
+  holes.push(body.clone)
+  var t = b"let ".to_vec()
+  al_push_bytes(&t, gx)
+  al_push_str(&t, " = Gpu.grid_dim_x()\nif ")
+  al_push_bytes(&t, gx)
+  al_push_str(&t, " % ")
+  al_push_u32(&t, kc)
+  al_push_str(&t, " == 0 {\nlet ")
+  al_push_bytes(&t, vb)
+  al_push_str(&t, " = Gpu.block_x() *% ")
+  al_push_u32(&t, kc)
+  al_push_str(&t, "\nif ")
+  al_push_bytes(&t, vb)
+  al_push_str(&t, " < ")
+  al_push_bytes(&t, gx)
+  al_push_str(&t, " {\n")
+  for ju in 0..kc as usize {
+    let j = ju as u32
+    al_push_str(&t, "let ")
+    al_push_bytes(&t, al_at(vbs, ju))
+    al_push_str(&t, " = ")
+    al_push_bytes(&t, vb)
+    al_push_str(&t, " +% ")
+    al_push_u32(&t, j)
+    al_push_str(&t, "\n")
+  }
+  for ju in 0..kc as usize { al_push_hole(&t, ju as u32) }
+  for ju in 0..kc as usize {
+    let j = ju as u32
+    if j > 0 and uses_smem { al_push_str(&t, "Block.sync()\n") }
+    al_push_hole(&t, kc + j)
+  }
+  al_push_str(&t, "}\n} else {\n")
+  al_push_hole(&t, 2 * kc)
+  al_push_str(&t, "}\n")
+  let Some(tmpl) = al_parse_stmts(t) else {
+    return None
+  }
+  var out: Vec<Stmt> = decls
+  let sp = al_splice_stmts(tmpl, holes)
+  al_append_owned_stmts(&out, sp)
+  al_note(&cx, "L7-cta-coarsen-x4-hoist", p as% u32)
+  Some(out)
+}
+
+// 8. Driver
+fn al_stmt_depth(st: Stmt) -> usize {
+  match st.kind {
+    SkExpr(e) => {
+      match e.kind {
+        EkIf(_, _, thn, els, _) => {
+          let dt = al_block_depth(thn)
+          let de = match els {
+            Some(eb) => al_block_depth(eb)
+            None => 0
+          }
+          (if dt > de { dt } else { de }) +% 1
+        }
+        _ => 1
+      }
+    }
+    SkWhile(_, _, b) => al_block_depth(b) +% 1
+    _ => 1
+  }
+}
+
+fn al_block_depth(b: Block) -> usize {
+  var m: usize = 0
+  for i in 0..b.stmts.len {
+    let d = al_stmt_depth(b.stmts[i])
+    if d > m {
+      m = d
+    }
+  }
+  m +% 1
+}
+
+fn al_lift_stmt(mut cx: AlCx, st: Stmt, depth_rem: usize) -> Stmt ! Alloc
+  decreases depth_rem
+{
+  if depth_rem == 0 {
+    return st.clone()
+  }
+  let next_depth = depth_rem - 1
+  let k: StmtKind = match st.kind {
+    SkExpr(e) => {
+      match e.kind {
+        EkIf(h, c, thn, els, is_st) => {
+          let nt = al_lift_block(&cx, thn, false, next_depth)
+          let ne: Block? = match els {
+            Some(eb) => Some(al_lift_block(&cx, eb, false, next_depth))
+            None => None
+          }
+          SkExpr({ kind: EkIf(h.clone, c.clone(), nt, ne, is_st), span: e.span.clone })
+        }
+        _ => st.kind.clone
+      }
+    }
+    SkWhile(c, cl, b) => SkWhile(c.clone(), cl.clone, al_lift_block(&cx, b, false, next_depth))
+    _ => st.kind.clone
+  }
+  { kind: k, span: st.span.clone, mark: st.mark.clone, attrs: st.attrs.clone }
+}
+
+@[allow(loop_clone)]
+fn al_lift_block(mut cx: AlCx, b: Block, top: bool, depth_rem: usize) -> Block ! Alloc
+  decreases depth_rem
+{
+  if depth_rem == 0 {
+    return b.clone()
+  }
+  let next_depth = depth_rem - 1
+  var work: Vec<Stmt> = b.stmts.clone
+  var out: Vec<Stmt> = Vec.new()
+  let saved_ranges = cx.ranges.len
+  let saved_tids = cx.tids.len
+  var i: usize = 0
+  while i < work.len
+      invariant i <= work.len
+      decreases work.len - i {
+    var adv: usize = 0
+    if top {
+      let red = al_try_tree_reduce(&cx, work, i)
+      let red2 = match red {
+        Some(r) => Some(r)
+        None => al_try_scan(&cx, work, i)
+      }
+      match red2 {
+        Some((repl, wend)) => {
+          let consumed: usize = if i + 3 < work.len {
+            match work[i + 3].kind {
+              SkWhile(_, _, _) => 4
+              _ => 5
+            }
+          } else {
+            5
+          }
+          for j in 0..repl.len {
+            al_note_let(&cx, repl[j])
+            out.push(repl[j].clone())
+          }
+          let reg = al_result_reg(cx, consumed)
+          let tid_nm: Vec<u8> = if consumed == 5 { al_store_tid(work[i]) } else { Vec.new() }
+          var wend2: usize = i
+          while wend2 < work.len and wend2 < wend
+              invariant i <= wend2 and wend2 <= work.len
+              decreases work.len - wend2 {
+            wend2 = wend2 + 1
+          }
+          work = al_rw_window(work, i + consumed, wend2, tid_nm, reg)
+          adv = consumed
+        }
+        None => ()
+      }
+    }
+    if adv == 0 and top {
+      match al_try_histogram(&cx, work, i) {
+        Some(repl) => {
+          for j in 0..repl.len { out.push(repl[j].clone()) }
+          adv = 1
+        }
+        None => ()
+      }
+    }
+    if adv == 0 and i + 1 < work.len {
+      match al_try_unroll(&cx, work[i], work[i + 1]) {
+        Some(repl) => {
+          out.push(work[i].clone())
+          for j in 0..repl.len { out.push(repl[j].clone()) }
+          adv = 2
+        }
+        None => ()
+      }
+    }
+    if adv == 0 and i < work.len {
+      al_note_let(&cx, work[i])
+      out.push(al_lift_stmt(&cx, work[i], next_depth))
+    }
+    let step: usize = if adv == 0 { 1 } else { adv }
+    let i1 = i + 1
+    i = i1
+    var extra: usize = if step > 0 { step -% 1 } else { 0 }
+    while extra > 0 and i < work.len
+        invariant i1 <= i and i <= work.len
+        decreases extra {
+      i = i + 1
+      extra = extra - 1
+    }
+  }
+  cx.ranges.truncate(saved_ranges)
+  cx.tids.truncate(saved_tids)
+  { stmts: out, span: b.span.clone }
+}
+
+/// `ss` with the statements in `[lo, hi)` redirected from the reduced shared-memory slot to `reg`.
+@[allow(loop_clone)]
+fn al_rw_window(
+  ss: Vec<Stmt>,
+  lo: usize,
+  hi: usize,
+  tid_nm: Vec<u8>,
+  reg: Vec<u8>,
+) -> Vec<Stmt> ! Alloc
+  ensures same_len: result.len == ss.len
+{
+  var out: Vec<Stmt> = Vec.with_capacity(ss.len)
+  for k in 0..ss.len
+      invariant out.len == k {
+    let st = if k >= lo and k < hi { al_rw_stmt(ss[k], 0, tid_nm, reg) } else { ss[k].clone() }
+    out.push(st)
+  }
+  out
+}
+
+/// The register holding the lifted result (`w` for reductions, `v` for scans).
+fn al_result_reg(cx: AlCx, consumed: usize) -> Vec<u8> ! Alloc {
+  if consumed == 4 { al_nm(cx, "w") } else { al_nm(cx, "v") }
+}
+
+fn al_store_tid(st: Stmt) -> Vec<u8> ! Alloc {
+  match al_stmt_call_args(st, "DevMem.st_shared_f32") {
+    Some(args) => {
+      if args.len == 0 {
+        return Vec.new()
+      }
+      al_id(args[0]) ?: Vec.new()
+    }
+    None => Vec.new()
+  }
+}
+
+/// Whether a call in a kernel body is a plain scalar SIMT operation that AutoLift may reason about:
+/// thread / block indices, `Block.sync()`, scalar `DevMem.*` loads / stores / math, and scalar
+/// shared-memory `TensorCore.{ld,st}_shared_u32`. Anything vectorized (`v2` / `v4` / `Vec4`),
+/// streaming / non-coherent cached (`ld_cs_*` / `ld_nc_*` / `st_cs_*`), swizzled, warp-level, or
+/// tensor-core based marks the kernel as hand-tuned.
+fn al_scalar_call_ok(nm: Vec<u8>) -> bool ! Alloc {
+  if al_has_sub(nm, b"v2".to_vec()) or
+    al_has_sub(nm, b"v4".to_vec()) or
+      al_has_sub(nm, b"Vec4".to_vec()) or
+        al_has_sub(nm, b"ld_cs".to_vec()) or
+          al_has_sub(nm, b"ld_nc".to_vec()) or
+            al_has_sub(nm, b"st_cs".to_vec()) or
+              al_has_sub(nm, b"wizzle".to_vec()) or
+                al_has_sub(nm, b".warp_".to_vec()) or
+                  al_has_sub(nm, b".mma_".to_vec()) or
+                    al_has_sub(nm, b".atomic_".to_vec()) or
+                      al_has_sub(nm, b".red_".to_vec()) or al_has_sub(nm, b"_f64".to_vec()) {
+    return false
+  }
+  al_has_prefix(nm, b"Gpu.".to_vec()) or
+    nm.eq("Block.sync".as_bytes) or
+      al_has_prefix(nm, b"DevMem.".to_vec()) or
+        nm.eq("TensorCore.ld_shared_u32".as_bytes) or nm.eq("TensorCore.st_shared_u32".as_bytes)
+}
+
+fn al_ty_uses_unified_gpu(e: Expr) -> bool {
+  match e.kind {
+    EkId(nm) => nm.eq("f64".as_bytes)
+    EkApp(h, _) => {
+      match h.kind {
+        EkId(nm) => nm.eq("Slice".as_bytes)
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+/// Soundness guard for AutoLift: only genuinely naive scalar / shared-memory kernels are lifted.
+/// A kernel is skipped when it pins its launch geometry or register budget (`@[reqntid]`,
+/// `@[min_ctas]`, `@[maxnreg_hint]`), opts out (`@[no_autolift]`), is a fusion consumer
+/// (`@[gpu_fuse]`), or calls anything outside `al_scalar_call_ok` (explicit `Warp.*`,
+/// `TensorCore.*` MMA / TMA, `Vec4*`, `ld_cs_*`, `ld_nc_*`, `Swizzle*`, or user helpers), so the
+/// summation order and launch geometry of every hand-tuned / idiomatic kernel are left untouched.
+pub fn autolift_eligible(d: Decl) -> bool ! Alloc {
+  for i in 0..d.attrs.len {
+    let an = d.attrs[i].name.name
+    if an.eq("reqntid".as_bytes) or
+      an.eq("min_ctas".as_bytes) or
+        an.eq("maxnreg_hint".as_bytes) or
+          an.eq("no_autolift".as_bytes) or an.eq("gpu_fuse".as_bytes) {
+      return false
+    }
+  }
+  for bi in 0..d.binders.len {
+    match d.binders[bi].ty {
+      Some(te) => {
+        if al_ty_uses_unified_gpu(te) {
+          return false
+        }
+      }
+      None => ()
+    }
+  }
+  match d.body {
+    Some(blk) => {
+      let fx = al_facts_of_stmts(blk.stmts, 0, blk.stmts.len)
+      if fx.has_index {
+        return false
+      }
+      for i in 0..fx.calls.len {
+        match al_call_name(fx.calls[i]) {
+          Some(nm) => {
+            if not al_scalar_call_ok(nm) {
+              return false
+            }
+          }
+          None => {
+            return false
+          }
+        }
+      }
+      true
+    }
+    None => false
+  }
+}
+
+/// Apply every AutoLift pass to a `@[gpu_kernel]` declaration.
+pub fn autolift_kernel(d: Decl) -> AutoliftOut ! Alloc {
+  var cx: AlCx =
+    { ranges: Vec.new(), tids: Vec.new(), uniq: 0, reqntid_x: 0, min_ctas: 0, notes: Vec.new() }
+  match d.body {
+    Some(blk) => {
+      let nb: Block = match al_try_warp_dot(&cx, blk.stmts) {
+        Some(ss) => { stmts: ss, span: blk.span.clone }
+        None => {
+          let lb = al_lift_block(&cx, blk, true, al_block_depth(blk) *% 2 +% 2)
+          if cx.reqntid_x >= 512 or al_is_flat_2d_elementwise(lb.stmts) {
+            match al_try_coarsen(&cx, lb.stmts) {
+              Some(cs) => { stmts: cs, span: lb.span.clone }
+              None => lb
+            }
+          } else {
+            lb
+          }
+        }
+      }
+      var nd = d.clone()
+      nd.body = Some(nb)
+      { decl: nd, reqntid_x: cx.reqntid_x, min_ctas: cx.min_ctas, notes: cx.notes }
+    }
+    None => { decl: d.clone(), reqntid_x: 0, min_ctas: 0, notes: Vec.new() }
+  }
+}
+
+test "ptx_autolift prefix and substring matching" {
+  let hay = b"Gpu.thread_x".to_vec()
+  assert_eq(al_has_prefix(hay, b"Gpu.".to_vec()), true)
+  assert_eq(al_has_prefix(hay, b"Block.".to_vec()), false)
+  assert_eq(al_has_sub(hay, b"thread".to_vec()), true)
+  assert_eq(al_has_sub(hay, b"warp".to_vec()), false)
+}

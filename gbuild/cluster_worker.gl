@@ -1,0 +1,1145 @@
+//! Sharded `R=2` ObjFS ring client, `objfs-server` storage shard, and stateless `worker-server`.
+//!
+//! Provides the shared `GROB01`/`GROB02` framing helpers and two of the three distributed
+//! `gmk` cluster roles:
+//! - [`ObjfsRing`]: consistent-hashed (`R=2`) RPC client over ObjFS shards with optional
+//!   internal `GROB02` ChaCha20-Poly1305 AEAD authentication.
+//! - [`ObjfsStore`] / [`serve_objfs_loop_ex`]: durable SSD + GCS canonical CAS/AC shard
+//!   with isolated `ephemeral_cas/` staging so read-scoped PR workers can never mutate
+//!   canonical `cas/`, GCS, or `GAC01`.
+//! - [`WorkerNode`] / [`serve_worker_loop_ex`]: stateless hermetic Landlock + `CLONE_NEWNET`
+//!   executor enforcing host architecture match and ephemeral-only output staging.
+module gbuild.cluster_worker
+import std.env.{Env}
+import std.format.{format, println}
+import std.io.{IO, file_size_b}
+import std.sandbox.{Sandbox}
+import std.slice.*
+import std.string.*
+import std.sync.{clock_ns}
+import std.text
+import std.vec.*
+import gbuild.cas.{
+  BzlStagedInput,
+  blob_path,
+  bzl_digest_eq,
+  bzl_hash_bytes,
+  bzl_hex_encode32,
+  bzl_join_path,
+  bzl_join_str,
+  bzl_read_all_file,
+  bzl_write_atomic,
+  get_bytes,
+  has,
+  put_bytes,
+}
+import gbuild.gcs.{
+  BzlGcsConfig,
+  bzl_gcs_config_new,
+  bzl_gcs_enabled,
+  bzl_gcs_get,
+  bzl_gcs_put,
+  bzl_shard_pair,
+}
+import gbuild.remote.{bzl_parse_endpoint, rem_rpc_call_auth}
+import gbuild.remote_auth.{
+  GmkAuthConfig,
+  gmk_aead_open_req,
+  gmk_aead_seal_resp,
+  gmk_realtime_sec,
+  gmk_replay_window_new,
+}
+import gbuild.remote_exec.{bzl_exec_action_on_cas}
+import gbuild.remote_wire.{
+  BzlActionResult,
+  BzlActionSpec,
+  BzlOutArtifact,
+  GROB_OP_BATCH_GET_AC,
+  GROB_OP_EXEC,
+  GROB_OP_EXEC_EX,
+  GROB_OP_GET_AC,
+  GROB_OP_GET_BLOB,
+  GROB_OP_HAS_BLOBS,
+  GROB_OP_HAS_BLOBS_CANON,
+  GROB_OP_PING,
+  GROB_OP_PROMOTE_BLOB,
+  GROB_OP_PUT_AC,
+  GROB_OP_PUT_BLOB,
+  GROB_OP_PUT_BLOB_EPHEMERAL,
+  GROB_OP_REPL_PROMOTE_BLOB,
+  GROB_OP_REPL_PUT_AC,
+  GROB_OP_REPL_PUT_BLOB,
+  GROB_OP_SHUTDOWN,
+  GmkAuthScope,
+  GmkPlatform,
+  PlatformArm64,
+  PlatformDefault,
+  ScopeNone,
+  ScopeRead,
+  ScopeWrite,
+  ac_entry_path,
+  bzl_decode_action_result,
+  bzl_encode_action_result,
+  gmk_can_write_ac,
+  gmk_host_platform,
+  gmk_objfs_op_allowed,
+  gmk_parse_platform,
+  gmk_platform_matches_host,
+  rem_decode_action_req,
+  rem_decode_action_req_ex,
+  rem_encode_action_req_ex,
+  rem_get_bytes,
+  rem_get_digest,
+  rem_get_u32,
+  rem_get_u8,
+  rem_put_bytes,
+  rem_put_digest,
+  rem_put_u32,
+  rem_put_u8,
+}
+
+/// Split comma-separated `"host0:9091,host1:9091"` endpoints into trimmed non-empty strings.
+pub fn bzl_split_csv_endpoints(csv: String) -> Vec<String> ! Alloc {
+  var out: Vec<String> = Vec.new()
+  csv
+    .as_bytes
+    .split_byte(b',')
+    .fold(
+      (),
+      (_u, raw) => {
+        let seg = raw.trim_ascii
+        if not seg.is_empty { out.push(String.from_bytes(seg)) }
+      },
+    )
+  out
+}
+
+/// Build a `GROB01` request header with the given opcode byte.
+pub fn cluster_grob_req(op: u8) -> Vec<u8> ! Alloc {
+  var req: Vec<u8> = Vec.with_capacity(48)
+  req.extend_from_slice("GROB01".as_bytes)
+  req.push(op)
+  req
+}
+
+/// Build a 1-byte `GROB01` status response (`1` = ok, `0` = error/miss).
+pub fn cluster_resp_status(ok: bool) -> Vec<u8> ! Alloc = Vec.filled(1, if ok { 1 } else { 0 })
+
+/// Build an error response frame prefixed with status byte `0` and an ASCII message.
+pub fn cluster_resp_err(msg: str) -> Vec<u8> ! Alloc {
+  let bs = msg.as_bytes
+  var out: Vec<u8> = Vec.with_capacity(1 +% bs.len)
+  out.push(0)
+  out.extend_from_slice(bs)
+  out
+}
+
+/// Build an error response frame prefixed with status byte `0` and a UTF-8 `String` message.
+pub fn cluster_resp_err_str(msg: String) -> Vec<u8> ! Alloc {
+  let bs = msg.as_bytes
+  var out: Vec<u8> = Vec.with_capacity(1 +% bs.len)
+  out.push(0)
+  out.extend_from_slice(bs)
+  out
+}
+
+/// Build an OK response frame (`[1, payload...]`).
+pub fn cluster_resp_ok_bytes(payload: Slice<u8>) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(1 +% payload.len)
+  out.push(1)
+  out.extend_from_slice(payload)
+  out
+}
+
+/// Build an OK action-result response frame (`[1, cached_flag, gac_bytes...]`).
+pub fn cluster_resp_ok_action(cached: bool, gac: Slice<u8>) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(2 +% gac.len)
+  out.push(1)
+  out.push(if cached { 1 } else { 0 })
+  out.extend_from_slice(gac)
+  out
+}
+
+/// Parse a `GROB01` request header and return `(opcode, next_cursor)` on success.
+pub fn cluster_parse_grob_header(req: Slice<u8>) -> (u8, usize)? {
+  let Some(_) = req.strip_prefix("GROB01".as_bytes) else {
+    return None
+  }
+  var pos: usize = 6
+  let op = rem_get_u8(req, &pos) ?: return None
+  Some((op, pos))
+}
+
+/// Bind a TCP listener and atomically write `127.0.0.1:<port>` to `port_file` if non-empty.
+pub fn cluster_bind_listener(
+  ip_be: u32,
+  port: u16,
+  port_file: String,
+  role: str,
+) -> Result<(i32, u16), String> ! {IO, Alloc} {
+  let (lfd, bound_port) = Sandbox.tcp_listen(ip_be, port)
+  if lfd < 0 {
+    return Err(String { bytes: format(f"{role}: failed to bind TCP listener") })
+  }
+  if not port_file.is_empty {
+    let addr_line = format(f"127.0.0.1:{bound_port}")
+    let _ = bzl_write_atomic(port_file, addr_line, false)
+  }
+  Ok((lfd, bound_port))
+}
+
+/// Compute the bounded outer accept-loop epoch count for a given `max_reqs` (`0` = 10M cap).
+pub fn cluster_req_limits(max_reqs: usize) -> (usize, usize) {
+  let limit_reqs = if max_reqs == 0 { 10000000 } else { max_reqs }
+  let epochs = limit_reqs *% 8 +% 100000
+  (limit_reqs, epochs)
+}
+
+/// Consistent-hashed `R=2` ObjFS ring RPC client with optional `GROB02` bearer token.
+///
+/// Methods: `from_csv`, `from_shards`, `len`, `is_empty`, `has_blob`, `has_canon_blob`,
+/// `get_blob`, `put_blob`, `put_blob_ephemeral`, `promote_blob`, `get_ac`, and `put_ac`.
+pub struct ObjfsRing {
+  shards: Vec<String>
+  token: String
+}
+
+fn ring_rpc_ep(ep: String, req: Slice<u8>, tok: String) -> Result<Vec<u8>, String> ! {IO, Alloc} {
+  let (ip_be, port) = bzl_parse_endpoint(ep)?
+  rem_rpc_call_auth(ip_be, port, req, tok)
+}
+
+fn ring_has_on_ep(ep: String, op: u8, dg: [u8; 32], tok: String) -> bool ! {IO, Alloc} {
+  var req = cluster_grob_req(op)
+  rem_put_u32(&req, 1)
+  rem_put_digest(&req, dg)
+  let Ok(resp) = ring_rpc_ep(ep, req, tok) else {
+    return false
+  }
+  resp.len >= 2 and resp[0] == 1 and resp[1] != 0
+}
+
+fn ring_get_on_ep(ep: String, dg: [u8; 32], tok: String) -> Vec<u8>? ! {IO, Alloc} {
+  var req = cluster_grob_req(GROB_OP_GET_BLOB)
+  rem_put_digest(&req, dg)
+  let Ok(resp) = ring_rpc_ep(ep, req, tok) else {
+    return None
+  }
+  if resp.len < 1 or resp[0] != 1 {
+    return None
+  }
+  let payload = Vec.from_slice(resp[1..resp.len])
+  if bzl_digest_eq(bzl_hash_bytes(payload), dg) { Some(payload) } else { None }
+}
+
+fn ring_put_on_ep(
+  ep: String,
+  op: u8,
+  dg: [u8; 32],
+  payload: Slice<u8>,
+  is_exec: bool,
+  tok: String,
+) -> bool ! {IO, Alloc} {
+  var req = cluster_grob_req(op)
+  rem_put_digest(&req, dg)
+  rem_put_u8(&req, if is_exec { 1 } else { 0 })
+  rem_put_bytes(&req, payload)
+  let Ok(resp) = ring_rpc_ep(ep, req, tok) else {
+    return false
+  }
+  resp.len >= 1 and resp[0] == 1
+}
+
+fn ring_promote_on_ep(
+  ep: String,
+  op: u8,
+  dg: [u8; 32],
+  is_exec: bool,
+  tok: String,
+) -> bool ! {IO, Alloc} {
+  var req = cluster_grob_req(op)
+  rem_put_digest(&req, dg)
+  rem_put_u8(&req, if is_exec { 1 } else { 0 })
+  let Ok(resp) = ring_rpc_ep(ep, req, tok) else {
+    return false
+  }
+  resp.len >= 1 and resp[0] == 1
+}
+
+fn ring_get_ac_on_ep(ep: String, adg: [u8; 32], tok: String) -> BzlActionResult? ! {IO, Alloc} {
+  var req = cluster_grob_req(GROB_OP_GET_AC)
+  rem_put_digest(&req, adg)
+  let Ok(resp) = ring_rpc_ep(ep, req, tok) else {
+    return None
+  }
+  if resp.len < 2 or resp[0] != 1 {
+    return None
+  }
+  bzl_decode_action_result(resp[1..resp.len], true, true)
+}
+
+fn ring_put_ac_on_ep(
+  ep: String,
+  op: u8,
+  adg: [u8; 32],
+  gac: Slice<u8>,
+  tok: String,
+) -> bool ! {IO, Alloc} {
+  var req = cluster_grob_req(op)
+  rem_put_digest(&req, adg)
+  rem_put_bytes(&req, gac)
+  let Ok(resp) = ring_rpc_ep(ep, req, tok) else {
+    return false
+  }
+  resp.len >= 1 and resp[0] == 1
+}
+
+impl ObjfsRing {
+  /// Parse a comma-separated shard endpoint list into an `ObjfsRing` with auth `tok`.
+  pub fn from_csv(csv: String, tok: String) -> ObjfsRing ! Alloc {
+    ObjfsRing { shards: bzl_split_csv_endpoints(csv), token: tok.clone() }
+  }
+
+  fn from_shards(own shards: Vec<String>, tok: String) -> ObjfsRing ! Alloc {
+    ObjfsRing { shards, token: tok.clone() }
+  }
+
+  /// Number of ObjFS shards in this ring.
+  pub fn len(self) -> usize = self.shards.len
+
+  /// True iff the ring has no configured shards.
+  pub fn is_empty(self) -> bool = self.shards.len == 0
+
+  /// True iff `dg` exists in canonical or ephemeral storage on its primary or replica shard.
+  pub fn has_blob(self, dg: [u8; 32]) -> bool ! {IO, Alloc} {
+    if self.shards.is_empty {
+      return false
+    }
+    let (p, r) = bzl_shard_pair(dg, self.shards.len)
+    if ring_has_on_ep(self.shards[p], GROB_OP_HAS_BLOBS, dg, self.token) {
+      return true
+    }
+    r != p and ring_has_on_ep(self.shards[r], GROB_OP_HAS_BLOBS, dg, self.token)
+  }
+
+  /// True iff `dg` exists in canonical storage on its primary or replica shard.
+  pub fn has_canon_blob(self, dg: [u8; 32]) -> bool ! {IO, Alloc} {
+    if self.shards.is_empty {
+      return false
+    }
+    let (p, r) = bzl_shard_pair(dg, self.shards.len)
+    if ring_has_on_ep(self.shards[p], GROB_OP_HAS_BLOBS_CANON, dg, self.token) {
+      return true
+    }
+    r != p and ring_has_on_ep(self.shards[r], GROB_OP_HAS_BLOBS_CANON, dg, self.token)
+  }
+
+  /// Fetch blob `dg` from its primary shard, falling back to its replica shard.
+  pub fn get_blob(self, dg: [u8; 32]) -> Vec<u8>? ! {IO, Alloc} {
+    if self.shards.is_empty {
+      return None
+    }
+    let (p, r) = bzl_shard_pair(dg, self.shards.len)
+    if let Some(bs) = ring_get_on_ep(self.shards[p], dg, self.token) {
+      return Some(bs)
+    }
+    if r != p {
+      ring_get_on_ep(self.shards[r], dg, self.token)
+    } else {
+      None
+    }
+  }
+
+  /// Write `payload` canonically to its primary shard and replicate to its backup shard.
+  pub fn put_blob(self, dg: [u8; 32], payload: Slice<u8>, is_exec: bool) -> bool ! {IO, Alloc} {
+    if self.shards.is_empty {
+      return false
+    }
+    let (p, r) = bzl_shard_pair(dg, self.shards.len)
+    let ok_p = ring_put_on_ep(self.shards[p], GROB_OP_PUT_BLOB, dg, payload, is_exec, self.token)
+    var ok_r = false
+    if r != p {
+      let op_r = if ok_p { GROB_OP_REPL_PUT_BLOB } else { GROB_OP_PUT_BLOB }
+      ok_r = ring_put_on_ep(self.shards[r], op_r, dg, payload, is_exec, self.token)
+    }
+    ok_p or ok_r
+  }
+
+  /// Write `payload` to ephemeral scratch storage on its primary and replica shards.
+  pub fn put_blob_ephemeral(
+    self,
+    dg: [u8; 32],
+    payload: Slice<u8>,
+    is_exec: bool,
+  ) -> bool ! {IO, Alloc} {
+    if self.shards.is_empty {
+      return false
+    }
+    let (p, r) = bzl_shard_pair(dg, self.shards.len)
+    let ok_p = ring_put_on_ep(
+      self.shards[p],
+      GROB_OP_PUT_BLOB_EPHEMERAL,
+      dg,
+      payload,
+      is_exec,
+      self.token,
+    )
+    let ok_r = r != p and
+      ring_put_on_ep(self.shards[r], GROB_OP_PUT_BLOB_EPHEMERAL, dg, payload, is_exec, self.token)
+    ok_p or ok_r
+  }
+
+  /// Promote ephemeral blob `dg` to canonical storage on its primary and replica shards.
+  pub fn promote_blob(self, dg: [u8; 32], is_exec: bool) -> bool ! {IO, Alloc} {
+    if self.shards.is_empty {
+      return false
+    }
+    let (p, r) = bzl_shard_pair(dg, self.shards.len)
+    let ok_p = ring_promote_on_ep(self.shards[p], GROB_OP_PROMOTE_BLOB, dg, is_exec, self.token)
+    var ok_r = false
+    if r != p {
+      let op_r = if ok_p { GROB_OP_REPL_PROMOTE_BLOB } else { GROB_OP_PROMOTE_BLOB }
+      ok_r = ring_promote_on_ep(self.shards[r], op_r, dg, is_exec, self.token)
+    }
+    if ok_p or ok_r {
+      return true
+    }
+    let Some(bs) = self.get_blob(dg) else {
+      return false
+    }
+    self.put_blob(dg, bs, is_exec)
+  }
+
+  /// Fetch action cache entry `adg` from its primary or replica shard.
+  pub fn get_ac(self, adg: [u8; 32]) -> BzlActionResult? ! {IO, Alloc} {
+    if self.shards.is_empty {
+      return None
+    }
+    let (p, r) = bzl_shard_pair(adg, self.shards.len)
+    if let Some(hit) = ring_get_ac_on_ep(self.shards[p], adg, self.token) {
+      return Some(hit)
+    }
+    if r != p {
+      ring_get_ac_on_ep(self.shards[r], adg, self.token)
+    } else {
+      None
+    }
+  }
+
+  /// Store and replicate action cache entry `adg` across its primary and backup shards.
+  pub fn put_ac(self, adg: [u8; 32], res: BzlActionResult) -> bool ! {IO, Alloc} {
+    if self.shards.is_empty {
+      return false
+    }
+    let gac = bzl_encode_action_result(res)
+    let (p, r) = bzl_shard_pair(adg, self.shards.len)
+    let ok_p = ring_put_ac_on_ep(self.shards[p], GROB_OP_PUT_AC, adg, gac, self.token)
+    var ok_r = false
+    if r != p {
+      let op_r = if ok_p { GROB_OP_REPL_PUT_AC } else { GROB_OP_PUT_AC }
+      ok_r = ring_put_ac_on_ep(self.shards[r], op_r, adg, gac, self.token)
+    }
+    ok_p or ok_r
+  }
+}
+
+/// Backing storage state for an `objfs-server` shard (canonical CAS, ephemeral CAS, AC, GCS).
+pub struct ObjfsStore {
+  cas_root: String
+  eph_cas_root: String
+  ac_root: String
+  gcs: BzlGcsConfig
+}
+
+impl ObjfsStore {
+  /// Open or initialize an `ObjfsStore` with local CAS, ephemeral CAS, AC, and GCS backing.
+  pub fn open(
+    store_dir: String,
+    eph_store_dir: String,
+    gcs_bucket: String,
+    gcs_endpoint: String,
+    gcs_prefix: String,
+  ) -> ObjfsStore ! {IO, Alloc} {
+    let cas_root = bzl_join_str(store_dir, "cas")
+    let eph_cas_root = if not eph_store_dir.is_empty {
+      eph_store_dir.clone()
+    } else {
+      bzl_join_str(store_dir, "ephemeral_cas")
+    }
+    let ac_root = bzl_join_str(store_dir, "ac")
+    let _ = Sandbox.mkdir_p(cas_root.as_bytes)
+    let _ = Sandbox.mkdir_p(eph_cas_root.as_bytes)
+    let _ = Sandbox.mkdir_p(ac_root.as_bytes)
+    let gcs = bzl_gcs_config_new(gcs_bucket, gcs_endpoint, gcs_prefix)
+    ObjfsStore { cas_root, eph_cas_root, ac_root, gcs }
+  }
+
+  fn ensure_blob_canon(mut self, dg: [u8; 32]) -> bool ! {IO, Alloc} {
+    if has(self.cas_root, dg) {
+      return true
+    }
+    if not bzl_gcs_enabled(self.gcs) {
+      return false
+    }
+    let hex = bzl_hex_encode32(dg)
+    let Some(bs) = bzl_gcs_get(&self.gcs, "cas", hex) else {
+      return false
+    }
+    if not bzl_digest_eq(bzl_hash_bytes(bs), dg) {
+      return false
+    }
+    let is_ex = if let Some(mx) = bzl_gcs_get(&self.gcs, "cas_x", hex) {
+      mx.len > 0 and mx[0] == b'1'
+    } else {
+      false
+    }
+    put_bytes(self.cas_root, bs, is_ex) is Ok(_)
+  }
+
+  fn ac_outputs_in_canon(mut self, res: BzlActionResult) -> bool ! {IO, Alloc} {
+    if res.status != 0 {
+      return false
+    }
+    for out in res.outputs {
+      if not self.ensure_blob_canon(out.digest) {
+        return false
+      }
+    }
+    true
+  }
+
+  fn get_ac_canon(mut self, adg: [u8; 32]) -> Vec<u8>? ! {IO, Alloc} {
+    let p = ac_entry_path(self.ac_root, adg)
+    if let Some(raw) = bzl_read_all_file(p) {
+      if let Some(res) = bzl_decode_action_result(raw, true, true) {
+        if self.ac_outputs_in_canon(res) {
+          return Some(raw)
+        }
+      }
+    }
+    if not bzl_gcs_enabled(self.gcs) {
+      return None
+    }
+    let hex_gac = String { bytes: format(f"{bzl_hex_encode32(adg)}.gac") }
+    let Some(raw_gac) = bzl_gcs_get(&self.gcs, "ac", hex_gac) else {
+      return None
+    }
+    let Some(res) = bzl_decode_action_result(raw_gac, true, true) else {
+      return None
+    }
+    if not self.ac_outputs_in_canon(res) {
+      return None
+    }
+    let _ = bzl_write_atomic(p, raw_gac, false)
+    Some(raw_gac)
+  }
+
+  fn put_canon_and_gcs(
+    mut self,
+    dg: [u8; 32],
+    payload: Slice<u8>,
+    is_ex: bool,
+    push_gcs: bool,
+  ) -> bool ! {IO, Alloc} {
+    if not put_bytes(self.cas_root, payload, is_ex) is Ok(_) {
+      return false
+    }
+    if push_gcs and bzl_gcs_enabled(self.gcs) {
+      let hex = bzl_hex_encode32(dg)
+      let gcs_mk = bzl_join_path(bzl_join_str(self.cas_root, ".gcs_ok"), hex)
+      if file_size_b(gcs_mk.as_bytes) < 0 {
+        let ok1 = bzl_gcs_put(&self.gcs, "cas", hex, payload)
+        let ok2 = not is_ex or bzl_gcs_put(&self.gcs, "cas_x", hex, "1".as_bytes)
+        if not (ok1 and ok2) {
+          return false
+        }
+        let _ = bzl_write_atomic(gcs_mk, "1".as_bytes, false)
+      }
+    }
+    true
+  }
+
+  /// Handle a `HAS_BLOBS` presence query against canonical (and optionally ephemeral) CAS.
+  pub fn handle_has_blobs(
+    mut self,
+    req: Slice<u8>,
+    mut pos: usize,
+    canon_only: bool,
+  ) -> Vec<u8> ! {IO, Alloc} {
+    let cnt32 = rem_get_u32(req, &pos) ?: return cluster_resp_status(false)
+    let cnt = cnt32 as usize
+    if cnt > 65536 {
+      return cluster_resp_status(false)
+    }
+    var resp: Vec<u8> = Vec.with_capacity(cnt +% 1)
+    resp.push(1)
+    for _ in 0..cnt {
+      let dg = rem_get_digest(req, &pos) ?: return cluster_resp_status(false)
+      let present = if canon_only {
+        self.ensure_blob_canon(dg)
+      } else {
+        self.ensure_blob_canon(dg) or has(self.eph_cas_root, dg)
+      }
+      resp.push(if present { 1 } else { 0 })
+    }
+    resp
+  }
+
+  fn handle_promote_blob(
+    mut self,
+    req: Slice<u8>,
+    mut pos: usize,
+    op: u8,
+    scope: GmkAuthScope,
+  ) -> Vec<u8> ! {IO, Alloc} {
+    if not gmk_can_write_ac(scope) {
+      return cluster_resp_err("auth: objfs ac:write scope required")
+    }
+    let dg = rem_get_digest(req, &pos) ?: return cluster_resp_status(false)
+    let ex_b = rem_get_u8(req, &pos) ?: return cluster_resp_status(false)
+    let is_ex = ex_b != 0
+    if self.ensure_blob_canon(dg) {
+      let hex = bzl_hex_encode32(dg)
+      let gcs_mk = bzl_join_path(bzl_join_str(self.cas_root, ".gcs_ok"), hex)
+      if op == GROB_OP_PROMOTE_BLOB and
+        bzl_gcs_enabled(self.gcs) and file_size_b(gcs_mk.as_bytes) < 0 {
+        let Some(bs_c) = get_bytes(self.cas_root, dg) else {
+          return cluster_resp_status(false)
+        }
+        return cluster_resp_status(self.put_canon_and_gcs(dg, bs_c, is_ex, true))
+      }
+      return cluster_resp_status(true)
+    }
+    let Some(bs) = get_bytes(self.eph_cas_root, dg) else {
+      return cluster_resp_status(false)
+    }
+    if not bzl_digest_eq(bzl_hash_bytes(bs), dg) {
+      return cluster_resp_status(false)
+    }
+    cluster_resp_status(self.put_canon_and_gcs(dg, bs, is_ex, op == GROB_OP_PROMOTE_BLOB))
+  }
+
+  /// Handle a verified `PUT_BLOB` or `PUT_BLOB_EPHEMERAL` request on this shard.
+  pub fn handle_put_blob(
+    mut self,
+    req: Slice<u8>,
+    mut pos: usize,
+    op: u8,
+    scope: GmkAuthScope,
+  ) -> Vec<u8> ! {IO, Alloc} {
+    if op != GROB_OP_PUT_BLOB_EPHEMERAL and not gmk_can_write_ac(scope) {
+      return cluster_resp_err("auth: objfs ac:write scope required")
+    }
+    let dg = rem_get_digest(req, &pos) ?: return cluster_resp_status(false)
+    let ex_b = rem_get_u8(req, &pos) ?: return cluster_resp_status(false)
+    let payload = rem_get_bytes(req, &pos) ?: return cluster_resp_status(false)
+    if not bzl_digest_eq(bzl_hash_bytes(payload), dg) {
+      return cluster_resp_status(false)
+    }
+    let is_ex = ex_b != 0
+    if op == GROB_OP_PUT_BLOB_EPHEMERAL {
+      return cluster_resp_status(put_bytes(self.eph_cas_root, payload, is_ex) is Ok(_))
+    }
+    cluster_resp_status(self.put_canon_and_gcs(dg, payload, is_ex, op == GROB_OP_PUT_BLOB))
+  }
+
+  /// Handle a `GET_BLOB` request from canonical or ephemeral CAS (hydrating from GCS if needed).
+  pub fn handle_get_blob(mut self, req: Slice<u8>, mut pos: usize) -> Vec<u8> ! {IO, Alloc} {
+    let dg = rem_get_digest(req, &pos) ?: return cluster_resp_status(false)
+    let _ = self.ensure_blob_canon(dg)
+    let bs = get_bytes(self.cas_root, dg) ?:
+      get_bytes(self.eph_cas_root, dg) ?: return cluster_resp_status(false)
+    cluster_resp_ok_bytes(bs)
+  }
+
+  /// Handle a `GET_AC` lookup for a single action digest.
+  pub fn handle_get_ac(mut self, req: Slice<u8>, mut pos: usize) -> Vec<u8> ! {IO, Alloc} {
+    let adg = rem_get_digest(req, &pos) ?: return cluster_resp_status(false)
+    let Some(raw_gac) = self.get_ac_canon(adg) else {
+      return cluster_resp_status(false)
+    }
+    cluster_resp_ok_bytes(raw_gac)
+  }
+
+  /// Handle a `BATCH_GET_AC` lookup for up to 4096 action digests.
+  pub fn handle_batch_get_ac(mut self, req: Slice<u8>, mut pos: usize) -> Vec<u8> ! {IO, Alloc} {
+    let cnt32 = rem_get_u32(req, &pos) ?: return cluster_resp_status(false)
+    let cnt = cnt32 as usize
+    if cnt > 4096 {
+      return cluster_resp_status(false)
+    }
+    var resp: Vec<u8> = Vec.with_capacity(cnt *% 2 +% 5)
+    resp.push(1)
+    rem_put_u32(&resp, cnt as% u32)
+    for _ in 0..cnt {
+      let adg = rem_get_digest(req, &pos) ?: return cluster_resp_status(false)
+      if let Some(raw_gac) = self.get_ac_canon(adg) {
+        resp.push(1)
+        rem_put_bytes(&resp, raw_gac)
+      } else {
+        resp.push(0)
+      }
+    }
+    resp
+  }
+
+  /// Handle a `PUT_AC` or `REPL_PUT_AC` write to local AC and optional GCS write-through.
+  pub fn handle_put_ac(
+    mut self,
+    req: Slice<u8>,
+    mut pos: usize,
+    op: u8,
+    scope: GmkAuthScope,
+  ) -> Vec<u8> ! {IO, Alloc} {
+    if not gmk_can_write_ac(scope) {
+      return cluster_resp_err("auth: objfs ac:write scope required")
+    }
+    let adg = rem_get_digest(req, &pos) ?: return cluster_resp_status(false)
+    let gac_bytes = rem_get_bytes(req, &pos) ?: return cluster_resp_status(false)
+    let p = ac_entry_path(self.ac_root, adg)
+    if not bzl_write_atomic(p, gac_bytes, false) {
+      return cluster_resp_status(false)
+    }
+    if op == GROB_OP_PUT_AC and bzl_gcs_enabled(self.gcs) {
+      let hex_gac = String { bytes: format(f"{bzl_hex_encode32(adg)}.gac") }
+      let _ = bzl_gcs_put(&self.gcs, "ac", hex_gac, gac_bytes)
+    }
+    cluster_resp_status(true)
+  }
+
+  /// Authorize and dispatch one GROB RPC request frame for this ObjFS shard.
+  pub fn handle_req(
+    mut self,
+    req: Slice<u8>,
+    scope: GmkAuthScope,
+  ) -> (Vec<u8>, bool) ! {IO, Alloc} {
+    let Some((op, pos0)) = cluster_parse_grob_header(req) else {
+      return (cluster_resp_status(false), false)
+    }
+    if not gmk_objfs_op_allowed(scope, op) {
+      return (cluster_resp_err("auth: forbidden for objfs token scope"), false)
+    }
+    var pos = pos0
+    if op == GROB_OP_PING {
+      return (cluster_resp_ok_bytes("OBJF".as_bytes), false)
+    }
+    if op == GROB_OP_SHUTDOWN {
+      if not gmk_can_write_ac(scope) {
+        return (cluster_resp_err("auth: objfs ac:write scope required"), false)
+      }
+      return (cluster_resp_status(true), true)
+    }
+    if op == GROB_OP_HAS_BLOBS or op == GROB_OP_HAS_BLOBS_CANON {
+      return (self.handle_has_blobs(req, &pos, op == GROB_OP_HAS_BLOBS_CANON), false)
+    }
+    if op == GROB_OP_PROMOTE_BLOB or op == GROB_OP_REPL_PROMOTE_BLOB {
+      return (self.handle_promote_blob(req, &pos, op, scope), false)
+    }
+    if op == GROB_OP_PUT_BLOB or op == GROB_OP_REPL_PUT_BLOB or op == GROB_OP_PUT_BLOB_EPHEMERAL {
+      return (self.handle_put_blob(req, &pos, op, scope), false)
+    }
+    if op == GROB_OP_GET_BLOB {
+      return (self.handle_get_blob(req, &pos), false)
+    }
+    if op == GROB_OP_GET_AC {
+      return (self.handle_get_ac(req, &pos), false)
+    }
+    if op == GROB_OP_BATCH_GET_AC {
+      return (self.handle_batch_get_ac(req, &pos), false)
+    }
+    if op == GROB_OP_PUT_AC or op == GROB_OP_REPL_PUT_AC {
+      return (self.handle_put_ac(req, &pos, op, scope), false)
+    }
+    (cluster_resp_status(false), false)
+  }
+}
+
+/// Serve a dedicated `objfs-server` storage shard backed by SSD, `ephemeral_cas/`, GCS, and
+/// optional `GROB02` AEAD auth.
+pub fn serve_objfs_loop_ex(
+  ip_be: u32,
+  port: u16,
+  store_dir: String,
+  eph_store_dir: String,
+  _shards_csv: String,
+  self_idx: usize,
+  gcs_bucket: String,
+  gcs_endpoint: String,
+  gcs_prefix: String,
+  auth_cfg: GmkAuthConfig,
+  port_file: String,
+  max_reqs: usize,
+  quiet: bool,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  var store = ObjfsStore.open(store_dir, eph_store_dir, gcs_bucket, gcs_endpoint, gcs_prefix)
+  let (lfd, bound_port) = cluster_bind_listener(ip_be, port, port_file, "objfs-server")?
+  defer Sandbox.sock_close(lfd)
+  if not quiet {
+    let gcs_tag = if bzl_gcs_enabled(store.gcs) {
+      String { bytes: format(f"  gcs=gs://{store.gcs.bucket}") }
+    } else {
+      String.new()
+    }
+    let auth_tag = if auth_cfg.enabled { "  auth=GROB02-AEAD" } else { "" }
+    println(f"[objfs-server] shard={self_idx} listening on :{bound_port}{gcs_tag}{auth_tag}")
+  }
+  let (limit_reqs, init_epochs) = cluster_req_limits(max_reqs)
+  var rw = gmk_replay_window_new()
+  var handled: usize = 0
+  var stop = false
+  var consec_errs: usize = 0
+  var epochs = init_epochs
+  while not stop and handled < limit_reqs and epochs > 0
+      decreases epochs {
+    epochs -= 1
+    let cfd = Sandbox.sock_accept(lfd, 500)
+    if cfd >= 0 {
+      consec_errs = 0
+      if let Some(raw_req) = Sandbox.sock_read_frame(cfd) {
+        handled = handled +% 1
+        if auth_cfg.enabled {
+          let now_s = gmk_realtime_sec()
+          if let Some(req) = gmk_aead_open_req(auth_cfg, &rw, now_s, raw_req) {
+            let (resp, want_stop) = store.handle_req(req.payload, req.scope)
+            let sealed = gmk_aead_seal_resp(req.aead_key, req.key_id, req.nonce, resp)
+            let _ = Sandbox.sock_write_frame(cfd, sealed)
+            if want_stop {
+              stop = true
+            }
+          } else {
+            let err_f = cluster_resp_err("auth: invalid or missing objfs GROB02 bearer token")
+            let _ = Sandbox.sock_write_frame(cfd, err_f)
+          }
+        } else {
+          let (resp, want_stop) = store.handle_req(raw_req, ScopeWrite)
+          let _ = Sandbox.sock_write_frame(cfd, resp)
+          if want_stop {
+            stop = true
+          }
+        }
+      }
+      Sandbox.sock_close(cfd)
+    } else if cfd == -1 {
+      consec_errs = consec_errs +% 1
+      if consec_errs >= 64 {
+        stop = true
+      }
+    } else {
+      consec_errs = 0
+    }
+  }
+  Ok()
+}
+
+/// Stateless hermetic `worker-server` runtime context (local Tier-1 CAS + ObjFS ring).
+pub struct WorkerNode {
+  cas_root: String
+  sbx_root: String
+  self_godel: String
+  ring: ObjfsRing
+}
+
+impl WorkerNode {
+  fn stage_inputs(self, inputs: Vec<BzlStagedInput>) -> Result<Unit, String> ! {IO, Alloc} {
+    for inp in inputs {
+      let dg = inp.digest
+      if not has(self.cas_root, dg) {
+        let Some(bs) = self.ring.get_blob(dg) else {
+          return Err(String {
+            bytes: format(f"worker: missing input blob in ObjFS for {inp.rel_path}"),
+          })
+        }
+        let _ = put_bytes(self.cas_root, bs, inp.is_exec)?
+      } else if inp.is_exec {
+        let ex_p = blob_path(self.cas_root, dg, true)
+        if Sandbox.stat(ex_p.as_bytes) is None {
+          if let Some(bs2) = get_bytes(self.cas_root, dg) {
+            let _ = put_bytes(self.cas_root, bs2, true)?
+          }
+        }
+      }
+    }
+    Ok()
+  }
+
+  fn upload_outputs_ephemeral(
+    self,
+    outputs: Vec<BzlOutArtifact>,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    for out in outputs {
+      if not self.ring.has_blob(out.digest) {
+        let Some(bs) = get_bytes(self.cas_root, out.digest) else {
+          return Err("worker: missing local output".to_string())
+        }
+        if not self.ring.put_blob_ephemeral(out.digest, bs, out.is_exec) {
+          return Err("worker: ObjFS ephemeral upload failed".to_string())
+        }
+      }
+    }
+    Ok()
+  }
+
+  /// Stage inputs, execute one hermetic action locally, and upload outputs ephemerally.
+  pub fn handle_exec(
+    self,
+    req: Slice<u8>,
+    mut pos: usize,
+    is_ex: bool,
+    seq_id: u64,
+  ) -> Vec<u8> ! {IO, Alloc} {
+    var req_plat: GmkPlatform = PlatformDefault
+    let decoded_act = if is_ex {
+      if let Some((_fl, plat_s, a)) = rem_decode_action_req_ex(req, &pos) {
+        req_plat = gmk_parse_platform(plat_s.as_bytes)
+        Some(a)
+      } else {
+        None
+      }
+    } else {
+      rem_decode_action_req(req, &pos)
+    }
+    let Some(act) = decoded_act else {
+      return cluster_resp_err("worker: malformed exec request")
+    }
+    if not gmk_platform_matches_host(req_plat) {
+      return cluster_resp_err("worker: target platform architecture mismatch")
+    }
+    if not act.hermetic {
+      return cluster_resp_err("worker: non-hermetic actions are rejected")
+    }
+    if let Err(e) = self.stage_inputs(act.inputs) {
+      return cluster_resp_err_str(e)
+    }
+    let res = match bzl_exec_action_on_cas(
+      self.cas_root,
+      self.sbx_root,
+      self.self_godel,
+      act,
+      seq_id,
+    ) {
+      Ok(r) => r
+      Err(e2) => {
+        return cluster_resp_err_str(e2)
+      }
+    }
+    if let Err(eu) = self.upload_outputs_ephemeral(res.outputs) {
+      return cluster_resp_err_str(eu)
+    }
+    let enc = bzl_encode_action_result(res)
+    cluster_resp_ok_action(false, enc)
+  }
+
+  /// Dispatch one GROB RPC request frame on this worker node.
+  pub fn handle_req(self, req: Slice<u8>, seq_id: u64) -> (Vec<u8>, bool) ! {IO, Alloc} {
+    let Some((op, pos0)) = cluster_parse_grob_header(req) else {
+      return (cluster_resp_status(false), false)
+    }
+    var pos = pos0
+    if op == GROB_OP_PING {
+      return (cluster_resp_ok_bytes("WRKR".as_bytes), false)
+    }
+    if op == GROB_OP_SHUTDOWN {
+      return (cluster_resp_status(true), true)
+    }
+    if op == GROB_OP_EXEC or op == GROB_OP_EXEC_EX {
+      return (self.handle_exec(req, &pos, op == GROB_OP_EXEC_EX, seq_id), false)
+    }
+    (cluster_resp_status(false), false)
+  }
+}
+
+/// Serve a stateless hermetic `worker-server` node talking to `objfs_csv` with an internal
+/// `ScopeRead` ObjFS token.
+pub fn serve_worker_loop_ex(
+  ip_be: u32,
+  port: u16,
+  store_dir: String,
+  objfs_csv: String,
+  objfs_tok: String,
+  self_godel: String,
+  port_file: String,
+  max_reqs: usize,
+  quiet: bool,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  let _ = Sandbox.mkdir_p("/tmp".as_bytes)
+  let cas_root = bzl_join_str(store_dir, "cas")
+  let sbx_root = bzl_join_str(store_dir, "sandboxes")
+  let _ = Sandbox.mkdir_p(cas_root.as_bytes)
+  let _ = Sandbox.mkdir_p(sbx_root.as_bytes)
+  let ring = ObjfsRing.from_csv(objfs_csv, objfs_tok)
+  if ring.is_empty {
+    return Err("worker-server: requires --objfs HOST:PORT[,HOST2:PORT2]".to_string())
+  }
+  let (lfd, bound_port) = cluster_bind_listener(ip_be, port, port_file, "worker-server")?
+  defer Sandbox.sock_close(lfd)
+  if not quiet {
+    let auth_tag = if not objfs_tok.is_empty { "  objfs_auth=GROB02-READ" } else { "" }
+    let n_shards = ring.len
+    println(f"[worker-server] listening on :{bound_port}  objfs_shards={n_shards}{auth_tag}")
+  }
+  let worker = WorkerNode { cas_root, sbx_root, self_godel: self_godel.clone(), ring }
+  let (limit_reqs, init_epochs) = cluster_req_limits(max_reqs)
+  var handled: usize = 0
+  var stop = false
+  var consec_errs: usize = 0
+  var epochs = init_epochs
+  while not stop and handled < limit_reqs and epochs > 0
+      decreases epochs {
+    epochs -= 1
+    let cfd = Sandbox.sock_accept(lfd, 500)
+    if cfd >= 0 {
+      consec_errs = 0
+      if let Some(req) = Sandbox.sock_read_frame(cfd) {
+        handled = handled +% 1
+        let (resp, want_stop) = worker.handle_req(req, handled as u64)
+        let _ = Sandbox.sock_write_frame(cfd, resp)
+        if want_stop {
+          stop = true
+        }
+      }
+      Sandbox.sock_close(cfd)
+    } else if cfd == -1 {
+      consec_errs = consec_errs +% 1
+      if consec_errs >= 64 {
+        stop = true
+      }
+    } else {
+      consec_errs = 0
+    }
+  }
+  Ok()
+}
+
+test "bzl_split_csv_endpoints trims whitespace and drops empties" {
+  let empty = bzl_split_csv_endpoints(String.new())
+  assert_eq(empty.len, 0)
+  let blanks = bzl_split_csv_endpoints(" , \t , \n ".to_string())
+  assert_eq(blanks.len, 0)
+  let eps = bzl_split_csv_endpoints(" 10.0.0.1:9091, ,10.0.0.2:9092 \r\n,".to_string())
+  assert_eq(eps.len, 2)
+  assert_eq(eps[0], "10.0.0.1:9091".to_string())
+  assert_eq(eps[1], "10.0.0.2:9092".to_string())
+}
+
+test "cluster_parse_grob_header validates magic and opcode" {
+  assert_none(cluster_parse_grob_header("".as_bytes))
+  assert_none(cluster_parse_grob_header("BAD001\x01".as_bytes))
+  assert_none(cluster_parse_grob_header("GROB01".as_bytes))
+  let ping = cluster_grob_req(GROB_OP_PING)
+  assert_eq(cluster_parse_grob_header(ping), Some((GROB_OP_PING, 7)))
+}
+
+test "ObjfsRing empty shard ring fails closed cleanly" {
+  let ring = ObjfsRing.from_csv(String.new(), String.new())
+  assert_eq(ring.is_empty, true)
+  assert_eq(ring.len, 0)
+  let dg = bzl_hash_bytes("empty".as_bytes)
+  assert_eq(ring.has_blob(dg), false)
+  assert_eq(ring.has_canon_blob(dg), false)
+  assert_none(ring.get_blob(dg))
+  assert_eq(ring.put_blob(dg, "empty".as_bytes, false), false)
+  assert_eq(ring.put_blob_ephemeral(dg, "empty".as_bytes, false), false)
+  assert_eq(ring.promote_blob(dg, false), false)
+  assert_none(ring.get_ac(dg))
+}
+
+test "ObjfsStore enforces ping, shutdown, digest verification, and scope gates" {
+  let tmp_base = if let Some(td) = Env.get_var("TMPDIR") {
+    if td.len > 0 { String { bytes: td } } else { "/tmp".to_string() }
+  } else {
+    "/tmp".to_string()
+  }
+  let dir = String { bytes: format(f"{tmp_base}/gmk_objfs_unit_{clock_ns()}") }
+  defer Sandbox.rm_rf(dir.as_bytes, 8)
+  var store = ObjfsStore.open(dir, String.new(), String.new(), String.new(), String.new())
+  let (ping_resp, ping_stop) = store.handle_req(cluster_grob_req(GROB_OP_PING), ScopeRead)
+  assert_eq(ping_stop, false)
+  assert_eq(ping_resp, cluster_resp_ok_bytes("OBJF".as_bytes))
+  let (none_resp, _) = store.handle_req(cluster_grob_req(GROB_OP_PING), ScopeNone)
+  assert_eq(none_resp[0], 0)
+  let (bad_hdr, _) = store.handle_req("BAD!".as_bytes, ScopeWrite)
+  assert_eq(bad_hdr[0], 0)
+  let (denied_sd, sd_stop) = store.handle_req(cluster_grob_req(GROB_OP_SHUTDOWN), ScopeRead)
+  assert_eq(sd_stop, false)
+  assert_eq(denied_sd[0], 0)
+  let (ok_sd, ok_stop) = store.handle_req(cluster_grob_req(GROB_OP_SHUTDOWN), ScopeWrite)
+  assert_eq(ok_stop, true)
+  assert_eq(ok_sd[0], 1)
+  let payload = "ephemeral-payload".as_bytes
+  let dg = bzl_hash_bytes(payload)
+  let wrong_dg = bzl_hash_bytes("different".as_bytes)
+  var put_canon = cluster_grob_req(GROB_OP_PUT_BLOB)
+  rem_put_digest(&put_canon, dg)
+  rem_put_u8(&put_canon, 0)
+  rem_put_bytes(&put_canon, payload)
+  let (pc_read, _) = store.handle_req(put_canon, ScopeRead)
+  assert_eq(pc_read[0], 0)
+  var put_bad_hash = cluster_grob_req(GROB_OP_PUT_BLOB_EPHEMERAL)
+  rem_put_digest(&put_bad_hash, wrong_dg)
+  rem_put_u8(&put_bad_hash, 0)
+  rem_put_bytes(&put_bad_hash, payload)
+  let (bh_r, _) = store.handle_req(put_bad_hash, ScopeRead)
+  assert_eq(bh_r[0], 0)
+  var prom = cluster_grob_req(GROB_OP_PROMOTE_BLOB)
+  rem_put_digest(&prom, dg)
+  rem_put_u8(&prom, 0)
+  let (prom_read, _) = store.handle_req(prom, ScopeRead)
+  assert_eq(prom_read[0], 0)
+  var put_ac = cluster_grob_req(GROB_OP_PUT_AC)
+  rem_put_digest(&put_ac, dg)
+  rem_put_bytes(&put_ac, "GAC01".as_bytes)
+  let (pac_read, _) = store.handle_req(put_ac, ScopeRead)
+  assert_eq(pac_read[0], 0)
+  var big_batch = cluster_grob_req(GROB_OP_BATCH_GET_AC)
+  rem_put_u32(&big_batch, 5000)
+  let (bb_r, _) = store.handle_req(big_batch, ScopeRead)
+  assert_eq(bb_r[0], 0)
+}
+
+test "WorkerNode handles ping, shutdown, and rejects malformed or mismatched exec" {
+  let ring = ObjfsRing.from_csv("127.0.0.1:9091".to_string(), String.new())
+  let worker = WorkerNode {
+    cas_root: "/tmp/gmk_w_cas".to_string(),
+    sbx_root: "/tmp/gmk_w_sbx".to_string(),
+    self_godel: "/bin/false".to_string(),
+    ring,
+  }
+  let (pr, ps) = worker.handle_req(cluster_grob_req(GROB_OP_PING), 1)
+  assert_eq(ps, false)
+  assert_eq(pr, cluster_resp_ok_bytes("WRKR".as_bytes))
+  let (sr, ss) = worker.handle_req(cluster_grob_req(GROB_OP_SHUTDOWN), 2)
+  assert_eq(ss, true)
+  assert_eq(sr[0], 1)
+  let (mr, ms) = worker.handle_req(cluster_grob_req(GROB_OP_EXEC), 3)
+  assert_eq(ms, false)
+  assert_eq(mr[0], 0)
+  let bad_act: BzlActionSpec = {
+    action_digest: bzl_hash_bytes("a".as_bytes),
+    program: "/bin/true".to_string(),
+    args: Vec.new(),
+    extra_env: Vec.new(),
+    inputs: Vec.new(),
+    output_paths: Vec.new(),
+    hermetic: false,
+  }
+  let nh_req = rem_encode_action_req_ex(bad_act, String.new(), false)
+  let (nh_r, _) = worker.handle_req(nh_req, 4)
+  assert_eq(nh_r[0], 0)
+  let wrong_plat = if gmk_host_platform() == PlatformArm64 {
+    "linux-x86_64".to_string()
+  } else {
+    "linux-arm64".to_string()
+  }
+  let ok_act: BzlActionSpec = {
+    action_digest: bzl_hash_bytes("b".as_bytes),
+    program: "/bin/true".to_string(),
+    args: Vec.new(),
+    extra_env: Vec.new(),
+    inputs: Vec.new(),
+    output_paths: Vec.new(),
+    hermetic: true,
+  }
+  let wp_req = rem_encode_action_req_ex(ok_act, wrong_plat, false)
+  let (wp_r, _) = worker.handle_req(wp_req, 5)
+  assert_eq(wp_r[0], 0)
+}

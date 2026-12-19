@@ -1,0 +1,1808 @@
+//! Worker per-job elaboration, `Val`/`Job`/side-table codecs, deterministic result
+//! merging, and LPT wavefront preparation for parallel elaboration.
+//!
+//! Pure Gödel module (zero raw-memory intrinsics): encodes and decodes `Val`/`Job`
+//! payloads and `ParCallee` tables, runs single jobs in worker mode, deterministically
+//! merges worker IPC slices into main-thread `El` state in canonical job order, and
+//! sorts clean wavefronts descending by declaration span weight (LPT scheduling).
+module godelc.elab.driver.par_merge
+import std.classes
+import std.format.{format}
+import std.indexmap.{IndexMap}
+import std.order.{StrictWeakOrder}
+import std.slice.*
+import std.smallstr.{SmallBytes}
+import std.sort.{Vec.sort_by}
+import godelc.anf.anf.{
+  AConst,
+  AeCall,
+  AeUnreach,
+  AeVal,
+  AnfExpr,
+  AnfFn,
+  AnfProgram,
+  ConstSlot,
+  KUnit,
+  LocalDecl,
+  Param,
+  Pos,
+  lid,
+  pos_at,
+}
+import godelc.anf.pforward as PF
+import godelc.anf.plinear as PL
+import godelc.anf.pown as PO
+import godelc.elab.check.call.{module_names, register_par_job, run_job}
+import godelc.elab.check.class.{inst_class, new_inst, resolve_goal}
+import godelc.elab.check.core.{zk}
+import godelc.elab.check.pat.{eq_fn}
+import godelc.elab.check.term as XT
+import godelc.elab.ctx.xcx.{
+  El,
+  JbGhost,
+  JbRt,
+  JbStatic,
+  Job,
+  JobBind,
+  PckEq,
+  PckJob,
+  Site,
+  XcSwiss,
+  budget_of,
+  count_for,
+  span_key_u64,
+  xc_decl_has_attr,
+  xc_is_std_clone_name,
+  xc_slice_ends_dot_clone,
+  xc_swiss_empty,
+  xc_swiss_get,
+  xc_swiss_insert,
+  xc_swiss_new,
+}
+import godelc.elab.ctx.xval.{
+  IsAlias,
+  IsDone,
+  VCtor,
+  VData,
+  VDef,
+  VEffop,
+  VGhost,
+  VInst,
+  VNat,
+  VRt,
+  VSection,
+  VStr,
+  VStruct,
+  VTuple,
+  VTy,
+  VTycon,
+  Val,
+  env_new,
+}
+import godelc.elab.driver.par_codec.{XEL_CODEC_FUEL, XPR, XPW, xp_const_clean, xp_ty_clean}
+import godelc.elab.load.eload.{DRef, ItDef, Loaded}
+import godelc.elab.spec.emetas.{metas_new}
+import godelc.elab.spec.etypes.{check_runtime_type}
+import godelc.front.syn.{DkClass, DkInstance, Span}
+import godelc.front.ty.{
+  AdtDef,
+  TAdt,
+  TArray,
+  TBool,
+  TBox,
+  TChar,
+  TF32,
+  TF64,
+  TInt,
+  TNatlit,
+  TNever,
+  TParam,
+  TSimd,
+  TSlice,
+  TStr,
+  TTuple,
+  TUnit,
+  TVec,
+  Ty,
+}
+
+fn xp_inst_root_body(el: El, iv0: u32) -> u32? {
+  var cur = iv0
+  for _ in 0..el.insts.len {
+    if cur == 0 or cur as usize > el.insts.len {
+      return None
+    }
+    match el.insts[cur - 1 as usize].state {
+      IsDone(b) => {
+        return Some(b)
+      }
+      IsAlias(nxt) => {
+        cur = nxt
+      }
+      _ => {
+        return None
+      }
+    }
+  }
+  None
+}
+
+/// True iff instance handle `iv` resolves to a closed unnamed instance or class with clean args.
+fn xp_inst_clean(l: Loaded, el: El, iv: u32) -> bool ! Alloc {
+  if iv == 0 or iv as usize > el.insts.len {
+    return false
+  }
+  let Some(b) = xp_inst_root_body(el, iv) else {
+    return false
+  }
+  if b as usize >= el.bodies.len or el.bodies[b as usize].abs is Some(_) {
+    return false
+  }
+  let bd = el.bodies[b as usize].decl
+  if bd.module >= l.modules.len or bd.decl >= l.modules[bd.module].file.decls.len {
+    return false
+  }
+  let d = l.modules[bd.module].file.decls[bd.decl]
+  let is_unnamed_inst = match d.kind {
+    DkInstance => d.name is None
+    DkClass => true
+    _ => false
+  }
+  if not is_unnamed_inst {
+    return false
+  }
+  let i = iv - 1 as usize
+  for k in 0..el.insts[i].args.len {
+    if not xp_ty_clean(zk(el, el.insts[i].args[k]), XEL_CODEC_FUEL) {
+      return false
+    }
+  }
+  true
+}
+
+/// True iff static value `v` can be safely serialized across worker threads.
+fn xp_val_clean_in(l: Loaded, el: El, v: Val) -> bool ! Alloc {
+  match v {
+    VTy(t) => xp_ty_clean(zk(el, t), XEL_CODEC_FUEL)
+    VNat(_) | VStr(_) | VGhost => true
+    VRt(AConst(c, t), rt) => {
+      xp_const_clean(c, XEL_CODEC_FUEL) and
+        xp_ty_clean(zk(el, t), XEL_CODEC_FUEL) and xp_ty_clean(zk(el, rt), XEL_CODEC_FUEL)
+    }
+    VInst(iv) => xp_inst_clean(l, el, iv)
+    VTuple(xs) => {
+      for x in xs {
+        if not xp_val_clean_in(l, el, x) {
+          return false
+        }
+      }
+      true
+    }
+    VStruct(_, args, fs) => {
+      for a in args {
+        if not xp_ty_clean(zk(el, a), XEL_CODEC_FUEL) {
+          return false
+        }
+      }
+      for (_, fv) in fs {
+        if not xp_val_clean_in(l, el, fv) {
+          return false
+        }
+      }
+      true
+    }
+    VData(_, _, _, targs, fs) => {
+      for a in targs {
+        if not xp_ty_clean(zk(el, a), XEL_CODEC_FUEL) {
+          return false
+        }
+      }
+      for f in fs {
+        if not xp_val_clean_in(l, el, f) {
+          return false
+        }
+      }
+      true
+    }
+    VDef(_, entry, pre) => pre.len == 0 and entry.item is ItDef(_)
+    VCtor(_, _, targs) => {
+      match targs {
+        None => true
+        Some(ts) => {
+          for t in ts {
+            if not xp_ty_clean(zk(el, t), XEL_CODEC_FUEL) {
+              return false
+            }
+          }
+          true
+        }
+      }
+    }
+    VTycon(_) | VSection(_) | VEffop(_, _) => true
+    _ => false
+  }
+}
+
+/// True iff `j` has clean return and argument bindings eligible for parallel worker dispatch.
+fn xp_job_clean_in(l: Loaded, el: El, j: Job) -> bool ! Alloc {
+  if not xp_ty_clean(zk(el, j.ret), XEL_CODEC_FUEL) {
+    return false
+  }
+  for i in 0..j.binds.len {
+    match j.binds[i] {
+      JbGhost => ()
+      JbRt(t, _) => {
+        if not xp_ty_clean(zk(el, t), XEL_CODEC_FUEL) {
+          return false
+        }
+      }
+      JbStatic(v) => {
+        if not xp_val_clean_in(l, el, v) {
+          return false
+        }
+      }
+    }
+  }
+  true
+}
+
+/// True iff `j` carries an effect-handler `fx$` binding or is already in `el.fx_jobs`.
+fn xp_job_is_fx(el: El, j: Job, display: Vec<u8>) -> bool {
+  for nm in j.names {
+    if nm.len == 3 and nm[0] == b'f' and nm[1] == b'x' and nm[2] == b'$' {
+      return true
+    }
+  }
+  for i in 0..el.fx_jobs.len {
+    if el.fx_jobs[i].key.eq(display) {
+      return true
+    }
+  }
+  false
+}
+
+/// Encode a clean static `Val`, zonking embedded types through `el`.
+fn xp_enc_val(el: El, mut w: XPW, v: Val) ! Alloc {
+  match v {
+    VTy(t) => {
+      w.u8(2)
+      w.ty(zk(el, t), XEL_CODEC_FUEL)
+    }
+    VNat(z) => {
+      w.u8(3)
+      w.bool(z.neg)
+      w.u64(z.mag)
+    }
+    VStr(s) => {
+      w.u8(4)
+      w.bytes(s)
+    }
+    VRt(AConst(c, t), rt) => {
+      w.u8(5)
+      w.const_val(c, XEL_CODEC_FUEL)
+      w.ty(zk(el, t), XEL_CODEC_FUEL)
+      w.ty(zk(el, rt), XEL_CODEC_FUEL)
+    }
+    VInst(iv) => {
+      w.u8(6)
+      let ic = inst_class(el, iv)
+      w.usize(ic.module & 0xffffffff)
+      w.usize(ic.decl & 0xffffffff)
+      if iv == 0 or iv as usize > el.insts.len {
+        w.usize(0)
+      } else {
+        let ia = el.insts[iv - 1 as usize].args
+        w.usize(ia.len)
+        for a in ia { w.ty(zk(el, a), XEL_CODEC_FUEL) }
+      }
+    }
+    VGhost => w.u8(7)
+    VTuple(xs) => {
+      w.u8(8)
+      w.usize(xs.len)
+      for x in xs { xp_enc_val(el, &w, x) }
+    }
+    VStruct(nm, xs, fs) => {
+      w.u8(9)
+      w.bytes(nm)
+      w.usize(xs.len)
+      for x in xs { w.ty(zk(el, x), XEL_CODEC_FUEL) }
+      w.usize(fs.len)
+      for (fnm, fv) in fs {
+        w.bytes(fnm)
+        xp_enc_val(el, &w, fv)
+      }
+    }
+    VData(d, ctor, nm, targs, fs) => {
+      w.u8(10)
+      w.usize(d.module & 0xffffffff)
+      w.usize(d.decl & 0xffffffff)
+      w.usize(ctor & 0xffffffff)
+      w.bytes(nm)
+      w.usize(targs.len)
+      for a in targs { w.ty(zk(el, a), XEL_CODEC_FUEL) }
+      w.usize(fs.len)
+      for f in fs { xp_enc_val(el, &w, f) }
+    }
+    VDef(nm, entry, pre) => {
+      if pre.len == 0 {
+        if let ItDef(d) = entry.item {
+          w.u8(11)
+          w.bytes(nm)
+          w.usize(entry.module & 0xffffffff)
+          w.usize(d.module & 0xffffffff)
+          w.usize(d.decl & 0xffffffff)
+        } else {
+          w.u8(255)
+        }
+      } else {
+        w.u8(255)
+      }
+    }
+    VCtor(d, idx, targs) => {
+      w.u8(12)
+      w.usize(d.module & 0xffffffff)
+      w.usize(d.decl & 0xffffffff)
+      w.usize(idx & 0xffffffff)
+      match targs {
+        None => w.bool(false)
+        Some(ts) => {
+          w.bool(true)
+          w.usize(ts.len)
+          for t in ts { w.ty(zk(el, t), XEL_CODEC_FUEL) }
+        }
+      }
+    }
+    VTycon(nm) => {
+      w.u8(13)
+      w.bytes(nm)
+    }
+    VSection(op) => {
+      w.u8(14)
+      w.bytes(op)
+    }
+    VEffop(d, idx) => {
+      w.u8(15)
+      w.usize(d.module & 0xffffffff)
+      w.usize(d.decl & 0xffffffff)
+      w.usize(idx & 0xffffffff)
+    }
+    _ => w.u8(255)
+  }
+}
+
+fn xp_dec_val_struct(
+  l: Loaded,
+  mut el: El,
+  module: usize,
+  buf: Vec<u8>,
+  mut r: XPR,
+  rem: usize,
+) -> Val ! Alloc
+  requires rem > 0
+  decreases (rem, 0)
+{
+  let f1 = rem - 1
+  let nm = r.bytes(buf)
+  let args = r.tys(buf)
+  let nf = r.usize(buf)
+  var fs: Vec<(Vec<u8>, Val)> = Vec.with_capacity(nf)
+  for _ in 0..nf {
+    if not r.bad {
+      let fnm = r.bytes(buf)
+      let st = r.u8(buf)
+      let fv = xp_dec_val_rec(l, &el, module, buf, &r, st, f1)
+      fs.push((fnm, fv))
+    }
+  }
+  VStruct(nm, args, fs)
+}
+
+fn xp_dec_val_data(
+  l: Loaded,
+  mut el: El,
+  module: usize,
+  buf: Vec<u8>,
+  mut r: XPR,
+  rem: usize,
+) -> Val ! Alloc
+  requires rem > 0
+  decreases (rem, 0)
+{
+  let f1 = rem - 1
+  let dm = r.usize(buf)
+  let dd = r.usize(buf)
+  let ctor = r.usize(buf)
+  let nm = r.bytes(buf)
+  let targs = r.tys(buf)
+  let nf = r.usize(buf)
+  var fs: Vec<Val> = Vec.with_capacity(nf)
+  for _ in 0..nf {
+    if not r.bad {
+      let st = r.u8(buf)
+      fs.push(xp_dec_val_rec(l, &el, module, buf, &r, st, f1))
+    }
+  }
+  VData({ module: dm, decl: dd }, ctor, nm, targs, fs)
+}
+
+fn xp_dec_val_rec(
+  l: Loaded,
+  mut el: El,
+  module: usize,
+  buf: Vec<u8>,
+  mut r: XPR,
+  tag: u8,
+  rem: usize,
+) -> Val ! Alloc
+  decreases (rem, 1)
+{
+  if rem == 0 or r.bad {
+    r.bad = true
+    VGhost
+  } else {
+    let f1 = rem - 1
+    let zsp: Span = { line: 0, col: 0, start: 0, end: 0 }
+    match tag {
+      2 => VTy(r.ty(buf, XEL_CODEC_FUEL))
+      3 => {
+        let neg = r.bool(buf)
+        VNat({ neg, mag: r.u64(buf) })
+      }
+      4 => VStr(r.bytes(buf))
+      5 => {
+        let c = r.const_val(buf, XEL_CODEC_FUEL)
+        let t = r.ty(buf, XEL_CODEC_FUEL)
+        VRt(AConst(c, t), r.ty(buf, XEL_CODEC_FUEL))
+      }
+      6 => {
+        let cm = r.usize(buf)
+        let cd = r.usize(buf)
+        let iargs = r.tys(buf)
+        if r.bad {
+          return VGhost
+        }
+        let cr: DRef = { module: cm, decl: cd }
+        match resolve_goal(l, &el, cr, iargs, env_new(module, Vec.new()), zsp) {
+          Ok(b) => VInst(new_inst(&el, cr, iargs, IsDone(b)))
+          Err(_) => {
+            r.bad = true
+            VGhost
+          }
+        }
+      }
+      7 => VGhost
+      8 => {
+        let n = r.usize(buf)
+        var xs: Vec<Val> = Vec.with_capacity(n)
+        for _ in 0..n {
+          if not r.bad {
+            let st = r.u8(buf)
+            xs.push(xp_dec_val_rec(l, &el, module, buf, &r, st, f1))
+          }
+        }
+        VTuple(xs)
+      }
+      9 => xp_dec_val_struct(l, &el, module, buf, &r, rem)
+      10 => xp_dec_val_data(l, &el, module, buf, &r, rem)
+      11 => {
+        let nm = r.bytes(buf)
+        let emod = r.usize(buf)
+        let dm = r.usize(buf)
+        let dd = r.usize(buf)
+        VDef(nm, { module: emod, item: ItDef({ module: dm, decl: dd }) }, Vec.new())
+      }
+      12 => {
+        let dm = r.usize(buf)
+        let dd = r.usize(buf)
+        let idx = r.usize(buf)
+        let has_targs = r.bool(buf)
+        let targs: Vec<Ty>? = if has_targs { Some(r.tys(buf)) } else { None }
+        VCtor({ module: dm, decl: dd }, idx, targs)
+      }
+      13 => VTycon(r.bytes(buf))
+      14 => VSection(r.bytes(buf))
+      15 => {
+        let dm = r.usize(buf)
+        let dd = r.usize(buf)
+        VEffop({ module: dm, decl: dd }, r.usize(buf))
+      }
+      _ => {
+        r.bad = true
+        VGhost
+      }
+    }
+  }
+}
+
+/// Decode a clean static `Val` given its leading `tag` byte.
+fn xp_dec_val(
+  l: Loaded,
+  mut el: El,
+  module: usize,
+  buf: Vec<u8>,
+  mut r: XPR,
+  tag: u8,
+) -> Val ! Alloc {
+  let rem = if r.pos <= r.end_ { r.end_ - r.pos + 1 } else { 0 }
+  xp_dec_val_rec(l, &el, module, buf, &r, tag, rem)
+}
+
+/// Encode an elaboration `Job` (zonking its bindings and return type).
+fn xp_enc_job(el: El, mut w: XPW, j: Job) ! Alloc {
+  w.usize(j.index)
+  w.bytes(j.name)
+  w.usize(j.module)
+  w.usize(j.decl.module)
+  w.usize(j.decl.decl)
+  w.usize(j.names.len)
+  for i in 0..j.names.len { w.bytes(j.names[i]) }
+  w.usize(j.binds.len)
+  for i in 0..j.binds.len {
+    match j.binds[i] {
+      JbGhost => w.u8(0)
+      JbRt(t, m) => {
+        w.u8(1)
+        w.ty(zk(el, t), XEL_CODEC_FUEL)
+        w.u8(m)
+      }
+      JbStatic(v) => xp_enc_val(el, &w, v)
+    }
+  }
+  w.ty(zk(el, j.ret), XEL_CODEC_FUEL)
+  w.usize(j.origin.len)
+  for i in 0..j.origin.len {
+    w.usize(j.origin[i].depth & 0xffffffff)
+    w.usize(j.origin[i].module & 0xffffffff)
+    w.span(j.origin[i].span)
+    w.bytes(j.origin[i].name)
+  }
+  w.usize(j.depth)
+  w.bytes(j.root)
+  w.usize(j.inh.len)
+  for i in 0..j.inh.len { w.bool(j.inh[i]) }
+  w.usize(j.chain.len)
+  for i in 0..j.chain.len { w.u32(j.chain[i]) }
+}
+
+/// Decode an elaboration `Job` from the IPC buffer.
+pub fn xp_dec_job(l: Loaded, mut el: El, buf: Vec<u8>, mut r: XPR) -> Job ! Alloc {
+  let index = r.usize(buf)
+  let name = r.bytes(buf)
+  let module = r.usize(buf)
+  let dm = r.usize(buf)
+  let dd = r.usize(buf)
+  let nn = r.usize(buf)
+  var names: Vec<Vec<u8>> = Vec.with_capacity(nn)
+  for _ in 0..nn {
+    if not r.bad { names.push(r.bytes(buf)) }
+  }
+  let nb = r.usize(buf)
+  var binds: Vec<JobBind> = Vec.with_capacity(nb)
+  for _ in 0..nb {
+    if not r.bad {
+      let tag = r.u8(buf)
+      if tag == 0 {
+        binds.push(JbGhost)
+      } else if tag == 1 {
+        let t = r.ty(buf, XEL_CODEC_FUEL)
+        binds.push(JbRt(t, r.u8(buf)))
+      } else {
+        binds.push(JbStatic(xp_dec_val(l, &el, module, buf, &r, tag)))
+      }
+    }
+  }
+  let ret = r.ty(buf, XEL_CODEC_FUEL)
+  let no = r.usize(buf)
+  var origin: Vec<Site> = Vec.with_capacity(no)
+  for _ in 0..no {
+    if not r.bad {
+      let depth = r.usize(buf)
+      let om = r.usize(buf)
+      let span = r.span(buf)
+      origin.push({ depth, module: om, span, name: r.bytes(buf) })
+    }
+  }
+  let depth = r.usize(buf)
+  let root = r.bytes(buf)
+  let ni = r.usize(buf)
+  var inh: Vec<bool> = Vec.with_capacity(ni)
+  for _ in 0..ni {
+    if not r.bad { inh.push(r.bool(buf)) }
+  }
+  let nc = r.usize(buf)
+  var chain: Vec<u32> = Vec.with_capacity(nc)
+  for _ in 0..nc {
+    if not r.bad { chain.push(r.u32(buf)) }
+  }
+  {
+    index,
+    name,
+    module,
+    decl: { module: dm, decl: dd },
+    names,
+    binds,
+    ret,
+    origin,
+    depth,
+    root,
+    inh,
+    chain,
+  }
+}
+
+fn xp_enc_par_callees(wel: El, mut w: XPW) ! Alloc {
+  w.usize(wel.par_callees.len)
+  for ci in 0..wel.par_callees.len {
+    let pc = wel.par_callees[ci]
+    w.usize(pc.local_idx & 0xffffffff)
+    match pc.kind {
+      PckJob(k, cj, keyed) => {
+        w.u8(0)
+        w.bytes(k)
+        w.bool(keyed)
+        let lp = w.buf.len
+        w.u32(0)
+        let jst = w.buf.len
+        xp_enc_job(wel, &w, cj)
+        w.put_u32_at(lp, w.buf.len - jst as u32)
+      }
+      PckEq(k, ty, mod_, sp) => {
+        w.u8(1)
+        w.bytes(k)
+        w.ty(ty, XEL_CODEC_FUEL)
+        w.usize(mod_)
+        w.span(sp)
+      }
+    }
+  }
+}
+
+fn xp_enc_side_tables(wel: El, mut w: XPW) ! Alloc {
+  w.usize(wel.unfolded.len)
+  for i in 0..wel.unfolded.len {
+    w.bytes(wel.unfolded[i].0)
+    w.usize(wel.unfolded[i].1 & 0xffffffff)
+  }
+  w.usize(wel.field_reads.len)
+  for i in 0..wel.field_reads.len {
+    w.usize(wel.field_reads[i].module & 0xffffffff)
+    w.u32(wel.field_reads[i].start)
+    w.u32(wel.field_reads[i].end)
+  }
+  w.usize(wel.recv_slots.len)
+  for i in 0..wel.recv_slots.len {
+    w.usize(wel.recv_slots[i].module & 0xffffffff)
+    w.u32(wel.recv_slots[i].start)
+    w.u32(wel.recv_slots[i].end)
+    w.usize(wel.recv_slots[i].slots.len)
+    for q in 0..wel.recv_slots[i].slots.len {
+      w.usize(wel.recv_slots[i].slots[q] & 0xffffffff)
+    }
+  }
+}
+
+fn xp_dec_side_tables(mut el: El, mut unfolded_seen: XcSwiss, buf: Vec<u8>, mut r: XPR) ! Alloc {
+  let nu = r.usize(buf)
+  for _ in 0..nu {
+    if not r.bad {
+      let unm = r.bytes(buf)
+      let umod = r.usize(buf)
+      let ukey = format(f"{unm}@{umod as u64}")
+      if xc_swiss_get(unfolded_seen, ukey) is None {
+        xc_swiss_insert(&unfolded_seen, ukey, 1)
+        el.unfolded.push((unm, umod))
+      }
+    }
+  }
+  let nfr = r.usize(buf)
+  for _ in 0..nfr {
+    if not r.bad {
+      let fm = r.usize(buf)
+      let fs = r.u32(buf)
+      let fe = r.u32(buf)
+      el.field_reads.push({ module: fm, start: fs, end: fe })
+      let _ = el.field_read_set.insert(span_key_u64(fm, fs, fe), ())
+    }
+  }
+  let nrs = r.usize(buf)
+  for _ in 0..nrs {
+    if not r.bad {
+      let rm = r.usize(buf)
+      let rs = r.u32(buf)
+      let re = r.u32(buf)
+      let nsl = r.usize(buf)
+      var sls: Vec<usize> = Vec.with_capacity(nsl)
+      for _ in 0..nsl {
+        if not r.bad { sls.push(r.usize(buf)) }
+      }
+      let sk = span_key_u64(rm, rs, re)
+      if let Some(idx) = el.recv_slot_map.get(sk) {
+        if idx >= 0 and
+          idx < el.recv_slots.len and
+            el.recv_slots[idx].module == rm and
+              el.recv_slots[idx].start == rs and el.recv_slots[idx].end == re {
+          for sl in sls {
+            var has = false
+            for q2 in 0..el.recv_slots[idx].slots.len {
+              if el.recv_slots[idx].slots[q2] == sl {
+                has = true
+              }
+            }
+            if not has { el.recv_slots[idx].slots.push(sl) }
+          }
+        }
+      } else {
+        let idx = el.recv_slots.len
+        el.recv_slots.push({ module: rm, start: rs, end: re, slots: sls })
+        let _ = el.recv_slot_map.insert(sk, idx)
+      }
+    }
+  }
+}
+
+/// Reset per-job fields of worker `El` while keeping read-only `Loaded` caches and buffer
+/// capacities warm across jobs.
+fn xp_worker_reset_job(mut el: El, job_key: Vec<u8>) ! Alloc {
+  el.fns.clear()
+  el
+    .fns
+    .push({
+      g: 0,
+      name: Vec.new(),
+      display: job_key.clone(),
+      params: Vec.new(),
+      ret: TUnit,
+      locals: Vec.new(),
+      body: AeUnreach,
+      pos: pos_at(0, 0, 0),
+      consts: Vec.new(),
+    })
+  el.inst_map = IndexMap.new()
+  let _ = el.inst_map.insert(SmallBytes.from_slice(job_key), 0)
+  el.closures.clear()
+  el.par_callees.clear()
+  el.par_defined.clear()
+  el.par_need_seq = false
+  el.next_label = 0
+  el.errors.clear()
+  el.fn_decls.clear()
+  el.unfolded.clear()
+  if el.unfolded_seen.keys.len > 0 {
+    el.unfolded_seen = IndexMap.new()
+  }
+  el.field_reads.clear()
+  if el.field_read_set.keys.len > 0 {
+    el.field_read_set = IndexMap.new()
+  }
+  el.recv_slots.clear()
+  if el.recv_slot_map.keys.len > 0 {
+    el.recv_slot_map = IndexMap.new()
+  }
+  el.consts.clear()
+  el.const_keys.clear()
+  el.const_info.clear()
+  el.protos.clear()
+  el.fx_jobs.clear()
+  el.aborts.clear()
+  el.text_consts.clear()
+  el.text_errs.clear()
+  el.gone.clear()
+  el.written.clear()
+  el.check_jobs.clear()
+  el.metas.lits.clear()
+  el.steps = 0
+  el.root_steps.clear()
+  if el.root_keys.len() > 0 {
+    el.root_keys = xc_swiss_empty()
+  }
+  el.root_names.clear()
+  el.root_names.push(Vec.new())
+  el.root = 0
+}
+
+/// Clear transient per-job arenas on worker `El` before decoding a new job.
+pub fn xp_worker_clear_per_job_arenas(mut el: El) ! Alloc {
+  el.metas = metas_new()
+  el.insts.clear()
+  el.bodies.clear()
+  if el.goal_cache.len() > 0 {
+    el.goal_cache = xc_swiss_empty()
+  }
+  el.cx.reset(0, TUnit)
+  if el.fntys.len > 512 { el.fntys.clear() }
+  if el.ts.adts.len > 0 or el.ts.keys.keys.len > 0 or el.ts.lin_names.keys.len > 0 {
+    el.ts.adts.clear()
+    el.ts.keys = IndexMap.new()
+    el.ts.lin_names = IndexMap.new()
+    el.ts.adts_epoch = el.ts.adts_epoch +% 1
+    if el.ts.adts_epoch == 0 {
+      el.ts.adts_epoch = 1
+    }
+  }
+  el.rows.clear()
+  el.eq_ok.clear()
+  if el.eq_ok_map.keys.len > 0 {
+    el.eq_ok_map = IndexMap.new()
+  }
+  el.name_lins.clear()
+  el.name_keys.clear()
+}
+
+fn xp_adts_has_linear(adts: Vec<AdtDef>) -> bool {
+  for adt in adts {
+    if adt.linear {
+      return true
+    }
+  }
+  false
+}
+
+fn xp_worker_check_passes_one(l: Loaded, mut wel: El) -> bool ! Alloc {
+  if wel.fns.len == 0 {
+    return false
+  }
+  for i in 0..wel.par_defined.len {
+    if wel.par_defined[i] and i < wel.fns[0].locals.len {
+      check_runtime_type(l, &wel.ts, wel.fns[0].locals[i].ty).ignore()
+    }
+  }
+  check_runtime_type(l, &wel.ts, wel.fns[0].ret).ignore()
+  var fns_tmp = replace(&wel.fns, Vec.new())
+  var f0_opt: AnfFn? = None
+  let nf = fns_tmp.len
+  for _ in 0..nf {
+    f0_opt = fns_tmp.pop()
+  }
+  let Some(f0) = f0_opt else {
+    return false
+  }
+  let adts = replace(&wel.ts.adts, Vec.new())
+  let adt_keys = replace(&wel.ts.keys, IndexMap.new())
+  wel.ts.lin_names = IndexMap.new()
+  wel.ts.adts_epoch = wel.ts.adts_epoch +% 1
+  if wel.ts.adts_epoch == 0 {
+    wel.ts.adts_epoch = 1
+  }
+  let has_lin = xp_adts_has_linear(adts)
+  var fns1: Vec<AnfFn> = Vec.with_capacity(1)
+  fns1.push(f0)
+  let prog0: AnfProgram = {
+    main: 1,
+    files: Vec.new(),
+    adts,
+    adt_keys,
+    check_ids: Vec.new(),
+    consts: Vec.new(),
+    statics: Vec.new(),
+    aborts: Vec.new(),
+    tail_calls: Vec.new(),
+    fns: fns1,
+    copy_params: Vec.new(),
+    fn_flags: Vec.new(),
+  }
+  let p1 = if has_lin {
+    let Ok(x) = PL.run_linear(prog0) else {
+      return false
+    }
+    x
+  } else {
+    prog0
+  }
+  let Ok(p2) = PO.run_own(p1) else {
+    return false
+  }
+  match PF.run_forward(p2) {
+    Ok(p3) => {
+      wel.ts.adts = p3.adts
+      wel.ts.keys = p3.adt_keys
+      true
+    }
+    Err(_) => false
+  }
+}
+
+fn xp_callees_clean(l: Loaded, wel: El) -> bool ! Alloc {
+  for ci in 0..wel.par_callees.len {
+    match wel.par_callees[ci].kind {
+      PckJob(_, cj, _) => {
+        if not xp_job_clean_in(l, wel, cj) {
+          return false
+        }
+      }
+      PckEq(_, ty, _, _) => {
+        if not xp_ty_clean(ty, XEL_CODEC_FUEL) {
+          return false
+        }
+      }
+    }
+  }
+  true
+}
+
+fn xp_consts_clean(wel: El) -> bool ! Alloc {
+  if wel.consts.len != wel.const_keys.len or wel.consts.len != wel.const_info.len {
+    return false
+  }
+  for i in 0..wel.consts.len {
+    if wel.const_keys[i].starts_with("__comptime#".as_bytes()) or
+      not xp_ty_clean(wel.consts[i].ty, XEL_CODEC_FUEL) {
+      return false
+    }
+  }
+  true
+}
+
+fn xp_enc_consts(wel: El, slots: Vec<ConstSlot>, mut w: XPW) ! Alloc {
+  let n = wel.consts.len
+  w.usize(n)
+  for i in 0..n {
+    if i < wel.const_info.len {
+      w.usize(wel.consts[i].func)
+      w.ty(wel.consts[i].ty, XEL_CODEC_FUEL)
+      let (nm, mod_id, dref) = wel.const_info[i]
+      w.bytes(nm)
+      w.usize(mod_id)
+      w.usize(dref.module)
+      w.usize(dref.decl)
+    }
+  }
+  w.usize(slots.len)
+  for slot in slots {
+    w.usize(slot.c)
+    w.u32(slot.l.raw)
+  }
+}
+
+/// Populate a SwissTable of constant keys already present in `el.const_keys`.
+pub fn xp_build_const_key_seen(el: El) -> XcSwiss ! Alloc {
+  var sw = xc_swiss_new(64)
+  for ci in 0..el.const_keys.len { xc_swiss_insert(&sw, el.const_keys[ci], ci) }
+  sw
+}
+
+fn xp_dec_consts(
+  mut el: El,
+  mut const_key_sw: XcSwiss,
+  buf: Vec<u8>,
+  mut r: XPR,
+  fn_remap: Vec<usize>,
+) -> Vec<ConstSlot> ! Alloc {
+  let n = r.usize(buf)
+  if r.bad or n > 65536 {
+    r.bad = true
+    return Vec.new()
+  }
+  var cmap: Vec<usize> = Vec.with_capacity(n)
+  for _ in 0..n {
+    let lfunc = r.usize(buf)
+    let ty = r.ty(buf, XEL_CODEC_FUEL)
+    let nm = r.bytes(buf)
+    let mod_id = r.usize(buf)
+    let dm = r.usize(buf)
+    let dd = r.usize(buf)
+    if r.bad or lfunc >= fn_remap.len {
+      r.bad = true
+      return Vec.new()
+    }
+    let gfunc = fn_remap[lfunc]
+    let key = format(f"{nm}@{mod_id}#{gfunc}")
+    let gcid = match xc_swiss_get(const_key_sw, key) {
+      Some(ci) => ci
+      None => {
+        let ci = el.consts.len
+        xc_swiss_insert(&const_key_sw, key, ci)
+        el.consts.push({ func: gfunc, ty })
+        el.const_keys.push(key)
+        el.const_info.push((nm, mod_id, { module: dm, decl: dd }))
+        ci
+      }
+    }
+    cmap.push(gcid)
+  }
+  let ns = r.usize(buf)
+  if r.bad or ns > 65536 {
+    r.bad = true
+    return Vec.new()
+  }
+  var out: Vec<ConstSlot> = Vec.with_capacity(ns)
+  for _ in 0..ns {
+    let lc = r.usize(buf)
+    let lraw = r.u32(buf)
+    if r.bad or lc >= cmap.len {
+      r.bad = true
+      return Vec.new()
+    }
+    out.push({ c: cmap[lc], l: lid(lraw) })
+  }
+  out
+}
+
+/// Elaborate one job in worker mode and append its binary IPC payload to `w`.
+/// Returns `false` when the job must fall back to sequential execution on the main thread.
+pub fn xp_run_one_job_into(
+  l: Loaded,
+  mut wel: El,
+  mut w: XPW,
+  job_key: Vec<u8>,
+  own job0: Job,
+  check_mode: bool,
+  is_check_job: bool,
+) -> bool ! Alloc {
+  xp_worker_reset_job(&wel, job_key)
+  var job = job0
+  let job_is_zc = job.decl.module < l.modules.len and
+    job.decl.decl < l.modules[job.decl.module].file.decls.len and
+      xc_decl_has_attr(l.modules[job.decl.module].file.decls[job.decl.decl], "zero_clone")
+  let job_is_clone = xc_is_std_clone_name(job.name) or xc_slice_ends_dot_clone(job.name)
+  job.index = 0
+  wel.checking = is_check_job
+  run_job(l, &wel, job)
+  wel.checking = false
+  let consts_bad = if check_mode or is_check_job {
+    wel.consts.len > 0
+  } else {
+    not xp_consts_clean(wel)
+  }
+  let need_seq = check_mode and (job_is_zc or job_is_clone) or
+    wel.par_need_seq or
+      wel.errors.len > 0 or
+        consts_bad or
+          wel.protos.len > 0 or
+            wel.fx_jobs.len > 0 or
+              wel.text_consts.len > 0 or
+                wel.text_errs.len > 0 or
+                  wel.aborts.len > 0 or
+                    wel.gone.len > 0 or wel.written.len > 0 or wel.check_jobs.len > 0
+  if need_seq or not xp_callees_clean(l, wel) {
+    return false
+  }
+  if is_check_job {
+    w.u8(3)
+    xp_enc_par_callees(wel, &w)
+    xp_enc_side_tables(wel, &w)
+    return true
+  }
+  if wel.fns.len == 0 {
+    return false
+  }
+  if check_mode {
+    var cs: Vec<(usize, Pos?)> = Vec.new()
+    XT.term_calls(wel.fns[0].body, &cs)
+    if not xp_worker_check_passes_one(l, &wel) {
+      return false
+    }
+    w.u8(2)
+    w.u32(wel.next_label)
+    w.u64(wel.steps)
+    xp_enc_par_callees(wel, &w)
+    w.usize(cs.len)
+    for elem in cs {
+      w.usize(elem.0 & 0xffffffff)
+      w.opos(elem.1)
+    }
+    xp_enc_side_tables(wel, &w)
+    return true
+  }
+  let f = wel.fns[0]
+  w.u8(1)
+  w.u32(wel.next_label)
+  w.u64(wel.steps)
+  xp_enc_par_callees(wel, &w)
+  w.usize(f.params.len)
+  for i in 0..f.params.len {
+    w.u32(f.params[i].l.raw)
+    w.u8(f.params[i].mode)
+  }
+  w.ty(f.ret, XEL_CODEC_FUEL)
+  w.usize(f.locals.len)
+  for i in 0..f.locals.len {
+    w.bytes(f.locals[i].name)
+    w.ty(f.locals[i].ty, XEL_CODEC_FUEL)
+    w.bool(f.locals[i].borrowed)
+    w.opos(f.locals[i].lent)
+  }
+  w.usize(wel.par_defined.len)
+  for i in 0..wel.par_defined.len { w.bool(wel.par_defined[i]) }
+  w.anf(f.body)
+  xp_enc_side_tables(wel, &w)
+  xp_enc_consts(wel, f.consts, &w)
+  w.pos_list(f.musttail_pos[..])
+  true
+}
+
+/// Run one `check_jobs` entry sequentially, preserving `root_steps`, `steps`, and `root`.
+pub fn xp_run_one_check_job_seq(l: Loaded, mut el: El, job: Job) ! Alloc {
+  let saved_steps = el.root_steps.clone()
+  let saved = el.steps
+  let saved_root = el.root
+  el.checking = true
+  run_job(l, &el, job)
+  el.checking = false
+  el.root_steps = saved_steps
+  el.steps = saved
+  el.root = saved_root
+}
+
+/// Mirror any newly added `el.const_keys` entries into `const_key_sw` starting at `synced`.
+pub fn xp_sync_const_key_swiss(el: El, mut const_key_sw: XcSwiss, mut synced: usize) ! Alloc {
+  let n = el.const_keys.len
+  while synced < n
+      decreases n - synced {
+    xc_swiss_insert(&const_key_sw, el.const_keys[synced], synced)
+    synced = synced + 1
+  }
+}
+
+/// Mirror any newly added `el.inst_map` entries into `inst_sw` starting at `synced`.
+pub fn xp_sync_inst_swiss(el: El, mut inst_sw: XcSwiss, mut synced: usize) ! Alloc {
+  let n = if el.inst_map.keys.len < el.inst_map.vals.len {
+    el.inst_map.keys.len
+  } else {
+    el.inst_map.vals.len
+  }
+  var key_buf: Vec<u8> = Vec.with_capacity(64)
+  while synced < n
+      decreases n - synced {
+    key_buf.clear()
+    el.inst_map.keys[synced].write_to(&key_buf)
+    xc_swiss_insert(&inst_sw, key_buf, el.inst_map.vals[synced])
+    synced = synced + 1
+  }
+}
+
+/// Populate a SwissTable of `name@module` keys already present in `el.unfolded`.
+pub fn xp_build_unfolded_seen(el: El) -> XcSwiss ! Alloc {
+  var unfolded_seen = xc_swiss_new(256)
+  for ui in 0..el.unfolded.len {
+    let uk = format(f"{el.unfolded[ui].0}@{el.unfolded[ui].1 as u64}")
+    xc_swiss_insert(&unfolded_seen, uk, 1)
+  }
+  unfolded_seen
+}
+
+/// Wrap `body0` with synthetic stub `AeCall` nodes for termination checking in check mode.
+fn xp_wrap_stub_calls(
+  own body0: AnfExpr,
+  call_g: Vec<usize>,
+  call_p: Vec<Pos?>,
+) -> AnfExpr ! Alloc {
+  var body = body0
+  var ci: usize = if call_g.len < call_p.len { call_g.len } else { call_p.len }
+  while ci > 0
+      invariant ci <= call_g.len and ci <= call_p.len
+      decreases ci {
+    ci = ci - 1
+    body = AeCall(lid(0), call_g[ci], Vec.new(), call_p[ci], body)
+  }
+  body
+}
+
+struct CalleeMerge {
+  hit_local: Vec<usize>
+  hit_g: Vec<usize>
+  miss_local: Vec<usize>
+  miss_is_eq: Vec<u8>
+  miss_keys: Vec<Vec<u8>>
+  miss_jobs: Vec<Job?>
+  miss_eq_tys: Vec<Ty?>
+  miss_eq_mods: Vec<usize>
+  miss_eq_sps: Vec<Span>
+  max_local: usize = 0
+}
+
+impl CalleeMerge {
+  fn decode(
+    l: Loaded,
+    mut el: El,
+    mut inst_sw: XcSwiss,
+    buf: Vec<u8>,
+    mut r: XPR,
+    record_hits: bool,
+  ) -> CalleeMerge ! Alloc {
+    let n_cal = r.usize(buf)
+    var m: CalleeMerge = {
+      hit_local: Vec.with_capacity(if record_hits { n_cal } else { 0 }),
+      hit_g: Vec.with_capacity(if record_hits { n_cal } else { 0 }),
+      miss_local: Vec.new(),
+      miss_is_eq: Vec.new(),
+      miss_keys: Vec.new(),
+      miss_jobs: Vec.with_capacity(2),
+      miss_eq_tys: Vec.with_capacity(2),
+      miss_eq_mods: Vec.new(),
+      miss_eq_sps: Vec.new(),
+      max_local: 0,
+    }
+    let zsp: Span = { line: 0, col: 0, start: 0, end: 0 }
+    let blim = if r.end_ <= buf.len { r.end_ } else { buf.len }
+    for _ in 0..n_cal {
+      if not r.bad {
+        let lidx = r.usize(buf)
+        if lidx > m.max_local {
+          m.max_local = lidx
+        }
+        let ctag = r.u8(buf)
+        if ctag == 0 {
+          m.decode_job_callee(l, &el, &inst_sw, buf, &r, blim, lidx, zsp, record_hits)
+        } else {
+          m.decode_eq_callee(&inst_sw, buf, &r, lidx, record_hits)
+        }
+      }
+    }
+    m
+  }
+
+  fn decode_job_callee(
+    mut self,
+    l: Loaded,
+    mut el: El,
+    mut inst_sw: XcSwiss,
+    buf: Vec<u8>,
+    mut r: XPR,
+    blim: usize,
+    lidx: usize,
+    zsp: Span,
+    record_hits: bool,
+  ) ! Alloc
+    requires blim <= buf.len
+  {
+    let kn = r.u32(buf) as usize
+    if r.bad or r.pos > blim or kn > blim - r.pos {
+      r.bad = true
+    } else {
+      let kp = r.pos
+      r.pos = kp + kn
+      let _ = r.bool(buf)
+      let jlen = r.u32(buf) as usize
+      if let Some(gidx) = xc_swiss_get(inst_sw, buf[kp..kp + kn]) {
+        if r.pos > r.end_ or jlen > r.end_ - r.pos {
+          r.bad = true
+        } else {
+          r.pos = r.pos + jlen
+        }
+        if record_hits {
+          self.hit_local.push(lidx)
+          self.hit_g.push(gidx)
+        }
+      } else {
+        let k_sl = buf[kp..kp + kn]
+        if let Some(gidx) = el.inst_map.get(k_sl) {
+          xc_swiss_insert(&inst_sw, k_sl, gidx)
+          if r.pos > r.end_ or jlen > r.end_ - r.pos {
+            r.bad = true
+          } else {
+            r.pos = r.pos + jlen
+          }
+          if record_hits {
+            self.hit_local.push(lidx)
+            self.hit_g.push(gidx)
+          }
+        } else {
+          let cj = xp_dec_job(l, &el, buf, &r)
+          self.miss_local.push(lidx)
+          self.miss_is_eq.push(0)
+          self.miss_keys.push(Vec.from_slice(k_sl))
+          self.miss_jobs.push(Some(cj))
+          self.miss_eq_tys.push(None)
+          self.miss_eq_mods.push(0)
+          self.miss_eq_sps.push(zsp)
+        }
+      }
+    }
+  }
+
+  fn decode_eq_callee(
+    mut self,
+    mut inst_sw: XcSwiss,
+    buf: Vec<u8>,
+    mut r: XPR,
+    lidx: usize,
+    record_hits: bool,
+  ) ! Alloc {
+    let k = r.bytes(buf)
+    let eq_ty = r.ty(buf, XEL_CODEC_FUEL)
+    let eq_mod = r.usize(buf)
+    let eq_sp = r.span(buf)
+    if let Some(gidx) = xc_swiss_get(inst_sw, k) {
+      if record_hits {
+        self.hit_local.push(lidx)
+        self.hit_g.push(gidx)
+      }
+    } else {
+      self.miss_local.push(lidx)
+      self.miss_is_eq.push(1)
+      self.miss_keys.push(k)
+      self.miss_jobs.push(None)
+      self.miss_eq_tys.push(Some(eq_ty))
+      self.miss_eq_mods.push(eq_mod)
+      self.miss_eq_sps.push(eq_sp)
+    }
+  }
+
+  fn build_remap(self, fidx: usize) -> Vec<usize> ! Alloc
+    requires self.max_local < 0x3fffffff
+  {
+    var fn_remap: Vec<usize> = Vec.filled(self.max_local + 1, 0)
+    if fn_remap.len > 0 {
+      fn_remap[0] = fidx
+    }
+    let n_hit = if self.hit_local.len < self.hit_g.len {
+      self.hit_local.len
+    } else {
+      self.hit_g.len
+    }
+    for hi in 0..n_hit {
+      let lidx = self.hit_local[hi]
+      if lidx < fn_remap.len {
+        fn_remap[lidx] = self.hit_g[hi]
+      }
+    }
+    fn_remap
+  }
+
+  fn register_misses(
+    mut self,
+    l: Loaded,
+    mut el: El,
+    mut inst_sw: XcSwiss,
+    mut fn_remap: Vec<usize>,
+  ) -> bool ! Alloc {
+    let n_miss = self.miss_local.len
+    if self.miss_is_eq.len != n_miss or
+      self.miss_keys.len != n_miss or
+        self.miss_eq_mods.len != n_miss or self.miss_eq_sps.len != n_miss {
+      return false
+    }
+    if n_miss == 0 {
+      return true
+    }
+    var rev_cjobs: Vec<Job?> = Vec.with_capacity(n_miss)
+    let ncj = self.miss_jobs.len
+    for _ in 0..ncj {
+      if let Some(x) = self.miss_jobs.pop() { rev_cjobs.push(x) }
+    }
+    var rev_eqtys: Vec<Ty?> = Vec.with_capacity(n_miss)
+    let neq = self.miss_eq_tys.len
+    for _ in 0..neq {
+      if let Some(x) = self.miss_eq_tys.pop() { rev_eqtys.push(x) }
+    }
+    for ci in 0..n_miss {
+      let lidx = self.miss_local[ci]
+      let cj_opt: Job? = rev_cjobs.pop() ?: None
+      let eqty_opt: Ty? = rev_eqtys.pop() ?: None
+      if self.miss_is_eq[ci] != 0 {
+        let gidx = if let Some(existing) = xc_swiss_get(inst_sw, self.miss_keys[ci]) {
+          existing
+        } else {
+          let Some(eq_ty) = eqty_opt else {
+            return false
+          }
+          let Ok(ng) = eq_fn(
+            l,
+            &el,
+            eq_ty,
+            env_new(self.miss_eq_mods[ci], Vec.new()),
+            self.miss_eq_sps[ci],
+          ) else {
+            return false
+          }
+          xc_swiss_insert(&inst_sw, self.miss_keys[ci], ng)
+          ng
+        }
+        if lidx < fn_remap.len {
+          fn_remap[lidx] = gidx
+        }
+      } else if let Some(cj) = cj_opt {
+        match register_par_job(l, &el, self.miss_keys[ci], cj) {
+          Some(gidx) => {
+            xc_swiss_insert(&inst_sw, self.miss_keys[ci], gidx)
+            if lidx < fn_remap.len {
+              fn_remap[lidx] = gidx
+            }
+          }
+          _ => {
+            return false
+          }
+        }
+      }
+    }
+    true
+  }
+}
+
+fn xp_ty_needs_rt_reg(el: El, t: Ty) -> bool {
+  match t {
+    TBool | TUnit | TNever | TStr | TChar | TInt(_) | TF32 | TF64 | TParam(_) => false
+    TSlice(e) | TVec(e) | TBox(e) => xp_ty_needs_rt_reg(el, e)
+    TTuple(ts) => {
+      for x in ts {
+        if xp_ty_needs_rt_reg(el, x) {
+          return true
+        }
+      }
+      false
+    }
+    TArray(e, n) => if n is TNatlit(_) or n is TParam(_) { xp_ty_needs_rt_reg(el, e) } else { true }
+    TSimd(n, e) => if n is TNatlit(_) { xp_ty_needs_rt_reg(el, e) } else { true }
+    TAdt(nm, args) => not (args.is_empty and el.ts.keys.contains(nm))
+    _ => true
+  }
+}
+
+fn xp_dec_fn_payload(
+  l: Loaded,
+  mut el: El,
+  buf: Vec<u8>,
+  mut r: XPR,
+  tag: u8,
+  fn_remap: Vec<usize>,
+  label_off: u32,
+) -> (Vec<Param>, Ty, Vec<LocalDecl>, AnfExpr) ! Alloc {
+  var params: Vec<Param> = Vec.new()
+  var ret: Ty = TUnit
+  var locals: Vec<LocalDecl> = Vec.new()
+  var body: AnfExpr = AeVal(AConst(KUnit, TUnit), None)
+  if tag == 2 {
+    let ncs = r.usize(buf)
+    var call_g: Vec<usize> = Vec.with_capacity(ncs)
+    var call_p: Vec<Pos?> = Vec.with_capacity(ncs)
+    for _ in 0..ncs {
+      if not r.bad {
+        let g0 = r.usize(buf)
+        call_g.push(if g0 < fn_remap.len { fn_remap[g0] } else { g0 })
+        call_p.push(r.opos(buf))
+      }
+    }
+    if ncs > 0 {
+      locals.push({ name: b"_".to_vec(), ty: TUnit, borrowed: false, lent: None })
+      body = xp_wrap_stub_calls(body, call_g, call_p)
+    }
+  } else {
+    let np = r.usize(buf)
+    params = Vec.with_capacity(np)
+    for _ in 0..np {
+      if not r.bad {
+        let pl = lid(r.u32(buf))
+        params.push({ l: pl, mode: r.u8(buf) })
+      }
+    }
+    ret = r.ty(buf, XEL_CODEC_FUEL)
+    let nl = r.usize(buf)
+    locals = Vec.with_capacity(nl)
+    for _ in 0..nl {
+      if not r.bad {
+        let nm = r.bytes(buf)
+        let ty = r.ty(buf, XEL_CODEC_FUEL)
+        let bor_ = r.bool(buf)
+        locals.push({ name: nm, ty, borrowed: bor_, lent: r.opos(buf) })
+      }
+    }
+    let ndef = r.usize(buf)
+    for i in 0..ndef {
+      if not r.bad and r.bool(buf) and i < locals.len and xp_ty_needs_rt_reg(el, locals[i].ty) {
+        check_runtime_type(l, &el.ts, locals[i].ty).ignore()
+      }
+    }
+    body = r.anf_remap(buf, fn_remap, label_off)
+  }
+  (params, ret, locals, body)
+}
+
+/// Deterministic main-thread merge of one parallel job result (`tag == 1` or `tag == 2`).
+pub fn xp_merge_job_result(
+  l: Loaded,
+  mut el: El,
+  mut inst_sw: XcSwiss,
+  mut unfolded_seen: XcSwiss,
+  mut const_key_sw: XcSwiss,
+  job: Job,
+  buf: Vec<u8>,
+  boff: usize,
+  bend: usize,
+) -> bool ! Alloc {
+  if not (boff < bend and bend <= buf.len) {
+    return false
+  }
+  let fidx = job.index
+  if fidx >= el.fns.len {
+    return false
+  }
+  var r = XPR.new(boff, bend)
+  let tag = r.u8(buf)
+  if tag != 1 and tag != 2 {
+    return false
+  }
+  let labels_used = r.u32(buf)
+  let steps_used = r.u64(buf)
+  var cm = CalleeMerge.decode(l, &el, &inst_sw, buf, &r, true)
+  if r.bad or cm.max_local >= 0x3fffffff {
+    return false
+  }
+  if el.mod_names.len != l.modules.len {
+    el.mod_names = module_names(l)
+  }
+  el
+    .fn_decls
+    .push({
+      index: fidx,
+      decl: { module: job.decl.module, decl: job.decl.decl },
+      module: job.module,
+      name: job.name.clone(),
+    })
+  var fn_remap = cm.build_remap(fidx)
+  if not cm.register_misses(l, &el, &inst_sw, &fn_remap) {
+    return false
+  }
+  let label_off = el.next_label
+  el.next_label = el.next_label +% labels_used
+  let (params, ret, locals, body) = xp_dec_fn_payload(l, &el, buf, &r, tag, fn_remap, label_off)
+  xp_dec_side_tables(&el, &unfolded_seen, buf, &r)
+  let merged_consts = if tag == 1 {
+    xp_dec_consts(&el, &const_key_sw, buf, &r, fn_remap)
+  } else {
+    Vec.new()
+  }
+  let musttail_pos = if tag == 1 { r.pos_list(buf) } else { Vec.new() }
+  if r.bad or fidx >= el.fns.len {
+    return false
+  }
+  el.fns[fidx].params = params
+  el.fns[fidx].locals = locals
+  el.fns[fidx].consts = merged_consts
+  el.fns[fidx].body = body
+  el.fns[fidx].ret = ret
+  el.fns[fidx].musttail_pos = musttail_pos
+  if steps_used > 0 {
+    let dm = job.decl.module
+    let dd = job.decl.decl
+    if dm < l.modules.len and dd < l.modules[dm].file.decls.len {
+      count_for(&el, job.name, job.module, budget_of(l.modules[dm].file.decls[dd].attrs))
+    }
+    el.steps = el.steps +% steps_used
+  }
+  true
+}
+
+/// Deterministic main-thread merge of one parallel `check_jobs` result (`tag == 3`).
+pub fn xp_merge_check_job_result(
+  l: Loaded,
+  mut el: El,
+  mut inst_sw: XcSwiss,
+  mut unfolded_seen: XcSwiss,
+  buf: Vec<u8>,
+  boff: usize,
+  bend: usize,
+) -> bool ! Alloc {
+  if not (boff < bend and bend <= buf.len) {
+    return false
+  }
+  var r = XPR.new(boff, bend)
+  if r.u8(buf) != 3 {
+    return false
+  }
+  var cm = CalleeMerge.decode(l, &el, &inst_sw, buf, &r, false)
+  if r.bad {
+    return false
+  }
+  if el.mod_names.len != l.modules.len {
+    el.mod_names = module_names(l)
+  }
+  var no_remap: Vec<usize> = Vec.new()
+  if not cm.register_misses(l, &el, &inst_sw, &no_remap) {
+    return false
+  }
+  xp_dec_side_tables(&el, &unfolded_seen, buf, &r)
+  not r.bad
+}
+
+/// Construct an empty placeholder `Job` used with `replace` when moving jobs out of queues.
+pub fn xp_empty_job() -> Job ! Alloc {
+  {
+    index: 0,
+    name: Vec.new(),
+    module: 0,
+    decl: { module: 0, decl: 0 },
+    names: Vec.new(),
+    binds: Vec.new(),
+    ret: TUnit,
+    origin: Vec.new(),
+    depth: 0,
+    root: Vec.new(),
+    inh: Vec.new(),
+    chain: Vec.new(),
+  }
+}
+
+/// Move job at index `ji` out of `el.jobs`, advancing `el.job_head`.
+pub fn xp_take_job_at(mut el: El, ji: usize) -> Job? ! Alloc {
+  if ji < el.jobs.len {
+    el.job_head = ji + 1
+    Some(replace(&el.jobs[ji], xp_empty_job()))
+  } else {
+    None
+  }
+}
+
+/// Move the next job out of `el.check_jobs`, advancing `el.check_head`.
+pub fn xp_take_check_job(mut el: El) -> Job? ! Alloc {
+  let ci = el.check_head
+  if ci < el.check_jobs.len {
+    el.check_head = ci + 1
+    Some(replace(&el.check_jobs[ci], xp_empty_job()))
+  } else {
+    None
+  }
+}
+
+/// Sequentially drain tiny workloads until `rem_jobs + rem_checks >= threshold` or queues empty.
+pub fn xp_warmup_small_jobs(l: Loaded, mut el: El, threshold: usize) ! Alloc {
+  let max_steps: usize = if threshold < 8 {
+    32
+  } else if threshold <= 1024 {
+    threshold * 4
+  } else {
+    4096
+  }
+  for _ in 0..max_steps {
+    if el.job_head >= el.jobs.len and el.check_head >= el.check_jobs.len or el.errors.len >= 20 {
+      break
+    }
+    let rem_j = if el.jobs.len > el.job_head { el.jobs.len - el.job_head } else { 0 }
+    let rem_c = if el.check_jobs.len > el.check_head {
+      el.check_jobs.len - el.check_head
+    } else {
+      0
+    }
+    if rem_j >= threshold or rem_c >= threshold or rem_j + rem_c >= threshold {
+      break
+    }
+    if el.job_head < el.jobs.len {
+      if let Some(job) = xp_take_job_at(&el, el.job_head) { run_job(l, &el, job) }
+    } else if let Some(job) = xp_take_check_job(&el) {
+      xp_run_one_check_job_seq(l, &el, job)
+    }
+  }
+}
+
+fn xp_decl_weight(l: Loaded, j: Job) -> u32 {
+  let dm = j.decl.module
+  let dd = j.decl.decl
+  if dm >= l.modules.len or dd >= l.modules[dm].file.decls.len {
+    return 1
+  }
+  let sp = l.modules[dm].file.decls[dd].span
+  if sp.end >= sp.start { sp.end - sp.start } else { 1 }
+}
+
+/// Collect indices of clean, non-effect-handler jobs in `jobs[start .. start + wlen]`.
+pub fn xp_collect_clean_from(
+  l: Loaded,
+  el: El,
+  jobs: Vec<Job>,
+  start: usize,
+  wlen: usize,
+) -> Vec<usize> ! Alloc {
+  var clean_js: Vec<usize> = Vec.with_capacity(wlen)
+  for k in 0..wlen {
+    if start <= jobs.len and k < jobs.len - start {
+      let ji = start + k
+      let fidx = jobs[ji].index
+      if fidx < el.fns.len and
+        not xp_job_is_fx(el, jobs[ji], el.fns[fidx].display) and xp_job_clean_in(l, el, jobs[ji]) {
+        clean_js.push(ji)
+      }
+    }
+  }
+  clean_js
+}
+
+fn xp_weighted_gt(a: (u32, usize), b: (u32, usize)) -> bool = a.0 > b.0
+
+/// Sort `(weight, job_index)` entries descending by weight using `std.sort`'s `Vec.sort_by`.
+fn xp_sort_weighted_desc(mut entries: Vec<(u32, usize)>) {
+  proof {
+    reveal StrictWeakOrder
+  }
+  Vec.sort_by(xp_weighted_gt, &entries)
+}
+
+/// Sort clean job indices descending by declaration span weight so heavy functions start first.
+pub fn xp_sort_clean_from(l: Loaded, jobs: Vec<Job>, own clean0: Vec<usize>) -> Vec<usize> ! Alloc {
+  let nc = clean0.len
+  if nc <= 1 {
+    return clean0
+  }
+  var entries: Vec<(u32, usize)> = Vec.with_capacity(nc)
+  for i in 0..nc {
+    let ji = clean0[i]
+    let w = if ji < jobs.len { xp_decl_weight(l, jobs[ji]) } else { 1 }
+    entries.push((w, ji))
+  }
+  xp_sort_weighted_desc(&entries)
+  var out: Vec<usize> = Vec.with_capacity(nc)
+  for entry in entries { out.push(entry.1) }
+  out
+}
+
+/// Build canonical job-offset -> LPT worker-slot map (`0xffffffff` = sequential fallback).
+pub fn xp_wave_slot_map(clean_js: Vec<usize>, wstart: usize, wlen: usize) -> Vec<usize> ! Alloc {
+  let nc = clean_js.len
+  var slot_of: Vec<usize> = Vec.filled(wlen, 0xffffffff)
+  var s: usize = 0
+  while s < nc
+      decreases nc - s {
+    let ji = clean_js[s]
+    if ji >= wstart and ji - wstart < slot_of.len {
+      slot_of[ji - wstart] = s
+    }
+    s = s + 1
+  }
+  slot_of
+}
+
+/// Serialize `clean_js` from `jobs` into a contiguous IPC byte buffer and `(start, end)` offset
+/// table.
+pub fn xp_encode_jobs_from(
+  el: El,
+  jobs: Vec<Job>,
+  clean_js: Vec<usize>,
+) -> (XPW, Vec<u64>) ! Alloc {
+  let nc = clean_js.len
+  var jw = XPW.new(nc * 256 + 256)
+  var offs: Vec<u64> = Vec.filled(nc * 2, 0)
+  var s: usize = 0
+  while s < nc
+      decreases nc - s {
+    let ji = clean_js[s]
+    let st_off = jw.buf.len as u64
+    if ji < jobs.len {
+      let fidx = jobs[ji].index
+      if fidx < el.fns.len {
+        jw.bytes(el.fns[fidx].display)
+        xp_enc_job(el, &jw, jobs[ji])
+      }
+    }
+    let en_off = jw.buf.len as u64
+    if s * 2 + 1 < offs.len {
+      offs[s * 2] = st_off
+      offs[s * 2 + 1] = en_off
+    }
+    s = s + 1
+  }
+  (jw, offs)
+}
+
+test "xp_sort_weighted_desc orders entries descending by weight" {
+  var entries: Vec<(u32, usize)> =
+    Vec.new().push((5, 10)).push((40, 11)).push((10, 12)).push((99, 13)).push((1, 14))
+  xp_sort_weighted_desc(&entries)
+  assert_eq(entries[0].1, 13)
+  assert_eq(entries[1].1, 11)
+  assert_eq(entries[2].1, 12)
+  assert_eq(entries[3].1, 10)
+  assert_eq(entries[4].1, 14)
+  assert_eq(entries[0].0, 99)
+  assert_eq(entries[4].0, 1)
+}
+
+test "xp_wave_slot_map maps clean offsets and leaves skipped offsets at sentinel" {
+  let clean: Vec<usize> = Vec.new().push(13).push(10).push(12)
+  let smap = xp_wave_slot_map(clean, 10, 5)
+  assert_eq(smap.len, 5)
+  assert_eq(smap[0], 1)
+  assert_eq(smap[1], 0xffffffff)
+  assert_eq(smap[2], 2)
+  assert_eq(smap[3], 0)
+  assert_eq(smap[4], 0xffffffff)
+}
+
+test "xp_wrap_stub_calls wraps calls in canonical order" {
+  let gs: Vec<usize> = Vec.new().push(7).push(9)
+  let ps: Vec<Pos?> = Vec.new().push(None).push(None)
+  let wrapped = xp_wrap_stub_calls(AeVal(AConst(KUnit, TUnit), None), gs, ps)
+  let ok = match wrapped {
+    AeCall(_, g0, _, _, AeCall(_, g1, _, _, AeVal(_, _))) => g0 == 7 and g1 == 9
+    _ => false
+  }
+  assert_eq(ok, true)
+}

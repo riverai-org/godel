@@ -1,0 +1,1229 @@
+//! Capability-checked POSIX subprocess execution.
+//!
+//! Runs child processes directly on Linux syscalls (`std.sys`: `pipe2`, `clone`,
+//! `dup3`, `execve`, `fcntl`, `ppoll`, `read`, `write`, `close`, `wait4`,
+//! `exit_group`) and macOS runtime shims without C libc wrappers.
+//!
+//! - `Command.output` and `Command.status_inherit` require `! {IO, Alloc}`.
+//! - `Command.output_via` and `Command.status_via` delegate to `effect Process`
+//!   for mocking and sandboxing.
+//! - `Proc.validate_command`, `Proc.encode_cstr`, `Proc.encode_env_entry`, and
+//!   `Proc.ptr_table_bytes` enforce NUL-free C-string framing and bounded
+//!   `argv`/`envp` tables before creating OS resources.
+//! - `Command.output` multiplexes `stdin`, `stdout`, and `stderr` with
+//!   `O_NONBLOCK` and `ppoll`/`poll` to avoid pipe-buffer deadlocks on large stdin.
+//!
+//! ```godel
+//! import std.process.{Command, Proc}
+//!
+//! test "validate a command" {
+//!   let cmd = Command.new("/bin/echo").arg("hello")
+//!   assert_ok(Proc.validate_command(cmd))
+//! }
+//! ```
+module std.process
+import std.io.{IO}
+import std.slice.*
+import std.sync.{linux_syscall6, raw_load_u64, raw_load_u8, raw_store_u64, slice_mut_ptr, slice_ptr}
+import std.sys.{
+  ArchUnsupported,
+  Sys,
+  sys_close,
+  sys_dup3,
+  sys_execve,
+  sys_exit_group,
+  sys_fcntl,
+  sys_fork_or_clone,
+  sys_pipe2,
+  sys_ppoll,
+  sys_read,
+  sys_wait4,
+  sys_write,
+}
+import std.text.*
+import std.vec.*
+
+inline const PROC_SIGCHLD: u64 = 17
+inline const PROC_O_NONBLOCK: u64 = 0x800
+inline const PROC_O_CLOEXEC: u64 = 0x80000
+inline const PROC_F_SETFL: u64 = 4
+inline const PROC_POLLIN: u16 = 0x0001
+inline const PROC_POLLOUT: u16 = 0x0004
+inline const PROC_POLLERR: u16 = 0x0008
+inline const PROC_POLLHUP: u16 = 0x0010
+inline const PROC_POLLNVAL: u16 = 0x0020
+inline const PROC_IO_SPIN_LIMIT: usize = 10000000
+
+/// Errors produced while validating or executing a child process.
+pub enum ProcErr {
+  ProcEmptyProgram
+  ProcInteriorNul
+  ProcInvalidEnvKey
+  ProcTooManyArgs
+  ProcTooManyEnv
+  ProcArgTooLong
+  ProcPipeFailed(errno: i32)
+  ProcForkFailed(errno: i32)
+  ProcExecNotFound
+  ProcExecPermissionDenied
+  ProcExecFailed(errno: i32)
+  ProcIoFailed(errno: i32)
+  ProcWaitFailed(errno: i32)
+  ProcUnsupportedBackend
+} deriving(Eq, Show)
+
+/// Captured exit status and standard output/error streams of a completed child process.
+pub struct ProcOutput {
+  status: i32
+  stdout: Vec<u8>
+  stderr: Vec<u8>
+} deriving(Eq)
+
+impl ProcOutput {
+  /// True if the child exited cleanly with status `0`.
+  pub fn success(self) -> bool = self.status == 0
+}
+
+/// Subprocess validation, C-string framing, and OS error helpers.
+pub struct Proc {
+}
+
+impl Proc {
+  /// Return a human-readable error label and optional OS errno (`0` if N/A) for `pe`.
+  pub fn err_detail(pe: ProcErr) -> (str, i32) {
+    match pe {
+      ProcEmptyProgram => ("empty program path", 0)
+      ProcInteriorNul => ("interior NUL byte in argv/env", 0)
+      ProcInvalidEnvKey => ("invalid environment key", 0)
+      ProcTooManyArgs => ("too many arguments", 0)
+      ProcTooManyEnv => ("too many environment variables", 0)
+      ProcArgTooLong => ("argument or environment variable too long", 0)
+      ProcUnsupportedBackend => ("unsupported OS process backend", 0)
+      ProcPipeFailed(e) => ("pipe failed", e)
+      ProcForkFailed(e) => ("fork failed", e)
+      ProcExecNotFound => ("execve ENOENT (not found)", 2)
+      ProcExecPermissionDenied => ("execve EACCES (permission denied)", 13)
+      ProcExecFailed(e) => ("execve failed", e)
+      ProcIoFailed(e) => ("process io failed", e)
+      ProcWaitFailed(e) => ("waitpid failed", e)
+    }
+  }
+}
+
+/// Builder describing a POSIX subprocess invocation.
+pub struct Command {
+  program: Vec<u8>
+  args: Vec<Vec<u8>>
+  envs: Vec<Vec<u8>>
+  stdin: Vec<u8>
+}
+
+/// Capability effect for spawning external processes (allows mocking/sandboxing).
+pub effect Process {
+  fn exec_output(program: Slice<u8>, argc: usize, stdin: Slice<u8>) -> Result<ProcOutput, ProcErr>
+  fn exec_status(program: Slice<u8>, argc: usize, stdin: Slice<u8>) -> Result<i32, ProcErr>
+}
+
+fn proc_copy_slice(src: Slice<u8>) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(src.len)
+  var i: usize = 0
+  while i < src.len
+      invariant hi: i <= src.len
+      decreases src.len - i {
+    out.push(src[i])
+    i += 1
+  }
+  out
+}
+
+impl Command {
+  /// Create a new `Command` targeting the executable path `program` (e.g. `"/bin/echo"`).
+  pub fn new(program: str) -> Command ! Alloc {
+    {
+      program: proc_copy_slice(program.as_bytes),
+      args: Vec.new(),
+      envs: Vec.new(),
+      stdin: Vec.new(),
+    }
+  }
+
+  /// Create a new `Command` targeting the executable path given as raw bytes.
+  pub fn new_bytes(program: Slice<u8>) -> Command ! Alloc {
+    { program: proc_copy_slice(program), args: Vec.new(), envs: Vec.new(), stdin: Vec.new() }
+  }
+
+  /// Append one UTF-8 string argument (`argv[k]`) to `cmd`.
+  pub fn arg(own self, a: str) -> Command ! Alloc {
+    var c = self
+    c.args.push(proc_copy_slice(a.as_bytes))
+    c
+  }
+
+  /// Append one raw-byte argument (`argv[k]`) to `cmd`.
+  pub fn arg_bytes(own self, a: Slice<u8>) -> Command ! Alloc {
+    var c = self
+    c.args.push(proc_copy_slice(a))
+    c
+  }
+
+  /// Append one `KEY=VAL` environment variable entry (`envp[k]`) to `cmd`.
+  pub fn env(own self, key: str, val: str) -> Command ! Alloc {
+    Command.env_bytes(self, key.as_bytes, val.as_bytes)
+  }
+
+  /// Append one raw-byte `KEY=VAL` environment variable entry to `cmd`.
+  pub fn env_bytes(own cmd: Command, key: Slice<u8>, val: Slice<u8>) -> Command ! Alloc {
+    var c = cmd
+    var entry: Vec<u8> = Vec.with_capacity(key.len + 1 + val.len)
+    var i: usize = 0
+    while i < key.len
+        invariant hi: i <= key.len
+        decreases key.len - i {
+      entry.push(key[i])
+      i += 1
+    }
+    entry.push(b'=')
+    var j: usize = 0
+    while j < val.len
+        invariant hj: j <= val.len
+        decreases val.len - j {
+      entry.push(val[j])
+      j += 1
+    }
+    c.envs.push(entry)
+    c
+  }
+
+  /// Set the bytes piped to the child's standard input (`fd 0`).
+  pub fn stdin_bytes(own self, data: Slice<u8>) -> Command ! Alloc {
+    var c = self
+    c.stdin = proc_copy_slice(data)
+    c
+  }
+
+  /// Set the UTF-8 string piped to the child's standard input (`fd 0`).
+  pub fn stdin_str(own self, s: str) -> Command ! Alloc = Command.stdin_bytes(self, s.as_bytes)
+}
+
+impl Proc {
+  /// True iff `s` contains an embedded NUL (`0`) byte.
+  pub fn has_nul(s: Slice<u8>) -> bool
+    ensures clean: result == false ==> (forall i => i < s.len ==> s[i] != 0)
+  {
+    var i: usize = 0
+    while i < s.len
+        invariant hi: i <= s.len
+        invariant hclean: forall j => j < i ==> s[j] != 0
+        decreases s.len - i {
+      if s[i] == 0 {
+        return true
+      }
+      i += 1
+    }
+    false
+  }
+
+  /// Validate a C-string input buffer: length `<= 65535`, non-empty unless
+  /// `allow_empty` is true, and zero interior NUL bytes.
+  /// Returns `ProcEmptyProgram`, `ProcArgTooLong`, or `ProcInteriorNul` on failure.
+  @[allow(bool_simplifiable)]
+  pub fn validate_cstr(s: Slice<u8>, allow_empty: bool) -> Result<Unit, ProcErr>
+    ensures spec: match result {
+      Ok(_) => {
+        s.len <= 65535 and
+          (allow_empty == true or s.len > 0) and (forall i => i < s.len ==> s[i] != 0)
+      }
+      Err(_) => true
+    }
+  {
+    if allow_empty == true {
+      ()
+    } else if s.len == 0 {
+      return Err(ProcEmptyProgram)
+    }
+    if s.len > 65535 {
+      return Err(ProcArgTooLong)
+    }
+    let hn = Proc.has_nul(s)
+    if hn == false { Ok() } else { Err(ProcInteriorNul) }
+  }
+
+  /// Encode a validated NUL-free byte slice into a NUL-terminated C string buffer.
+  /// Writes `s.len` bytes followed by a trailing NUL terminator and returns `s.len + 1`.
+  fn encode_cstr_into(s: Slice<u8>, mut dst: Slice<u8>) -> usize
+    requires bounded: s.len <= 65535 and dst.len >= s.len + 1
+    requires no_nul: forall i => i < s.len ==> s[i] != 0
+    ensures len_eq: result == s.len + 1 and dst.len == old(dst).len
+    ensures nul_term: dst[s.len] == 0
+    ensures prefix_eq: forall i => i < s.len ==> dst[i] == s[i]
+    ensures no_interior_nul: forall i => i < s.len ==> dst[i] != 0
+  {
+    var i: usize = 0
+    while i < s.len
+        invariant hi: i <= s.len and dst.len == old(dst).len and dst.len >= s.len + 1
+        invariant hbytes: forall j => j < i ==> dst[j] == s[j] and dst[j] != 0
+        decreases s.len - i {
+      dst[i] = s[i]
+      i += 1
+    }
+    dst[s.len] = 0
+    s.len + 1
+  }
+
+  /// Allocate and encode a validated NUL-free byte slice into an owned NUL-terminated C string.
+  pub fn encode_cstr(s: Slice<u8>) -> Vec<u8> ! Alloc
+    requires bounded: s.len <= 65535
+    requires no_nul: forall i => i < s.len ==> s[i] != 0
+  {
+    var out: Vec<u8> = Vec.filled(s.len + 1, 0)
+    if out.len >= s.len + 1 {
+      let _ = Proc.encode_cstr_into(s, &out[..])
+    }
+    out
+  }
+
+  /// Encode a validated `KEY=VAL` environment entry into a NUL-terminated C string buffer.
+  /// Writes `key`, `'='`, `val`, and a trailing NUL byte, returning `key.len + 1 + val.len + 1`.
+  fn encode_env_into(key: Slice<u8>, val: Slice<u8>, mut dst: Slice<u8>) -> usize
+    requires key_ok: key.len > 0 and key.len <= 65535
+    requires val_ok: val.len <= 65535
+    requires dst_ok: dst.len >= key.len + 1 + val.len + 1
+    requires key_clean: forall i => i < key.len ==> key[i] != 0 and key[i] != b'='
+    requires val_clean: forall i => i < val.len ==> val[i] != 0
+    ensures len_eq: result == key.len + 1 + val.len + 1 and dst.len == old(dst).len
+    ensures eq_sep: dst[key.len] == b'='
+    ensures nul_term: dst[key.len + 1 + val.len] == 0
+    ensures no_interior_nul: forall i => i < key.len + 1 + val.len ==> dst[i] != 0
+  {
+    var i: usize = 0
+    while i < key.len
+        invariant hi: i <= key.len and
+          dst.len == old(dst).len and dst.len >= key.len + 1 + val.len + 1
+        invariant hclean: forall k => k < i ==> dst[k] != 0
+        decreases key.len - i {
+      dst[i] = key[i]
+      i += 1
+    }
+    dst[key.len] = b'='
+    var j: usize = 0
+    while j < val.len
+        invariant hj: j <= val.len and
+          dst.len == old(dst).len and dst.len >= key.len + 1 + val.len + 1
+        invariant heq: dst[key.len] == b'='
+        invariant hclean2: forall k => k < key.len + 1 + j ==> dst[k] != 0
+        decreases val.len - j {
+      dst[key.len + 1 + j] = val[j]
+      j += 1
+    }
+    dst[key.len + 1 + val.len] = 0
+    key.len + 1 + val.len + 1
+  }
+
+  /// Allocate and encode a validated `KEY=VAL` environment entry into an owned C string.
+  pub fn encode_env_entry(key: Slice<u8>, val: Slice<u8>) -> Vec<u8> ! Alloc
+    requires key_ok: key.len > 0 and key.len <= 65535
+    requires val_ok: val.len <= 65535
+    requires key_clean: forall i => i < key.len ==> key[i] != 0 and key[i] != b'='
+    requires val_clean: forall i => i < val.len ==> val[i] != 0
+  {
+    let total = key.len + 1 + val.len + 1
+    var out: Vec<u8> = Vec.filled(total, 0)
+    if out.len >= total {
+      let _ = Proc.encode_env_into(key, val, &out[..])
+    }
+    out
+  }
+
+  /// Byte size of a NULL-terminated 64-bit pointer table (`argv` or `envp`) for `count` entries.
+  pub fn ptr_table_bytes(count: usize) -> usize
+    requires bounded: count <= 1025
+    ensures exact: result == (count + 1) * 8
+    ensures aligned: result % 8 == 0
+    ensures null_slot_fits: count * 8 + 8 <= result
+  { (count + 1) * 8 }
+
+  /// Verified byte offset of slot `idx` (including the trailing NULL slot `idx == count`).
+  pub fn ptr_slot_offset(idx: usize, count: usize) -> usize
+    requires in_range: idx <= count and count <= 1025
+    ensures exact: result == idx * 8
+    ensures aligned: result % 8 == 0
+    ensures fits: result + 8 <= (count + 1) * 8
+  { idx * 8 }
+
+  /// Validate an entire `Command` before creating any OS pipes or spawning a child.
+  pub fn validate_command(cmd: Command) -> Result<Unit, ProcErr>
+    ensures spec: match result {
+      Ok(_) => {
+        cmd.program.len > 0 and
+          cmd.program.len <= 65535 and cmd.args.len <= 1024 and cmd.envs.len <= 1024
+      }
+      Err(_) => true
+    }
+  {
+    let _ = Proc.validate_cstr(cmd.program, false)?
+    if cmd.args.len > 1024 {
+      return Err(ProcTooManyArgs)
+    }
+    if cmd.envs.len > 1024 {
+      return Err(ProcTooManyEnv)
+    }
+    var i: usize = 0
+    while i < cmd.args.len
+        invariant hi: i <= cmd.args.len
+        decreases cmd.args.len - i {
+      let _ = Proc.validate_cstr(cmd.args[i], true)?
+      i += 1
+    }
+    var j: usize = 0
+    while j < cmd.envs.len
+        invariant hj: j <= cmd.envs.len
+        decreases cmd.envs.len - j {
+      let _ = Proc.validate_cstr(cmd.envs[j], false)?
+      j += 1
+    }
+    Ok()
+  }
+
+  /// Decode a Linux `wait4` `wstatus` word into a POSIX exit code (`0..255`).
+  /// Normal exit returns `WEXITSTATUS(wstatus)`; signal death returns `128 + WTERMSIG(wstatus)`.
+  pub fn decode_wait_status(wstatus: u32) -> i32
+    ensures range: result >= 0 and result <= 255
+  {
+    let sig: u32 = wstatus & 0x7f
+    if sig == 0 {
+      let shifted: u32 = wstatus >> 8
+      let code: u32 = shifted & 0xff
+      code as i32
+    } else {
+      let sc: u32 = 128 + sig
+      sc as i32
+    }
+  }
+
+  /// Classify a positive Linux `errno` reported across the `O_CLOEXEC` exec-error pipe.
+  pub fn classify_exec_errno(err: i32) -> ProcErr
+    ensures enoent: err == 2 ==> result == ProcExecNotFound
+    ensures eacces: err == 13 ==> result == ProcExecPermissionDenied
+  {
+    if err == 2 {
+      ProcExecNotFound
+    } else if err == 13 {
+      ProcExecPermissionDenied
+    } else {
+      ProcExecFailed(err)
+    }
+  }
+
+  /// Read a 32-bit little-endian integer from `buf[off..off+4)`.
+  pub fn read_u32_le(buf: Slice<u8>, off: usize) -> u32
+    requires fits: off + 4 <= buf.len
+  {
+    let b0 = buf[off] as u32
+    let b1 = (buf[off + 1] as u32) << 8
+    let b2 = (buf[off + 2] as u32) << 16
+    let b3 = (buf[off + 3] as u32) << 24
+    b0 | b1 | b2 | b3
+  }
+
+  /// Pack a 4-byte little-endian `u32`.
+  fn pack_u32_le(v: u32) -> [u8; 4]
+    ensures len_eq: result.len == 4
+  {
+    [v as% u8, v >> 8 as% u8, v >> 16 as% u8, v >> 24 as% u8]
+  }
+
+  /// Pack one `struct pollfd { i32 fd; i16 events; i16 revents; }` at `slot * 8`.
+  pub fn pack_pollfd(mut buf: Slice<u8>, slot: usize, fd: i32, events: u16)
+    requires fits: slot < 3 and buf.len == 24
+    ensures len_kept: buf.len == 24
+  {
+    let off = slot * 8
+    let fdu = fd as% u32
+    buf[off] = fdu as% u8
+    buf[off + 1] = fdu >> 8 as% u8
+    buf[off + 2] = fdu >> 16 as% u8
+    buf[off + 3] = fdu >> 24 as% u8
+    buf[off + 4] = events as% u8
+    buf[off + 5] = events >> 8 as% u8
+    buf[off + 6] = 0
+    buf[off + 7] = 0
+  }
+
+  /// Read `revents` from `struct pollfd` at `slot * 8`.
+  fn pollfd_revents(buf: Slice<u8>, slot: usize) -> u16
+    requires fits: slot < 3 and buf.len == 24
+  {
+    let off = slot * 8
+    let lo = buf[off + 6] as u16
+    let hi = (buf[off + 7] as u16) << 8
+    lo | hi
+  }
+}
+
+const PROC_DARWIN_PROBE: u64 = 2048
+const PROC_DARWIN_PIPE: u64 = 2049
+const PROC_DARWIN_FORK: u64 = 2050
+const PROC_DARWIN_DUP2: u64 = 2051
+const PROC_DARWIN_EXECVE: u64 = 2052
+const PROC_DARWIN_WAITPID: u64 = 2053
+const PROC_DARWIN_POLL: u64 = 2054
+const PROC_DARWIN_FCNTL: u64 = 2055
+const PROC_DARWIN_RAW_EXIT: u64 = 2056
+const PROC_DARWIN_READ: u64 = 2057
+const PROC_DARWIN_WRITE: u64 = 2058
+const PROC_DARWIN_CLOSE: u64 = 2059
+const PROC_DARWIN_NSGETENVIRON: u64 = 2060
+const PROC_DARWIN_F_SETFD: u64 = 2
+const PROC_DARWIN_FD_CLOEXEC: u64 = 1
+const PROC_DARWIN_F_SETFL: u64 = 4
+const PROC_DARWIN_O_NONBLOCK: u64 = 4
+
+/// Return `true` when running on macOS/Darwin rather than Linux.
+pub fn proc_is_darwin() -> bool = linux_syscall6(PROC_DARWIN_PROBE, 0, 0, 0, 0, 0, 0) > 0
+
+/// Read the live process environment on macOS via `_NSGetEnviron()` into a
+/// NUL-delimited byte buffer (same format as Linux `/proc/self/environ`), never
+/// silently truncating individual `KEY=VALUE` entries.
+pub fn darwin_environ_bytes() -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.new()
+  let pp = linux_syscall6(PROC_DARWIN_NSGETENVIRON, 0, 0, 0, 0, 0, 0)
+  if pp <= 0 {
+    return out
+  }
+  let envp = raw_load_u64(pp as u64)
+  if envp == 0 {
+    return out
+  }
+  let max_total: usize = 131072
+  var idx: u64 = 0
+  while idx < 512 and out.len < max_total
+      decreases 512 - idx {
+    let ep = raw_load_u64(envp +% idx *% 8)
+    if ep == 0 {
+      return out
+    }
+    let rem: usize = max_total - out.len
+    var k: usize = 0
+    var hit_nul = false
+    while k < rem
+        invariant hk: k <= rem
+        decreases rem - k {
+      let b = raw_load_u8(ep +% (k as u64))
+      if b == 0 {
+        hit_nul = true
+        break
+      }
+      k = k + 1
+    }
+    if hit_nul and k < rem {
+      for j in 0..k { out.push(raw_load_u8(ep +% (j as u64))) }
+      out.push(0)
+    } else if not hit_nul {
+      return out
+    }
+    idx = idx + 1
+  }
+  out
+}
+
+fn proc_os_supported() -> bool = Sys.arch() != ArchUnsupported or proc_is_darwin()
+
+fn proc_is_eagain(r: i64, is_darwin: bool) -> bool {
+  if is_darwin { r == -35 } else { r == -11 }
+}
+
+fn proc_raw_read(fd: i32, buf: u64, count: u64, is_darwin: bool) -> i64 {
+  if is_darwin {
+    linux_syscall6(PROC_DARWIN_READ, fd as% u64, buf, count, 0, 0, 0)
+  } else {
+    sys_read(fd as% u64, buf, count)
+  }
+}
+
+fn proc_raw_write(fd: i32, buf: u64, count: u64, is_darwin: bool) -> i64 {
+  if is_darwin {
+    linux_syscall6(PROC_DARWIN_WRITE, fd as% u64, buf, count, 0, 0, 0)
+  } else {
+    sys_write(fd as% u64, buf, count)
+  }
+}
+
+fn proc_raw_dup2(oldfd: i32, newfd: i32, is_darwin: bool) -> i64 {
+  if is_darwin {
+    linux_syscall6(PROC_DARWIN_DUP2, oldfd as% u64, newfd as% u64, 0, 0, 0, 0)
+  } else {
+    sys_dup3(oldfd as% u64, newfd as% u64, 0)
+  }
+}
+
+fn proc_raw_fork(is_darwin: bool) -> i64 {
+  if is_darwin {
+    linux_syscall6(PROC_DARWIN_FORK, 0, 0, 0, 0, 0, 0)
+  } else {
+    sys_fork_or_clone(PROC_SIGCHLD, 0, 0, 0, 0)
+  }
+}
+
+fn proc_raw_execve(bin_p: u64, argv_p: u64, envp_p: u64, is_darwin: bool) -> i64 {
+  if is_darwin {
+    linux_syscall6(PROC_DARWIN_EXECVE, bin_p, argv_p, envp_p, 0, 0, 0)
+  } else {
+    sys_execve(bin_p, argv_p, envp_p)
+  }
+}
+
+fn proc_raw_exit(code: u64, is_darwin: bool) {
+  if is_darwin {
+    let _ = linux_syscall6(PROC_DARWIN_RAW_EXIT, code, 0, 0, 0, 0, 0)
+    ()
+  } else {
+    let _ = sys_exit_group(code)
+    ()
+  }
+}
+
+fn proc_raw_waitpid(pid: i64, sp: u64, is_darwin: bool) -> i64 {
+  if is_darwin {
+    linux_syscall6(PROC_DARWIN_WAITPID, pid as% u64, sp, 0, 0, 0, 0)
+  } else {
+    sys_wait4(pid as% u64, sp, 0, 0)
+  }
+}
+
+fn proc_raw_poll3(p_base: u64, is_darwin: bool) -> i64 {
+  if is_darwin {
+    linux_syscall6(PROC_DARWIN_POLL, p_base, 3, -1 as% u64, 0, 0, 0)
+  } else {
+    sys_ppoll(p_base, 3, 0, 0, 8)
+  }
+}
+
+/// Close file descriptor `fd` if non-negative using the host OS syscall.
+pub fn proc_close_fd(fd: i32) {
+  if fd >= 0 {
+    if proc_is_darwin() {
+      let _ = linux_syscall6(PROC_DARWIN_CLOSE, fd as% u64, 0, 0, 0, 0, 0)
+      ()
+    } else {
+      let _ = sys_close(fd as% u64)
+      ()
+    }
+  }
+}
+
+/// Create a close-on-exec pipe and return `(read_fd, write_fd)` or a positive `errno`.
+pub fn proc_make_pipe() -> Result<(i32, i32), i32> {
+  var fds: [u8; 8] = [0; 8]
+  let p = slice_mut_ptr(&fds[..])
+  let is_darwin = proc_is_darwin()
+  let r = if is_darwin {
+    linux_syscall6(PROC_DARWIN_PIPE, p, 0, 0, 0, 0, 0)
+  } else {
+    sys_pipe2(p, PROC_O_CLOEXEC)
+  }
+  if r < 0 {
+    return Err(0 -% r as% i32)
+  }
+  let pair = raw_load_u64(p)
+  let rfd = pair as% i32
+  let hi_pair = pair >> 32
+  let wfd = hi_pair as% i32
+  if is_darwin {
+    let _ = linux_syscall6(
+      PROC_DARWIN_FCNTL,
+      rfd as% u64,
+      PROC_DARWIN_F_SETFD,
+      PROC_DARWIN_FD_CLOEXEC,
+      0,
+      0,
+      0,
+    )
+    let _ = linux_syscall6(
+      PROC_DARWIN_FCNTL,
+      wfd as% u64,
+      PROC_DARWIN_F_SETFD,
+      PROC_DARWIN_FD_CLOEXEC,
+      0,
+      0,
+      0,
+    )
+    ()
+  }
+  Ok((rfd, wfd))
+}
+
+struct ProcPipes {
+  in_r: i32
+  in_w: i32
+  out_r: i32
+  out_w: i32
+  err_r: i32
+  err_w: i32
+  ex_r: i32
+  ex_w: i32
+}
+
+fn proc_close_all_pipes(ps: ProcPipes) {
+  proc_close_fd(ps.in_r)
+  proc_close_fd(ps.in_w)
+  proc_close_fd(ps.out_r)
+  proc_close_fd(ps.out_w)
+  proc_close_fd(ps.err_r)
+  proc_close_fd(ps.err_w)
+  proc_close_fd(ps.ex_r)
+  proc_close_fd(ps.ex_w)
+}
+
+fn proc_open_pipes() -> Result<ProcPipes, ProcErr> {
+  let (in_r, in_w) = match proc_make_pipe() {
+    Ok(p) => p
+    Err(e) => {
+      return Err(ProcPipeFailed(e))
+    }
+  }
+  let (out_r, out_w) = match proc_make_pipe() {
+    Ok(p) => p
+    Err(e) => {
+      proc_close_fd(in_r)
+      proc_close_fd(in_w)
+      return Err(ProcPipeFailed(e))
+    }
+  }
+  let (err_r, err_w) = match proc_make_pipe() {
+    Ok(p) => p
+    Err(e) => {
+      proc_close_fd(in_r)
+      proc_close_fd(in_w)
+      proc_close_fd(out_r)
+      proc_close_fd(out_w)
+      return Err(ProcPipeFailed(e))
+    }
+  }
+  let (ex_r, ex_w) = match proc_make_pipe() {
+    Ok(p) => p
+    Err(e) => {
+      proc_close_fd(in_r)
+      proc_close_fd(in_w)
+      proc_close_fd(out_r)
+      proc_close_fd(out_w)
+      proc_close_fd(err_r)
+      proc_close_fd(err_w)
+      return Err(ProcPipeFailed(e))
+    }
+  }
+  Ok({ in_r, in_w, out_r, out_w, err_r, err_w, ex_r, ex_w })
+}
+
+fn proc_set_nonblock(fd: i32) {
+  if fd >= 0 {
+    if proc_is_darwin() {
+      let _ = linux_syscall6(
+        PROC_DARWIN_FCNTL,
+        fd as% u64,
+        PROC_DARWIN_F_SETFL,
+        PROC_DARWIN_O_NONBLOCK,
+        0,
+        0,
+        0,
+      )
+      ()
+    } else {
+      let _ = sys_fcntl(fd as% u64, PROC_F_SETFL, PROC_O_NONBLOCK)
+      ()
+    }
+  }
+}
+
+fn proc_build_cstr_list(
+  prog: Slice<u8>,
+  items: Vec<Vec<u8>>,
+  include_prog: bool,
+) -> Result<Vec<Vec<u8>>, ProcErr> ! Alloc
+  requires prog_ok: prog.len <= 65535 and (forall i => i < prog.len ==> prog[i] != 0)
+  requires items_ok: items.len <= 1024
+  ensures len_ok: match result {
+    Ok(v) => v.len <= 1025
+    Err(_) => true
+  }
+{
+  var out: Vec<Vec<u8>> = Vec.with_capacity(items.len + 1)
+  if include_prog { out.push(Proc.encode_cstr(prog)) }
+  var i: usize = 0
+  while i < items.len
+      invariant hi: i <= items.len and items.len <= 1024
+      decreases items.len - i {
+    let _ = Proc.validate_cstr(items[i], include_prog)?
+    out.push(Proc.encode_cstr(items[i]))
+    i += 1
+  }
+  if out.len > 1025 {
+    return Err(ProcTooManyArgs)
+  }
+  Ok(out)
+}
+
+fn proc_build_ptr_table(items: Vec<Vec<u8>>) -> Vec<u8> ! Alloc
+  requires count_ok: items.len <= 1025
+{
+  let cnt = items.len
+  let sz = Proc.ptr_table_bytes(cnt)
+  var buf: Vec<u8> = Vec.filled(sz, 0)
+  let base = slice_mut_ptr(&buf[..])
+  var i: usize = 0
+  while i < cnt
+      invariant hi: i <= cnt and cnt == items.len and cnt <= 1025
+      decreases cnt - i {
+    let off = Proc.ptr_slot_offset(i, cnt)
+    raw_store_u64(base +% (off as u64), slice_ptr(items[i]))
+    i += 1
+  }
+  let null_off = Proc.ptr_slot_offset(cnt, cnt)
+  raw_store_u64(base +% (null_off as u64), 0)
+  buf
+}
+
+fn proc_child_exec(
+  ps: ProcPipes,
+  cbin: Slice<u8>,
+  argv_buf: Slice<u8>,
+  envp_buf: Slice<u8>,
+  is_darwin: bool,
+) -> ProcErr {
+  let bin_p = slice_ptr(cbin)
+  let argv_p = slice_ptr(argv_buf)
+  let envp_p = slice_ptr(envp_buf)
+  if ps.in_r != 0 {
+    let _ = proc_raw_dup2(ps.in_r, 0, is_darwin)
+    ()
+  }
+  if ps.out_w != 1 {
+    let _ = proc_raw_dup2(ps.out_w, 1, is_darwin)
+    ()
+  }
+  if ps.err_w != 2 {
+    let _ = proc_raw_dup2(ps.err_w, 2, is_darwin)
+    ()
+  }
+  if ps.in_r > 2 { proc_close_fd(ps.in_r) }
+  if ps.in_w > 2 { proc_close_fd(ps.in_w) }
+  if ps.out_r > 2 { proc_close_fd(ps.out_r) }
+  if ps.out_w > 2 { proc_close_fd(ps.out_w) }
+  if ps.err_r > 2 { proc_close_fd(ps.err_r) }
+  if ps.err_w > 2 { proc_close_fd(ps.err_w) }
+  if ps.ex_r > 2 { proc_close_fd(ps.ex_r) }
+  let er = proc_raw_execve(bin_p, argv_p, envp_p, is_darwin)
+  let err_u: u32 = if er < 0 and er > -4096 { 0 - er as u32 } else { 1 }
+  let ebuf: [u8; 4] = [err_u as% u8, err_u >> 8 as% u8, err_u >> 16 as% u8, err_u >> 24 as% u8]
+  let _ = proc_raw_write(ps.ex_w, slice_ptr(ebuf), 4, is_darwin)
+  proc_close_fd(ps.ex_w)
+  proc_raw_exit(127, is_darwin)
+  ProcExecFailed(err_u as i32)
+}
+
+fn proc_child_exec_inherit(
+  ex_r: i32,
+  ex_w: i32,
+  cbin: Slice<u8>,
+  argv_buf: Slice<u8>,
+  envp_buf: Slice<u8>,
+  is_darwin: bool,
+) -> ProcErr {
+  let bin_p = slice_ptr(cbin)
+  let argv_p = slice_ptr(argv_buf)
+  let envp_p = slice_ptr(envp_buf)
+  if ex_r > 2 { proc_close_fd(ex_r) }
+  let er = proc_raw_execve(bin_p, argv_p, envp_p, is_darwin)
+  let err_u: u32 = if er < 0 and er > -4096 { 0 - er as u32 } else { 1 }
+  let ebuf: [u8; 4] = [err_u as% u8, err_u >> 8 as% u8, err_u >> 16 as% u8, err_u >> 24 as% u8]
+  let _ = proc_raw_write(ex_w, slice_ptr(ebuf), 4, is_darwin)
+  proc_close_fd(ex_w)
+  proc_raw_exit(127, is_darwin)
+  ProcExecFailed(err_u as i32)
+}
+
+fn proc_read_exec_err_pipe(fd: i32, is_darwin: bool) -> (usize, i32) {
+  var buf: [u8; 4] = [0; 4]
+  let bp = slice_mut_ptr(&buf[..])
+  var got: usize = 0
+  var spins: usize = 0
+  while got < 4 and spins < 1024
+      invariant hgot: got <= 4
+      decreases 1024 - spins {
+    spins += 1
+    let dst = bp +% (got as u64)
+    let rem = 4 - got as u64
+    let r = proc_raw_read(fd, dst, rem, is_darwin)
+    if r == 0 {
+      return (got, 0)
+    } else if r > 0 {
+      let n = r as usize
+      if n <= 4 - got {
+        got += n
+      } else {
+        got = 4
+      }
+    } else if r != -4 {
+      return (got, 0)
+    }
+  }
+  if got == 4 {
+    let e0 = raw_load_u8(bp) as u32
+    let e1 = (raw_load_u8(bp +% 1) as u32) << 8
+    let e2 = (raw_load_u8(bp +% 2) as u32) << 16
+    let e3 = (raw_load_u8(bp +% 3) as u32) << 24
+    let e = e0 | e1 | e2 | e3
+    (4, e as% i32)
+  } else {
+    (got, 0)
+  }
+}
+
+fn proc_wait_child_os(pid: i64, is_darwin: bool) -> Result<i32, ProcErr> {
+  var status_buf: [u8; 4] = [0; 4]
+  let sp = slice_mut_ptr(&status_buf[..])
+  var wr: i64 = -4
+  var spins: usize = 0
+  while wr == -4 and spins < PROC_IO_SPIN_LIMIT
+      decreases PROC_IO_SPIN_LIMIT - spins {
+    wr = proc_raw_waitpid(pid, sp, is_darwin)
+    spins += 1
+  }
+  if wr < 0 {
+    return Err(ProcWaitFailed(0 -% wr as% i32))
+  }
+  let w0 = raw_load_u8(sp) as u32
+  let w1 = (raw_load_u8(sp +% 1) as u32) << 8
+  let w2 = (raw_load_u8(sp +% 2) as u32) << 16
+  let w3 = (raw_load_u8(sp +% 3) as u32) << 24
+  let wst0 = w0 | w1 | w2 | w3
+  let wst: u32 = wst0 & 0xffff
+  Ok(Proc.decode_wait_status(wst))
+}
+
+/// Wait for child process `pid` to exit and return its normalized exit status.
+pub fn proc_wait_child(pid: i64) -> Result<i32, ProcErr> = proc_wait_child_os(pid, proc_is_darwin())
+
+/// Read available bytes from non-blocking descriptor `fd` into `dst`; returns `true` on EOF.
+pub fn proc_drain_fd(fd: i32, mut dst: Vec<u8>, is_darwin: bool) -> bool ! Alloc {
+  var chunk: [u8; 4096] = [0; 4096]
+  let cptr = slice_mut_ptr(&chunk[..])
+  var spins: usize = 0
+  while spins < 256
+      decreases 256 - spins {
+    spins += 1
+    let r = proc_raw_read(fd, cptr, 4096, is_darwin)
+    if r > 0 {
+      let n = r as usize
+      let lim = if n <= 4096 { n } else { 4096 }
+      var k: usize = 0
+      while k < lim
+          invariant hk: k <= lim and lim <= 4096
+          decreases lim - k {
+        dst.push(raw_load_u8(cptr +% (k as u64)))
+        k += 1
+      }
+    } else if r == 0 {
+      return true
+    } else if proc_is_eagain(r, is_darwin) {
+      return false
+    } else if r != -4 {
+      return true
+    }
+  }
+  false
+}
+
+fn proc_step_stdin(
+  in_w: i32,
+  stdin: Slice<u8>,
+  stdin_off: usize,
+  rev: u16,
+  is_darwin: bool,
+) -> (i32, usize)
+  requires hso: stdin_off <= stdin.len
+  ensures hso_out: result.1 <= stdin.len
+{
+  let bad_in = rev & (PROC_POLLERR | PROC_POLLHUP | PROC_POLLNVAL)
+  if bad_in != 0 {
+    proc_close_fd(in_w)
+    return (-1, stdin_off)
+  }
+  let can_out = rev & PROC_POLLOUT
+  if can_out == 0 {
+    return (in_w, stdin_off)
+  }
+  let rem = stdin.len - stdin_off
+  if rem == 0 {
+    proc_close_fd(in_w)
+    return (-1, stdin_off)
+  }
+  let stdin_base = slice_ptr(stdin)
+  let wr = proc_raw_write(in_w, stdin_base +% (stdin_off as u64), rem as u64, is_darwin)
+  if wr > 0 {
+    let wn = wr as usize
+    let next_off = if wn <= rem { stdin_off + wn } else { stdin.len }
+    if next_off == stdin.len {
+      proc_close_fd(in_w)
+      return (-1, next_off)
+    }
+    return (in_w, next_off)
+  }
+  if not proc_is_eagain(wr, is_darwin) and wr != -4 {
+    proc_close_fd(in_w)
+    return (-1, stdin_off)
+  }
+  (in_w, stdin_off)
+}
+
+fn proc_drain_if_ready(fd: i32, rev: u16, mut dst: Vec<u8>, is_darwin: bool) -> i32 ! Alloc {
+  if fd < 0 {
+    return -1
+  }
+  let ready_in = rev & (PROC_POLLIN | PROC_POLLHUP | PROC_POLLERR)
+  if ready_in != 0 and proc_drain_fd(fd, &dst, is_darwin) {
+    proc_close_fd(fd)
+    return -1
+  }
+  fd
+}
+
+fn proc_poll_fds(
+  p_base: u64,
+  in_w: i32,
+  out_r: i32,
+  err_r: i32,
+  is_darwin: bool,
+) -> (i64, u16, u16, u16) {
+  let ev_out_hi: u64 = (4: u64) << 32
+  let ev_in_hi: u64 = (1: u64) << 32
+  raw_store_u64(p_base, in_w as% u32 as u64 | ev_out_hi)
+  raw_store_u64(p_base +% 8, out_r as% u32 as u64 | ev_in_hi)
+  raw_store_u64(p_base +% 16, err_r as% u32 as u64 | ev_in_hi)
+  let pr = proc_raw_poll3(p_base, is_darwin)
+  if pr > 0 {
+    let rev_in: u16 = raw_load_u64(p_base) >> 48 as% u16
+    let rev_out: u16 = raw_load_u64(p_base +% 8) >> 48 as% u16
+    let rev_err: u16 = raw_load_u64(p_base +% 16) >> 48 as% u16
+    (pr, rev_in, rev_out, rev_err)
+  } else {
+    (pr, 0, 0, 0)
+  }
+}
+
+fn proc_pump_io(
+  in_w0: i32,
+  out_r0: i32,
+  err_r0: i32,
+  stdin: Slice<u8>,
+  is_darwin: bool,
+) -> Result<(Vec<u8>, Vec<u8>), ProcErr> ! Alloc {
+  var in_w: i32 = in_w0
+  var out_r: i32 = out_r0
+  var err_r: i32 = err_r0
+  var stdin_off: usize = 0
+  if stdin.is_empty {
+    proc_close_fd(in_w)
+    in_w = -1
+  } else {
+    proc_set_nonblock(in_w)
+  }
+  proc_set_nonblock(out_r)
+  proc_set_nonblock(err_r)
+  var stdout_buf: Vec<u8> = Vec.with_capacity(256)
+  var stderr_buf: Vec<u8> = Vec.with_capacity(64)
+  var pfds: [u8; 24] = [0; 24]
+  let p_base = slice_mut_ptr(&pfds[..])
+  var spins: usize = 0
+  while (in_w >= 0 or out_r >= 0 or err_r >= 0) and spins < PROC_IO_SPIN_LIMIT
+      invariant hso: stdin_off <= stdin.len
+      decreases PROC_IO_SPIN_LIMIT - spins {
+    spins += 1
+    let (pr, rev_in, rev_out, rev_err) = proc_poll_fds(p_base, in_w, out_r, err_r, is_darwin)
+    if pr > 0 {
+      if in_w >= 0 {
+        let (nw, noff) = proc_step_stdin(in_w, stdin, stdin_off, rev_in, is_darwin)
+        in_w = nw
+        stdin_off = noff
+      }
+      out_r = proc_drain_if_ready(out_r, rev_out, &stdout_buf, is_darwin)
+      err_r = proc_drain_if_ready(err_r, rev_err, &stderr_buf, is_darwin)
+    } else if pr < 0 and pr != -4 {
+      proc_close_fd(in_w)
+      proc_close_fd(out_r)
+      proc_close_fd(err_r)
+      return Err(ProcIoFailed(0 -% pr as% i32))
+    }
+  }
+  proc_close_fd(in_w)
+  proc_close_fd(out_r)
+  proc_close_fd(err_r)
+  Ok((stdout_buf, stderr_buf))
+}
+
+impl Command {
+  /// Execute `cmd` directly (Linux syscalls or Darwin `libSystem.B.dylib`),
+  /// capturing its exit status, `stdout`, and `stderr`. Capability-gated on `! {IO, Alloc}`.
+  pub fn output(self) -> Result<ProcOutput, ProcErr> ! {IO, Alloc} {
+    let _ = Proc.validate_cstr(self.program, false)?
+    let _ = Proc.validate_command(self)?
+    if not proc_os_supported() {
+      return Err(ProcUnsupportedBackend)
+    }
+    let is_darwin = proc_is_darwin()
+    let cbin = Proc.encode_cstr(self.program)
+    let cargs = proc_build_cstr_list(self.program, self.args, true)?
+    let cenvs = proc_build_cstr_list(self.program, self.envs, false)?
+    let argv_buf = proc_build_ptr_table(cargs)
+    let envp_buf = proc_build_ptr_table(cenvs)
+    let ps = proc_open_pipes()?
+    let pid = proc_raw_fork(is_darwin)
+    if pid < 0 {
+      proc_close_all_pipes(ps)
+      return Err(ProcForkFailed(0 -% pid as% i32))
+    }
+    if pid == 0 {
+      return Err(proc_child_exec(ps, cbin, argv_buf, envp_buf, is_darwin))
+    }
+    proc_close_fd(ps.in_r)
+    proc_close_fd(ps.out_w)
+    proc_close_fd(ps.err_w)
+    proc_close_fd(ps.ex_w)
+    let (ex_got, ex_errno) = proc_read_exec_err_pipe(ps.ex_r, is_darwin)
+    proc_close_fd(ps.ex_r)
+    if ex_got == 4 {
+      proc_close_fd(ps.in_w)
+      proc_close_fd(ps.out_r)
+      proc_close_fd(ps.err_r)
+      Result.ignore(proc_wait_child_os(pid, is_darwin))
+      return Err(Proc.classify_exec_errno(ex_errno))
+    }
+    let io_res = proc_pump_io(ps.in_w, ps.out_r, ps.err_r, self.stdin, is_darwin)
+    let status = proc_wait_child_os(pid, is_darwin)?
+    match io_res {
+      Ok((stdout, stderr)) => Ok({ status, stdout, stderr })
+      Err(e) => Err(e)
+    }
+  }
+
+  /// Execute `cmd` directly inheriting live `stdin`/`stdout`/`stderr` (fds `0`/`1`/`2`)
+  /// on Linux and macOS, returning its decoded exit status. Capability-gated on `! {IO, Alloc}`.
+  pub fn status_inherit(self) -> Result<i32, ProcErr> ! {IO, Alloc} {
+    let _ = Proc.validate_cstr(self.program, false)?
+    let _ = Proc.validate_command(self)?
+    if not proc_os_supported() {
+      return Err(ProcUnsupportedBackend)
+    }
+    let is_darwin = proc_is_darwin()
+    let cbin = Proc.encode_cstr(self.program)
+    let cargs = proc_build_cstr_list(self.program, self.args, true)?
+    let cenvs = proc_build_cstr_list(self.program, self.envs, false)?
+    let argv_buf = proc_build_ptr_table(cargs)
+    let envp_buf = proc_build_ptr_table(cenvs)
+    let (ex_r, ex_w) = match proc_make_pipe() {
+      Ok(p) => p
+      Err(e) => {
+        return Err(ProcPipeFailed(e))
+      }
+    }
+    let pid = proc_raw_fork(is_darwin)
+    if pid < 0 {
+      proc_close_fd(ex_r)
+      proc_close_fd(ex_w)
+      return Err(ProcForkFailed(0 -% pid as% i32))
+    }
+    if pid == 0 {
+      return Err(proc_child_exec_inherit(ex_r, ex_w, cbin, argv_buf, envp_buf, is_darwin))
+    }
+    proc_close_fd(ex_w)
+    let (ex_got, ex_errno) = proc_read_exec_err_pipe(ex_r, is_darwin)
+    proc_close_fd(ex_r)
+    if ex_got == 4 {
+      Result.ignore(proc_wait_child_os(pid, is_darwin))
+      return Err(Proc.classify_exec_errno(ex_errno))
+    }
+    proc_wait_child_os(pid, is_darwin)
+  }
+
+  /// Capability-confined execution via `effect Process` (supports mocked/sandboxed handlers).
+  fn output_via(self) -> Result<ProcOutput, ProcErr> ! Process {
+    exec_output(self.program, self.args.len, self.stdin)
+  }
+
+  /// Capability-confined status-only execution via `effect Process`.
+  pub fn status_via(self) -> Result<i32, ProcErr> ! Process {
+    exec_status(self.program, self.args.len, self.stdin)
+  }
+}
+
+test "Proc C-string validation, encoding, and pointer-table bounds" {
+  assert not Proc.has_nul("hello".as_bytes)
+  assert Proc.has_nul("ab\x00cd".as_bytes)
+  assert_ok(Proc.validate_cstr("/bin/echo".as_bytes, false))
+  assert_ok(Proc.validate_cstr("".as_bytes, true))
+  assert_eq(Proc.validate_cstr("".as_bytes, false), Err(ProcEmptyProgram))
+  assert_eq(Proc.validate_cstr("a\x00b".as_bytes, true), Err(ProcInteriorNul))
+  let cstr = Proc.encode_cstr("echo".as_bytes)
+  assert_eq(cstr.len, 5)
+  assert_eq(cstr[0], b'e')
+  assert_eq(cstr[3], b'o')
+  assert_eq(cstr[4], 0)
+  let env = Proc.encode_env_entry("KEY".as_bytes, "VAL".as_bytes)
+  assert_eq(env.len, 8)
+  assert_eq(env[3], b'=')
+  assert_eq(env[7], 0)
+  assert_eq(Proc.ptr_table_bytes(0), 8)
+  assert_eq(Proc.ptr_table_bytes(4), 40)
+  assert_eq(Proc.ptr_slot_offset(0, 4), 0)
+  assert_eq(Proc.ptr_slot_offset(4, 4), 32)
+}
+
+test "Proc wait status decoding, exec errno classification, and binary packing" {
+  assert_eq(Proc.decode_wait_status(0), 0)
+  assert_eq(Proc.decode_wait_status(42 << 8), 42)
+  assert_eq(Proc.decode_wait_status(255 << 8), 255)
+  assert_eq(Proc.decode_wait_status(9), 137)
+  assert_eq(Proc.decode_wait_status(15), 143)
+  assert_eq(Proc.classify_exec_errno(2), ProcExecNotFound)
+  assert_eq(Proc.classify_exec_errno(13), ProcExecPermissionDenied)
+  assert_eq(Proc.classify_exec_errno(7), ProcExecFailed(7))
+  let (_, e_noent) = Proc.err_detail(ProcExecNotFound)
+  assert_eq(e_noent, 2)
+  let packed = Proc.pack_u32_le(0x12345678)
+  assert_eq(Proc.read_u32_le(packed, 0), 0x12345678)
+  var pfds: [u8; 24] = [0; 24]
+  Proc.pack_pollfd(&pfds[..], 1, 7, PROC_POLLIN)
+  assert_eq(Proc.read_u32_le(pfds, 8), 7)
+  assert_eq(Proc.pollfd_revents(pfds, 1), 0)
+  pfds[14] = 0x11
+  pfds[15] = 0x00
+  assert_eq(Proc.pollfd_revents(pfds, 1), 0x0011)
+}
+
+test "Command builder validation and mock Process effect handler" {
+  let ok_cmd = Command.new("/bin/echo").arg("hi").env("MODE", "test").stdin_str("in")
+  assert_ok(Proc.validate_command(ok_cmd))
+  let empty_cmd = Command.new("")
+  assert_eq(Proc.validate_command(empty_cmd), Err(ProcEmptyProgram))
+  let bad_arg = Command.new("/bin/echo").arg("bad\x00arg")
+  assert_eq(Proc.validate_command(bad_arg), Err(ProcInteriorNul))
+  let status_res = handle ok_cmd.status_via {
+    exec_output(_, _, _) => resume Err(ProcUnsupportedBackend)
+    exec_status(_, argc, _) => resume Ok(argc as i32)
+  }
+  assert_eq(status_res, Ok(1))
+  let out_res = handle ok_cmd.output_via {
+    exec_output(_, _, stdin) => {
+      resume Ok({ status: 0, stdout: proc_copy_slice(stdin), stderr: Vec.new() })
+    }
+    exec_status(_, _, _) => resume Ok(0)
+  }
+  match out_res {
+    Ok(out) => {
+      assert out.success
+      assert_eq(out.stdout.len, 2)
+      assert_eq(out.stdout[0], b'i')
+      assert_eq(out.stdout[1], b'n')
+    }
+    Err(_) => assert(false)
+  }
+}

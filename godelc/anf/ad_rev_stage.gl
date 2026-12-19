@@ -1,0 +1,1258 @@
+//! Stage 1 forward staging / partial evaluation (`partial_eval`) for reverse-mode AD.
+//!
+//! Walks a Core ANF expression, inlining non-recursive active helpers while honoring
+//! `@[custom_vjp]` and built-in `std.math`/`std.float` rules, emitting primal
+//! statements + residual tapes into `RevSt.b` and recording linearized reverse
+//! equations into `RevSt.ops`.
+module godelc.anf.ad_rev_stage
+import std.classes
+import std.format.{format}
+import std.graph.{Ref, RefSlice}
+import std.indexmap.{IndexMap}
+import std.slice.*
+import godelc.anf.ad_core.{
+  AdBuilder,
+  AdMatchArm,
+  AdSt,
+  AmNone,
+  AsAssign,
+  AsIf,
+  AsJoin,
+  AsLoop,
+  AsMatch,
+  AsWhile,
+  ad_atom_ty,
+  ad_capture_begin,
+  ad_capture_end,
+  ad_emit_clone,
+  ad_emit_len,
+  ad_emit_let,
+  ad_emit_prim2,
+  ad_emit_vec_push,
+  ad_emit_zero,
+  ad_find_custom_rule,
+  ad_fresh_label,
+  ad_fresh_local,
+  ad_is_diff_ty,
+  ad_is_float_simd_ty,
+  ad_is_float_ty,
+  ad_math_op_of,
+  ad_math_peers_empty,
+  ad_place_ty,
+  ad_u8_lit,
+  ad_usize_lit,
+}
+import godelc.anf.ad_rev_ir.{
+  RevFrame,
+  RevLoopNode,
+  RevMatchArm,
+  RevOp,
+  RevSt,
+  RevTapeSlot,
+  RoAssign,
+  RoPrim,
+  rev_arg_atom,
+  rev_args_to_atoms,
+  rev_map_args,
+  rev_map_atom,
+  rev_map_atoms,
+  rev_map_local,
+  rev_map_place,
+}
+import godelc.anf.anf.{
+  AConst,
+  ALocal,
+  AeAssign,
+  AeCall,
+  AeDrop,
+  AeFixup,
+  AeIf,
+  AeJoin,
+  AeJump,
+  AeLet,
+  AeMatch,
+  AeRec,
+  AeSet,
+  AeTook,
+  AeTrap,
+  AeUnreach,
+  AeVal,
+  AjBlock,
+  AkCell,
+  AkVal,
+  AnfArm,
+  AnfBind,
+  AnfExpr,
+  AnfFn,
+  AnfJoin,
+  AnfKind,
+  AnfProgram,
+  Arg,
+  Atom,
+  GMut,
+  GOwn,
+  GVal,
+  KFloat,
+  LocalDecl,
+  LocalId,
+  Param,
+  PjRange,
+  Place,
+  Pos,
+  RArray,
+  RCall,
+  RCtor,
+  RExt,
+  RMove,
+  RPrim,
+  RRead,
+  RRepeat,
+  RStatic,
+  RStruct,
+  RTuple,
+  RUse,
+  Rvalue,
+  lid,
+}
+import godelc.front.ty.{TF64, TInt, TUnit, TVec, Ty}
+
+/// True iff `e` contains an early `return` (`AeVal` inside a loop or non-tail `AeJoin.body`).
+pub fn rev_has_early_return(e: AnfExpr, in_ctrl: bool) -> bool {
+  match e {
+    AeVal(_, _) => in_ctrl
+    AeUnreach | AeTrap(_, _) | AeJump(_, _, _, _) => false
+    AeRec(_, _, _, _, body) => rev_has_early_return(body, true)
+    AeJoin(_, _, _, jb, body) => {
+      rev_has_early_return(body, true) or rev_has_early_return(jb, in_ctrl)
+    }
+    AeIf(_, _, t, el) => rev_has_early_return(t, in_ctrl) or rev_has_early_return(el, in_ctrl)
+    AeMatch(_, _, arms, dflt) => {
+      for i in 0..arms.len {
+        if rev_has_early_return(arms[i].anf_body, in_ctrl) {
+          return true
+        }
+      }
+      if let Some(d) = dflt { rev_has_early_return(d, in_ctrl) } else { false }
+    }
+    AeLet(_, _, _, _, body) | AeCall(_, _, _, _, body) | AeAssign(_, _, _, body) |
+    AeSet(_, _, _, body) | AeDrop(_, body) | AeTook(_, _, body) | AeFixup(_, body) => {
+      rev_has_early_return(body, in_ctrl)
+    }
+  }
+}
+
+fn rev_expand_match_arms(
+  mut b: AdBuilder,
+  arms: RefSlice<Ref<AdMatchArm>>,
+  marker: LocalId,
+  tag_tapes: Vec<RevTapeSlot>,
+  node_limit: usize,
+) -> RefSlice<Ref<AdMatchArm>> ! Alloc
+  decreases (node_limit, 2usize)
+{
+  let arm_n = b.arena.arms_slice(arms).len
+  var out: Vec<AdMatchArm> = Vec.with_capacity(arm_n)
+  for k in 0..arm_n {
+    let sl = b.arena.arms_slice(arms)
+    if k < sl.len {
+      if let Some(arm) = b.arena.take_arm(sl[k]) {
+        let nb = rev_expand_tag_snaps(&b, arm.body, marker, tag_tapes, node_limit)
+        out.push({ ctor: arm.ctor, binds: arm.binds, body: nb })
+      }
+    }
+  }
+  b.arena.pack_arms(out)
+}
+
+/// Recursively expand every `AsAssign(marker, _)` placeholder inside `ss` into lock-step
+/// `vec_push(t.tape_v, ALocal(t.restore_l))` statements for the full `tag_tapes` of a loop.
+fn rev_expand_tag_snaps_vec(
+  mut b: AdBuilder,
+  ss: RefSlice<Ref<AdSt>>,
+  marker: LocalId,
+  tag_tapes: Vec<RevTapeSlot>,
+  node_limit: usize,
+) -> Vec<Ref<AdSt>> ! Alloc
+  decreases (node_limit, 0usize)
+{
+  let n = ss.len as usize
+  var out: Vec<Ref<AdSt>> = Vec.with_capacity(n)
+  for k in 0..n {
+    let sl = b.arena.stmts_slice(ss)
+    if k < sl.len {
+      let r = sl[k]
+      let ri = r.raw as usize
+      if ri < node_limit {
+        if let Some(st) = b.arena.get_st(r) {
+          match st {
+            AsAssign(d) => {
+              if b.arena.assign_root(d) == Some(marker) {
+                let s0 = ad_capture_begin(&b)
+                for tt in tag_tapes {
+                  ad_emit_vec_push(&b, tt.tape_v, ALocal(tt.restore_l))
+                }
+                let expanded = ad_capture_end(&b, s0)
+                out.extend_from_slice(expanded)
+              } else {
+                out.push(r)
+              }
+            }
+            AsIf(d) => {
+              if let Some(node) = b.arena.take_if(d) {
+                let nthn = rev_expand_tag_snaps(&b, node.thn, marker, tag_tapes, ri)
+                let nels = rev_expand_tag_snaps(&b, node.els, marker, tag_tapes, ri)
+                out.push(b.arena.add_if(node.c, nthn, nels))
+              } else {
+                out.push(r)
+              }
+            }
+            AsMatch(d) => {
+              if let Some(node) = b.arena.take_match(d) {
+                let narms = rev_expand_match_arms(&b, node.arms, marker, tag_tapes, ri)
+                let ndflt: RefSlice<Ref<AdSt>>? = if node.has_dflt {
+                  Some(rev_expand_tag_snaps(&b, node.dflt, marker, tag_tapes, ri))
+                } else {
+                  None
+                }
+                out.push(b.arena.add_match(node.sc, narms, ndflt))
+              } else {
+                out.push(r)
+              }
+            }
+            AsJoin(d) => {
+              if let Some((lb, body)) = b.arena.get_scope(d) {
+                let nb = rev_expand_tag_snaps(&b, body, marker, tag_tapes, ri)
+                out.push(b.arena.add_join(lb, nb))
+              } else {
+                out.push(r)
+              }
+            }
+            AsLoop(d) => {
+              if let Some((lb, body)) = b.arena.get_scope(d) {
+                let nb = rev_expand_tag_snaps(&b, body, marker, tag_tapes, ri)
+                out.push(b.arena.add_loop(lb, nb))
+              } else {
+                out.push(r)
+              }
+            }
+            AsWhile(d) => {
+              if let Some(node) = b.arena.take_while(d) {
+                let nb = rev_expand_tag_snaps(&b, node.body, marker, tag_tapes, ri)
+                out.push(b.arena.add_while(node.label, node.idx_l, node.limit, node.step_down, nb))
+              } else {
+                out.push(r)
+              }
+            }
+            _ => out.push(r)
+          }
+        } else {
+          out.push(r)
+        }
+      } else {
+        out.push(r)
+      }
+    }
+  }
+  out
+}
+
+fn rev_expand_tag_snaps(
+  mut b: AdBuilder,
+  ss: RefSlice<Ref<AdSt>>,
+  marker: LocalId,
+  tag_tapes: Vec<RevTapeSlot>,
+  node_limit: usize,
+) -> RefSlice<Ref<AdSt>> ! Alloc
+  decreases (node_limit, 1usize)
+{
+  let out = rev_expand_tag_snaps_vec(&b, ss, marker, tag_tapes, node_limit)
+  b.arena.pack_stmts(out)
+}
+
+fn pe_bind_inline_param(
+  p: AnfProgram,
+  mut st: RevSt,
+  pr: Param,
+  arg: Arg,
+  callee_locals: Vec<LocalDecl>,
+  mut cmap: Vec<LocalId>,
+  mut writebacks: Vec<(Place, LocalId, Ty)>,
+) ! Alloc {
+  let pix = pr.l.ix()
+  if pix < 0 or pix >= cmap.len or pix >= callee_locals.len {
+    return
+  }
+  let pty = callee_locals[pix].ty.clone()
+  match arg {
+    GVal(ALocal(caller_l)) => {
+      if pr.mode == 0u8 {
+        cmap[pix] = caller_l
+      } else {
+        let dst_p = cmap[pix]
+        st.b.push_let(dst_p, AkVal, RUse(ALocal(caller_l)))
+        if ad_is_diff_ty(p, pty) { st.push_use(dst_p, pty, ALocal(caller_l)) }
+      }
+    }
+    GVal(a) | GOwn(a) => {
+      let dst_p = cmap[pix]
+      st.b.push_let(dst_p, AkVal, RUse(a.clone()))
+      if ad_is_diff_ty(p, pty) { st.push_use(dst_p, pty, a.clone()) }
+    }
+    GMut(pl) => {
+      if pl.projs.len == 0 {
+        cmap[pix] = pl.root
+      } else {
+        let dst_p = cmap[pix]
+        st.mark_cell(dst_p)
+        let rd_tmp = st.fresh_ty("rdt", pty, false, false)
+        st.b.push_let(rd_tmp, AkVal, RRead(pl.clone()))
+        st.b.push_let(dst_p, AkCell, RUse(ALocal(rd_tmp)))
+        if ad_is_diff_ty(p, pty) { st.push_read(dst_p, pty.clone(), pl.clone()) }
+        writebacks.push((pl.clone(), dst_p, pty))
+      }
+    }
+  }
+}
+
+fn pe_emit_writeback(
+  p: AnfProgram,
+  mut st: RevSt,
+  own pl: Place,
+  tmp_l: LocalId,
+  own pty: Ty,
+) ! Alloc {
+  let is_slice_range = pl.projs.len > 0 and pl.projs[pl.projs.len - 1] is PjRange(_, _)
+  if not is_slice_range { st.b.push_set(pl.clone(), ALocal(tmp_l)) }
+  if ad_is_diff_ty(p, pty) { st.push_set(pl, pty, ALocal(tmp_l)) }
+}
+
+fn pe_flush_writebacks(
+  p: AnfProgram,
+  mut st: RevSt,
+  own writebacks: Vec<(Place, LocalId, Ty)>,
+) ! Alloc {
+  var src = writebacks
+  var rev: Vec<(Place, LocalId, Ty)> = Vec.with_capacity(src.len)
+  while src.len > 0
+      decreases src.len {
+    if let Some(wb) = src.pop() { rev.push(wb) }
+  }
+  while rev.len > 0
+      decreases rev.len {
+    if let Some(wb) = rev.pop() { pe_emit_writeback(p, &st, wb.0, wb.1, wb.2) }
+  }
+}
+
+/// Inline a non-recursive helper call `g(margs)` into `st`, storing its result in `dst_l`.
+fn pe_inline_call(
+  p: AnfProgram,
+  mut st: RevSt,
+  dst_l: LocalId,
+  dst_kind: AnfKind,
+  g: usize,
+  margs: Vec<Arg>,
+  call_budget: usize,
+) -> Result<Unit, Vec<u8>> ! Alloc
+  decreases (call_budget, 0, 0)
+{
+  if call_budget == 0 {
+    return Err(Vec.from_slice(b"ad_rev: call inlining depth exceeded"))
+  }
+  if g >= p.fns.len {
+    return Err(Vec.from_slice(b"ad_rev: callee index out of bounds"))
+  }
+  let callee = p.fns[g]
+  var cmap: Vec<LocalId> = Vec.with_capacity(callee.locals.len)
+  for ld in callee.locals {
+    cmap.push(st.fresh_ty("inl", ld.ty, ld.borrowed, false))
+  }
+  let nbind = if callee.params.len < margs.len { callee.params.len } else { margs.len }
+  var writebacks: Vec<(Place, LocalId, Ty)> = Vec.new()
+  for i in 0usize..nbind {
+    pe_bind_inline_param(p, &st, callee.params[i], margs[i], callee.locals, &cmap, &writebacks)
+  }
+  for cs in callee.consts {
+    let cix = cs.l.ix()
+    if cix < cmap.len {
+      st.b.push_let(cmap[cix], AkVal, RStatic(cs.c))
+    }
+  }
+  let saved_ret = st.ret_local
+  let saved_ret_lb = st.ret_join_lb
+  let saved_ret_fd = st.ret_frame_depth
+  let ret_cell = st.fresh_ty("iret", callee.ret, false, true)
+  let ret_z = ad_emit_zero(&st.b, p, callee.ret, None)
+  st.b.push_let(ret_cell, AkCell, RUse(ret_z))
+  st.ret_local = Some(ret_cell)
+  let res: Result<Unit, Vec<u8>> = if rev_has_early_return(callee.body, false) {
+    let inl_ret_lb = ad_fresh_label(&st.b)
+    let s_inl = ad_capture_begin(&st.b)
+    st.ret_join_lb = Some(inl_ret_lb)
+    st.ret_frame_depth = st.frames.len
+    st.frames.push(RevFrame { join_label: inl_ret_lb, .. })
+    st.call_stack.push(g)
+    let r = pe_expr_walk(p, &st, callee.body, cmap, call_budget - 1)
+    let _ = st.call_stack.pop()
+    let _ = st.frames.pop()
+    let inl_body = st.b.capture_end_slice(s_inl)
+    st.b.push_join_packed(inl_ret_lb, inl_body)
+    r
+  } else {
+    st.ret_join_lb = None
+    st.call_stack.push(g)
+    let r = pe_expr_walk(p, &st, callee.body, cmap, call_budget - 1)
+    let _ = st.call_stack.pop()
+    r
+  }
+  st.ret_local = saved_ret
+  st.ret_join_lb = saved_ret_lb
+  st.ret_frame_depth = saved_ret_fd
+  res?
+  pe_flush_writebacks(p, &st, writebacks)
+  let rty = callee.ret.clone()
+  let ret_val = ad_emit_clone(&st.b, p, rty, ALocal(ret_cell))
+  match (dst_kind, ret_val) {
+    (AkVal, ALocal(rv_l)) => {
+      if rv_l != ret_cell {
+        st.b.push_let(dst_l, AkVal, RMove({ root: rv_l, projs: Vec.new() }))
+      } else {
+        st.b.push_let(dst_l, AkVal, RUse(ALocal(rv_l)))
+      }
+    }
+    (dk, rv) => st.b.push_let(dst_l, dk, RUse(rv))
+  }
+  if ad_is_diff_ty(p, rty) { st.push_use(dst_l, rty, ALocal(ret_cell)) }
+  Ok()
+}
+
+fn pe_snap_call_args(p: AnfProgram, mut st: RevSt, margs: Vec<Arg>) -> Vec<Atom> ! Alloc {
+  var snapped: Vec<Atom> = Vec.with_capacity(margs.len)
+  for marg in margs {
+    let a = rev_arg_atom(marg)
+    snapped.push(st.snap_atom(p, a))
+  }
+  snapped
+}
+
+/// Emit forward staging for a call (`AeCall` or `AeLet(_, RCall)`).
+fn pe_call(
+  p: AnfProgram,
+  mut st: RevSt,
+  dst_l: LocalId,
+  dst_kind: AnfKind,
+  g: usize,
+  args: Vec<Arg>,
+  lmap: Vec<LocalId>,
+  call_budget: usize,
+) -> Result<Unit, Vec<u8>> ! Alloc
+  decreases (call_budget, 0, 1)
+{
+  if g >= p.fns.len {
+    return Err(Vec.from_slice(b"ad_rev: callee index out of bounds"))
+  }
+  let margs = rev_map_args(lmap, args)
+  let dst_ty = st.local_ty(dst_l)
+  if not st.err_mode {
+    if let Some(rule_fn) = ad_find_custom_rule(st.rules, g, 1u8) {
+      let snapped = pe_snap_call_args(p, &st, margs)
+      st.b.push_call(dst_l, g, margs)
+      if ad_is_diff_ty(p, dst_ty) {
+        let _ = st.tape_val_if_in_loop(p, ALocal(dst_l), dst_ty, false)
+        st.push_custom_vjp(dst_l, dst_ty, rule_fn, snapped)
+      }
+      st.flush_pops()
+      return Ok()
+    }
+  }
+  let mop = ad_math_op_of(st.peers, g)
+  if not mop is AmNone {
+    let snapped = pe_snap_call_args(p, &st, margs)
+    st.b.push_call(dst_l, g, margs)
+    if ad_is_diff_ty(p, dst_ty) {
+      let saved_res = st.tape_val_if_in_loop(p, ALocal(dst_l), dst_ty, false)
+      st.push_math(dst_l, dst_ty, mop, snapped, saved_res)
+    }
+    st.flush_pops()
+    return Ok()
+  }
+  var any_diff = ad_is_diff_ty(p, dst_ty)
+  for arg in margs {
+    if let GMut(pl) = arg {
+      if ad_is_diff_ty(p, ad_place_ty(p, st.b.locals, pl)) {
+        any_diff = true
+      }
+    }
+  }
+  if not any_diff {
+    st.b.push_call(dst_l, g, margs)
+    return Ok()
+  }
+  if not st.in_call_stack(g) {
+    let r = pe_inline_call(p, &st, dst_l, dst_kind, g, margs, call_budget)
+    return r
+  }
+  Err(
+    format(
+      f"ad_rev: direct recursion in reverse-mode requires `@[custom_vjp]` or iterative loop: {p.fns[g].display}",
+    ),
+  )
+}
+
+fn pe_val(p: AnfProgram, mut st: RevSt, a: Atom, lmap: Vec<LocalId>) ! Alloc {
+  let ma = rev_map_atom(lmap, a)
+  if let Some(rl) = st.ret_local {
+    let rty = st.local_ty(rl)
+    let cl = ad_emit_clone(&st.b, p, rty, ma)
+    st.b.push_assign(rl, cl)
+    if ad_is_diff_ty(p, rty) { st.push_assign(rl, rty, ma) }
+  }
+  if let Some(rlb) = st.ret_join_lb {
+    st.unwind_loops_to(st.ret_frame_depth, "trip_ret")
+    st.b.push_jump(rlb)
+  }
+}
+
+fn pe_prim_vec_push(
+  p: AnfProgram,
+  mut st: RevSt,
+  ml: LocalId,
+  kind: AnfKind,
+  name: Vec<u8>,
+  own margs: Vec<Arg>,
+) ! Alloc {
+  if margs.len == 2 {
+    if let GMut(pl) = margs[0] {
+      match margs[1] {
+        GVal(val) | GOwn(val) => {
+          let vty = ad_atom_ty(st.b.locals, val)
+          if ad_is_diff_ty(p, vty) {
+            let spl = st.snap_place(p, pl)
+            let v_ty = ad_place_ty(p, st.b.locals, pl)
+            let v_ref = ad_fresh_local(&st.b, "vpr", v_ty, true)
+            st.b.push_let(v_ref, AkVal, RRead(pl.clone()))
+            let pre_len = ad_emit_len(&st.b, ALocal(v_ref))
+            let saved_idx = st.tape_val_if_in_loop(p, pre_len, TInt(4u8), false)
+            let val_copy = val.clone()
+            st.b.push_let(ml, kind, RPrim(name.clone(), margs))
+            st.push_vec_push(spl, vty, saved_idx, val_copy)
+            st.flush_pops()
+            return
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  st.b.push_let(ml, kind, RPrim(name.clone(), margs))
+}
+
+fn pe_prim(
+  p: AnfProgram,
+  mut st: RevSt,
+  ml: LocalId,
+  kind: AnfKind,
+  own lty: Ty,
+  name: Vec<u8>,
+  args: Vec<Arg>,
+  lmap: Vec<LocalId>,
+) ! Alloc {
+  let margs = rev_map_args(lmap, args)
+  if name.eq(b"ad_stop_grad") and margs.len == 1 {
+    st.b.push_let(ml, kind, RPrim(name.clone(), margs))
+  } else if name.eq(b"vec_push") and margs.len == 2 {
+    pe_prim_vec_push(p, &st, ml, kind, name, margs)
+  } else if (name.eq(b"box_new") or name.eq(b"unbox")) and margs.len == 1 {
+    let a0 = rev_arg_atom(margs[0])
+    st.b.push_let(ml, kind, RPrim(name.clone(), margs))
+    if ad_is_diff_ty(p, lty) {
+      if name.eq(b"box_new") { st.push_box(ml, lty, a0) } else { st.push_unbox(ml, lty, a0) }
+    }
+  } else {
+    let is_simd_conv = name.eq(b"simd_splat") or
+      name.eq(b"simd_to_array") or name.eq(b"simd_from_array") or name.eq(b"simd_load")
+    let is_f = ad_is_float_ty(lty) or
+      ad_is_float_simd_ty(lty) or is_simd_conv and ad_is_diff_ty(p, lty)
+    var snapped: Vec<Atom> = Vec.new()
+    if is_f {
+      let raw_as = rev_args_to_atoms(margs)
+      for a in raw_as { snapped.push(st.snap_atom(p, a)) }
+    }
+    st.b.push_let(ml, kind, RPrim(name.clone(), margs))
+    if is_f {
+      let needs_res = name.eq(b"div") or name.eq(b"sqrt") or st.err_mode
+      let saved_res = if needs_res {
+        st.tape_val_if_in_loop(p, ALocal(ml), lty, false)
+      } else {
+        ALocal(ml)
+      }
+      st.push_prim(ml, lty, name.clone(), snapped, saved_res)
+    }
+    st.flush_pops()
+  }
+}
+
+fn pe_rvalue(
+  p: AnfProgram,
+  mut st: RevSt,
+  ml: LocalId,
+  kind: AnfKind,
+  own lty: Ty,
+  rv: Rvalue,
+  lmap: Vec<LocalId>,
+) ! Alloc {
+  match rv {
+    RUse(a) => {
+      let ma = rev_map_atom(lmap, a)
+      st.b.push_let(ml, kind, RUse(ma.clone()))
+      if ad_is_diff_ty(p, lty) {
+        if kind == AkCell { st.push_assign(ml, lty, ma) } else { st.push_use(ml, lty, ma) }
+      }
+    }
+    RRead(pl) => {
+      let mpl = rev_map_place(lmap, pl)
+      let spl = st.snap_place(p, mpl)
+      st.b.push_let(ml, kind, RRead(mpl))
+      if ad_is_diff_ty(p, lty) { st.push_read(ml, lty, spl) }
+      st.flush_pops()
+    }
+    RMove(pl) => {
+      let mpl = rev_map_place(lmap, pl)
+      st.b.push_let(ml, kind, RMove(mpl.clone()))
+      if ad_is_diff_ty(p, lty) { st.push_read(ml, lty, mpl) }
+    }
+    RPrim(name, args) => pe_prim(p, &st, ml, kind, lty, name, args, lmap)
+    RTuple(xs) => {
+      let mxs = rev_map_atoms(lmap, xs)
+      st.b.push_let(ml, kind, RTuple(mxs.clone()))
+      if ad_is_diff_ty(p, lty) { st.push_tuple(ml, lty, mxs) }
+    }
+    RArray(xs) => {
+      let mxs = rev_map_atoms(lmap, xs)
+      st.b.push_let(ml, kind, RArray(mxs.clone()))
+      if ad_is_diff_ty(p, lty) { st.push_array(ml, lty, mxs) }
+    }
+    RRepeat(a, n) => {
+      let ma = rev_map_atom(lmap, a)
+      st.b.push_let(ml, kind, RRepeat(ma.clone(), n))
+      if ad_is_diff_ty(p, lty) { st.push_repeat(ml, lty, ma, n) }
+    }
+    RStruct(st_ty, xs) => {
+      let mxs = rev_map_atoms(lmap, xs)
+      st.b.push_let(ml, kind, RStruct(st_ty.clone(), mxs.clone()))
+      if ad_is_diff_ty(p, lty) { st.push_struct(ml, lty, mxs) }
+    }
+    RCtor(dt_ty, ci, xs) => {
+      let mxs = rev_map_atoms(lmap, xs)
+      st.b.push_let(ml, kind, RCtor(dt_ty.clone(), ci, mxs.clone()))
+      if ad_is_diff_ty(p, lty) { st.push_ctor(ml, lty, ci, mxs) }
+    }
+    RExt(name, args) => st.b.push_let(ml, kind, RExt(name.clone(), rev_map_args(lmap, args)))
+    RStatic(c) => st.b.push_let(ml, kind, RStatic(c))
+    RCall(_, _) => ()
+  }
+}
+
+fn pe_loop_cont_step(
+  p: AnfProgram,
+  mut st: RevSt,
+  lp: LocalId,
+  fr_ptys: Vec<Ty>,
+  fr_conts: Vec<LocalId>,
+  i: usize,
+  arg: Atom,
+) ! Alloc {
+  st.b.push_assign(lp, arg.clone())
+  if i < fr_ptys.len and i < fr_conts.len and ad_is_diff_ty(p, fr_ptys[i]) {
+    st.push_use(fr_conts[i], fr_ptys[i].clone(), arg.clone())
+  }
+}
+
+fn pe_jump(p: AnfProgram, mut st: RevSt, j: usize, args: Vec<Atom>, lmap: Vec<LocalId>) ! Alloc {
+  if j >= st.frames.len {
+    return
+  }
+  let f_ix = st.frames.len - 1 - j
+  let margs = rev_map_atoms(lmap, args)
+  if not st.frames[f_ix].is_loop {
+    let fr_join_lb = st.frames[f_ix].join_label
+    let fr_join_res = st.frames[f_ix].join_res
+    let fr_join_ty = st.frames[f_ix].join_res_ty.clone()
+    st.unwind_loops_to(f_ix, "trip_brk")
+    if let Some(jr) = fr_join_res {
+      if margs.len > 0 {
+        st.b.push_assign(jr, margs[0].clone())
+        if ad_is_diff_ty(p, fr_join_ty) {
+          st.push_assign(jr, fr_join_ty, margs[0].clone())
+        }
+      }
+    }
+    st.b.push_jump(fr_join_lb)
+    return
+  }
+  let fr_trip_l = st.frames[f_ix].trip_l
+  let fr_cont_tape = st.frames[f_ix].cont_tape
+  let fr_lps = st.frames[f_ix].loop_params.clone()
+  let fr_ptys = st.frames[f_ix].param_tys.clone()
+  let fr_conts = st.frames[f_ix].cont_locals.clone()
+  st.b.push_assign(st.frames[f_ix].snap_marker, ad_u8_lit(0u64))
+  ad_emit_vec_push(&st.b, fr_cont_tape, ad_u8_lit(1u64))
+  let next_trip =
+    ad_emit_prim2(&st.b, "trip_inc", TInt(4u8), "add_wrap", ALocal(fr_trip_l), ad_usize_lit(1u64))
+  st.b.push_assign(fr_trip_l, next_trip)
+  let n = if fr_lps.len < margs.len { fr_lps.len } else { margs.len }
+  for i in 0usize..n {
+    pe_loop_cont_step(p, &st, fr_lps[i], fr_ptys, fr_conts, i, margs[i])
+  }
+  st.b.push_continue()
+}
+
+fn pe_let(
+  p: AnfProgram,
+  mut st: RevSt,
+  l: LocalId,
+  kind: AnfKind,
+  rv: Rvalue,
+  body: AnfExpr,
+  lmap: Vec<LocalId>,
+  call_budget: usize,
+) -> Result<Unit, Vec<u8>> ! Alloc
+  decreases (call_budget, body.size + 1, 4)
+{
+  let ml = rev_map_local(lmap, l)
+  let lty = st.local_ty(ml)
+  if kind == AkCell { st.mark_cell(ml) }
+  match rv {
+    RCall(g, args) => pe_call(p, &st, ml, kind, g, args, lmap, call_budget)?
+    _ => pe_rvalue(p, &st, ml, kind, lty, rv, lmap)
+  }
+  let r = pe_expr_walk(p, &st, body, lmap, call_budget)
+  r
+}
+
+fn pe_if(
+  p: AnfProgram,
+  mut st: RevSt,
+  c: Atom,
+  thn: AnfExpr,
+  els: AnfExpr,
+  lmap: Vec<LocalId>,
+  call_budget: usize,
+) -> Result<Unit, Vec<u8>> ! Alloc
+  decreases (call_budget, thn.size + els.size + 1, 4)
+{
+  let mc = rev_map_atom(lmap, c)
+  let tag_l = st.alloc_branch_tag("if_tag", "if_tt")
+  let saved_ops = st.capture_ops_begin()
+  let s_thn = ad_capture_begin(&st.b)
+  st.b.push_assign(tag_l, ad_u8_lit(1u64))
+  pe_expr_walk(p, &st, thn, lmap, call_budget)?
+  let thn_stmts = st.b.capture_end_slice(s_thn)
+  let thn_ops = st.take_ops_slice()
+  let s_els = ad_capture_begin(&st.b)
+  st.b.push_assign(tag_l, ad_u8_lit(0u64))
+  pe_expr_walk(p, &st, els, lmap, call_budget)?
+  let els_stmts = st.b.capture_end_slice(s_els)
+  let els_ops = st.capture_ops_end(saved_ops)
+  st.b.push_if_packed(mc, thn_stmts, els_stmts)
+  st.push_if(tag_l, thn_ops, els_ops)
+  Ok()
+}
+
+fn pe_match_arm(
+  p: AnfProgram,
+  mut st: RevSt,
+  tag_l: LocalId,
+  msc: Atom,
+  sc_ty: Ty,
+  arm_idx: usize,
+  arm: AnfArm,
+  lmap: Vec<LocalId>,
+  call_budget: usize,
+) -> Result<(AdMatchArm, RevMatchArm), Vec<u8>> ! Alloc
+  decreases (call_budget, arm.anf_body.size + 1, 4)
+{
+  var mbinds: Vec<LocalId> = Vec.with_capacity(arm.anf_binds.len)
+  var btys: Vec<Ty> = Vec.with_capacity(arm.anf_binds.len)
+  for b_l in arm.anf_binds {
+    let mb = rev_map_local(lmap, b_l)
+    mbinds.push(mb)
+    btys.push(st.local_ty(mb))
+  }
+  let s0 = ad_capture_begin(&st.b)
+  st.ops = Vec.new()
+  st.b.push_assign(tag_l, ad_u8_lit(arm_idx as u64))
+  pe_expr_walk(p, &st, arm.anf_body, lmap, call_budget)?
+  let arm_stmts = st.b.capture_end_slice(s0)
+  let arm_ops = st.take_ops_slice()
+  let fwd_arm: AdMatchArm = { ctor: arm.anf_ctor, binds: mbinds.clone(), body: arm_stmts }
+  let rev_arm: RevMatchArm = {
+    ctor: arm.anf_ctor,
+    scrut: msc.clone(),
+    scrut_ty: sc_ty.clone(),
+    binds: mbinds,
+    bind_tys: btys,
+    ops: arm_ops,
+  }
+  Ok((fwd_arm, rev_arm))
+}
+
+fn pe_match(
+  p: AnfProgram,
+  mut st: RevSt,
+  sc: Atom,
+  arms: Vec<AnfArm>,
+  dflt: AnfExpr?,
+  lmap: Vec<LocalId>,
+  call_budget: usize,
+) -> Result<Unit, Vec<u8>> ! Alloc
+  decreases (call_budget, arms.size + dflt.size + 1, 5)
+{
+  let msc = rev_map_atom(lmap, sc)
+  let sc_ty = ad_atom_ty(st.b.locals, msc)
+  let tag_l = st.alloc_branch_tag("m_tag", "m_tt")
+  let saved_ops = st.capture_ops_begin()
+  var rev_arms: Vec<RevMatchArm> = Vec.with_capacity(arms.len)
+  var fwd_arms: Vec<AdMatchArm> = Vec.with_capacity(arms.len)
+  for i in 0..arms.len {
+    let (fa, ra) = pe_match_arm(p, &st, tag_l, msc, sc_ty, i, arms[i], lmap, call_budget)?
+    fwd_arms.push(fa)
+    rev_arms.push(ra)
+  }
+  var dflt_ops: RefSlice<Ref<RevOp>> = RefSlice.empty()
+  let fwd_dflt: RefSlice<Ref<AdSt>>? = if let Some(de) = dflt {
+    let s0 = ad_capture_begin(&st.b)
+    st.ops = Vec.new()
+    st.b.push_assign(tag_l, ad_u8_lit(254u64))
+    pe_expr_walk(p, &st, de, lmap, call_budget)?
+    let ds = st.b.capture_end_slice(s0)
+    dflt_ops = st.take_ops_slice()
+    Some(ds)
+  } else {
+    None
+  }
+  st.ops = saved_ops
+  st.b.emit_match(msc, fwd_arms, fwd_dflt)
+  let rev_arm_sl = st.pack_rev_arms(rev_arms)
+  st.push_match(tag_l, rev_arm_sl, dflt_ops)
+  Ok()
+}
+
+fn pe_join(
+  p: AnfProgram,
+  mut st: RevSt,
+  kind: AnfJoin,
+  ps: Vec<AnfBind>,
+  jbody: AnfExpr,
+  body: AnfExpr,
+  lmap: Vec<LocalId>,
+  call_budget: usize,
+) -> Result<Unit, Vec<u8>> ! Alloc
+  decreases (call_budget, jbody.size + body.size + 1, 4)
+{
+  let j_lb = ad_fresh_label(&st.b)
+  let (j_res, j_ty): (LocalId?, Ty) = match kind {
+    AjBlock(_, false) => (None, TUnit)
+    _ => {
+      if ps.len > 0 {
+        let ml = rev_map_local(lmap, lid(ps[0].local_id))
+        let ty = st.local_ty(ml)
+        st.mark_cell(ml)
+        let z = ad_emit_zero(&st.b, p, ty, None)
+        st.b.push_let(ml, AkCell, RUse(z))
+        (Some(ml), ty)
+      } else {
+        (None, TUnit)
+      }
+    }
+  }
+  let has_loop_guard = st.loop_depth > 0
+  let j_tag_opt: LocalId? = if has_loop_guard {
+    Some(st.alloc_branch_tag("j_tag", "j_tt"))
+  } else {
+    None
+  }
+  let s0 = ad_capture_begin(&st.b)
+  st.frames.push(RevFrame { join_label: j_lb, join_res: j_res, join_res_ty: j_ty, .. })
+  pe_expr_walk(p, &st, body, lmap, call_budget)?
+  let _ = st.frames.pop()
+  let j_body_sl = st.b.capture_end_slice(s0)
+  st.b.push_join_packed(j_lb, j_body_sl)
+  let guard_tag: LocalId? = if let Some(jt) = j_tag_opt {
+    Some(jt)
+  } else if st.ret_join_lb is Some(_) {
+    let jt = st.fresh("j_tag", TInt(0u8), false, true)
+    st.emit_fwd_init_let(jt, AkCell, RUse(ad_u8_lit(255u64)))
+    Some(jt)
+  } else {
+    None
+  }
+  if let Some(j_tag) = guard_tag {
+    st.b.push_assign(j_tag, ad_u8_lit(1u64))
+    let saved_jops = st.capture_ops_begin()
+    pe_expr_walk(p, &st, jbody, lmap, call_budget)?
+    let jbody_ops = st.capture_ops_end(saved_jops)
+    if jbody_ops.len > 0u32 {
+      st.push_if(j_tag, jbody_ops, RefSlice.empty())
+    }
+    Ok()
+  } else {
+    let r = pe_expr_walk(p, &st, jbody, lmap, call_budget)
+    r
+  }
+}
+
+fn pe_init_loop_param(
+  mut st: RevSt,
+  lmap: Vec<LocalId>,
+  pb: AnfBind,
+  inits: Vec<Atom>,
+  i: usize,
+  mut lps: Vec<LocalId>,
+  mut ptys: Vec<Ty>,
+  mut minits: Vec<Atom>,
+  mut cont_ls: Vec<LocalId>,
+) ! Alloc {
+  let ml = rev_map_local(lmap, lid(pb.local_id))
+  let pty = st.local_ty(ml)
+  let cl = st.fresh_ty("lcont", pty, false, true)
+  lps.push(ml)
+  ptys.push(pty)
+  cont_ls.push(cl)
+  if i < inits.len {
+    let ia = rev_map_atom(lmap, inits[i])
+    minits.push(ia.clone())
+    st.mark_cell(ml)
+    st.b.push_let(ml, AkCell, RUse(ia))
+  }
+}
+
+fn pe_finish_loop_tapes(
+  p: AnfProgram,
+  mut st: RevSt,
+  trip_l: LocalId,
+  trip_tape: LocalId?,
+  own loop_tapes: Vec<RevTapeSlot>,
+) ! Alloc {
+  var src = loop_tapes
+  var rev: Vec<RevTapeSlot> = Vec.with_capacity(src.len)
+  while src.len > 0
+      decreases src.len {
+    if let Some(ts) = src.pop() { rev.push(ts) }
+  }
+  if let Some(ttv) = trip_tape {
+    st.cur_tapes.push({ restore_l: trip_l, tape_v: ttv, ty: TInt(4u8) })
+    while rev.len > 0
+        decreases rev.len {
+      if let Some(ts) = rev.pop() { st.cur_tapes.push(ts) }
+    }
+  } else {
+    while rev.len > 0
+        decreases rev.len {
+      if let Some(ts) = rev.pop() {
+        let z = ad_emit_zero(&st.b, p, ts.ty, None)
+        st.b.push_let(ts.restore_l, AkCell, RUse(z))
+        let tv0 = ad_emit_let(
+          &st.b,
+          "tv0",
+          TVec(ts.ty),
+          RPrim(Vec.from_slice(b"vec_new"), Vec.new()),
+        )
+        st.b.push_let(ts.tape_v, AkCell, RUse(tv0))
+      }
+    }
+  }
+}
+
+fn pe_rec(
+  p: AnfProgram,
+  mut st: RevSt,
+  ps: Vec<AnfBind>,
+  inits: Vec<Atom>,
+  body: AnfExpr,
+  lmap: Vec<LocalId>,
+  call_budget: usize,
+) -> Result<Unit, Vec<u8>> ! Alloc
+  decreases (call_budget, body.size + 1, 4)
+{
+  let outer_nested = st.loop_depth > 0
+  let trip_l = st.fresh("trip", TInt(4u8), false, true)
+  if outer_nested {
+    st.b.push_assign(trip_l, ad_usize_lit(0u64))
+  } else {
+    st.b.push_let(trip_l, AkCell, RUse(ad_usize_lit(0u64)))
+  }
+  let cont_flag = st.fresh("lcf", TInt(0u8), false, true)
+  let cont_tape = st.fresh("lct", TVec(TInt(0u8)), false, true)
+  let snap_marker = st.fresh("lsnap", TInt(0u8), false, false)
+  var lps: Vec<LocalId> = Vec.with_capacity(ps.len)
+  var ptys: Vec<Ty> = Vec.with_capacity(ps.len)
+  var minits: Vec<Atom> = Vec.with_capacity(inits.len)
+  var cont_ls: Vec<LocalId> = Vec.with_capacity(ps.len)
+  for i in 0..ps.len {
+    pe_init_loop_param(&st, lmap, ps[i], inits, i, &lps, &ptys, &minits, &cont_ls)
+  }
+  let trip_tape: LocalId? = if outer_nested {
+    Some(st.fresh("tript", TVec(TInt(4u8)), false, true))
+  } else {
+    None
+  }
+  let saved_tapes = st.cur_tapes
+  st.cur_tapes = Vec.new()
+  st.cur_tapes.push({ restore_l: cont_flag, tape_v: cont_tape, ty: TInt(0u8) })
+  st.loop_depth = st.loop_depth +% 1
+  let saved_ops = st.capture_ops_begin()
+  let saved_stmts = ad_capture_begin(&st.b)
+  let fwd_lb = ad_fresh_label(&st.b)
+  st
+    .frames
+    .push(RevFrame {
+      is_loop: true,
+      trip_l,
+      trip_tape,
+      cont_tape,
+      snap_marker,
+      loop_params: lps.clone(),
+      param_tys: ptys.clone(),
+      cont_locals: cont_ls.clone(),
+      ..
+    })
+  pe_expr_walk(p, &st, body, lmap, call_budget)?
+  let popped_fr = st.frames.pop()
+  let body_stmts_raw = st.b.capture_end_slice(saved_stmts)
+  var body_stmts: Vec<Ref<AdSt>> = Vec.with_capacity(body_stmts_raw.len as usize +% 4)
+  var loop_tag_tapes: Vec<RevTapeSlot> = Vec.new()
+  if let Some(fr) = popped_fr {
+    let s_tt = ad_capture_begin(&st.b)
+    for tt in fr.tag_tapes {
+      st.b.push_assign(tt.restore_l, ad_u8_lit(255u64))
+    }
+    body_stmts.extend_from_slice(ad_capture_end(&st.b, s_tt))
+    loop_tag_tapes = fr.tag_tapes
+  }
+  let expand_lim = st.b.arena.len_AdSt()
+  let body_stmts_exp =
+    rev_expand_tag_snaps_vec(&st.b, body_stmts_raw, snap_marker, loop_tag_tapes, expand_lim)
+  body_stmts.extend_from_slice(body_stmts_exp)
+  let body_ops = st.capture_ops_end(saved_ops)
+  let loop_tapes = st.cur_tapes
+  st.cur_tapes = saved_tapes
+  if st.loop_depth > 0 {
+    st.loop_depth = st.loop_depth - 1
+  }
+  pe_finish_loop_tapes(p, &st, trip_l, trip_tape, loop_tapes)
+  st.b.emit_loop(fwd_lb, body_stmts)
+  st.push_loop(RevLoopNode {
+    trip_l,
+    trip_tape,
+    cont_flag,
+    cont_tape,
+    tag_tapes: loop_tag_tapes,
+    loop_params: lps,
+    param_tys: ptys,
+    inits: minits,
+    cont_locals: cont_ls,
+    body_ops,
+  })
+  Ok()
+}
+
+fn pe_expr_walk(
+  p: AnfProgram,
+  mut st: RevSt,
+  e: AnfExpr,
+  lmap: Vec<LocalId>,
+  call_budget: usize,
+) -> Result<Unit, Vec<u8>> ! Alloc
+  decreases (call_budget, e.size + 1, 3)
+{
+  match e {
+    AeVal(a, _) => {
+      pe_val(p, &st, a, lmap)
+      Ok()
+    }
+    AeUnreach => Ok()
+    AeTrap(msg, pos) => {
+      st.b.push_raw(AeTrap(msg.clone(), pos))
+      Ok()
+    }
+    AeDrop(_, body) | AeTook(_, _, body) | AeFixup(_, body) => {
+      let r = pe_expr_walk(p, &st, body, lmap, call_budget)
+      r
+    }
+    AeAssign(r, a, _, body) => {
+      let mr = rev_map_local(lmap, r)
+      let ma = rev_map_atom(lmap, a)
+      let rty = st.local_ty(mr)
+      st.mark_cell(mr)
+      st.b.push_assign(mr, ma.clone())
+      if ad_is_diff_ty(p, rty) { st.push_assign(mr, rty, ma) }
+      let res = pe_expr_walk(p, &st, body, lmap, call_budget)
+      res
+    }
+    AeSet(pl, a, _, body) => {
+      let mpl = rev_map_place(lmap, pl)
+      let ma = rev_map_atom(lmap, a)
+      let pty = ad_place_ty(p, st.b.locals, mpl)
+      let spl = st.snap_place(p, mpl)
+      st.b.push_set(mpl, ma.clone())
+      if ad_is_diff_ty(p, pty) { st.push_set(spl, pty, ma) }
+      st.flush_pops()
+      let res = pe_expr_walk(p, &st, body, lmap, call_budget)
+      res
+    }
+    AeCall(l, g, args, _, body) => {
+      pe_call(p, &st, rev_map_local(lmap, l), AkVal, g, args, lmap, call_budget)?
+      let res = pe_expr_walk(p, &st, body, lmap, call_budget)
+      res
+    }
+    AeLet(l, kind, rv, _, body) => {
+      let res = pe_let(p, &st, l, kind, rv, body, lmap, call_budget)
+      res
+    }
+    AeIf(c, _, thn, els) => {
+      let res = pe_if(p, &st, c, thn, els, lmap, call_budget)
+      res
+    }
+    AeMatch(sc, _, arms, dflt) => {
+      let res = pe_match(p, &st, sc, arms, dflt, lmap, call_budget)
+      res
+    }
+    AeJoin(kind, ps, _, jbody, body) => {
+      let res = pe_join(p, &st, kind, ps, jbody, body, lmap, call_budget)
+      res
+    }
+    AeRec(_, ps, inits, _, body) => {
+      let res = pe_rec(p, &st, ps, inits, body, lmap, call_budget)
+      res
+    }
+    AeJump(j, args, _, _) => {
+      pe_jump(p, &st, j, args, lmap)
+      Ok()
+    }
+  }
+}
+
+/// Core forward staging interpreter (`partial_eval`): emits primal statements into `st.b`
+/// and records linearized reverse equations into `st.ops`.
+pub fn pe_expr(
+  p: AnfProgram,
+  mut st: RevSt,
+  e: AnfExpr,
+  lmap: Vec<LocalId>,
+) -> Result<Unit, Vec<u8>> ! Alloc = pe_expr_walk(p, &st, e, lmap, p.fns.len)
+
+fn stage_test_prog() -> AnfProgram {
+  {
+    main: 0usize,
+    files: Vec.new(),
+    adts: Vec.new(),
+    adt_keys: IndexMap.new(),
+    check_ids: Vec.new(),
+    consts: Vec.new(),
+    statics: Vec.new(),
+    aborts: Vec.new(),
+    tail_calls: Vec.new(),
+    fns: Vec.new(),
+    copy_params: Vec.new(),
+    fn_flags: Vec.new(),
+  }
+}
+
+test "rev_has_early_return detects returns inside loops and joins" {
+  let ret = AeVal(AConst(KFloat(b"1.0".to_vec()), TF64), None)
+  let jmp = AeJump(0usize, Vec.new(), false, None)
+  assert_eq(rev_has_early_return(ret, false), false)
+  assert_eq(rev_has_early_return(ret, true), true)
+  let in_loop = AeRec(1u32, Vec.new(), Vec.new(), None, ret)
+  assert_eq(rev_has_early_return(in_loop, false), true)
+  let no_early = AeRec(1u32, Vec.new(), Vec.new(), None, jmp)
+  assert_eq(rev_has_early_return(no_early, false), false)
+}
+
+test "pe_expr stages arithmetic and records primal and reverse ops" {
+  let p = stage_test_prog()
+  var st = RevSt.new(10u32, Vec.new(), ad_math_peers_empty(), false)
+  let x = st.fresh("x", TF64, false, false)
+  let y = st.fresh("y", TF64, false, false)
+  let ret_l = st.fresh("ret", TF64, false, true)
+  st.ret_local = Some(ret_l)
+  var lmap: Vec<LocalId> = Vec.new()
+  lmap.push(x)
+  lmap.push(y)
+  let expr = AeLet(
+    lid(1u32),
+    AkVal,
+    RPrim(b"mul".to_vec(), Vec.new().push(GVal(ALocal(lid(0u32)))).push(GVal(ALocal(lid(0u32))))),
+    None,
+    AeVal(ALocal(lid(1u32)), None),
+  )
+  assert_ok(pe_expr(p, &st, expr, lmap))
+  assert_eq(st.ops.len, 2usize)
+  let r0 = st.ops[0]
+  let r1 = st.ops[1]
+  assert_eq(st.rev_arena.g.contains(r0), true)
+  assert_eq(st.rev_arena.g.contains(r1), true)
+  assert_eq(st.rev_arena.g.get_op(r0) is Some(RoPrim(_)), true)
+  assert_eq(st.rev_arena.g.get_op(r1) is Some(RoAssign(_)), true)
+}
+
+fn stage_test_fn(g: usize, name: str, own body: AnfExpr) -> AnfFn ! Alloc {
+  var locals: Vec<LocalDecl> = Vec.new()
+  locals.push({ name: b"x".to_vec(), ty: TF64, borrowed: true, lent: None })
+  locals.push({ name: b"y".to_vec(), ty: TF64, borrowed: false, lent: None })
+  var params: Vec<Param> = Vec.new()
+  params.push({ l: lid(0u32), mode: 0u8 })
+  {
+    g,
+    name: Vec.from_slice(name.as_bytes()),
+    display: Vec.from_slice(name.as_bytes()),
+    params,
+    ret: TF64,
+    locals,
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body,
+  }
+}
+
+fn stage_test_run(p: AnfProgram, expr: AnfExpr) -> Result<Unit, Vec<u8>> ! Alloc {
+  var st = RevSt.new(10u32, Vec.new(), ad_math_peers_empty(), false)
+  let x = st.fresh("x", TF64, false, false)
+  let y = st.fresh("y", TF64, false, false)
+  let ret_l = st.fresh("ret", TF64, false, true)
+  st.ret_local = Some(ret_l)
+  var lmap: Vec<LocalId> = Vec.new()
+  lmap.push(x)
+  lmap.push(y)
+  pe_expr(p, &st, expr, lmap)
+}
+
+test "pe_expr stages AeCall, AeLet(RCall), and nested active calls without fuel caps" {
+  var p = stage_test_prog()
+  p.fns.push(stage_test_fn(0usize, "leaf", AeVal(ALocal(lid(0u32)), None)))
+  let call_leaf = AeCall(
+    lid(1u32),
+    0usize,
+    Vec.new().push(GVal(ALocal(lid(0u32)))),
+    None,
+    AeVal(ALocal(lid(1u32)), None),
+  )
+  p.fns.push(stage_test_fn(1usize, "outer", call_leaf.clone()))
+  let let_call_leaf = AeLet(
+    lid(1u32),
+    AkVal,
+    RCall(0usize, Vec.new().push(GVal(ALocal(lid(0u32))))),
+    None,
+    AeVal(ALocal(lid(1u32)), None),
+  )
+  assert_ok(stage_test_run(p, call_leaf))
+  assert_ok(stage_test_run(p, let_call_leaf))
+  let nested_call = AeCall(
+    lid(1u32),
+    1usize,
+    Vec.new().push(GVal(ALocal(lid(0u32)))),
+    None,
+    AeVal(ALocal(lid(1u32)), None),
+  )
+  assert_ok(stage_test_run(p, nested_call))
+}

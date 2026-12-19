@@ -1,0 +1,2163 @@
+//! ASCII `lower_ascii` folding, `MergeICmps` word-load fusion, and constant-needle `starts_with`
+//! specialization.
+//!
+//! Implements the byte-comparison and string-prefix passes of F8:
+//! 1. Whole-program recognition of `lower_ascii` and `starts_with[_ci]`.
+//! 2. Shared little-endian `u64`/`u32`/`u16`/`u8` word-load chunk planner and
+//!    matcher (`im_pack_le_u64`, `im_plan_chunks`, `im_emit_bytes_match_f`).
+//! 3. Single-byte `lower_ascii(b) == 'a'..'z'` -> `(b | 32) == 'a'..'z'` folding.
+//! 4. `MergeICmps`: fuses `2..=16` consecutive constant-byte `==`/`!=` checks
+//!    on `Slice<u8>` into minimal unaligned LE word loads with exact cold fallback.
+//! 5. Constant-needle `starts_with[_ci]` specialization for `2..=16`-byte
+//!    `OpLitBytes` needles.
+module godelc.lin.mem.idiom_mem_icmps
+import std.idx.{Id, IndexVec}
+import std.io.{decode_le_u16, decode_le_u32, decode_le_u64}
+import std.seq
+import std.slice.*
+import std.vec.*
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.linir.{
+  ALit,
+  AVar,
+  ArgRead,
+  LitInt,
+  OAtom,
+  OpLitBytes,
+  OpOr,
+  OpSimdSplat,
+  RCall,
+  RLit,
+  RMove,
+  RPrim,
+  RRead,
+  SJoin,
+  SLet,
+  TCase,
+  TJump,
+  TLoop,
+  TU8,
+}
+import godelc.lin.ir.util as U
+import godelc.lin.mem.idiom_mem_util as MU
+
+/// Packed 2..=16-byte needle stored inline in two `u64` words (zero heap allocation).
+struct NeedleBytes {
+  lo: u64
+  hi: u64
+  len: u8
+} deriving(Copy, Eq, Show)
+
+impl NeedleBytes {
+  /// Pack a `2..=16`-byte slice into `NeedleBytes`, returning `None` outside that range.
+  fn from_slice(bs: Slice<u8>) -> NeedleBytes? {
+    if bs.len < 2 or bs.len > 16 {
+      return None
+    }
+    let lo = im_pack_le_u64(bs, 0, if bs.len >= 8 { 8 } else { bs.len })
+    let hi = if bs.len > 8 { im_pack_le_u64(bs, 8, bs.len - 8) } else { 0u64 }
+    Some({ lo, hi, len: bs.len as% u8 })
+  }
+
+  /// Unpack into an owned `Vec<u8>` of length `self.len`.
+  fn to_vec(self) -> Vec<u8> ! Alloc {
+    let n = self.len as usize
+    var out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+      let b = if i < 8 {
+        self.lo >> ((i as u64) * 8u64) as% u8
+      } else {
+        self.hi >> ((i - 8 as u64) * 8u64) as% u8
+      }
+      out.push(b)
+    }
+    out
+  }
+}
+
+/// Extracted single-byte comparison step from the tail of a block's statements.
+struct ByteStep {
+  start_stmt: usize
+  sl: L.VarId
+  sl_is_vec: bool
+  base: L.VarId
+  base_ty: L.IntTy
+  base_is_svar: bool
+  off: u64
+  exp_byte: u8
+  mask_byte: u8
+  is_ne: bool
+  cmp_var: L.VarId
+}
+
+/// Consecutive byte checks extracted from a right-nested `and`/`or` chain.
+struct ChainTail {
+  exps: Vec<u8>
+  masks: Vec<u8>
+  has_tail: bool
+  tail_blk: L.Block
+  last_lbl: L.LabelId
+}
+
+fn im_is_bound_cmp_u8(r: L.Rhs, c: L.VarId, want_ge65: bool) -> bool {
+  let .RPrim(op, xs) = r else {
+    return false
+  }
+  if xs.len != 2 or U.lin_op_var(xs[0]) != Some(c) {
+    return false
+  }
+  let .OAtom(a) = xs[1] else {
+    return false
+  }
+  let Some(k) = MU.im_u8_lit(a) else {
+    return false
+  }
+  if want_ge65 {
+    op == .OpGe and k == 65u8 or op == .OpGt and k == 64u8
+  } else {
+    op == .OpLe and k == 90u8 or op == .OpLt and k == 91u8
+  }
+}
+
+fn im_is_add32_ret(b: L.Block, c: L.VarId, tl: L.LabelId?, want_add: bool) -> bool {
+  if not want_add {
+    return b.stmts.len == 0 and MU.im_is_ret_or_j1(b.term, tl, c)
+  }
+  if b.stmts.len != 1 {
+    return false
+  }
+  let .SLet(Some(dst), .RPrim(op, xs), _) = b.stmts[0] else {
+    return false
+  }
+  let op_ok = op == .OpAdd or op == .OpAddWrap or op == .OpOr
+  let k_ok = if xs.len == 2 {
+    if let .OAtom(a) = xs[1] { MU.im_u8_lit(a) == Some(32u8) } else { false }
+  } else {
+    false
+  }
+  op_ok and
+    xs.len == 2 and U.lin_op_var(xs[0]) == Some(c) and k_ok and MU.im_is_ret_or_j1(b.term, tl, dst)
+}
+
+/// Return `true` iff `f(c: u8) -> u8` is exact ASCII `lower_ascii` (`'A'..'Z' -> +32`).
+pub fn im_is_lower_ascii_fn(f: L.Function) -> bool ! Alloc {
+  if f.params.len != 1 or
+    not MU.im_var_is_u8(f.vars, f.params[0].v) or
+      f.ret != L.Ty.TyInt(.TU8) or f.body.stmts.len != 2 {
+    return false
+  }
+  let c = f.params[0].v
+  let .SLet(Some(t1), r0, _) = f.body.stmts[0] else {
+    return false
+  }
+  let ge65 = if im_is_bound_cmp_u8(r0, c, true) {
+    true
+  } else if im_is_bound_cmp_u8(r0, c, false) {
+    false
+  } else {
+    return false
+  }
+  let .SJoin(jlbl, ps, j) = f.body.stmts[1] else {
+    return false
+  }
+  if ps.len != 1 {
+    return false
+  }
+  let bvar = ps[0].v
+  let ret_lbl: L.LabelId? = if j.stmts.len == 1 {
+    let Some(rl) = MU.im_ctz_ret_join(j.stmts[0]) else {
+      return false
+    }
+    Some(rl)
+  } else if j.stmts.len == 0 {
+    None
+  } else {
+    return false
+  }
+  let Some((jtb, jfb)) = MU.im_match_case_v(j.term, bvar) else {
+    return false
+  }
+  if not im_is_add32_ret(jtb, c, ret_lbl, true) or not im_is_add32_ret(jfb, c, ret_lbl, false) {
+    return false
+  }
+  let Some((tb, fb)) = MU.im_match_case_v(f.body.term, t1) else {
+    return false
+  }
+  let fb_ok = fb.stmts.len == 0 and MU.im_is_const_bool_jump(fb, jlbl, false)
+  let tb_ok = tb.stmts.len == 1 and
+    (if let .SLet(Some(t3), r3, _) = tb.stmts[0] {
+      im_is_bound_cmp_u8(r3, c, not ge65) and MU.im_is_ret_or_j1(tb.term, Some(jlbl), t3)
+    } else {
+      false
+    })
+  fb_ok and tb_ok
+}
+
+/// Match `call lower_ascii(v)` for a recognized `lower_ascii` function.
+pub fn im_match_lower_call(r: L.Rhs, lower_fns: Vec<u8>) -> L.VarId? {
+  let .RCall(fid, args) = r else {
+    return None
+  }
+  if U.lin_u8_at(lower_fns, U.lin_fn_idx(fid)) != 0 and args.len == 1 {
+    if let .ArgRead(.AVar(v)) = args[0] { Some(v) } else { None }
+  } else {
+    None
+  }
+}
+
+fn im_sw_match_entry(f: L.Function) -> (L.VarId, L.VarId, L.VarId, L.Block)? ! Alloc {
+  if f.params.len != 4 or f.ret != L.Ty.TyBool or f.body.stmts.len != 4 {
+    return None
+  }
+  let (p_buf, p_p0, p_end, p_ndl) = (f.params[0].v, f.params[1].v, f.params[2].v, f.params[3].v)
+  if not MU.im_var_is_u8_slice(f.vars, p_buf) or
+    not MU.im_var_is_usize(f.vars, p_p0) or
+      not MU.im_var_is_usize(f.vars, p_end) or not MU.im_var_is_u8_slice(f.vars, p_ndl) {
+    return None
+  }
+  let Some(n_v) = MU.im_match_len_st(f.body.stmts[0], p_ndl) else {
+    return None
+  }
+  let Some(sum_v) = MU.im_match_bin_v(f.body.stmts[1], .OpAdd, .OpAdd, p_p0, n_v, true) else {
+    return None
+  }
+  let Some(cmp_v) = MU.im_match_bin_v(f.body.stmts[2], .OpGt, .OpGt, sum_v, p_end, false) else {
+    return None
+  }
+  let .SJoin(jl, ps, jb) = f.body.stmts[3] else {
+    return None
+  }
+  if ps.len != 0 or jb.stmts.len != 3 {
+    return None
+  }
+  let Some((tb, fb)) = MU.im_match_case_v(f.body.term, cmp_v) else {
+    return None
+  }
+  if tb.stmts.len == 0 and MU.im_is_ret_bool(tb.term, false) and MU.im_is_jump0(fb, jl) {
+    Some((p_buf, p_p0, p_ndl, jb.clone()))
+  } else {
+    None
+  }
+}
+
+fn im_sw_match_loop_hdr(
+  jb: L.Block,
+  p_ndl: L.VarId,
+) -> (L.VarId, L.LabelId, L.VarId, L.Block)? ! Alloc {
+  if jb.stmts.len != 3 {
+    return None
+  }
+  let Some(n2_v) = MU.im_match_len_st(jb.stmts[0], p_ndl) else {
+    return None
+  }
+  let .SVar(iv_v, r_iv, _) = jb.stmts[1] else {
+    return None
+  }
+  if not MU.im_is_zero_int_rhs(r_iv) {
+    return None
+  }
+  let .SJoin(done_l, dps, db) = jb.stmts[2] else {
+    return None
+  }
+  if dps.len != 0 or db.stmts.len != 0 or not MU.im_is_ret_bool(db.term, true) {
+    return None
+  }
+  let .TLoop(lp_l, lps, lis, lb) = jb.term else {
+    return None
+  }
+  if lps.len != 0 or lis.len != 0 or lb.stmts.len != 3 {
+    return None
+  }
+  let .SLet(Some(k_v), .RRead(pl), _) = lb.stmts[0] else {
+    return None
+  }
+  if pl.root != iv_v or pl.projs.len != 0 {
+    return None
+  }
+  let Some(lcmp_v) = MU.im_match_bin_v(lb.stmts[1], .OpLt, .OpLt, k_v, n2_v, false) else {
+    return None
+  }
+  let .SJoin(kb_l, kps, kb) = lb.stmts[2] else {
+    return None
+  }
+  if kps.len != 0 {
+    return None
+  }
+  let Some((tb, fb)) = MU.im_match_case_v(lb.term, lcmp_v) else {
+    return None
+  }
+  if MU.im_is_jump0(tb, kb_l) and MU.im_is_jump0(fb, done_l) {
+    Some((iv_v, lp_l, k_v, kb.clone()))
+  } else {
+    None
+  }
+}
+
+fn im_sw_match_cont_join(st: L.Stmt, k_v: L.VarId, iv_v: L.VarId, lp_l: L.LabelId) -> L.LabelId? {
+  let .SJoin(l, ps, cb) = st else {
+    return None
+  }
+  if ps.len != 0 or cb.stmts.len != 2 {
+    return None
+  }
+  let .SLet(Some(nv), .RPrim(op, xs), _) = cb.stmts[0] else {
+    return None
+  }
+  let add1_ok = xs.len == 2 and
+    (U.lin_op_var(xs[0]) == Some(k_v) and MU.im_op_is_int_k(xs[1], 1) or
+      U.lin_op_var(xs[1]) == Some(k_v) and MU.im_op_is_int_k(xs[0], 1))
+  if op != .OpAddWrap and op != .OpAdd or not add1_ok {
+    return None
+  }
+  let st_ok = if let .SStore(pl, a, _) = cb.stmts[1] {
+    pl.root == iv_v and pl.projs.len == 0 and MU.im_atom_var(a) == Some(nv)
+  } else {
+    false
+  }
+  let c_ok = if let .TContinue(l2, as_) = cb.term { l2 == lp_l and as_.len == 0 } else { false }
+  if st_ok and c_ok { Some(l) } else { None }
+}
+
+/// Recognize `starts_with[_ci](buf: Slice<u8>, p0: usize, end: usize, needle: Slice<u8>) -> bool`.
+/// Returns `1` (exact), `2` (case-insensitive via `lower_ascii`), or `0`.
+pub fn im_is_starts_with_fn(f: L.Function, lower_fns: Vec<u8>) -> u8 ! Alloc {
+  let Some((p_buf, p_p0, p_ndl, jb)) = im_sw_match_entry(f) else {
+    return 0u8
+  }
+  let Some((iv_v, lp_l, k_v, kb)) = im_sw_match_loop_hdr(jb, p_ndl) else {
+    return 0u8
+  }
+  let kbs = kb.stmts
+  if kbs.len < 6 or kbs.len > 7 {
+    return 0u8
+  }
+  let Some(cont_l) = im_sw_match_cont_join(kbs[0], k_v, iv_v, lp_l) else {
+    return 0u8
+  }
+  let Some(idx_v) = MU.im_match_bin_v(kbs[1], .OpAdd, .OpAddWrap, p_p0, k_v, true) else {
+    return 0u8
+  }
+  let Some(b0_v) = MU.im_match_idx_rd(kbs[2], p_buf, idx_v) else {
+    return 0u8
+  }
+  let is_ci = kbs.len == 7
+  let lhs_v = if is_ci {
+    let .SLet(Some(dv), r, _) = kbs[3] else {
+      return 0u8
+    }
+    if im_match_lower_call(r, lower_fns) == Some(b0_v) {
+      dv
+    } else {
+      return 0u8
+    }
+  } else {
+    b0_v
+  }
+  let off: usize = if is_ci { 4 } else { 3 }
+  let Some(nb_v) = MU.im_match_idx_rd(kbs[off], p_ndl, k_v) else {
+    return 0u8
+  }
+  let Some(ne_v) = MU.im_match_bin_v(kbs[off + 1], .OpNe, .OpNe, lhs_v, nb_v, true) else {
+    return 0u8
+  }
+  let .SJoin(ok_l, ops, ob) = kbs[off + 2] else {
+    return 0u8
+  }
+  if ops.len != 0 or not MU.im_is_jump0(ob, cont_l) {
+    return 0u8
+  }
+  let Some((tb, fb)) = MU.im_match_case_v(kb.term, ne_v) else {
+    return 0u8
+  }
+  if tb.stmts.len == 0 and MU.im_is_ret_bool(tb.term, false) and MU.im_is_jump0(fb, ok_l) {
+    if is_ci { 2u8 } else { 1u8 }
+  } else {
+    0u8
+  }
+}
+
+/// Pack `width` (`1..=8`) little-endian bytes from `bs[start..]` into a `u64`.
+fn im_pack_le_u64(bs: Slice<u8>, start: usize, width: usize) -> u64 {
+  if start <= bs.len and width <= bs.len - start {
+    if width == 8 {
+      return decode_le_u64(bs, start)
+    } else if width == 4 {
+      return decode_le_u32(bs, start) as u64
+    } else if width == 2 {
+      return decode_le_u16(bs, start) as u64
+    } else if width == 1 {
+      return bs[start] as u64
+    }
+  }
+  var acc: u64 = 0u64
+  for i in 0..width {
+    if i < 8 and start <= bs.len and i < bs.len - start {
+      acc = acc | ((bs[start + i] as u64) << ((i as u64) * 8u64))
+    }
+  }
+  acc
+}
+
+fn im_width_int_ty(width: usize) -> L.IntTy {
+  if width == 1 { .TU8 } else if width == 2 { .TU16 } else if width == 4 { .TU32 } else { .TU64 }
+}
+
+fn im_emit_one_chunk(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  sl: L.VarId,
+  base: L.VarId,
+  off_total: u64,
+  width: usize,
+  exp_val: u64,
+  mask_val: u64,
+  own on_match: L.Block,
+  own on_mismatch: L.Block,
+) -> L.Block ! Alloc {
+  var ss: Vec<L.Stmt> = Vec.with_capacity(5)
+  let idx_v = if off_total == 0u64 {
+    base
+  } else {
+    MU.im_let_bin(
+      &vars,
+      &ss,
+      .OpAddWrap,
+      .AVar(base),
+      MU.im_mk_usize_lit(off_total),
+      .TyInt(.TUsize),
+    )
+  }
+  let it = im_width_int_ty(width)
+  let ld_v = if width == 1 {
+    let v = U.lin_fresh_var(&vars, .TyInt(it.clone()))
+    var ps: Vec<L.Proj> = Vec.with_capacity(1)
+    ps.push(.PIndex(.AVar(idx_v), true))
+    ss.push(.SLet(Some(v), .RRead({ root: sl, projs: ps }), None))
+    v
+  } else {
+    MU.im_let_bin(&vars, &ss, .OpLeLoadUnchecked, .AVar(sl), .AVar(idx_v), .TyInt(it.clone()))
+  }
+  let val_v = if mask_val != 0u64 {
+    MU.im_let_bin(
+      &vars,
+      &ss,
+      .OpOr,
+      .AVar(ld_v),
+      .ALit(.LitInt(it.clone(), L.Z.of(mask_val))),
+      .TyInt(it.clone()),
+    )
+  } else {
+    ld_v
+  }
+  let cmp_v =
+    MU.im_let_bin(&vars, &ss, .OpEq, .AVar(val_v), .ALit(.LitInt(it, L.Z.of(exp_val))), .TyBool)
+  { stmts: ss, term: U.lin_mk_bool_case(cmp_v, on_match, on_mismatch) }
+}
+
+/// Plan minimal unaligned word-load `(offsets, widths)` covering `k` consecutive bytes.
+fn im_plan_chunks(k: usize) -> (Vec<usize>, Vec<usize>) ! Alloc {
+  var offs: Vec<usize> = Vec.with_capacity(4)
+  var widths: Vec<usize> = Vec.with_capacity(4)
+  if k == 7 {
+    offs.push(0)
+    widths.push(4)
+    offs.push(3)
+    widths.push(4)
+    return (offs, widths)
+  }
+  if k >= 11 and k <= 16 {
+    offs.push(0)
+    widths.push(8)
+    offs.push(k - 8)
+    widths.push(8)
+    return (offs, widths)
+  }
+  var pos: usize = 0
+  while pos < k
+      invariant pos <= k
+      decreases k - pos {
+    let w: usize = if k - pos >= 8 {
+      8
+    } else if k - pos >= 4 {
+      4
+    } else if k - pos >= 2 {
+      2
+    } else {
+      1
+    }
+    offs.push(pos)
+    widths.push(w)
+    pos = pos + w
+  }
+  (offs, widths)
+}
+
+fn im_emit_bytes_match_f(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  sl: L.VarId,
+  base: L.VarId,
+  off0: u64,
+  exps: Slice<u8>,
+  masks: Slice<u8>,
+  offs: Vec<usize>,
+  widths: Vec<usize>,
+  ci: usize,
+  match_lbl: L.LabelId,
+  own match_args: Vec<L.Atom>,
+  miss_lbl: L.LabelId,
+  own miss_args: Vec<L.Atom>,
+) -> L.Block ! Alloc
+  decreases offs.len - ci
+{
+  if ci >= offs.len or ci >= widths.len {
+    return { stmts: Vec.new(), term: .TJump(match_lbl, match_args) }
+  }
+  let ro = offs[ci]
+  let w = widths[ci]
+  let exp_v = im_pack_le_u64(exps, ro, w)
+  let msk_v = im_pack_le_u64(masks, ro, w)
+  let miss_b: L.Block = { stmts: Vec.new(), term: .TJump(miss_lbl, miss_args.clone()) }
+  let next_b = im_emit_bytes_match_f(
+    &vars,
+    sl,
+    base,
+    off0,
+    exps,
+    masks,
+    offs,
+    widths,
+    ci + 1,
+    match_lbl,
+    match_args,
+    miss_lbl,
+    miss_args,
+  )
+  im_emit_one_chunk(&vars, sl, base, off0 +% (ro as u64), w, exp_v, msk_v, next_b, miss_b)
+}
+
+fn im_match_u8_eq_ne(r: L.Rhs) -> (L.VarId, u8, bool)? {
+  let .RPrim(op, xs) = r else {
+    return None
+  }
+  if op != .OpEq and op != .OpNe or xs.len != 2 {
+    return None
+  }
+  let is_ne = op == .OpNe
+  if let (Some(v), .OAtom(a)) = (U.lin_op_var(xs[0]), xs[1]) {
+    if let Some(k) = MU.im_u8_lit(a) {
+      return Some((v, k, is_ne))
+    }
+  }
+  if let (.OAtom(a), Some(v)) = (xs[0], U.lin_op_var(xs[1])) {
+    if let Some(k) = MU.im_u8_lit(a) {
+      return Some((v, k, is_ne))
+    }
+  }
+  None
+}
+
+fn im_fold_lower_stmts(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  own stmts: Vec<L.Stmt>,
+  uses: Vec<u32>,
+  lower_fns: Vec<u8>,
+) -> Vec<L.Stmt> ! Alloc {
+  let (ns, nv) = (stmts.len, vars.elems.len)
+  if ns == 0 or nv == 0 or uses.len != nv {
+    return stmts
+  }
+  var call_stmt: Vec<usize> = Vec.filled(nv, ns)
+  var call_arg: Vec<L.VarId> = Vec.filled(nv, Id.of(0))
+  var repl_kind: Vec<u8> = Vec.filled(ns, 0u8)
+  var repl_src: Vec<L.VarId> = Vec.filled(ns, Id.of(0))
+  for i in 0..ns
+      invariant call_stmt.len == nv and
+        call_arg.len == nv and repl_kind.len == ns and repl_src.len == ns {
+    if let .SLet(Some(dv), r, _) = stmts[i] {
+      let di = U.lin_var_idx(dv)
+      if di < nv and uses[di] == 1u32 {
+        if let Some(av) = im_match_lower_call(r, lower_fns) {
+          call_stmt[di] = i
+          call_arg[di] = av
+        }
+      }
+      if let Some((cv, k, _)) = im_match_u8_eq_ne(r) {
+        let ci = U.lin_var_idx(cv)
+        if ci < nv and call_stmt[ci] < ns {
+          let cs = call_stmt[ci]
+          if k >= 97u8 and k <= 122u8 {
+            U.lin_set_u8_at(&repl_kind, cs, 1u8)
+            repl_src[cs] = call_arg[ci]
+          } else if k < 65u8 or k > 90u8 {
+            U.lin_set_u8_at(&repl_kind, cs, 2u8)
+            repl_src[cs] = call_arg[ci]
+          }
+        }
+      }
+    }
+  }
+  var rev = stmts
+  rev.reverse()
+  var out: Vec<L.Stmt> = Vec.with_capacity(ns)
+  for idx in 0..ns {
+    let Some(st) = rev.pop() else {
+      break
+    }
+    let rk = U.lin_u8_at(repl_kind, idx)
+    if (rk == 1u8 or rk == 2u8) and idx < repl_src.len {
+      if let .SLet(Some(dv), _, pos) = st {
+        let nr = if rk == 1u8 {
+          U.lin_mk_bin(.OpOr, .AVar(repl_src[idx]), .ALit(.LitInt(.TU8, L.Z.of(32))))
+        } else {
+          U.mk_read(repl_src[idx])
+        }
+        out.push(.SLet(Some(dv), nr, pos))
+      } else {
+        out.push(st)
+      }
+    } else {
+      out.push(st)
+    }
+  }
+  out
+}
+
+/// Fold single-use `lower_ascii(b) == k` calls into `b | 32` or `b` throughout `b`.
+pub fn im_fold_lower_block(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  uses: Vec<u32>,
+  lower_fns: Vec<u8>,
+  own b: L.Block,
+) -> L.Block ! Alloc
+  decreases b.size
+{
+  var src = b.stmts
+  var ss0: Vec<L.Stmt> = Vec.with_capacity(src.len)
+  var k: usize = 0
+  while k < src.len
+      invariant k <= src.len
+      invariant src.len == b.stmts.len
+      invariant forall (j: usize) => k <= j and j < src.len ==> src[j] == b.stmts[j]
+      decreases src.len - k {
+    let st = replace(&src[k], .SDrop({ root: Id.of(0), projs: Vec.new() }))
+    match st {
+      SJoin(l, ps, jb) => ss0.push(.SJoin(l, ps, im_fold_lower_block(vars, uses, lower_fns, jb)))
+      other => ss0.push(other)
+    }
+    k = k + 1
+  }
+  let ss = im_fold_lower_stmts(vars, ss0, uses, lower_fns)
+  let nt: L.Term = match b.term {
+    TCase(s, arms, def_) => {
+      var asrc = arms
+      var nas: Vec<L.Arm> = Vec.with_capacity(asrc.len)
+      var ai: usize = 0
+      while ai < asrc.len
+          invariant ai <= asrc.len
+          invariant asrc.len == arms.len
+          invariant forall (j: usize) => ai <= j and j < asrc.len ==> asrc[j] == arms[j]
+          decreases asrc.len - ai {
+        let arm = replace(
+          &asrc[ai],
+          { pat: .PatBool(false), body: { stmts: Vec.new(), term: .TTrap(Vec.new(), None) } },
+        )
+        nas.push({ pat: arm.pat, body: im_fold_lower_block(vars, uses, lower_fns, arm.body) })
+        ai = ai + 1
+      }
+      let nd = if let Some(db) = def_ {
+        Some(im_fold_lower_block(vars, uses, lower_fns, db))
+      } else {
+        None
+      }
+      .TCase(s, nas, nd)
+    }
+    TLoop(l, ps, is, lb) => .TLoop(l, ps, is, im_fold_lower_block(vars, uses, lower_fns, lb))
+    other => other
+  }
+  { stmts: ss, term: nt }
+}
+
+fn im_var_u8_seq_kind(vars: IndexVec<L.VarTag, L.VarDecl>, v: L.VarId) -> bool? {
+  let vi = U.lin_var_idx(v)
+  if vi >= vars.elems.len {
+    return None
+  }
+  match vars.elems[vi].ty {
+    .TySlice(.TyInt(.TU8)) => Some(false)
+    .TyVec(.TyInt(.TU8)) => Some(true)
+    _ => None
+  }
+}
+
+fn im_match_add_k_var(vars: IndexVec<L.VarTag, L.VarDecl>, xs: Vec<L.Operand>) -> (L.VarId, u64)? {
+  if xs.len != 2 {
+    return None
+  }
+  if let (Some(bv), .OAtom(a)) = (U.lin_op_var(xs[0]), xs[1]) {
+    if let Some(k) = U.lin_atom_usize_lit(a) {
+      if k <= 64u64 and MU.im_var_is_usize(vars, bv) {
+        return Some((bv, k))
+      }
+    }
+  }
+  if let (.OAtom(a), Some(bv)) = (xs[0], U.lin_op_var(xs[1])) {
+    if let Some(k) = U.lin_atom_usize_lit(a) {
+      if k <= 64u64 and MU.im_var_is_usize(vars, bv) {
+        return Some((bv, k))
+      }
+    }
+  }
+  None
+}
+
+fn im_match_byte_load_at(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  uses: Vec<u32>,
+  stmts: Vec<L.Stmt>,
+  cur_si: usize,
+  b_v: L.VarId,
+  exp_b: u8,
+  mask_b: u8,
+  is_ne: bool,
+  cmp_v: L.VarId,
+) -> ByteStep? ! Alloc {
+  let bi = U.lin_var_idx(b_v)
+  if cur_si >= stmts.len or bi >= uses.len or uses[bi] != 1u32 {
+    return None
+  }
+  let .SLet(Some(dv), .RRead(pl), _) = stmts[cur_si] else {
+    return None
+  }
+  if dv != b_v or pl.projs.len != 1 {
+    return None
+  }
+  let Some(sl_is_vec) = im_var_u8_seq_kind(vars, pl.root) else {
+    return None
+  }
+  let .PIndex(.AVar(idx_v), _) = pl.projs[0] else {
+    return None
+  }
+  let sl_v = pl.root
+  var start_si = cur_si
+  var base_v = idx_v
+  var off_u: u64 = 0u64
+  if cur_si > 0 and U.lin_var_idx(idx_v) < uses.len and uses[U.lin_var_idx(idx_v)] == 1u32 {
+    if let .SLet(Some(adv), .RPrim(op, xs), _) = stmts[cur_si - 1] {
+      if adv == idx_v and (op == .OpAdd or op == .OpAddWrap) {
+        if let Some((bv, k)) = im_match_add_k_var(vars, xs) {
+          base_v = bv
+          off_u = k
+          start_si = cur_si - 1
+        }
+      }
+    }
+  }
+  if start_si > 0 and
+    start_si <= stmts.len and
+      U.lin_var_idx(base_v) < uses.len and uses[U.lin_var_idx(base_v)] == 1u32 {
+    if let .SLet(Some(cdv), .RPrim(cop, cxs), _) = stmts[start_si - 1] {
+      if cdv == base_v and (cop == .OpConv or cop == .OpTrunc) and cxs.len == 1 {
+        if let Some(sv) = U.lin_op_var(cxs[0]) {
+          if let Some(sit) = MU.im_var_int_ty(vars, sv) {
+            if MU.im_is_loop_iv_ty(sit) {
+              base_v = sv
+              start_si = start_si - 1
+            }
+          }
+        }
+      }
+    }
+  }
+  var base_is_svar = false
+  if start_si > 0 and
+    start_si <= stmts.len and
+      U.lin_var_idx(base_v) < uses.len and uses[U.lin_var_idx(base_v)] == 1u32 {
+    if let .SLet(Some(rdv), .RRead(rpl), _) = stmts[start_si - 1] {
+      if rdv == base_v and rpl.projs.is_empty {
+        if let Some(rit) = MU.im_var_int_ty(vars, rpl.root) {
+          if MU.im_is_loop_iv_ty(rit) {
+            base_v = rpl.root
+            base_is_svar = true
+            start_si = start_si - 1
+          }
+        }
+      }
+    }
+  }
+  let Some(base_ty) = MU.im_var_int_ty(vars, base_v) else {
+    return None
+  }
+  if MU.im_is_loop_iv_ty(base_ty) {
+    Some({
+      start_stmt: start_si,
+      sl: sl_v,
+      sl_is_vec,
+      base: base_v,
+      base_ty,
+      base_is_svar,
+      off: off_u,
+      exp_byte: exp_b,
+      mask_byte: mask_b,
+      is_ne,
+      cmp_var: cmp_v,
+    })
+  } else {
+    None
+  }
+}
+
+fn im_match_byte_step(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  uses: Vec<u32>,
+  stmts: Vec<L.Stmt>,
+  end_idx: usize,
+  cmp_v: L.VarId,
+) -> ByteStep? ! Alloc {
+  let ci = U.lin_var_idx(cmp_v)
+  if end_idx < 2 or end_idx > stmts.len or ci >= uses.len or uses[ci] != 1u32 {
+    return None
+  }
+  let cmp_si = end_idx - 1
+  let .SLet(Some(dv), r_cmp, _) = stmts[cmp_si] else {
+    return None
+  }
+  if dv != cmp_v {
+    return None
+  }
+  let Some((val_v, exp_b, is_ne)) = im_match_u8_eq_ne(r_cmp) else {
+    return None
+  }
+  let (unw, b_v, msk): (bool, L.VarId, u8) = match stmts[cmp_si - 1] {
+    SLet(Some(udv), RPrim(OpOr, xs), _) => {
+      if udv == val_v and
+        xs.len == 2 and U.lin_var_idx(udv) < uses.len and uses[U.lin_var_idx(udv)] == 1u32 {
+        let bv_o: L.VarId? = if let (Some(bv), .OAtom(a)) = (U.lin_op_var(xs[0]), xs[1]) {
+          if MU.im_u8_lit(a) == Some(32u8) { Some(bv) } else { None }
+        } else if let (.OAtom(a), Some(bv)) = (xs[0], U.lin_op_var(xs[1])) {
+          if MU.im_u8_lit(a) == Some(32u8) { Some(bv) } else { None }
+        } else {
+          None
+        }
+        if let Some(bv) = bv_o {
+          if (exp_b & 32u8) != 0u8 { (true, bv, 32u8) } else { (false, val_v, 0u8) }
+        } else {
+          (false, val_v, 0u8)
+        }
+      } else {
+        (false, val_v, 0u8)
+      }
+    }
+    SLet(Some(udv), RRead(pl), _) => {
+      if udv == val_v and
+        pl.projs.len == 0 and U.lin_var_idx(udv) < uses.len and uses[U.lin_var_idx(udv)] == 1u32 {
+        (true, pl.root, 0u8)
+      } else {
+        (false, val_v, 0u8)
+      }
+    }
+    _ => (false, val_v, 0u8)
+  }
+  if unw {
+    if cmp_si < 2 {
+      None
+    } else {
+      im_match_byte_load_at(vars, uses, stmts, cmp_si - 2, b_v, exp_b, msk, is_ne, cmp_v)
+    }
+  } else {
+    im_match_byte_load_at(vars, uses, stmts, cmp_si - 1, b_v, exp_b, msk, is_ne, cmp_v)
+  }
+}
+
+fn im_collect_chain(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  uses: Vec<u32>,
+  cur_blk: L.Block,
+  sl: L.VarId,
+  base: L.VarId,
+  want_off: u64,
+  is_or: bool,
+  parent_lbl: L.LabelId,
+  own exps0: Vec<u8>,
+  own masks0: Vec<u8>,
+) -> ChainTail ! Alloc
+  decreases if exps0.len <= 16 { 16 - exps0.len } else { 0 }
+{
+  if exps0.len >= 16 {
+    return {
+      exps: exps0,
+      masks: masks0,
+      has_tail: true,
+      tail_blk: cur_blk.clone(),
+      last_lbl: parent_lbl,
+    }
+  }
+  match cur_blk.term {
+    TJump(jl, as_) => {
+      if jl == parent_lbl and as_.len == 1 {
+        if let Some(cv) = MU.im_atom_var(as_[0]) {
+          if let Some(st) = im_match_byte_step(vars, uses, cur_blk.stmts, cur_blk.stmts.len, cv) {
+            if st.start_stmt == 0 and
+              st.sl == sl and st.base == base and st.off == want_off and st.is_ne == is_or {
+              var exps = exps0
+              var masks = masks0
+              exps.push(st.exp_byte)
+              masks.push(st.mask_byte)
+              return {
+                exps,
+                masks,
+                has_tail: false,
+                tail_blk: { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) },
+                last_lbl: parent_lbl,
+              }
+            }
+          }
+        }
+      }
+      {
+        exps: exps0,
+        masks: masks0,
+        has_tail: true,
+        tail_blk: cur_blk.clone(),
+        last_lbl: parent_lbl,
+      }
+    }
+    TCase(sc, arms, def_) => {
+      if cur_blk.stmts.len >= 2 {
+        if let (Some(cv), Some(my_lbl), Some((tb, fb))) = (
+          MU.im_atom_var(sc),
+          MU.im_is_fwd_join(cur_blk.stmts[cur_blk.stmts.len - 1], parent_lbl),
+          MU.im_match_bool_arms(arms, def_),
+        ) {
+          let short_ok = if is_or {
+            MU.im_is_const_bool_jump(tb, my_lbl, true)
+          } else {
+            MU.im_is_const_bool_jump(fb, my_lbl, false)
+          }
+          if short_ok {
+            if let Some(st) = im_match_byte_step(
+              vars,
+              uses,
+              cur_blk.stmts,
+              cur_blk.stmts.len - 1,
+              cv,
+            ) {
+              if st.start_stmt == 0 and
+                st.sl == sl and st.base == base and st.off == want_off and st.is_ne == is_or {
+                var exps = exps0
+                var masks = masks0
+                exps.push(st.exp_byte)
+                masks.push(st.mask_byte)
+                let r = im_collect_chain(
+                  vars,
+                  uses,
+                  if is_or { fb } else { tb },
+                  sl,
+                  base,
+                  want_off +% 1u64,
+                  is_or,
+                  my_lbl,
+                  exps,
+                  masks,
+                )
+                return r
+              }
+            }
+          }
+        }
+      }
+      {
+        exps: exps0,
+        masks: masks0,
+        has_tail: true,
+        tail_blk: cur_blk.clone(),
+        last_lbl: parent_lbl,
+      }
+    }
+    _ => {
+      {
+        exps: exps0,
+        masks: masks0,
+        has_tail: true,
+        tail_blk: cur_blk.clone(),
+        last_lbl: parent_lbl,
+      }
+    }
+  }
+}
+
+fn im_patch_chain_tail_f(
+  cur_blk: L.Block,
+  depth: usize,
+  is_or: bool,
+  tail_lbl: L.LabelId,
+) -> L.Block ! Alloc
+  decreases depth
+{
+  if depth == 0 {
+    return { stmts: Vec.new(), term: .TJump(tail_lbl, Vec.new()) }
+  }
+  let ss = cur_blk.stmts.clone()
+  let nt: L.Term = match cur_blk.term {
+    TCase(sc, arms, def_) => {
+      let nas = arms
+        .map(arm => {
+          let is_c = if let .PatBool(b) = arm.pat { b == (not is_or) } else { false }
+          let nb = if is_c {
+            im_patch_chain_tail_f(arm.body, depth - 1, is_or, tail_lbl)
+          } else {
+            arm.body.clone()
+          }
+          L.Arm { pat: arm.pat.clone(), body: nb }
+        })
+        .to_vec()
+      let nd = if let Some(db) = def_ { Some(db.clone()) } else { None }
+      .TCase(sc.clone(), nas, nd)
+    }
+    other => other.clone()
+  }
+  { stmts: ss, term: nt }
+}
+
+fn im_bool_arg_vec(b: bool) -> Vec<L.Atom> ! Alloc {
+  var v: Vec<L.Atom> = Vec.with_capacity(1)
+  v.push(.ALit(.LitBool(b)))
+  v
+}
+
+fn im_emit_merged_chain_guard(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  step0: ByteStep,
+  k: usize,
+  is_or: bool,
+  exps: Slice<u8>,
+  masks: Slice<u8>,
+  match_lbl: L.LabelId,
+  own match_args: Vec<L.Atom>,
+  outer_lbl: L.LabelId,
+  slow_lbl: L.LabelId,
+  own out_ss_in: Vec<L.Stmt>,
+) -> L.Block ! Alloc {
+  var out_ss = out_ss_in
+  let base_raw = if step0.base_is_svar {
+    let bv = U.lin_fresh_var(&vars, .TyInt(step0.base_ty))
+    out_ss.push(.SLet(Some(bv), U.mk_read(step0.base), None))
+    bv
+  } else {
+    step0.base
+  }
+  let base_val = if step0.base_ty == .TUsize {
+    base_raw
+  } else {
+    MU.im_let_un(&vars, &out_ss, .OpTrunc, .AVar(base_raw), .TyInt(.TUsize))
+  }
+  let need_u = step0.off +% (k as u64)
+  let sl_len = MU.im_let_un(&vars, &out_ss, .OpLen, .AVar(step0.sl), .TyInt(.TUsize))
+  let sl_view = if step0.sl_is_vec {
+    var rps: Vec<L.Proj> = Vec.with_capacity(1)
+    rps.push(.PRange(L.Atom.usize_lit(0), .AVar(sl_len), true))
+    let sv = U.lin_fresh_var(&vars, .TySlice(.TyInt(.TU8)))
+    out_ss.push(.SLet(Some(sv), .RRead({ root: step0.sl, projs: rps }), None))
+    sv
+  } else {
+    step0.sl
+  }
+  let (offs, widths) = im_plan_chunks(k)
+  let fast_blk = im_emit_bytes_match_f(
+    &vars,
+    sl_view,
+    base_val,
+    step0.off,
+    exps,
+    masks,
+    offs,
+    widths,
+    0,
+    match_lbl,
+    match_args,
+    outer_lbl,
+    im_bool_arg_vec(is_or),
+  )
+  let ok_len =
+    MU.im_let_bin(&vars, &out_ss, .OpGe, .AVar(sl_len), MU.im_mk_usize_lit(need_u), .TyBool)
+  var in_ss: Vec<L.Stmt> = Vec.with_capacity(3)
+  let max_b = MU.im_let_bin(
+    &vars,
+    &in_ss,
+    .OpSubWrap,
+    .AVar(sl_len),
+    MU.im_mk_usize_lit(need_u),
+    .TyInt(.TUsize),
+  )
+  let ok_b0 = MU.im_let_bin(&vars, &in_ss, .OpLe, .AVar(base_val), .AVar(max_b), .TyBool)
+  let ok_b = if MU.im_is_signed_int_ty(step0.base_ty) {
+    let ok_nn = MU.im_let_bin(
+      &vars,
+      &in_ss,
+      .OpGe,
+      .AVar(base_raw),
+      .ALit(.LitInt(step0.base_ty, L.Z.zero())),
+      .TyBool,
+    )
+    MU.im_let_bin(&vars, &in_ss, .OpAnd, .AVar(ok_nn), .AVar(ok_b0), .TyBool)
+  } else {
+    ok_b0
+  }
+  MU.im_wrap_guard(ok_len, slow_lbl, out_ss, MU.im_wrap_guard(ok_b, slow_lbl, in_ss, fast_blk))
+}
+
+fn im_try_merge_chain(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  uses: Vec<u32>,
+  blk: L.Block,
+) -> (usize, Vec<L.Stmt>, L.Term)? ! Alloc {
+  let ns = blk.stmts.len
+  if ns < 2 {
+    return None
+  }
+  let .SJoin(outer_lbl, outer_ps_r, outer_body_r) = blk.stmts[ns - 1] else {
+    return None
+  }
+  if outer_ps_r.len != 1 {
+    return None
+  }
+  let .TCase(sc, arms, def_) = blk.term else {
+    return None
+  }
+  let (Some(cv0), Some((tb0, fb0))) = (MU.im_atom_var(sc), MU.im_match_bool_arms(arms, def_)) else {
+    return None
+  }
+  let Some(step0) = im_match_byte_step(vars, uses, blk.stmts, ns - 1, cv0) else {
+    return None
+  }
+  let is_or = step0.is_ne
+  let short_ok = if is_or {
+    MU.im_is_const_bool_jump(tb0, outer_lbl, true)
+  } else {
+    MU.im_is_const_bool_jump(fb0, outer_lbl, false)
+  }
+  if not short_ok {
+    return None
+  }
+  var exps0: Vec<u8> = Vec.with_capacity(16)
+  exps0.push(step0.exp_byte)
+  var masks0: Vec<u8> = Vec.with_capacity(16)
+  masks0.push(step0.mask_byte)
+  let ct = im_collect_chain(
+    vars,
+    uses,
+    if is_or { fb0 } else { tb0 },
+    step0.sl,
+    step0.base,
+    step0.off +% 1u64,
+    is_or,
+    outer_lbl,
+    exps0,
+    masks0,
+  )
+  let k = ct.exps.len
+  let any_mask = ct.masks.any(m => m != 0u8)
+  if k < 2 or
+    k == 2 and not any_mask or step0.off +% (k as u64) > 64u64 or step0.start_stmt >= ns - 1 {
+    return None
+  }
+  var out_ss: Vec<L.Stmt> = Vec.with_capacity(6)
+  out_ss.push(.SJoin(outer_lbl, outer_ps_r.clone(), outer_body_r.clone()))
+  let slow_lbl = U.lin_fresh_label(&labels)
+  let slow_ss = blk.stmts[step0.start_stmt..ns - 1].map(st => st.clone()).to_vec()
+  let (match_lbl, match_args, slow_term): (L.LabelId, Vec<L.Atom>, L.Term) = if ct.has_tail {
+    let tl = U.lin_fresh_label(&labels)
+    let tb_final = if ct.last_lbl == outer_lbl {
+      ct.tail_blk
+    } else {
+      MU.im_rewrite_jump(ct.tail_blk, ct.last_lbl, outer_lbl)
+    }
+    out_ss.push(.SJoin(tl, Vec.new(), tb_final))
+    (
+      tl,
+      Vec.new(),
+      im_patch_chain_tail_f({ stmts: Vec.new(), term: blk.term.clone() }, k, is_or, tl).term,
+    )
+  } else {
+    (outer_lbl, im_bool_arg_vec(not is_or), blk.term.clone())
+  }
+  out_ss.push(.SJoin(slow_lbl, Vec.new(), { stmts: slow_ss, term: slow_term }))
+  let wrapped = im_emit_merged_chain_guard(
+    &vars,
+    step0,
+    k,
+    is_or,
+    ct.exps,
+    ct.masks,
+    match_lbl,
+    match_args,
+    outer_lbl,
+    slow_lbl,
+    out_ss,
+  )
+  Some((step0.start_stmt, wrapped.stmts, wrapped.term))
+}
+
+/// Recursively apply `MergeICmps` consecutive-byte word-load fusion over `blk`.
+pub fn im_merge_icmps_block(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  uses: Vec<u32>,
+  own blk: L.Block,
+) -> L.Block ! Alloc
+  decreases blk.size
+{
+  if let Some((start_stmt, suffix_ss, merged_term)) = im_try_merge_chain(
+    &vars,
+    &labels,
+    uses,
+    blk,
+  ) {
+    var src = blk.stmts
+    let keep = if start_stmt <= src.len { start_stmt } else { src.len }
+    var mss: Vec<L.Stmt> = Vec.with_capacity(keep + suffix_ss.len)
+    var k: usize = 0
+    while k < keep
+        invariant k <= src.len
+        invariant src.len == blk.stmts.len
+        invariant forall (j: usize) => k <= j and j < src.len ==> src[j] == blk.stmts[j]
+        decreases if k <= keep { keep - k } else { 0 } {
+      let st = replace(&src[k], .SDrop({ root: Id.of(0), projs: Vec.new() }))
+      match st {
+        SJoin(l, ps, jb) => mss.push(.SJoin(l, ps, im_merge_icmps_block(&vars, &labels, uses, jb)))
+        other => mss.push(other)
+      }
+      k = k + 1
+    }
+    var srev = suffix_ss
+    let nsuf = srev.len
+    srev.reverse()
+    for _ in 0..nsuf {
+      if let Some(st) = srev.pop() { mss.push(st) }
+    }
+    return { stmts: mss, term: merged_term }
+  }
+  var src = blk.stmts
+  var ss: Vec<L.Stmt> = Vec.with_capacity(src.len)
+  var k: usize = 0
+  while k < src.len
+      invariant k <= src.len
+      invariant src.len == blk.stmts.len
+      invariant forall (j: usize) => k <= j and j < src.len ==> src[j] == blk.stmts[j]
+      decreases src.len - k {
+    let st = replace(&src[k], .SDrop({ root: Id.of(0), projs: Vec.new() }))
+    match st {
+      SJoin(l, ps, jb) => ss.push(.SJoin(l, ps, im_merge_icmps_block(&vars, &labels, uses, jb)))
+      other => ss.push(other)
+    }
+    k = k + 1
+  }
+  let nt: L.Term = match blk.term {
+    TCase(s, arms, def_) => {
+      var asrc = arms
+      var nas: Vec<L.Arm> = Vec.with_capacity(asrc.len)
+      var ai: usize = 0
+      while ai < asrc.len
+          invariant ai <= asrc.len
+          invariant asrc.len == arms.len
+          invariant forall (j: usize) => ai <= j and j < asrc.len ==> asrc[j] == arms[j]
+          decreases asrc.len - ai {
+        let arm = replace(
+          &asrc[ai],
+          { pat: .PatBool(false), body: { stmts: Vec.new(), term: .TTrap(Vec.new(), None) } },
+        )
+        nas.push({ pat: arm.pat, body: im_merge_icmps_block(&vars, &labels, uses, arm.body) })
+        ai = ai + 1
+      }
+      let nd = if let Some(db) = def_ {
+        Some(im_merge_icmps_block(&vars, &labels, uses, db))
+      } else {
+        None
+      }
+      .TCase(s, nas, nd)
+    }
+    TLoop(l, ps, is, lb) => .TLoop(l, ps, is, im_merge_icmps_block(&vars, &labels, uses, lb))
+    other => other
+  }
+  { stmts: ss, term: nt }
+}
+
+fn im_build_sw_masks(bs: Slice<u8>, swk: u8) -> Vec<u8>? ! Alloc {
+  var masks: Vec<u8> = Vec.with_capacity(bs.len)
+  for i in 0..bs.len {
+    let b = bs[i]
+    if swk == 2u8 {
+      if b >= 65u8 and b <= 90u8 {
+        return None
+      } else if b >= 97u8 and b <= 122u8 {
+        masks.push(32u8)
+      } else {
+        masks.push(0u8)
+      }
+    } else {
+      masks.push(0u8)
+    }
+  }
+  Some(masks)
+}
+
+fn im_emit_sw_spec(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  dst_v: L.VarId,
+  fid: L.FnId,
+  own call_args: Vec<L.Arg>,
+  pos: L.Pos?,
+  buf_v: L.VarId,
+  p0_v: L.VarId,
+  end_v: L.VarId,
+  bs: Vec<u8>,
+  masks: Vec<u8>,
+  own pre_ss_in: Vec<L.Stmt>,
+  own rem_blk: L.Block,
+) -> L.Block ! Alloc {
+  var pre_ss = pre_ss_in
+  let (after_lbl, fb_lbl) = (U.lin_fresh_label(&labels), U.lin_fresh_label(&labels))
+  var after_ps: Vec<L.JoinParam> = Vec.with_capacity(1)
+  after_ps.push({ v: dst_v, read: false })
+  pre_ss.push(.SJoin(after_lbl, after_ps, rem_blk))
+  let fb_res = U.lin_fresh_var(&vars, .TyBool)
+  var fb_ss: Vec<L.Stmt> = Vec.with_capacity(1)
+  fb_ss.push(.SLet(Some(fb_res), .RCall(fid, call_args), pos))
+  var fb_ja: Vec<L.Atom> = Vec.with_capacity(1)
+  fb_ja.push(.AVar(fb_res))
+  pre_ss.push(.SJoin(fb_lbl, Vec.new(), { stmts: fb_ss, term: .TJump(after_lbl, fb_ja) }))
+  let k_u = bs.len as u64
+  let max_p0: u64 = 0u64 -% 1u64 -% k_u
+  let blen_v = MU.im_let_un(&vars, &pre_ss, .OpLen, .AVar(buf_v), .TyInt(.TUsize))
+  let c1 = MU.im_let_bin(&vars, &pre_ss, .OpLe, .AVar(end_v), .AVar(blen_v), .TyBool)
+  let (offs, widths) = im_plan_chunks(bs.len)
+  let match_blk = im_emit_bytes_match_f(
+    &vars,
+    buf_v,
+    p0_v,
+    0u64,
+    bs,
+    masks,
+    offs,
+    widths,
+    0,
+    after_lbl,
+    im_bool_arg_vec(true),
+    after_lbl,
+    im_bool_arg_vec(false),
+  )
+  var rm_ss: Vec<L.Stmt> = Vec.with_capacity(2)
+  let diff_v = MU.im_let_bin(&vars, &rm_ss, .OpSubWrap, .AVar(end_v), .AVar(p0_v), .TyInt(.TUsize))
+  let has_rm = MU.im_let_bin(&vars, &rm_ss, .OpGe, .AVar(diff_v), MU.im_mk_usize_lit(k_u), .TyBool)
+  var c3_ss: Vec<L.Stmt> = Vec.with_capacity(1)
+  let c3 = MU.im_let_bin(&vars, &c3_ss, .OpLe, .AVar(p0_v), MU.im_mk_usize_lit(max_p0), .TyBool)
+  var c2_ss: Vec<L.Stmt> = Vec.with_capacity(1)
+  let c2 = MU.im_let_bin(&vars, &c2_ss, .OpLe, .AVar(p0_v), .AVar(end_v), .TyBool)
+  let body = {
+    stmts: rm_ss,
+    term: U.lin_mk_bool_case(
+      has_rm,
+      match_blk,
+      { stmts: Vec.new(), term: .TJump(after_lbl, im_bool_arg_vec(false)) },
+    ),
+  }
+  MU.im_wrap_guard(
+    c1,
+    fb_lbl,
+    pre_ss,
+    MU.im_wrap_guard(c2, fb_lbl, c2_ss, MU.im_wrap_guard(c3, fb_lbl, c3_ss, body)),
+  )
+}
+
+fn im_lookup_needle(lks: Vec<L.VarId>, lvs: Vec<NeedleBytes>, ndl_v: L.VarId) -> NeedleBytes? {
+  var hit: NeedleBytes? = None
+  for j in 0..lks.len {
+    if lks[j] == ndl_v and j < lvs.len {
+      hit = Some(lvs[j])
+    }
+  }
+  hit
+}
+
+fn im_try_match_sw_stmt(
+  st: L.Stmt,
+  sw_fns: Vec<u8>,
+  mut lks: Vec<L.VarId>,
+  mut lvs: Vec<NeedleBytes>,
+) -> (Vec<u8>, Vec<u8>)? ! Alloc {
+  match st {
+    SLet(Some(dv), RPrim(OpLitBytes, xs), _) => {
+      if xs.len == 1 {
+        if let .OAtom(.ALit(.LitStr(bs))) = xs[0] {
+          if let Some(nb) = NeedleBytes.from_slice(bs) {
+            lks.push(dv)
+            lvs.push(nb)
+          }
+        }
+      }
+      None
+    }
+    SLet(Some(_), RCall(fid, args), _) => {
+      let swk = U.lin_u8_at(sw_fns, U.lin_fn_idx(fid))
+      if swk != 0u8 and args.len == 4 {
+        if let (ArgRead(AVar(_)), ArgRead(AVar(_)), ArgRead(AVar(_)), ArgRead(AVar(ndl_v))) = (
+          args[0],
+          args[1],
+          args[2],
+          args[3],
+        ) {
+          if let Some(nb) = im_lookup_needle(lks, lvs, ndl_v) {
+            let bs = nb.to_vec()
+            if let Some(masks) = im_build_sw_masks(bs, swk) {
+              return Some((bs, masks))
+            }
+          }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn im_wrap_sw_matches(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  own ss0: Vec<L.Stmt>,
+  own term0: L.Term,
+  own matches: Vec<(usize, Vec<u8>, Vec<u8>)>,
+) -> L.Block ! Alloc {
+  var ss = ss0
+  var ms = matches
+  var cur_blk: L.Block = { stmts: Vec.new(), term: term0 }
+  var mi = ms.len
+  while mi > 0
+      decreases mi {
+    mi = mi - 1
+    let Some((match_si, bs, masks)) = ms.pop() else {
+      break
+    }
+    if match_si < ss.len {
+      var rem_rev: Vec<L.Stmt> = Vec.with_capacity(ss.len - match_si - 1)
+      let tail_n = ss.len - match_si - 1
+      for _ in 0..tail_n {
+        if let Some(st) = ss.pop() { rem_rev.push(st) }
+      }
+      var rem_ss: Vec<L.Stmt> = Vec.with_capacity(rem_rev.len + cur_blk.stmts.len)
+      for _ in 0..rem_rev.len {
+        if let Some(st) = rem_rev.pop() { rem_ss.push(st) }
+      }
+      MU.im_append_stmts(&rem_ss, cur_blk.stmts)
+      let rem_blk: L.Block = { stmts: rem_ss, term: cur_blk.term }
+      var call_dst: L.VarId = Id.of(0)
+      var call_fid: L.FnId = Id.of(0)
+      var call_args: Vec<L.Arg> = Vec.new()
+      var call_pos: L.Pos? = None
+      var buf_v: L.VarId = Id.of(0)
+      var p0_v: L.VarId = Id.of(0)
+      var end_v: L.VarId = Id.of(0)
+      if let Some(st) = ss.pop() {
+        if let .SLet(Some(dv), .RCall(fid, args), pos) = st {
+          if args.len == 4 {
+            if let (ArgRead(AVar(bv)), ArgRead(AVar(pv)), ArgRead(AVar(ev))) = (
+              args[0],
+              args[1],
+              args[2],
+            ) {
+              buf_v = bv
+              p0_v = pv
+              end_v = ev
+            }
+          }
+          call_dst = dv
+          call_fid = fid
+          call_args = args
+          call_pos = pos
+        }
+      }
+      cur_blk = im_emit_sw_spec(
+        &vars,
+        &labels,
+        call_dst,
+        call_fid,
+        call_args,
+        call_pos,
+        buf_v,
+        p0_v,
+        end_v,
+        bs,
+        masks,
+        Vec.new(),
+        rem_blk,
+      )
+    }
+  }
+  MU.im_append_stmts(&ss, cur_blk.stmts)
+  { stmts: ss, term: cur_blk.term }
+}
+
+fn im_spec_starts_with_rec(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  sw_fns: Vec<u8>,
+  mut lks: Vec<L.VarId>,
+  mut lvs: Vec<NeedleBytes>,
+  own blk: L.Block,
+) -> L.Block ! Alloc
+  decreases blk.size
+{
+  let saved_k = lks.len
+  let saved_v = lvs.len
+  defer {
+    if saved_k <= lks.len { lks.truncate(saved_k) }
+    if saved_v <= lvs.len { lvs.truncate(saved_v) }
+  }
+  var src = blk.stmts
+  var ss: Vec<L.Stmt> = Vec.with_capacity(src.len)
+  var matches: Vec<(usize, Vec<u8>, Vec<u8>)> = Vec.new()
+  var k: usize = 0
+  while k < src.len
+      invariant k <= src.len
+      invariant src.len == blk.stmts.len
+      invariant forall (j: usize) => k <= j and j < src.len ==> src[j] == blk.stmts[j]
+      decreases src.len - k {
+    let st = replace(&src[k], .SDrop({ root: Id.of(0), projs: Vec.new() }))
+    match st {
+      SJoin(l, ps, jb) => {
+        ss.push(.SJoin(l, ps, im_spec_starts_with_rec(&vars, &labels, sw_fns, &lks, &lvs, jb)))
+      }
+      other => {
+        if let Some((bs, masks)) = im_try_match_sw_stmt(other, sw_fns, &lks, &lvs) {
+          matches.push((ss.len, bs, masks))
+        }
+        ss.push(other)
+      }
+    }
+    k = k + 1
+  }
+  let nt: L.Term = match blk.term {
+    TCase(s, arms, def_) => {
+      var asrc = arms
+      var nas: Vec<L.Arm> = Vec.with_capacity(asrc.len)
+      var ai: usize = 0
+      while ai < asrc.len
+          invariant ai <= asrc.len
+          invariant asrc.len == arms.len
+          invariant forall (j: usize) => ai <= j and j < asrc.len ==> asrc[j] == arms[j]
+          decreases asrc.len - ai {
+        let arm = replace(
+          &asrc[ai],
+          { pat: .PatBool(false), body: { stmts: Vec.new(), term: .TTrap(Vec.new(), None) } },
+        )
+        nas.push({
+          pat: arm.pat,
+          body: im_spec_starts_with_rec(&vars, &labels, sw_fns, &lks, &lvs, arm.body),
+        })
+        ai = ai + 1
+      }
+      let nd = if let Some(db) = def_ {
+        Some(im_spec_starts_with_rec(&vars, &labels, sw_fns, &lks, &lvs, db))
+      } else {
+        None
+      }
+      .TCase(s, nas, nd)
+    }
+    TLoop(l, ps, is, lb) => {
+      .TLoop(l, ps, is, im_spec_starts_with_rec(&vars, &labels, sw_fns, &lks, &lvs, lb))
+    }
+    other => other
+  }
+  if matches.len > 0 {
+    im_wrap_sw_matches(&vars, &labels, ss, nt, matches)
+  } else {
+    { stmts: ss, term: nt }
+  }
+}
+
+/// Specialize `starts_with` / `starts_with_ci` calls on `2..=16`-byte `OpLitBytes` needles.
+pub fn im_spec_starts_with_block(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  sw_fns: Vec<u8>,
+  own blk: L.Block,
+) -> L.Block ! Alloc {
+  var lks: Vec<L.VarId> = Vec.new()
+  var lvs: Vec<NeedleBytes> = Vec.new()
+  im_spec_starts_with_rec(&vars, &labels, sw_fns, &lks, &lvs, blk)
+}
+
+fn im_collect_u8_splats(
+  b: L.Block,
+  muts: Vec<u8>,
+  defs: Vec<u8>,
+  mut u8v: Vec<i16>,
+  mut spv: Vec<i16>,
+)
+  ensures h1: u8v.len == old(u8v).len and spv.len == old(spv).len
+  decreases b.size
+{
+  let nv = u8v.len
+  if spv.len != nv {
+    return ()
+  }
+  for i in 0..b.stmts.len
+      invariant u8v.len == nv and spv.len == nv {
+    match b.stmts[i] {
+      SLet(Some(dv), r, _) => {
+        let di = U.lin_var_idx(dv)
+        if di < nv and U.lin_u8_at(muts, di) == 0u8 and U.lin_u8_at(defs, di) == 1u8 {
+          match r {
+            RLit(LitInt(TU8, z)) => {
+              if not z.neg and z.mag <= 255u64 {
+                u8v[di] = z.mag as i16
+              }
+            }
+            RRead(pl) | RMove(pl) => {
+              if pl.projs.len == 0 {
+                let ri = U.lin_var_idx(pl.root)
+                if ri < nv and U.lin_u8_at(muts, ri) == 0u8 and U.lin_u8_at(defs, ri) <= 1u8 {
+                  if u8v[ri] >= 0i16 {
+                    u8v[di] = u8v[ri]
+                  }
+                  if spv[ri] >= 0i16 {
+                    spv[di] = spv[ri]
+                  }
+                }
+              }
+            }
+            RPrim(OpSimdSplat, xs) => {
+              if xs.len == 1 {
+                match xs[0] {
+                  OAtom(ALit(LitInt(TU8, z))) => {
+                    if not z.neg and z.mag <= 255u64 {
+                      spv[di] = z.mag as i16
+                    }
+                  }
+                  OAtom(AVar(av)) => {
+                    let ai = U.lin_var_idx(av)
+                    if ai < nv and u8v[ai] >= 0i16 {
+                      spv[di] = u8v[ai]
+                    }
+                  }
+                  _ => ()
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      SJoin(_, _, jb) => {
+        let _ = im_collect_u8_splats(jb, muts, defs, &u8v, &spv)
+      }
+      _ => ()
+    }
+  }
+  match b.term {
+    TCase(_, arms, def_) => {
+      for k in 0..arms.len
+          invariant u8v.len == nv and spv.len == nv {
+        let _ = im_collect_u8_splats(arms[k].body, muts, defs, &u8v, &spv)
+      }
+      if let Some(db) = def_ {
+        let _ = im_collect_u8_splats(db, muts, defs, &u8v, &spv)
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let _ = im_collect_u8_splats(lb, muts, defs, &u8v, &spv)
+    }
+    _ => ()
+  }
+}
+
+fn im_try_fold_simd_or(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  muts: Vec<u8>,
+  uses: Vec<u32>,
+  spv: Vec<i16>,
+  cd: Vec<L.VarId>,
+  ca: Vec<L.VarId>,
+  cb: Vec<L.VarId>,
+  cf: Vec<L.FnId>,
+  cs: Vec<usize>,
+  x: L.VarId,
+  y: L.VarId,
+  dv: L.VarId,
+  pos: L.Pos?,
+  mut h_vals: Vec<u8>,
+  mut h_vars: Vec<L.VarId>,
+  mut h_stmts: Vec<L.Stmt>,
+  mut ss: Vec<L.Stmt>,
+  mut drops: Vec<usize>,
+) -> bool ! Alloc {
+  var xi = cd.len
+  var yi = cd.len
+  for k in 0..cd.len {
+    if cd[k] == x {
+      xi = k
+    }
+    if cd[k] == y {
+      yi = k
+    }
+  }
+  if xi >= cd.len or
+    yi >= cd.len or
+      xi >= ca.len or
+        xi >= cb.len or
+          xi >= cf.len or xi >= cs.len or yi >= ca.len or yi >= cb.len or yi >= cs.len {
+    return false
+  }
+  let (ax, bx, ay, by) = (ca[xi], cb[xi], ca[yi], cb[yi])
+  let sp_at = (v: L.VarId) => if U.lin_var_idx(v) < spv.len { spv[U.lin_var_idx(v)] } else { -1i16 }
+  let (s_ax, s_by, s_ay, s_bx) = (sp_at(ax), sp_at(by), sp_at(ay), sp_at(bx))
+  let (ok, v_in, c_lo, c_hi, lo_i, hi_i) = if bx == ay and s_ax >= 0i16 and s_by >= 0i16 {
+    (true, bx, ax, by, s_ax, s_by)
+  } else if by == ax and s_ay >= 0i16 and s_bx >= 0i16 {
+    (true, by, ay, bx, s_ay, s_bx)
+  } else {
+    (false, ax, ax, ax, -1i16, -1i16)
+  }
+  if not ok or lo_i > hi_i or U.lin_u8_at(muts, U.lin_var_idx(v_in)) != 0u8 {
+    return false
+  }
+  if U.lin_var_idx(x) < uses.len and uses[U.lin_var_idx(x)] <= 1u32 { drops.push(cs[xi]) }
+  if U.lin_var_idx(y) < uses.len and uses[U.lin_var_idx(y)] <= 1u32 { drops.push(cs[yi]) }
+  var nargs: Vec<L.Arg> = Vec.with_capacity(2)
+  if lo_i == 0i16 {
+    nargs.push(.ArgRead(.AVar(v_in)))
+    nargs.push(.ArgRead(.AVar(c_hi)))
+  } else {
+    let span: u8 = hi_i - lo_i as% u8
+    var sv_o: L.VarId? = None
+    for k in 0..h_vals.len {
+      if h_vals[k] == span and k < h_vars.len {
+        sv_o = Some(h_vars[k])
+      }
+    }
+    let sv = if let Some(v) = sv_o {
+      v
+    } else {
+      let nv = MU.im_let_un(
+        &vars,
+        &h_stmts,
+        .OpSimdSplat,
+        .ALit(.LitInt(.TU8, L.Z.of(span as u64))),
+        .TySimd(16u32, .TyInt(.TU8)),
+      )
+      h_vals.push(span)
+      h_vars.push(nv)
+      nv
+    }
+    let sub_v =
+      MU.im_let_bin(&vars, &ss, .OpSubWrap, .AVar(v_in), .AVar(c_lo), .TySimd(16u32, .TyInt(.TU8)))
+    nargs.push(.ArgRead(.AVar(sub_v)))
+    nargs.push(.ArgRead(.AVar(sv)))
+  }
+  ss.push(.SLet(Some(dv), .RCall(cf[xi], nargs), pos))
+  true
+}
+
+fn im_step_simd_range_call(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  simd_fns: Vec<u8>,
+  muts: Vec<u8>,
+  uses: Vec<u32>,
+  spv: Vec<i16>,
+  dv: L.VarId,
+  fid: L.FnId,
+  own args: Vec<L.Arg>,
+  pos: L.Pos?,
+  mut cd: Vec<L.VarId>,
+  mut ca: Vec<L.VarId>,
+  mut cb: Vec<L.VarId>,
+  mut cf: Vec<L.FnId>,
+  mut cs: Vec<usize>,
+  mut h_vals: Vec<u8>,
+  mut h_vars: Vec<L.VarId>,
+  mut h_stmts: Vec<L.Stmt>,
+  mut ss: Vec<L.Stmt>,
+  mut drops: Vec<usize>,
+) ! Alloc {
+  let fk = U.lin_u8_at(simd_fns, U.lin_fn_idx(fid))
+  var folded = false
+  if fk == 4u8 and args.len == 2 {
+    if let (ArgRead(AVar(a)), ArgRead(AVar(b))) = (args[0], args[1]) {
+      cd.push(dv)
+      ca.push(a)
+      cb.push(b)
+      cf.push(fid)
+      cs.push(ss.len)
+    }
+  } else if fk == 5u8 and args.len == 2 {
+    if let (ArgRead(AVar(x)), ArgRead(AVar(y))) = (args[0], args[1]) {
+      folded = im_try_fold_simd_or(
+        &vars,
+        muts,
+        uses,
+        spv,
+        cd,
+        ca,
+        cb,
+        cf,
+        cs,
+        x,
+        y,
+        dv,
+        pos,
+        &h_vals,
+        &h_vars,
+        &h_stmts,
+        &ss,
+        &drops,
+      )
+    }
+  }
+  if not folded {
+    ss.push(.SLet(Some(dv), .RCall(fid, args), pos))
+  }
+}
+
+fn im_drop_simd_stmts(own ss: Vec<L.Stmt>, drops: Vec<usize>) -> Vec<L.Stmt> ! Alloc {
+  if drops.is_empty {
+    return ss
+  }
+  var r2 = ss
+  r2.reverse()
+  let n2 = r2.len
+  var kept: Vec<L.Stmt> = Vec.with_capacity(n2)
+  for si in 0..n2 {
+    let Some(st) = r2.pop() else {
+      break
+    }
+    if not drops.any(d => d == si) { kept.push(st) }
+  }
+  kept
+}
+
+struct SimdRangeCtx {
+  simd_fns: Vec<u8>
+  muts: Vec<u8>
+  uses: Vec<u32>
+  spv: Vec<i16>
+}
+
+fn im_fold_simd_range_block(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  rc: SimdRangeCtx,
+  mut h_vals: Vec<u8>,
+  mut h_vars: Vec<L.VarId>,
+  mut h_stmts: Vec<L.Stmt>,
+  own blk: L.Block,
+) -> L.Block ! Alloc
+  decreases blk.size
+{
+  var cd: Vec<L.VarId> = Vec.new()
+  var ca: Vec<L.VarId> = Vec.new()
+  var cb: Vec<L.VarId> = Vec.new()
+  var cf: Vec<L.FnId> = Vec.new()
+  var cs: Vec<usize> = Vec.new()
+  var drops: Vec<usize> = Vec.new()
+  var src = blk.stmts
+  var ss: Vec<L.Stmt> = Vec.with_capacity(src.len)
+  var k: usize = 0
+  while k < src.len
+      invariant k <= src.len
+      invariant src.len == blk.stmts.len
+      invariant forall (j: usize) => k <= j and j < src.len ==> src[j] == blk.stmts[j]
+      decreases src.len - k {
+    let st = replace(&src[k], .SDrop({ root: Id.of(0), projs: Vec.new() }))
+    match st {
+      SJoin(l, ps, jb) => {
+        ss.push(.SJoin(l, ps, im_fold_simd_range_block(&vars, rc, &h_vals, &h_vars, &h_stmts, jb)))
+      }
+      SLet(Some(dv), RCall(fid, args), pos) => {
+        im_step_simd_range_call(
+          &vars,
+          rc.simd_fns,
+          rc.muts,
+          rc.uses,
+          rc.spv,
+          dv,
+          fid,
+          args,
+          pos,
+          &cd,
+          &ca,
+          &cb,
+          &cf,
+          &cs,
+          &h_vals,
+          &h_vars,
+          &h_stmts,
+          &ss,
+          &drops,
+        )
+      }
+      other => ss.push(other)
+    }
+    k = k + 1
+  }
+  let out_ss = im_drop_simd_stmts(ss, drops)
+  let nt: L.Term = match blk.term {
+    TCase(s, arms, def_) => {
+      var asrc = arms
+      var nas: Vec<L.Arm> = Vec.with_capacity(asrc.len)
+      var ai: usize = 0
+      while ai < asrc.len
+          invariant ai <= asrc.len
+          invariant asrc.len == arms.len
+          invariant forall (j: usize) => ai <= j and j < asrc.len ==> asrc[j] == arms[j]
+          decreases asrc.len - ai {
+        let arm = replace(
+          &asrc[ai],
+          { pat: .PatBool(false), body: { stmts: Vec.new(), term: .TTrap(Vec.new(), None) } },
+        )
+        let nb = im_fold_simd_range_block(&vars, rc, &h_vals, &h_vars, &h_stmts, arm.body)
+        nas.push({ pat: arm.pat, body: nb })
+        ai = ai + 1
+      }
+      let nd = if let Some(db) = def_ {
+        Some(im_fold_simd_range_block(&vars, rc, &h_vals, &h_vars, &h_stmts, db))
+      } else {
+        None
+      }
+      .TCase(s, nas, nd)
+    }
+    TLoop(ll, ps, is, lb) => {
+      .TLoop(ll, ps, is, im_fold_simd_range_block(&vars, rc, &h_vals, &h_vars, &h_stmts, lb))
+    }
+    other => other
+  }
+  { stmts: out_ss, term: nt }
+}
+
+/// Fold 2-sided unsigned `u8x16` range checks (`cmpgt(lo, x) | cmpgt(x, hi)`) into a single range comparison.
+pub fn im_fold_simd_range_fn(mut f: L.Function, simd_fns: Vec<u8>) ! Alloc {
+  let nv = f.vars.elems.len
+  if nv == 0 or nv > 4096 {
+    return ()
+  }
+  var muts: Vec<u8> = Vec.filled(nv, 0u8)
+  var defs: Vec<u8> = Vec.filled(nv, 0u8)
+  MU.im_collect_mut_def(f.body, &muts, &defs)
+  var uses: Vec<u32> = Vec.filled(nv, 0u32)
+  if uses.len == nv { MU.im_count_block(f.body, &uses) }
+  var u8v: Vec<i16> = Vec.filled(nv, -1i16)
+  var spv: Vec<i16> = Vec.filled(nv, -1i16)
+  im_collect_u8_splats(f.body, muts, defs, &u8v, &spv)
+  var h_vals: Vec<u8> = Vec.new()
+  var h_vars: Vec<L.VarId> = Vec.new()
+  var h_stmts: Vec<L.Stmt> = Vec.new()
+  let rc: SimdRangeCtx = { simd_fns: simd_fns.clone(), muts, uses, spv }
+  let nb = im_fold_simd_range_block(&f.vars, rc, &h_vals, &h_vars, &h_stmts, f.body.clone())
+  if not h_stmts.is_empty {
+    var top = h_stmts
+    MU.im_append_stmts(&top, nb.stmts)
+    f.body = { stmts: top, term: nb.term }
+  } else {
+    f.body = nb
+  }
+}
+
+test "im_pack_le_u64 and im_plan_chunks cover 2..=16 byte needles" {
+  let raw = "0123456789abcdef".as_bytes()
+  assert_eq(im_pack_le_u64(raw, 0, 1), 0x30u64)
+  assert_eq(im_pack_le_u64(raw, 0, 2), 0x3130u64)
+  assert_eq(im_pack_le_u64(raw, 0, 4), 0x33323130u64)
+  assert_eq(im_pack_le_u64(raw, 0, 8), 0x3736353433323130u64)
+  let (o7, w7) = im_plan_chunks(7)
+  assert_eq(o7.len, 2usize)
+  assert_eq(o7[0], 0usize)
+  assert_eq(w7[0], 4usize)
+  assert_eq(o7[1], 3usize)
+  assert_eq(w7[1], 4usize)
+  let (o12, w12) = im_plan_chunks(12)
+  assert_eq(o12.len, 2usize)
+  assert_eq(o12[0], 0usize)
+  assert_eq(o12[1], 4usize)
+  assert_eq(w12[0], 8usize)
+  assert_eq(w12[1], 8usize)
+}
+
+test "NeedleBytes round-trips 2..=16 bytes and rejects out-of-range lengths" {
+  assert_eq(NeedleBytes.from_slice("a".as_bytes()), None)
+  assert_eq(NeedleBytes.from_slice("0123456789abcdefX".as_bytes()), None)
+  if let Some(nb) = NeedleBytes.from_slice("Content-Type".as_bytes()) {
+    assert_eq(nb.to_vec().eq("Content-Type".as_bytes()), true)
+  } else {
+    assert_eq(true, false)
+  }
+}
+
+test "im_fold_lower_stmts folds single-use lower_ascii comparisons" {
+  let v_b: L.VarId = Id.of(0)
+  let v_lo: L.VarId = Id.of(1)
+  let v_eq: L.VarId = Id.of(2)
+  var decls: Vec<L.VarDecl> = Vec.new()
+  decls.push({ name: b"b".to_vec(), ty: .TyInt(.TU8) })
+  decls.push({ name: b"lo".to_vec(), ty: .TyInt(.TU8) })
+  decls.push({ name: b"eq".to_vec(), ty: .TyBool })
+  var args: Vec<L.Arg> = Vec.new()
+  args.push(.ArgRead(.AVar(v_b)))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(.SLet(Some(v_lo), .RCall(Id.of(0), args), None))
+  stmts.push(
+    .SLet(Some(v_eq), U.lin_mk_bin(.OpEq, .AVar(v_lo), .ALit(.LitInt(.TU8, L.Z.of(97)))), None),
+  )
+  var uses: Vec<u32> = Vec.filled(3, 0u32)
+  uses[1] = 1u32
+  var lower_fns: Vec<u8> = Vec.filled(1, 1u8)
+  let folded = im_fold_lower_stmts({ elems: decls }, stmts, uses, lower_fns)
+  assert_eq(folded.len, 2usize)
+  let is_or32 = if let .SLet(Some(dv), .RPrim(.OpOr, xs), _) = folded[0] {
+    dv == v_lo and xs.len == 2 and U.lin_op_var(xs[0]) == Some(v_b)
+  } else {
+    false
+  }
+  assert_eq(is_or32, true)
+}
+
+test "im_emit_one_chunk emits OpLeLoadUnchecked for word chunks and unchecked PIndex for 1-byte" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let sl = U.lin_fresh_var(&vars, .TySlice(.TyInt(.TU8)))
+  let base = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let ok_b: L.Block = { stmts: Vec.new(), term: .TRet(.ALit(.LitBool(true))) }
+  let no_b: L.Block = { stmts: Vec.new(), term: .TRet(.ALit(.LitBool(false))) }
+  let b4 = im_emit_one_chunk(
+    &vars,
+    sl,
+    base,
+    0u64,
+    4,
+    0x74736574u64,
+    0u64,
+    ok_b.clone(),
+    no_b.clone(),
+  )
+  assert_eq(b4.stmts.any(st => st is .SLet(_, .RPrim(.OpLeLoadUnchecked, _), _)), true)
+  let b1 = im_emit_one_chunk(&vars, sl, base, 2u64, 1, 0x78u64, 0u64, ok_b, no_b)
+  let has_unchk = b1
+    .stmts
+    .any(st => {
+      if let .SLet(_, .RRead(pl), _) = st {
+        pl.projs.len == 1 and pl.projs[0] is .PIndex(_, true)
+      } else {
+        false
+      }
+    })
+  assert_eq(has_unchk, true)
+}
+
+test "im_match_byte_load_at unwraps SVar cursor reads into base_is_svar" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let sl = U.lin_fresh_var(&vars, .TySlice(.TyInt(.TU8)))
+  let p_sv = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let p_rd = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let idx = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let ch = U.lin_fresh_var(&vars, .TyInt(.TU8))
+  let cmp = U.lin_fresh_var(&vars, .TyBool)
+  var p_ix: Vec<L.Proj> = Vec.with_capacity(1)
+  p_ix.push(.PIndex(.AVar(idx), false))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(.SLet(Some(p_rd), U.mk_read(p_sv), None))
+  stmts.push(.SLet(Some(idx), U.lin_mk_bin(.OpAdd, .AVar(p_rd), MU.im_mk_usize_lit(1)), None))
+  stmts.push(.SLet(Some(ch), .RRead({ root: sl, projs: p_ix }), None))
+  var uses: Vec<u32> = Vec.filled(vars.elems.len, 0u32)
+  uses[p_rd.index()] = 1u32
+  uses[idx.index()] = 1u32
+  uses[ch.index()] = 1u32
+  let step_o = im_match_byte_load_at(vars, uses, stmts, 2, ch, b'x', 0u8, false, cmp)
+  if let Some(st) = step_o {
+    assert_eq(st.start_stmt, 0usize)
+    assert_eq(st.base, p_sv)
+    assert_eq(st.base_is_svar, true)
+    assert_eq(st.off, 1u64)
+  } else {
+    assert_eq(true, false)
+  }
+}
+
+test "im_match_byte_load_at accepts commuted k + p offset on Slice<u8>" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let sl = U.lin_fresh_var(&vars, .TySlice(.TyInt(.TU8)))
+  let p_v = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let idx = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let ch = U.lin_fresh_var(&vars, .TyInt(.TU8))
+  let cmp = U.lin_fresh_var(&vars, .TyBool)
+  var p_ix: Vec<L.Proj> = Vec.with_capacity(1)
+  p_ix.push(.PIndex(.AVar(idx), false))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(.SLet(Some(idx), U.lin_mk_bin(.OpAdd, MU.im_mk_usize_lit(3), .AVar(p_v)), None))
+  stmts.push(.SLet(Some(ch), .RRead({ root: sl, projs: p_ix }), None))
+  var uses: Vec<u32> = Vec.filled(vars.elems.len, 0u32)
+  uses[idx.index()] = 1u32
+  uses[ch.index()] = 1u32
+  if let Some(st) = im_match_byte_load_at(vars, uses, stmts, 1, ch, b'P', 0u8, false, cmp) {
+    assert_eq(st.base, p_v)
+    assert_eq(st.off, 3u64)
+    assert_eq(st.sl_is_vec, false)
+  } else {
+    assert_eq(true, false)
+  }
+}
+
+test "im_match_byte_load_at accepts Vec<u8> and u32 cast base index" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let vec = U.lin_fresh_var(&vars, .TyVec(.TyInt(.TU8)))
+  let p32 = U.lin_fresh_var(&vars, .TyInt(.TU32))
+  let pu = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let idx = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let ch = U.lin_fresh_var(&vars, .TyInt(.TU8))
+  let cmp = U.lin_fresh_var(&vars, .TyBool)
+  var p_ix: Vec<L.Proj> = Vec.with_capacity(1)
+  p_ix.push(.PIndex(.AVar(idx), false))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(.SLet(Some(pu), U.mk_un(.OpConv, .AVar(p32)), None))
+  stmts.push(.SLet(Some(idx), U.lin_mk_bin(.OpAdd, MU.im_mk_usize_lit(2), .AVar(pu)), None))
+  stmts.push(.SLet(Some(ch), .RRead({ root: vec, projs: p_ix }), None))
+  var uses: Vec<u32> = Vec.filled(vars.elems.len, 0u32)
+  uses[pu.index()] = 1u32
+  uses[idx.index()] = 1u32
+  uses[ch.index()] = 1u32
+  if let Some(st) = im_match_byte_load_at(vars, uses, stmts, 2, ch, b'T', 0u8, false, cmp) {
+    assert_eq(st.sl_is_vec, true)
+    assert_eq(st.base, p32)
+    assert_eq(st.base_ty, .TU32)
+    assert_eq(st.off, 2u64)
+  } else {
+    assert_eq(true, false)
+  }
+}
+
+test "im_match_byte_step accepts commuted 32 | b lowercase mask" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let sl = U.lin_fresh_var(&vars, .TySlice(.TyInt(.TU8)))
+  let p_v = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let ch = U.lin_fresh_var(&vars, .TyInt(.TU8))
+  let lo = U.lin_fresh_var(&vars, .TyInt(.TU8))
+  let cmp = U.lin_fresh_var(&vars, .TyBool)
+  var p_ix: Vec<L.Proj> = Vec.with_capacity(1)
+  p_ix.push(.PIndex(.AVar(p_v), false))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(.SLet(Some(ch), .RRead({ root: sl, projs: p_ix }), None))
+  stmts.push(
+    .SLet(Some(lo), U.lin_mk_bin(.OpOr, .ALit(.LitInt(.TU8, L.Z.of(32))), .AVar(ch)), None),
+  )
+  stmts.push(
+    .SLet(
+      Some(cmp),
+      U.lin_mk_bin(.OpEq, .AVar(lo), .ALit(.LitInt(.TU8, L.Z.of(b'h' as u64)))),
+      None,
+    ),
+  )
+  var uses: Vec<u32> = Vec.filled(vars.elems.len, 0u32)
+  uses[ch.index()] = 1u32
+  uses[lo.index()] = 1u32
+  uses[cmp.index()] = 1u32
+  if let Some(st) = im_match_byte_step(vars, uses, stmts, 3, cmp) {
+    assert_eq(st.mask_byte, 32u8)
+    assert_eq(st.exp_byte, b'h')
+  } else {
+    assert_eq(true, false)
+  }
+}

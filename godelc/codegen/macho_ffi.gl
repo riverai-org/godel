@@ -1,0 +1,2609 @@
+//! Complete macOS (`arm64-apple-darwin` & `x86_64-apple-darwin`) FFI & linking
+//!
+//! pipeline built on `LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_EXPORTS_TRIE`, and
+//! `/usr/lib/libSystem.B.dylib` (zero raw XNU syscalls):
+//! - Dynamic executables (`--dyn`, `-l`, `-L`, `-framework`, `-F`, `--rpath`,
+//! `@[extern_c]`, `std.dynlib`, `--allocator=libc`, `pthread_create`/`pthread_join`)
+//! - Shared libraries (`--emit cdylib` -> `MH_DYLIB` `.dylib` with `LC_ID_DYLIB`,
+//! `LC_DYLD_EXPORTS_TRIE`, `LC_DYLD_CHAINED_FIXUPS`, and ad-hoc `LC_CODE_SIGNATURE`)
+//! - Relocatable objects (`--emit obj` -> `MH_OBJECT` `.o`) & BSD static archives
+//! (`--emit staticlib` -> `.a` with `__.SYMDEF SORTED`)
+//! - Per-thread lock-free `.bss` hosted TCB pool keyed by `_pthread_self()`
+//! (never touches XNU's `TPIDR_EL0` CPU-ID register).
+module godelc.codegen.macho_ffi
+import std.format.{format}
+import std.indexmap.{IndexMap}
+import std.io.{IO}
+import std.slice.*
+import std.sort
+import std.vec.*
+import godelc.codegen.a64_enc as A64
+import godelc.codegen.c_abi as CA
+import godelc.codegen.elf64.{
+  ErAdrpAdd,
+  ErBranch26,
+  ErRodataRel32,
+  EsBss,
+  EsData,
+  EsRodata,
+  EsText,
+  elf_align_up,
+  elf_push_u32,
+  elf_push_u64,
+  elf_push_zeros,
+  elf_put_u32,
+}
+import godelc.codegen.elf64_cdylib as CDY
+import godelc.codegen.elf64_reloc_ar as FFI
+import godelc.codegen.macho64 as MO64
+import godelc.codegen.macho_import as MI
+import godelc.codegen.rt_darwin_a64 as RTD
+import godelc.codegen.x86_64 as X64
+import godelc.codegen.x86_enc as XENC
+import godelc.codegen.x86_enc.{XrRel32, XrRodataRel32}
+import godelc.codegen.x86_regalloc as XRA
+import godelc.codegen.x86_rt as XRT
+import godelc.lin.ir.linir as L
+import godelc.mach.ir.mach.{
+  MFunc,
+  MI64,
+  MInst,
+  MProgram,
+  MTy,
+  MbAdd,
+  MbAnd,
+  MbLshr,
+  MbMul,
+  MbOr,
+  MbShl,
+  MbSub,
+  MbXor,
+  McEq,
+  McNe,
+  McUge,
+  McUgt,
+  McUlt,
+  McalFn,
+  McalMrsTpidr,
+  MdBss,
+  MdData,
+  MdRodata,
+  MiBin,
+  MiCall,
+  MlI64,
+  MoImm,
+  MoReg,
+  MsI64,
+  MtBr,
+  MtJmp,
+  MtRet,
+  MtTrap,
+  compute_type_info,
+  fb_bin,
+  fb_block,
+  fb_call0,
+  fb_call1,
+  fb_casal64,
+  fb_copy,
+  fb_emit,
+  fb_end,
+  fb_finish,
+  fb_gaddr,
+  fb_imm,
+  fb_load,
+  fb_mrs_tpidr,
+  fb_new,
+  fb_param,
+  fb_slot,
+  fb_slot_addr,
+  fb_start,
+  fb_store,
+  fb_vreg,
+  maddr_reg,
+}
+import godelc.mach.ir.rt_a64.{
+  TCB_CHUNK_CUR,
+  TCB_CHUNK_END,
+  TCB_NREGIONS,
+  TCB_REGIONS_PTR,
+  r1_i64,
+  v0,
+  v1,
+  v2,
+  v4,
+}
+import godelc.mach.isel.back_ctx as BC
+import godelc.mach.opt.opt as MO
+import godelc.mach.regalloc.regalloc as RA
+
+// Hosted macOS runtime hardening (`_pthread_self()` per-thread TCB + spinlock
+// + optional `--allocator=libc` + `pthread_create`/`pthread_join`)
+fn mf_build_extern_stub_mfunc(name: str, nparams: usize, has_ret: bool) -> MFunc ! Alloc {
+  let rets: Vec<MTy> = if has_ret { r1_i64() } else { Vec.new() }
+  var fb = fb_new(Vec.from_slice(name.as_bytes), rets)
+  for _ in 0..nparams {
+    let _ = fb_param(&fb, MI64)
+  }
+  if has_ret {
+    let z = fb_imm(&fb, MI64, 0)
+    fb_end(&fb, MtRet(v1(z)))
+  } else {
+    fb_end(&fb, MtRet(v0()))
+  }
+  fb_finish(fb)
+}
+
+/// Per-thread lock-free `.bss` TCB lookup keyed by `_pthread_self()` (never reads
+/// `TPIDR_EL0`). Reserves slot 0 strictly for `tid == 0` and distributes live
+/// `pthread_t` threads across 4,095 non-zero slots (`1..4095`), supporting tombstone
+/// (`1`) recycling by probing past tombstones until `tid` or `0` and claiming the
+/// first seen tombstone (`1 -> tid`) or empty slot (`0 -> tid`) via `casal`. Traps
+/// fail-closed if > 4,095 distinct threads concurrently allocate. Leaves `TCB_REGIONS_PTR`
+/// (offset 72) zero-initialized so `rt.region_enter` allocates a private per-thread region stack.
+fn mf_build_darwin_hosted_tcb_get(d_keys: u32, d_pool: u32, fn_pthread_self: u32) -> MFunc ! Alloc {
+  var fb = fb_new(b"rt.hosted_tcb_get".to_vec(), r1_i64())
+  let tid = fb_call1(&fb, fn_pthread_self, v0(), MI64)
+  let keys_base = fb_gaddr(&fb, d_keys, 0)
+  let pool_base = fb_gaddr(&fb, d_pool, 0)
+  let b_zero = fb_block(&fb)
+  let b_hash = fb_block(&fb)
+  let b_loop = fb_block(&fb)
+  let b_scan_done = fb_block(&fb)
+  let b_probe = fb_block(&fb)
+  let b_chk_zero = fb_block(&fb)
+  let b_chk_tomb = fb_block(&fb)
+  let b_rec_tomb = fb_block(&fb)
+  let b_set_tomb = fb_block(&fb)
+  let b_hit_zero = fb_block(&fb)
+  let b_cas_zero = fb_block(&fb)
+  let b_claim_tomb = fb_block(&fb)
+  let b_tomb_ok = fb_block(&fb)
+  let b_next = fb_block(&fb)
+  let b_found = fb_block(&fb)
+  let b_init_ret = fb_block(&fb)
+  let b_exhausted = fb_block(&fb)
+  let v_idx = fb_vreg(&fb, MI64)
+  let v_rem = fb_vreg(&fb, MI64)
+  let v_first_tomb = fb_vreg(&fb, MI64)
+  let v_slot_off = fb_vreg(&fb, MI64)
+  fb_end(&fb, MtBr(McEq, tid, MoImm(0), b_zero, b_hash))
+  fb_start(&fb, b_zero)
+  fb_store(&fb, MsI64, MoReg(pool_base), maddr_reg(pool_base, 0))
+  fb_end(&fb, MtRet(v1(pool_base)))
+  fb_start(&fb, b_hash)
+  let h0 = fb_bin(&fb, MbLshr, MI64, tid, MoImm(4))
+  let h1 = fb_bin(&fb, MbLshr, MI64, tid, MoImm(16))
+  let hx = fb_bin(&fb, MbXor, MI64, h0, MoReg(h1))
+  let hm = fb_bin(&fb, MbAnd, MI64, hx, MoImm(4095))
+  let h_nz = fb_bin(&fb, MbOr, MI64, hm, MoImm(1))
+  fb_copy(&fb, v_idx, MoReg(h_nz))
+  fb_copy(&fb, v_rem, MoImm(4095))
+  fb_copy(&fb, v_first_tomb, MoImm(0))
+  fb_end(&fb, MtJmp(b_loop))
+  fb_start(&fb, b_loop)
+  fb_end(&fb, MtBr(McEq, v_rem, MoImm(0), b_scan_done, b_probe))
+  fb_start(&fb, b_scan_done)
+  fb_end(&fb, MtBr(McEq, v_first_tomb, MoImm(0), b_exhausted, b_claim_tomb))
+  fb_start(&fb, b_probe)
+  let koff = fb_bin(&fb, MbShl, MI64, v_idx, MoImm(3))
+  let kptr = fb_bin(&fb, MbAdd, MI64, keys_base, MoReg(koff))
+  let cur_k = fb_load(&fb, MlI64, MI64, maddr_reg(kptr, 0))
+  fb_end(&fb, MtBr(McEq, cur_k, MoReg(tid), b_found, b_chk_zero))
+  fb_start(&fb, b_chk_zero)
+  fb_end(&fb, MtBr(McEq, cur_k, MoImm(0), b_hit_zero, b_chk_tomb))
+  fb_start(&fb, b_chk_tomb)
+  fb_end(&fb, MtBr(McEq, cur_k, MoImm(1), b_rec_tomb, b_next))
+  fb_start(&fb, b_rec_tomb)
+  fb_end(&fb, MtBr(McEq, v_first_tomb, MoImm(0), b_set_tomb, b_next))
+  fb_start(&fb, b_set_tomb)
+  fb_copy(&fb, v_first_tomb, MoReg(v_idx))
+  fb_end(&fb, MtJmp(b_next))
+  fb_start(&fb, b_hit_zero)
+  fb_end(&fb, MtBr(McNe, v_first_tomb, MoImm(0), b_claim_tomb, b_cas_zero))
+  fb_start(&fb, b_cas_zero)
+  let z0 = fb_imm(&fb, MI64, 0)
+  let prev = fb_casal64(&fb, kptr, z0, tid)
+  fb_end(&fb, MtBr(McEq, prev, MoImm(0), b_init_ret, b_hash))
+  fb_start(&fb, b_claim_tomb)
+  let tkoff = fb_bin(&fb, MbShl, MI64, v_first_tomb, MoImm(3))
+  let tkptr = fb_bin(&fb, MbAdd, MI64, keys_base, MoReg(tkoff))
+  let one1 = fb_imm(&fb, MI64, 1)
+  let tprev = fb_casal64(&fb, tkptr, one1, tid)
+  fb_end(&fb, MtBr(McEq, tprev, MoImm(1), b_tomb_ok, b_hash))
+  fb_start(&fb, b_tomb_ok)
+  fb_copy(&fb, v_idx, MoReg(v_first_tomb))
+  fb_end(&fb, MtJmp(b_init_ret))
+  fb_start(&fb, b_next)
+  let idx1 = fb_bin(&fb, MbAdd, MI64, v_idx, MoImm(1))
+  let idxm = fb_bin(&fb, MbAnd, MI64, idx1, MoImm(4095))
+  let b_wrap = fb_block(&fb)
+  let b_step = fb_block(&fb)
+  fb_copy(&fb, v_idx, MoReg(idxm))
+  fb_end(&fb, MtBr(McEq, idxm, MoImm(0), b_wrap, b_step))
+  fb_start(&fb, b_wrap)
+  fb_copy(&fb, v_idx, MoImm(1))
+  fb_end(&fb, MtJmp(b_step))
+  fb_start(&fb, b_step)
+  fb_emit(&fb, MiBin(MbSub, v_rem, v_rem, MoImm(1)))
+  fb_end(&fb, MtJmp(b_loop))
+  fb_start(&fb, b_init_ret)
+  let soff0 = fb_bin(&fb, MbShl, MI64, v_idx, MoImm(11))
+  let tcb0 = fb_bin(&fb, MbAdd, MI64, pool_base, MoReg(soff0))
+  fb_store(&fb, MsI64, MoReg(tcb0), maddr_reg(tcb0, 0))
+  fb_end(&fb, MtRet(v1(tcb0)))
+  fb_start(&fb, b_found)
+  let soff = fb_bin(&fb, MbShl, MI64, v_idx, MoImm(11))
+  fb_copy(&fb, v_slot_off, MoReg(soff))
+  let tcb = fb_bin(&fb, MbAdd, MI64, pool_base, MoReg(v_slot_off))
+  fb_end(&fb, MtRet(v1(tcb)))
+  fb_start(&fb, b_exhausted)
+  fb_end(&fb, MtTrap(b"darwin hosted TCB table exhausted (>4095 threads)".to_vec()))
+  fb_finish(fb)
+}
+
+fn mf_build_pthread_spawn(fn_pthread_create: u32) -> MFunc ! Alloc {
+  var fb = fb_new(b"rt.thread_spawn".to_vec(), r1_i64())
+  let fn_ptr = fb_param(&fb, MI64)
+  let arg = fb_param(&fb, MI64)
+  let _stack_sz = fb_param(&fb, MI64)
+  let sl = fb_slot(&fb, 16, 8)
+  let tid_p = fb_slot_addr(&fb, sl, 0)
+  fb_store(&fb, MsI64, MoImm(0), maddr_reg(tid_p, 0))
+  let z = fb_imm(&fb, MI64, 0)
+  let rc = fb_call1(&fb, fn_pthread_create, v4(tid_p, z, fn_ptr, arg), MI64)
+  let rc32 = fb_bin(&fb, MbAnd, MI64, rc, MoImm(4294967295))
+  let b_ok = fb_block(&fb)
+  let b_fail = fb_block(&fb)
+  fb_end(&fb, MtBr(McEq, rc32, MoImm(0), b_ok, b_fail))
+  fb_start(&fb, b_ok)
+  let tid = fb_load(&fb, MlI64, MI64, maddr_reg(tid_p, 0))
+  fb_end(&fb, MtRet(v1(tid)))
+  fb_start(&fb, b_fail)
+  fb_end(&fb, MtRet(v1(z)))
+  fb_finish(fb)
+}
+
+fn mf_build_pthread_join(fn_pthread_join: u32) -> MFunc ! Alloc {
+  var fb = fb_new(b"rt.thread_join".to_vec(), r1_i64())
+  let tid = fb_param(&fb, MI64)
+  let z = fb_imm(&fb, MI64, 0)
+  let _ = fb_call1(&fb, fn_pthread_join, v2(tid, z), MI64)
+  fb_end(&fb, MtRet(v1(z)))
+  fb_finish(fb)
+}
+
+fn mf_build_libc_alloc_ex(fn_calloc: u32, fn_tcb_get: u32, use_tpidr: bool) -> MFunc ! Alloc {
+  var fb = fb_new(b"rt.alloc".to_vec(), r1_i64())
+  let sz = fb_param(&fb, MI64)
+  let _align = fb_param(&fb, MI64)
+  let tcb = if use_tpidr { fb_mrs_tpidr(&fb) } else { fb_call1(&fb, fn_tcb_get, v0(), MI64) }
+  let nk = fb_load(&fb, MlI64, MI64, maddr_reg(tcb, TCB_NREGIONS))
+  let b_reg = fb_block(&fb)
+  let b_reg_sized = fb_block(&fb)
+  let b_reg_nowrap = fb_block(&fb)
+  let b_reg_take = fb_block(&fb)
+  let b_oom = fb_block(&fb)
+  let b_libc = fb_block(&fb)
+  let b_nz = fb_block(&fb)
+  let b_z = fb_block(&fb)
+  let b_go = fb_block(&fb)
+  let b_ok = fb_block(&fb)
+  let eff = fb_vreg(&fb, MI64)
+  fb_end(&fb, MtBr(McNe, nk, MoImm(0), b_reg, b_libc))
+  fb_start(&fb, b_reg)
+  let cur = fb_load(&fb, MlI64, MI64, maddr_reg(tcb, TCB_CHUNK_CUR))
+  let cend = fb_load(&fb, MlI64, MI64, maddr_reg(tcb, TCB_CHUNK_END))
+  let rs0 = fb_bin(&fb, MbAdd, MI64, sz, MoImm(15))
+  fb_end(&fb, MtBr(McUlt, rs0, MoReg(sz), b_oom, b_reg_sized))
+  fb_start(&fb, b_reg_sized)
+  let rs = fb_bin(&fb, MbAnd, MI64, rs0, MoImm(-16))
+  let rsz = fb_bin(&fb, MbOr, MI64, rs, MoImm(0))
+  let new_ = fb_bin(&fb, MbAdd, MI64, cur, MoReg(rsz))
+  fb_end(&fb, MtBr(McUlt, new_, MoReg(cur), b_oom, b_reg_nowrap))
+  fb_start(&fb, b_reg_nowrap)
+  fb_end(&fb, MtBr(McUgt, new_, MoReg(cend), b_oom, b_reg_take))
+  fb_start(&fb, b_reg_take)
+  fb_store(&fb, MsI64, MoReg(new_), maddr_reg(tcb, TCB_CHUNK_CUR))
+  fb_end(&fb, MtRet(v1(cur)))
+  fb_start(&fb, b_libc)
+  fb_end(&fb, MtBr(McEq, sz, MoImm(0), b_z, b_nz))
+  fb_start(&fb, b_z)
+  fb_copy(&fb, eff, MoImm(1))
+  fb_end(&fb, MtJmp(b_go))
+  fb_start(&fb, b_nz)
+  fb_copy(&fb, eff, MoReg(sz))
+  fb_end(&fb, MtJmp(b_go))
+  fb_start(&fb, b_go)
+  let one = fb_imm(&fb, MI64, 1)
+  let p = fb_call1(&fb, fn_calloc, v2(one, eff), MI64)
+  fb_end(&fb, MtBr(McEq, p, MoImm(0), b_oom, b_ok))
+  fb_start(&fb, b_oom)
+  fb_end(&fb, MtTrap(b"out of memory".to_vec()))
+  fb_start(&fb, b_ok)
+  fb_end(&fb, MtRet(v1(p)))
+  fb_finish(fb)
+}
+
+fn mf_build_libc_alloc(fn_calloc: u32, fn_tcb_get: u32) -> MFunc ! Alloc {
+  mf_build_libc_alloc_ex(fn_calloc, fn_tcb_get, false)
+}
+
+fn mf_build_libc_free_ex(fn_free: u32, fn_tcb_get: u32, use_tpidr: bool) -> MFunc ! Alloc {
+  var fb = fb_new(b"rt.free".to_vec(), Vec.new())
+  let p = fb_param(&fb, MI64)
+  let _sz = fb_param(&fb, MI64)
+  let _al = fb_param(&fb, MI64)
+  let b_nonnull = fb_block(&fb)
+  let b_chk_reg = fb_block(&fb)
+  let b_rloop = fb_block(&fb)
+  let b_rent = fb_block(&fb)
+  let b_rhi = fb_block(&fb)
+  let b_rnext = fb_block(&fb)
+  let b_do_free = fb_block(&fb)
+  let b_done = fb_block(&fb)
+  fb_end(&fb, MtBr(McEq, p, MoImm(0), b_done, b_nonnull))
+  fb_start(&fb, b_nonnull)
+  let tcb = if use_tpidr { fb_mrs_tpidr(&fb) } else { fb_call1(&fb, fn_tcb_get, v0(), MI64) }
+  let nk = fb_load(&fb, MlI64, MI64, maddr_reg(tcb, TCB_NREGIONS))
+  fb_end(&fb, MtBr(McNe, nk, MoImm(0), b_chk_reg, b_do_free))
+  fb_start(&fb, b_chk_reg)
+  let rg = fb_load(&fb, MlI64, MI64, maddr_reg(tcb, TCB_REGIONS_PTR))
+  let idx = fb_imm(&fb, MI64, 0)
+  fb_end(&fb, MtBr(McEq, rg, MoImm(0), b_do_free, b_rloop))
+  fb_start(&fb, b_rloop)
+  fb_end(&fb, MtBr(McUge, idx, MoReg(nk), b_do_free, b_rent))
+  fb_start(&fb, b_rent)
+  let off = fb_bin(&fb, MbMul, MI64, idx, MoImm(552))
+  let e = fb_bin(&fb, MbAdd, MI64, rg, MoReg(off))
+  let base = fb_load(&fb, MlI64, MI64, maddr_reg(e, 0))
+  let rend = fb_load(&fb, MlI64, MI64, maddr_reg(e, 8))
+  fb_end(&fb, MtBr(McUge, p, MoReg(base), b_rhi, b_rnext))
+  fb_start(&fb, b_rhi)
+  fb_end(&fb, MtBr(McUlt, p, MoReg(rend), b_done, b_rnext))
+  fb_start(&fb, b_rnext)
+  fb_emit(&fb, MiBin(MbAdd, idx, idx, MoImm(1)))
+  fb_end(&fb, MtJmp(b_rloop))
+  fb_start(&fb, b_do_free)
+  fb_call0(&fb, fn_free, v1(p))
+  fb_end(&fb, MtJmp(b_done))
+  fb_start(&fb, b_done)
+  fb_end(&fb, MtRet(v0()))
+  fb_finish(fb)
+}
+
+fn mf_build_libc_free(fn_free: u32, fn_tcb_get: u32) -> MFunc ! Alloc {
+  mf_build_libc_free_ex(fn_free, fn_tcb_get, false)
+}
+
+@[allow(loop_clone)]
+fn mf_rewrite_tpidr_to_fn(own p0: MProgram, tcb_fn_id: u32) -> MProgram ! Alloc {
+  var p = p0
+  for fi in 0..p.funcs.len {
+    if p.funcs[fi].name.eq("rt.hosted_tcb_get".as_bytes) {
+      continue
+    }
+    for bi in 0..p.funcs[fi].blocks.len {
+      var out_i: Vec<MInst> = Vec.with_capacity(p.funcs[fi].blocks[bi].insts.len)
+      for ii in 0..p.funcs[fi].blocks[bi].insts.len {
+        match p.funcs[fi].blocks[bi].insts[ii] {
+          MiCall(ds, McalMrsTpidr, _) => {
+            if ds.len >= 1 {
+              out_i.push(MiCall(ds.clone(), McalFn(tcb_fn_id), Vec.new()))
+            } else {
+              out_i.push(p.funcs[fi].blocks[bi].insts[ii].clone())
+            }
+          }
+          _ => out_i.push(p.funcs[fi].blocks[bi].insts[ii].clone())
+        }
+      }
+      p.funcs[fi].blocks[bi].insts = out_i
+    }
+  }
+  p
+}
+
+/// Harden a macOS `MProgram` for hosted/multithreaded execution:
+/// - Installs per-thread `_pthread_self()` `.bss` TCB pool (zero `TPIDR_EL0` reads)
+/// - Guards shared allocator/region lists with a TTAS spinlock
+/// - Wires `rt.thread_spawn`/`rt.thread_join` to `_pthread_create`/`_pthread_join`
+/// - Optionally routes `rt.alloc`/`rt.free` to `_calloc`/`_free` (`--allocator=libc`).
+@[allow(loop_clone)]
+fn mf_harden_darwin_program(
+  own p0: MProgram,
+  mut externs: Vec<FFI.FfiSymbolMap>,
+  use_libc_alloc: bool,
+  enable_pthreads: bool,
+) -> MProgram ! Alloc {
+  var p = p0
+  var d_lock: u32 = 0xffffffff
+  for di in 0..p.datas.len {
+    if p.datas[di].name.eq("rt.hosted_alloc_lock".as_bytes) {
+      d_lock = di as% u32
+    }
+  }
+  if d_lock == 0xffffffff {
+    d_lock = p.datas.len as% u32
+    p.datas.push({ name: b"rt.hosted_alloc_lock".to_vec(), align: 8, kind: MdBss(8) })
+  }
+  let d_keys = p.datas.len as% u32
+  p.datas.push({ name: b"rt.hosted_tcb_keys".to_vec(), align: 64, kind: MdBss(32768) })
+  let d_pool = p.datas.len as% u32
+  p.datas.push({ name: b"rt.hosted_tcb_pool".to_vec(), align: 256, kind: MdBss(8388608) })
+  let fn_pself = p.funcs.len as% u32
+  p.funcs.push(mf_build_extern_stub_mfunc("__godel_darwin_pthread_self", 0, true))
+  externs.push({
+    lin_name: b"__godel_darwin_pthread_self".to_vec(),
+    c_name: b"pthread_self".to_vec(),
+  })
+  let fn_tcb_get = p.funcs.len as% u32
+  p.funcs.push(mf_build_darwin_hosted_tcb_get(d_keys, d_pool, fn_pself))
+  if enable_pthreads {
+    let fn_pcreate = p.funcs.len as% u32
+    p.funcs.push(mf_build_extern_stub_mfunc("__godel_darwin_pthread_create", 4, true))
+    externs.push({
+      lin_name: b"__godel_darwin_pthread_create".to_vec(),
+      c_name: b"pthread_create".to_vec(),
+    })
+    let fn_pjoin = p.funcs.len as% u32
+    p.funcs.push(mf_build_extern_stub_mfunc("__godel_darwin_pthread_join", 2, true))
+    externs.push({
+      lin_name: b"__godel_darwin_pthread_join".to_vec(),
+      c_name: b"pthread_join".to_vec(),
+    })
+    var found_spawn = false
+    var found_join = false
+    for fi in 0..p.funcs.len {
+      if p.funcs[fi].name.eq("rt.thread_spawn".as_bytes) {
+        p.funcs[fi] = mf_build_pthread_spawn(fn_pcreate)
+        found_spawn = true
+      } else if p.funcs[fi].name.eq("rt.thread_join".as_bytes) {
+        p.funcs[fi] = mf_build_pthread_join(fn_pjoin)
+        found_join = true
+      }
+    }
+    if not found_spawn {
+      p.funcs.push(mf_build_pthread_spawn(fn_pcreate))
+    }
+    if not found_join {
+      p.funcs.push(mf_build_pthread_join(fn_pjoin))
+    }
+  }
+  if use_libc_alloc {
+    let fn_calloc = p.funcs.len as% u32
+    p.funcs.push(mf_build_extern_stub_mfunc("__godel_darwin_calloc", 2, true))
+    externs.push({ lin_name: b"__godel_darwin_calloc".to_vec(), c_name: b"calloc".to_vec() })
+    let fn_free = p.funcs.len as% u32
+    p.funcs.push(mf_build_extern_stub_mfunc("__godel_darwin_free", 1, false))
+    externs.push({ lin_name: b"__godel_darwin_free".to_vec(), c_name: b"free".to_vec() })
+    for fi in 0..p.funcs.len {
+      if p.funcs[fi].name.eq("rt.alloc".as_bytes) {
+        p.funcs[fi] = mf_build_libc_alloc(fn_calloc, fn_tcb_get)
+      } else if p.funcs[fi].name.eq("rt.free".as_bytes) {
+        p.funcs[fi] = mf_build_libc_free(fn_free, fn_tcb_get)
+      }
+    }
+  } else {
+    var is_locked_fn: Vec<u8> = Vec.filled(p.funcs.len, 0)
+    for fi in 0..p.funcs.len {
+      if FFI.ffi_is_locked_alloc_fn(p.funcs[fi].name) {
+        is_locked_fn[fi] = 1
+      }
+    }
+    for fi in 0..p.funcs.len {
+      if is_locked_fn[fi] != 0 {
+        p.funcs[fi] = FFI.ffi_wrap_func_spinlock(p.funcs[fi].clone(), d_lock, is_locked_fn)
+      }
+    }
+  }
+  mf_rewrite_tpidr_to_fn(p, fn_tcb_get)
+}
+
+/// Harden an Apple Silicon (`arm64-apple-darwin`) `MProgram` for hosted/FFI
+/// execution: rewrites `McalMrsTpidr` to `macho64.gl`'s unified zero-syscall
+/// `tpidrro_el0` per-thread `.bss` TCB pool (avoiding duplicate 8 MiB `.bss`
+/// pools and coarse global locks), preserving `rt_darwin_a64`'s real `pthread_*`,
+/// XNU `__ulock_*`, `fiber_init`/`fiber_switch`, and thread-safe allocator, while
+/// optionally routing `rt.alloc`/`rt.free` to `_calloc`/`_free` (`--allocator=libc`).
+fn mf_harden_darwin_a64(
+  own p0: MProgram,
+  mut externs: Vec<FFI.FfiSymbolMap>,
+  use_libc_alloc: bool,
+) -> MProgram ! Alloc {
+  var p = p0
+  if use_libc_alloc {
+    let fn_calloc = p.funcs.len as% u32
+    p.funcs.push(mf_build_extern_stub_mfunc("__godel_darwin_calloc", 2, true))
+    externs.push({ lin_name: b"__godel_darwin_calloc".to_vec(), c_name: b"calloc".to_vec() })
+    let fn_free = p.funcs.len as% u32
+    p.funcs.push(mf_build_extern_stub_mfunc("__godel_darwin_free", 1, false))
+    externs.push({ lin_name: b"__godel_darwin_free".to_vec(), c_name: b"free".to_vec() })
+    for fi in 0..p.funcs.len {
+      if p.funcs[fi].name.eq("rt.alloc".as_bytes) {
+        p.funcs[fi] = mf_build_libc_alloc_ex(fn_calloc, 0, true)
+      } else if p.funcs[fi].name.eq("rt.free".as_bytes) {
+        p.funcs[fi] = mf_build_libc_free_ex(fn_free, 0, true)
+      }
+    }
+  }
+  MO64.mo_rewrite_tpidr_darwin(p)
+}
+
+// Unified Mach-O 64 Dynamic Executable (`MH_EXECUTE`) & Shared Library (`MH_DYLIB`)
+fn mf_find_or_add_import_ex(
+  mut sym_names: Vec<Vec<u8>>,
+  mut sym_weak: Vec<u8>,
+  c_name: Vec<u8>,
+  is_weak: bool,
+) -> u64 ! Alloc {
+  let u_name = if c_name.eq("__errno_location".as_bytes) {
+    b"___error".to_vec()
+  } else {
+    MI.mi_prepend_underscore(c_name)
+  }
+  for i in 0..sym_names.len {
+    if sym_names[i] == u_name {
+      if not is_weak and i < sym_weak.len {
+        sym_weak[i] = 0
+      }
+      return i as u64
+    }
+  }
+  let idx = sym_names.len as u64
+  sym_names.push(u_name)
+  sym_weak.push(if is_weak { 1 } else { 0 })
+  idx
+}
+
+@[allow(loop_clone)]
+fn mf_collect_core_sym_names() -> Vec<Vec<u8>> ! Alloc {
+  let core = MO64.mo_core_libsystem_imports()
+  var names: Vec<Vec<u8>> = Vec.with_capacity(core.len)
+  for i in 0..core.len { names.push(core[i].name.clone()) }
+  names
+}
+
+@[allow(loop_clone)]
+fn mf_collect_x64_core_sym_names() -> Vec<Vec<u8>> ! Alloc {
+  let core = XENC.x64_mo_core_libsystem_imports()
+  var names: Vec<Vec<u8>> = Vec.with_capacity(core.len)
+  for i in 0..core.len { names.push(core[i].name.clone()) }
+  names
+}
+
+@[allow(loop_clone)]
+fn mf_build_cabi_plans(
+  prog: L.Program,
+  is_x64: bool,
+  exports: Vec<FFI.FfiSymbolMap>,
+  externs: Vec<FFI.FfiSymbolMap>,
+) -> Vec<FFI.FfiCAbiPlanMap> ! Alloc {
+  var out: Vec<FFI.FfiCAbiPlanMap> = Vec.new()
+  let ti = compute_type_info(prog)
+  for fi in 0..prog.fns.elems.len {
+    let f = prog.fns.elems[fi]
+    let is_exp = match FFI.lookup_ffi_c_name(exports, f.name) {
+      Some(_) => true
+      None => false
+    }
+    let ext_ks = BC.lin_fn_extern_c_kind_sym(f)
+    let is_ext_fn = match ext_ks {
+      Some((k, _)) => k == 0 or k == 1 or k == 3
+      None => {
+        match FFI.lookup_ffi_c_name(externs, f.name) {
+          Some(_) => true
+          None => false
+        }
+      }
+    }
+    let (is_var, fixed_params) = match ext_ks {
+      Some((k, csym)) => {
+        if k == 1 {
+          let fp = match BC.lin_fn_extern_c_var_fixed(f) {
+            Some(explicit_n) => if explicit_n <= f.params.len { explicit_n } else { f.params.len }
+            None => CA.cabi_darwin_variadic_fixed_count(csym, f.params.len)
+          }
+          (true, fp)
+        } else {
+          (false, 0 as usize)
+        }
+      }
+      None => (false, 0 as usize)
+    }
+    if is_exp or is_ext_fn {
+      let plan = CA.cabi_plan_call_for_os(prog, ti, f, is_x64, is_var, true, fixed_params)
+      if plan.needs_thunk { out.push({ lin_name: f.name.clone(), plan }) }
+    }
+  }
+  out
+}
+
+fn mf_patch_a64_bl(mut cb: A64.CodeBuf, bl_site: usize, fstart: usize) {
+  if bl_site < cb.words.len {
+    let diff: i64 = fstart as% i64 -% (bl_site as% i64)
+    if -33554432 <= diff and diff <= 33554431 {
+      cb.words[bl_site] = A64.enc_bl(diff as% i32)
+    }
+  }
+}
+
+fn mf_init_a64_rt_and_datas(p: MProgram, mut cb: A64.CodeBuf) ! Alloc {
+  for fi in 0..p.funcs.len {
+    let fnm = p.funcs[fi].name
+    if fnm.eq("rt.futex_wait".as_bytes) {
+      cb.rt_futex_wait = fi as% u32
+    } else if fnm.eq("rt.futex_wake".as_bytes) {
+      cb.rt_futex_wake = fi as% u32
+    } else if fnm.eq("rt.thread_spawn".as_bytes) {
+      cb.rt_thread_spawn = fi as% u32
+    } else if fnm.eq("rt.thread_join".as_bytes) {
+      cb.rt_thread_join = fi as% u32
+    } else if fnm.eq("rt.fiber_init".as_bytes) {
+      cb.rt_fiber_init = fi as% u32
+    } else if fnm.eq("rt.clock_ns".as_bytes) {
+      cb.rt_clock_ns = fi as% u32
+    } else if fnm.eq("rt.alloc".as_bytes) {
+      cb.rt_alloc = fi as% u32
+    } else if fnm.eq("rt.free".as_bytes) {
+      cb.rt_free = fi as% u32
+    }
+  }
+  for di in 0..p.datas.len {
+    let d = p.datas[di]
+    let al: u64 = if d.align == 0 { 1 } else { d.align }
+    match d.kind {
+      MdRodata(bs) => {
+        let cur = elf_align_up(cb.rodata.len as u64, al)
+        let pad: usize = if cur > cb.rodata.len as u64 {
+          cur - (cb.rodata.len as u64) as% usize
+        } else {
+          0
+        }
+        elf_push_zeros(&cb.rodata, pad)
+        if di < cb.data_sec.len and di < cb.data_off.len {
+          cb.data_sec[di] = EsRodata
+          cb.data_off[di] = cur
+        }
+        cb.rodata.extend_from_slice(bs)
+      }
+      MdData(bs) => {
+        let cur = elf_align_up(cb.data.len as u64, al)
+        let pad: usize = if cur > cb.data.len as u64 {
+          cur - (cb.data.len as u64) as% usize
+        } else {
+          0
+        }
+        elf_push_zeros(&cb.data, pad)
+        if di < cb.data_sec.len and di < cb.data_off.len {
+          cb.data_sec[di] = EsData
+          cb.data_off[di] = cur
+        }
+        cb.data.extend_from_slice(bs)
+      }
+      MdBss(sz) => {
+        let cur = elf_align_up(cb.bss_size, al)
+        if di < cb.data_sec.len and di < cb.data_off.len {
+          cb.data_sec[di] = EsBss
+          cb.data_off[di] = cur
+        }
+        cb.bss_size = cur +% sz
+      }
+    }
+  }
+}
+
+fn mf_init_x64_rt_and_datas(p: MProgram, mut cb: X64.XCodeBuf) -> (u32, u32, u32) ! Alloc {
+  var rt_clock_ns: u32 = 0xffffffff
+  var rt_alloc: u32 = 0xffffffff
+  var rt_free: u32 = 0xffffffff
+  for fi in 0..p.funcs.len {
+    let fnm = p.funcs[fi].name
+    if fnm.eq("rt.clock_ns".as_bytes) {
+      rt_clock_ns = fi as% u32
+    } else if fnm.eq("rt.alloc".as_bytes) {
+      rt_alloc = fi as% u32
+    } else if fnm.eq("rt.free".as_bytes) {
+      rt_free = fi as% u32
+    }
+  }
+  for di in 0..p.datas.len {
+    let d = p.datas[di]
+    let al: u64 = if d.align == 0 { 1 } else { d.align }
+    match d.kind {
+      MdRodata(bs) => {
+        let cur = elf_align_up(cb.rodata.len as u64, al)
+        let pad: usize = if cur > cb.rodata.len as u64 {
+          cur - (cb.rodata.len as u64) as% usize
+        } else {
+          0
+        }
+        elf_push_zeros(&cb.rodata, pad)
+        if di < cb.data_sec.len and di < cb.data_off.len {
+          cb.data_sec[di] = EsRodata
+          cb.data_off[di] = cur
+        }
+        cb.rodata.extend_from_slice(bs)
+      }
+      MdData(bs) => {
+        let cur = elf_align_up(cb.data.len as u64, al)
+        let pad: usize = if cur > cb.data.len as u64 {
+          cur - (cb.data.len as u64) as% usize
+        } else {
+          0
+        }
+        elf_push_zeros(&cb.data, pad)
+        if di < cb.data_sec.len and di < cb.data_off.len {
+          cb.data_sec[di] = EsData
+          cb.data_off[di] = cur
+        }
+        cb.data.extend_from_slice(bs)
+      }
+      MdBss(sz) => {
+        let cur = elf_align_up(cb.bss_size, al)
+        if di < cb.data_sec.len and di < cb.data_off.len {
+          cb.data_sec[di] = EsBss
+          cb.data_off[di] = cur
+        }
+        cb.bss_size = cur +% sz
+      }
+    }
+  }
+  (rt_clock_ns, rt_alloc, rt_free)
+}
+
+fn mf_emit_a64_dyn_funcs(
+  p: MProgram,
+  allocs: Vec<RA.FuncAlloc>,
+  exports: Vec<FFI.FfiSymbolMap>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  cabi_plans: Vec<FFI.FfiCAbiPlanMap>,
+  fn_stub_idx: Vec<u64>,
+  fn_ext_kind: Vec<u8>,
+  is_dylib: bool,
+  mut cb: A64.CodeBuf,
+  mut eh_funcs: Vec<CA.EhFuncInfo>,
+  mut mo_exports: Vec<MI.MachoExportSym>,
+) -> Result<(), Vec<u8>> ! Alloc
+  requires allocs.len >= p.funcs.len and
+    fn_stub_idx.len == p.funcs.len and fn_ext_kind.len == p.funcs.len
+{
+  for fi in 0..p.funcs.len {
+    let fstart = cb.words.len
+    if fi < cb.fn_word.len {
+      cb.fn_word[fi] = fstart
+    }
+    let fnm = p.funcs[fi].name
+    if fn_stub_idx[fi] != 0xffffffffffffffff {
+      if fn_ext_kind[fi] == 2 {
+        let gsite = CA.cabi_emit_a64_global_stub(&cb)
+        cb
+          .relocs
+          .push({
+            kind: ErAdrpAdd,
+            site: gsite,
+            target_sec: EsText,
+            target_off: fn_stub_idx[fi],
+            base_off: 3,
+          })
+      } else {
+        match FFI.ffi_find_cabi_plan_idx(cabi_plans, fnm) {
+          Some(pi) => {
+            let (bl_site, fsz, fp_off, pbytes) = if pi < cabi_plans.len {
+              CA.cabi_emit_a64_extern_thunk(&cb, cabi_plans[pi].plan)
+            } else {
+              (0, 0, 0, 0)
+            }
+            cb
+              .relocs
+              .push({
+                kind: ErBranch26,
+                site: bl_site,
+                target_sec: EsText,
+                target_off: fn_stub_idx[fi],
+                base_off: 2,
+              })
+            let ew = cb.words.len
+            if ew > fstart {
+              eh_funcs.push(
+                FFI.ffi_eh_from_a64_thunk(
+                  (fstart as u64) *% 4,
+                  (ew - fstart as u64) *% 4,
+                  fsz,
+                  fp_off,
+                  pbytes,
+                ),
+              )
+            }
+          }
+          None => {
+            let b_site = cb.words.len
+            A64.cb_emit(&cb, A64.enc_b(0))
+            cb
+              .relocs
+              .push({
+                kind: ErBranch26,
+                site: b_site,
+                target_sec: EsText,
+                target_off: fn_stub_idx[fi],
+                base_off: 2,
+              })
+          }
+        }
+      }
+    } else {
+      let dck = match FFI.lookup_extern_c_name_os(p.funcs[fi], externs, true) {
+        Some(cn) => FFI.ffi_dyn_call_kind(cn)
+        None => FFI.ffi_dyn_call_kind(fnm)
+      }
+      match dck {
+        Some(k) => FFI.ffi_emit_a64_dyn_call_tramp_os(&cb, k, true)
+        None => {
+          if A64.sync_name_matches(fnm, "linux_syscall6") {
+            MO64.mo_emit_darwin_linux_syscall6_a64(&cb)
+          } else if A64.sync_name_matches(fnm, "tcb_self") {
+            MO64.mo_emit_darwin_tcb_self(&cb)
+          } else {
+            let (pbytes, fr) = A64.cb_emit_func_eh(&cb, p.funcs[fi], allocs[fi])?
+            let ew = cb.words.len
+            if ew > fstart {
+              eh_funcs.push(
+                FFI.ffi_eh_from_a64_frame(
+                  (fstart as u64) *% 4,
+                  (ew - fstart as u64) *% 4,
+                  pbytes,
+                  fr,
+                ),
+              )
+            }
+          }
+          if is_dylib {
+            match FFI.lookup_ffi_c_name(exports, fnm) {
+              Some(cn) => {
+                match FFI.ffi_find_cabi_plan_idx(cabi_plans, fnm) {
+                  Some(pi) => {
+                    let tstart = cb.words.len
+                    let (bl_site, fsz, fp_off, pbytes) = if pi < cabi_plans.len {
+                      CA.cabi_emit_a64_export_thunk(&cb, cabi_plans[pi].plan)
+                    } else {
+                      (0, 0, 0, 0)
+                    }
+                    mf_patch_a64_bl(&cb, bl_site, fstart)
+                    let tend = cb.words.len
+                    if tend > tstart {
+                      eh_funcs.push(
+                        FFI.ffi_eh_from_a64_thunk(
+                          (tstart as u64) *% 4,
+                          (tend - tstart as u64) *% 4,
+                          fsz,
+                          fp_off,
+                          pbytes,
+                        ),
+                      )
+                    }
+                    mo_exports.push({
+                      name: MI.mi_prepend_underscore(cn),
+                      addr_off: (tstart as u64) *% 4,
+                    })
+                  }
+                  None => {
+                    mo_exports.push({
+                      name: MI.mi_prepend_underscore(cn),
+                      addr_off: (fstart as u64) *% 4,
+                    })
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok()
+}
+
+fn mf_emit_a64_dyn_or_dylib(
+  p: MProgram,
+  allocs: Vec<RA.FuncAlloc>,
+  exports: Vec<FFI.FfiSymbolMap>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  cabi_plans: Vec<FFI.FfiCAbiPlanMap>,
+  opts: MI.MachoLinkOpts,
+  ident: Vec<u8>,
+  is_dylib: bool,
+) -> Result<Vec<u8>, Vec<u8>> ! {IO, Alloc} {
+  var cb: A64.CodeBuf = {
+    words: Vec.with_capacity(4096),
+    rodata: Vec.with_capacity(1024),
+    data: Vec.new(),
+    bss_size: 0,
+    relocs: Vec.with_capacity(1024),
+    ro_map: IndexMap.new(),
+    fn_word: Vec.filled(p.funcs.len, 0),
+    data_sec: Vec.filled(p.datas.len, EsRodata),
+    data_off: Vec.filled(p.datas.len, 0),
+    sys_word: 0,
+    call2_word: 0,
+    fiber_switch_word: 0,
+    fiber_tramp_word: 0,
+    clone_thread_word: 0,
+    rt_futex_wait: 0xffffffff,
+    rt_futex_wake: 0xffffffff,
+    rt_thread_spawn: 0xffffffff,
+    rt_thread_join: 0xffffffff,
+    rt_fiber_init: 0xffffffff,
+    rt_clock_ns: 0xffffffff,
+    rt_alloc: 0xffffffff,
+    rt_free: 0xffffffff,
+    trap_fn_id: p.trap_fn,
+    use_sve: false,
+  }
+  mf_init_a64_rt_and_datas(p, &cb)
+  let entry_word: usize = 0
+  if not is_dylib {
+    A64.cb_emit(&cb, A64.enc_mov_reg(true, 19, 0))
+    A64.cb_emit(&cb, A64.enc_mov_reg(true, 20, 1))
+    A64.cb_emit(&cb, A64.enc_mrs_fpcr(1))
+    A64.cb_emit(&cb, A64.enc_log_imm(1, 1, 1, 39, 0, 1, 1))
+    A64.cb_emit(&cb, A64.enc_msr_fpcr(1))
+    A64.cb_emit(&cb, A64.enc_movz(true, 29, 0, 0))
+    A64.cb_emit(&cb, A64.enc_movz(true, 30, 0, 0))
+    A64.cb_emit(&cb, A64.enc_mov_reg(true, 0, 19))
+    A64.cb_emit(&cb, A64.enc_mov_reg(true, 1, 20))
+    let go_site = cb.words.len
+    A64.cb_emit(&cb, A64.enc_bl(0))
+    cb
+      .relocs
+      .push({
+        kind: ErBranch26,
+        site: go_site,
+        target_sec: EsText,
+        target_off: p.start_fn as u64,
+        base_off: 1,
+      })
+    A64.cb_emit(&cb, A64.enc_brk(1))
+  }
+  MO64.mo_emit_darwin_libsystem_sys_stub(&cb)
+  cb.call2_word = cb.words.len
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 16, 0))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 0, 1))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 1, 2))
+  A64.cb_emit(&cb, A64.enc_br(16))
+  cb.fiber_switch_word = cb.words.len
+  A64.cb_emit_fiber_switch_body(&cb)
+  cb.fiber_tramp_word = cb.words.len
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 0, 20))
+  A64.cb_emit(&cb, A64.enc_blr(19))
+  A64.cb_emit(&cb, A64.enc_brk(1))
+  cb.clone_thread_word = cb.words.len
+  A64.cb_emit(&cb, A64.enc_brk(1))
+  var sym_names = mf_collect_core_sym_names()
+  var sym_weak: Vec<u8> = Vec.filled(sym_names.len, 0)
+  var fn_stub_idx: Vec<u64> = Vec.filled(p.funcs.len, 0xffffffffffffffff)
+  var fn_ext_kind: Vec<u8> = Vec.filled(p.funcs.len, 0)
+  for fi in 0..p.funcs.len {
+    match FFI.lookup_extern_c_kind_sym_os(p.funcs[fi], externs, true) {
+      Some((ext_k, cname)) => {
+        let is_wk = ext_k == 3 or ext_k == 4
+        if ext_k == 2 or ext_k == 4 {
+          fn_stub_idx[fi] = mf_find_or_add_import_ex(&sym_names, &sym_weak, cname, is_wk)
+          fn_ext_kind[fi] = 2
+        } else {
+          match FFI.ffi_dyn_call_kind(cname) {
+            None => {
+              fn_stub_idx[fi] = mf_find_or_add_import_ex(&sym_names, &sym_weak, cname, is_wk)
+              fn_ext_kind[fi] = ext_k
+            }
+            Some(_) => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if allocs.len < p.funcs.len {
+    return Err(b"macho_ffi: allocs length mismatch".to_vec())
+  }
+  var eh_funcs: Vec<CA.EhFuncInfo> = Vec.with_capacity(p.funcs.len)
+  var mo_exports: Vec<MI.MachoExportSym> = Vec.new()
+  mf_emit_a64_dyn_funcs(
+    p,
+    allocs,
+    exports,
+    externs,
+    cabi_plans,
+    fn_stub_idx,
+    fn_ext_kind,
+    is_dylib,
+    &cb,
+    &eh_funcs,
+    &mo_exports,
+  )?
+  for ri in 0..cb.relocs.len {
+    let r = cb.relocs[ri]
+    if r.target_sec == EsText and
+      r.base_off == 1 and (r.kind == ErBranch26 or r.kind == ErAdrpAdd) {
+      let fid: usize = r.target_off as% usize
+      if fid < cb.fn_word.len {
+        cb.relocs[ri].target_off = (cb.fn_word[fid] as u64) *% 4
+        cb.relocs[ri].base_off = 0
+      }
+    }
+  }
+  let resolved = MI.mi_resolve_macho_links_ex(opts, sym_names, sym_weak, false)?
+  let text_sz_u64: u64 = (cb.words.len as u64) *% 4
+  let stubs_sz_u64: u64 = (resolved.imports.len as u64) *% 12
+  let ro_raw_rel: u64 = text_sz_u64 +% stubs_sz_u64
+  let ro_rel: u64 = ro_raw_rel +% XENC.x64_align_pad(ro_raw_rel, 16)
+  let ro_end_rel: u64 = ro_rel +% (cb.rodata.len as u64)
+  let eh_rel: u64 = ro_end_rel +% XENC.x64_align_pad(ro_end_rel, 8)
+  let (eh_bytes, _) = CA.cabi_emit_eh_frame_linked(eh_funcs, false, 0, eh_rel, 0)
+  MO64.build_macho64_full_eh(
+    {
+      entry_word,
+      text_words: cb.words,
+      rodata: cb.rodata,
+      data: cb.data,
+      bss_size: cb.bss_size,
+      relocs: cb.relocs,
+    },
+    ident,
+    resolved.dylibs,
+    resolved.imports,
+    mo_exports,
+    is_dylib,
+    opts.soname,
+    opts.rpath,
+    resolved.flat_lookup,
+    eh_bytes,
+  )
+}
+
+fn mf_emit_x64_dyn_funcs(
+  p: MProgram,
+  allocs: Vec<XRA.XraFuncAlloc>,
+  exports: Vec<FFI.FfiSymbolMap>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  cabi_plans: Vec<FFI.FfiCAbiPlanMap>,
+  fn_stub_idx: Vec<u64>,
+  fn_ext_kind: Vec<u8>,
+  is_dylib: bool,
+  rt_clock_ns: u32,
+  rt_alloc: u32,
+  rt_free: u32,
+  mut cb: X64.XCodeBuf,
+  mut eh_funcs: Vec<CA.EhFuncInfo>,
+  mut mo_exports: Vec<MI.MachoExportSym>,
+) -> Result<(), Vec<u8>> ! Alloc
+  requires allocs.len >= p.funcs.len and
+    fn_stub_idx.len == p.funcs.len and fn_ext_kind.len == p.funcs.len
+{
+  for fi in 0..p.funcs.len {
+    let pad: usize = (16 - (cb.text.len & 15)) & 15
+    for _ in 0..pad { XENC.x64_nop(&cb.text) }
+    let fstart: u64 = cb.text.len as u64
+    if fi < cb.fn_off.len {
+      cb.fn_off[fi] = fstart
+    }
+    let fnm = p.funcs[fi].name
+    if fn_stub_idx[fi] != 0xffffffffffffffff {
+      if fn_ext_kind[fi] == 2 {
+        let disp_off = CA.cabi_emit_x64_global_stub(&cb.text)
+        cb
+          .relocs
+          .push({
+            kind: XENC.X64RelocKind.XrRel32,
+            site: disp_off,
+            target_sec: EsText,
+            target_off: fn_stub_idx[fi],
+            base_off: 3,
+          })
+      } else {
+        match FFI.ffi_find_cabi_plan_idx(cabi_plans, fnm) {
+          Some(pi) => {
+            let call_site = if pi < cabi_plans.len {
+              CA.cabi_emit_x64_extern_thunk(
+                &cb.text,
+                &cb.relocs,
+                cb.ret_spill_bss_off,
+                cabi_plans[pi].plan,
+              )
+            } else {
+              0
+            }
+            cb
+              .relocs
+              .push({
+                kind: XENC.X64RelocKind.XrRel32,
+                site: call_site,
+                target_sec: EsText,
+                target_off: fn_stub_idx[fi],
+                base_off: 2,
+              })
+            let end_off = cb.text.len as u64
+            if end_off > fstart {
+              eh_funcs.push(FFI.ffi_eh_from_x64(fstart, end_off - fstart, true))
+            }
+          }
+          None => {
+            let jsite = XENC.x64_jmp_rel32(&cb.text)
+            cb
+              .relocs
+              .push({
+                kind: XENC.X64RelocKind.XrRel32,
+                site: jsite,
+                target_sec: EsText,
+                target_off: fn_stub_idx[fi],
+                base_off: 2,
+              })
+          }
+        }
+      }
+    } else {
+      let dck = match FFI.lookup_extern_c_name_os(p.funcs[fi], externs, true) {
+        Some(cn) => FFI.ffi_dyn_call_kind(cn)
+        None => FFI.ffi_dyn_call_kind(fnm)
+      }
+      match dck {
+        Some(k) => FFI.ffi_emit_x64_dyn_call_tramp_os(&cb.text, k, true)
+        None => {
+          let was_sync =
+            X64.xcb_try_emit_sync_intrinsic(&cb, p.funcs[fi], true, rt_clock_ns, rt_alloc, rt_free)
+          if not was_sync {
+            X64.xcb_emit_func(&cb, p.funcs[fi], allocs[fi])?
+          }
+          let fn_end: u64 = cb.text.len as u64
+          if fn_end > fstart {
+            eh_funcs.push(
+              FFI.ffi_eh_from_x64_saves(fstart, fn_end - fstart, not was_sync, allocs[fi].saved_gp),
+            )
+          }
+          if is_dylib {
+            match FFI.lookup_ffi_c_name(exports, fnm) {
+              Some(cn) => {
+                match FFI.ffi_find_cabi_plan_idx(cabi_plans, fnm) {
+                  Some(pi) => {
+                    let tpad: usize = (16 - (cb.text.len & 15)) & 15
+                    for _ in 0..tpad { XENC.x64_nop(&cb.text) }
+                    let tstart: u64 = cb.text.len as u64
+                    let call_site = if pi < cabi_plans.len {
+                      CA.cabi_emit_x64_export_thunk(
+                        &cb.text,
+                        &cb.relocs,
+                        cb.ret_spill_bss_off,
+                        cabi_plans[pi].plan,
+                      )
+                    } else {
+                      0
+                    }
+                    let rel32: i32 = fstart -% (call_site as u64 +% 4) as% i64 as% i32
+                    CA.cabi_patch_u32_le(&cb.text, call_site, rel32 as% u32)
+                    let tend: u64 = cb.text.len as u64
+                    if tend > tstart {
+                      eh_funcs.push(FFI.ffi_eh_from_x64(tstart, tend - tstart, true))
+                    }
+                    mo_exports.push({ name: MI.mi_prepend_underscore(cn), addr_off: tstart })
+                  }
+                  None => mo_exports.push({ name: MI.mi_prepend_underscore(cn), addr_off: fstart })
+                }
+              }
+              None => ()
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok()
+}
+
+fn mf_emit_x64_dyn_or_dylib(
+  p: MProgram,
+  allocs: Vec<XRA.XraFuncAlloc>,
+  exports: Vec<FFI.FfiSymbolMap>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  cabi_plans: Vec<FFI.FfiCAbiPlanMap>,
+  opts: MI.MachoLinkOpts,
+  ident: Vec<u8>,
+  is_dylib: bool,
+) -> Result<Vec<u8>, Vec<u8>> ! {IO, Alloc} {
+  var cb: X64.XCodeBuf = {
+    text: Vec.with_capacity(8192),
+    rodata: Vec.with_capacity(1024),
+    data: Vec.new(),
+    bss_size: 0,
+    relocs: Vec.with_capacity(1024),
+    ro_map: IndexMap.new(),
+    fn_off: Vec.filled(p.funcs.len, 0),
+    data_sec: Vec.filled(p.datas.len, EsRodata),
+    data_off: Vec.filled(p.datas.len, 0),
+    sys_off: 0,
+    call2_off: 0,
+    ret_spill_bss_off: 0,
+    trap_fn_id: p.trap_fn,
+    ud2_traps: false,
+  }
+  let (rt_clock_ns, rt_alloc, rt_free) = mf_init_x64_rt_and_datas(p, &cb)
+  cb.ret_spill_bss_off = cb.bss_size +% XENC.x64_align_pad(cb.bss_size, 16)
+  cb.bss_size = cb.ret_spill_bss_off +% 128
+  let entry_off: u64 = 0
+  if not is_dylib {
+    XENC.x64_push(&cb.text, XENC.X_RBP)
+    XENC.x64_mov_rr(&cb.text, true, XENC.X_RBP, XENC.X_RSP)
+    XENC.x64_mov_rr(&cb.text, true, XENC.X_RBX, XENC.X_RDI)
+    XENC.x64_mov_rr(&cb.text, true, XENC.X_R12, XENC.X_RSI)
+    XENC.x64_alu_ri(&cb.text, true, 4, XENC.X_RSP, -16)
+    XENC.x64_mov_rr(&cb.text, true, XENC.X_RDI, XENC.X_RBX)
+    XENC.x64_mov_rr(&cb.text, true, XENC.X_RSI, XENC.X_R12)
+    let s = XENC.x64_call_rel32(&cb.text)
+    cb
+      .relocs
+      .push({
+        kind: XENC.X64RelocKind.XrRel32,
+        site: s,
+        target_sec: EsText,
+        target_off: p.start_fn as u64,
+        base_off: 1,
+      })
+    XENC.x64_ud2(&cb.text)
+  }
+  cb.sys_off = cb.text.len as u64
+  XENC.x64_emit_darwin_libsystem_sys_stub(&cb.text, &cb.relocs)
+  cb.call2_off = cb.text.len as u64
+  XENC.x64_mov_rr(&cb.text, true, XENC.X_R11, XENC.X_RDI)
+  XENC.x64_mov_rr(&cb.text, true, XENC.X_RDI, XENC.X_RSI)
+  XENC.x64_mov_rr(&cb.text, true, XENC.X_RSI, XENC.X_RDX)
+  XENC.x64_jmp_r(&cb.text, XENC.X_R11)
+  var sym_names = mf_collect_x64_core_sym_names()
+  var sym_weak: Vec<u8> = Vec.filled(sym_names.len, 0)
+  var fn_stub_idx: Vec<u64> = Vec.filled(p.funcs.len, 0xffffffffffffffff)
+  var fn_ext_kind: Vec<u8> = Vec.filled(p.funcs.len, 0)
+  for fi in 0..p.funcs.len {
+    match FFI.lookup_extern_c_kind_sym_os(p.funcs[fi], externs, true) {
+      Some((ext_k, cname)) => {
+        let is_wk = ext_k == 3 or ext_k == 4
+        if ext_k == 2 or ext_k == 4 {
+          fn_stub_idx[fi] = mf_find_or_add_import_ex(&sym_names, &sym_weak, cname, is_wk)
+          fn_ext_kind[fi] = 2
+        } else {
+          match FFI.ffi_dyn_call_kind(cname) {
+            None => {
+              fn_stub_idx[fi] = mf_find_or_add_import_ex(&sym_names, &sym_weak, cname, is_wk)
+              fn_ext_kind[fi] = ext_k
+            }
+            Some(_) => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if allocs.len < p.funcs.len {
+    return Err(b"macho_ffi: x64 allocs length mismatch".to_vec())
+  }
+  var eh_funcs: Vec<CA.EhFuncInfo> = Vec.with_capacity(p.funcs.len)
+  var mo_exports: Vec<MI.MachoExportSym> = Vec.new()
+  mf_emit_x64_dyn_funcs(
+    p,
+    allocs,
+    exports,
+    externs,
+    cabi_plans,
+    fn_stub_idx,
+    fn_ext_kind,
+    is_dylib,
+    rt_clock_ns,
+    rt_alloc,
+    rt_free,
+    &cb,
+    &eh_funcs,
+    &mo_exports,
+  )?
+  for ri in 0..cb.relocs.len {
+    let r = cb.relocs[ri]
+    if r.target_sec == EsText and r.base_off == 1 and r.kind == XENC.X64RelocKind.XrRel32 {
+      let fid: usize = r.target_off as% usize
+      if fid < cb.fn_off.len {
+        cb.relocs[ri].target_off = cb.fn_off[fid]
+        cb.relocs[ri].base_off = 0
+      }
+    }
+  }
+  let resolved = MI.mi_resolve_macho_links_ex(opts, sym_names, sym_weak, true)?
+  let text_sz_u64: u64 = cb.text.len as u64
+  let stubs_sz_u64: u64 = (resolved.imports.len as u64) *% 6
+  let ro_raw_rel: u64 = text_sz_u64 +% stubs_sz_u64
+  let ro_rel: u64 = ro_raw_rel +% XENC.x64_align_pad(ro_raw_rel, 16)
+  let ro_end_rel: u64 = ro_rel +% (cb.rodata.len as u64)
+  let eh_rel: u64 = ro_end_rel +% XENC.x64_align_pad(ro_end_rel, 8)
+  let (eh_bytes, _) = CA.cabi_emit_eh_frame_linked(eh_funcs, true, 0, eh_rel, 0)
+  XENC.build_x86_64_macho64_full_eh(
+    {
+      entry_off,
+      text: cb.text,
+      rodata: cb.rodata,
+      data: cb.data,
+      bss_size: cb.bss_size,
+      relocs: cb.relocs,
+    },
+    ident,
+    resolved.dylibs,
+    resolved.imports,
+    mo_exports,
+    is_dylib,
+    opts.soname,
+    opts.rpath,
+    resolved.flat_lookup,
+    eh_bytes,
+  )
+}
+
+@[allow(loop_clone)]
+fn mf_copy_sym_maps(xs: Vec<FFI.FfiSymbolMap>) -> Vec<FFI.FfiSymbolMap> ! Alloc {
+  var out: Vec<FFI.FfiSymbolMap> = Vec.with_capacity(xs.len)
+  for elem in xs {
+    out.push({ lin_name: elem.lin_name.clone(), c_name: elem.c_name.clone() })
+  }
+  out
+}
+
+/// Compile a `Lin.Program` into a full macOS (`arm64-apple-darwin` or `x86_64-apple-darwin`)
+/// dynamic Mach-O 64 executable (`MH_EXECUTE`) with `LC_DYLD_CHAINED_FIXUPS`, arbitrary
+/// `-l` / `-framework` / `--rpath`, `@[extern_c]`, `@[extern_c_variadic]`,
+/// `@[extern_c_global]`, `std.dynlib`, `pthread`, `__TEXT,__eh_frame`, and optional
+/// `--allocator=libc`.
+pub fn emit_macho64_dyn_exec(
+  own prog: L.Program,
+  checked: bool,
+  is_x64: bool,
+  externs0: Vec<FFI.FfiSymbolMap>,
+  opts: MI.MachoLinkOpts,
+  ident: Vec<u8>,
+) -> Result<Vec<u8>, Vec<u8>> ! {IO, Alloc} {
+  let cabi_plans = mf_build_cabi_plans(prog, is_x64, Vec.new(), externs0)
+  var externs = mf_copy_sym_maps(externs0)
+  if is_x64 {
+    let mp0 = XRT.lower_lin_program_x86_64(prog, checked, true)
+    let mp1 = mf_harden_darwin_program(MO.opt_program(mp0), &externs, opts.use_libc_alloc, true)
+    var allocs: Vec<XRA.XraFuncAlloc> = Vec.with_capacity(mp1.funcs.len)
+    for fi in 0..mp1.funcs.len {
+      allocs.push(XRA.x64_allocate_func_standalone(mp1.funcs[fi]))
+    }
+    mf_emit_x64_dyn_or_dylib(mp1, allocs, Vec.new(), externs, cabi_plans, opts, ident, false)
+  } else {
+    let mp0 = RTD.lower_lin_program_darwin(prog, checked)
+    let mp1 = mf_harden_darwin_a64(MO.opt_program(mp0), &externs, opts.use_libc_alloc)
+    var allocs: Vec<RA.FuncAlloc> = Vec.with_capacity(mp1.funcs.len)
+    for fi in 0..mp1.funcs.len { allocs.push(RA.allocate_func(mp1.funcs[fi])) }
+    mf_emit_a64_dyn_or_dylib(mp1, allocs, Vec.new(), externs, cabi_plans, opts, ident, false)
+  }
+}
+
+@[allow(loop_clone)]
+fn mf_export_lin_names(exports: Vec<FFI.FfiSymbolMap>) -> Vec<Vec<u8>> ! Alloc {
+  var out: Vec<Vec<u8>> = Vec.with_capacity(exports.len)
+  for export in exports { out.push(export.lin_name.clone()) }
+  out
+}
+
+/// Compile a `Lin.Program` into a standalone macOS (`arm64-apple-darwin` or
+/// `x86_64-apple-darwin`) Mach-O 64 shared library (`MH_DYLIB` `.dylib`) with
+/// `LC_ID_DYLIB`, `LC_DYLD_EXPORTS_TRIE`, `LC_DYLD_CHAINED_FIXUPS`, `__TEXT,__eh_frame`,
+/// ad-hoc `LC_CODE_SIGNATURE`, and Python `ctypes` export signatures.
+pub fn emit_macho64_cdylib(
+  own prog: L.Program,
+  checked: bool,
+  is_x64: bool,
+  exports: Vec<FFI.FfiSymbolMap>,
+  externs0: Vec<FFI.FfiSymbolMap>,
+  opts: MI.MachoLinkOpts,
+  ident: Vec<u8>,
+) -> Result<(Vec<u8>, Vec<CDY.PyExportSig>), Vec<u8>> ! {IO, Alloc} {
+  let py_sigs = CDY.extract_py_sigs(prog, exports)
+  let cabi_plans = mf_build_cabi_plans(prog, is_x64, exports, externs0)
+  let exp_lin = mf_export_lin_names(exports)
+  var externs = mf_copy_sym_maps(externs0)
+  if is_x64 {
+    let mp0 = XRT.lower_lin_program_x86_64_ffi_for_os(prog, checked, exp_lin, true)
+    let opt = FFI.opt_program_ffi(mp0, exports, externs)?
+    let mp1 = mf_harden_darwin_program(opt.prog, &externs, opts.use_libc_alloc, true)
+    var allocs: Vec<XRA.XraFuncAlloc> = Vec.with_capacity(mp1.funcs.len)
+    for fi in 0..mp1.funcs.len {
+      allocs.push(XRA.x64_allocate_func_standalone(mp1.funcs[fi]))
+    }
+    let bs = mf_emit_x64_dyn_or_dylib(mp1, allocs, exports, externs, cabi_plans, opts, ident, true)?
+    Ok((bs, py_sigs))
+  } else {
+    let mp0 = RTD.lower_lin_program_darwin_ffi(prog, checked, exp_lin)
+    let opt = FFI.opt_program_ffi(mp0, exports, externs)?
+    let mp1 = mf_harden_darwin_a64(opt.prog, &externs, opts.use_libc_alloc)
+    var allocs: Vec<RA.FuncAlloc> = Vec.with_capacity(mp1.funcs.len)
+    for fi in 0..mp1.funcs.len { allocs.push(RA.allocate_func(mp1.funcs[fi])) }
+    let bs = mf_emit_a64_dyn_or_dylib(mp1, allocs, exports, externs, cabi_plans, opts, ident, true)?
+    Ok((bs, py_sigs))
+  }
+}
+
+// Mach-O 64 Relocatable Object (`MH_OBJECT` `.o`) & BSD `ar` (`.a` + `__.SYMDEF SORTED`)
+struct MoObjSym {
+  name: Vec<u8>
+  n_type: u8
+  n_sect: u8
+  n_desc: u16
+  n_value: u64
+}
+
+struct MoObjReloc {
+  r_addr: u32
+  r_sym: u32
+  r_pcrel: u32
+  r_len: u32
+  r_extern: u32
+  r_type: u32
+}
+
+fn mf_push_mo_reloc(mut out: Vec<u8>, r: MoObjReloc) ! Alloc {
+  elf_push_u32(&out, r.r_addr)
+  let packed: u32 = (r.r_sym & 0x00ffffff) | ((r.r_pcrel & 1) << 24) | ((r.r_len & 3) << 25) |
+    ((r.r_extern & 1) << 27) | ((r.r_type & 15) << 28)
+  elf_push_u32(&out, packed)
+}
+
+fn mf_obj_add_local_sym(
+  mut syms: Vec<MoObjSym>,
+  mut map: IndexMap<u64, u32>,
+  sec: u8,
+  vm_addr: u64,
+) -> u32 ! Alloc {
+  let key: u64 = ((sec as u64) << 56) | (vm_addr & 0x00ffffffffffffff)
+  match map.get(key) {
+    Some(idx) => idx
+    None => {
+      let idx = syms.len as% u32
+      let nm = format(f"L_gd_{idx as u64}")
+      syms.push({ name: nm, n_type: 0x0e, n_sect: sec, n_desc: 0, n_value: vm_addr })
+      let _ = map.insert(key, idx)
+      idx
+    }
+  }
+}
+
+fn mf_obj_add_eh_atoms(
+  mut syms: Vec<MoObjSym>,
+  eh_funcs: Vec<CA.EhFuncInfo>,
+  exported_offs: Vec<u64>,
+) ! Alloc {
+  var k: u64 = 0
+  for eh_func in eh_funcs {
+    let off = eh_func.code_off
+    var has = false
+    for exported_off in exported_offs {
+      if exported_off == off {
+        has = true
+        break
+      }
+    }
+    if not has {
+      syms.push({ name: format(f"l_gd_eh_{k}"), n_type: 0x0e, n_sect: 1, n_desc: 0, n_value: off })
+      k = k +% 1
+    }
+  }
+}
+
+fn mf_serialize_mh_object(
+  is_x64: bool,
+  text_bytes: Vec<u8>,
+  rodata: Vec<u8>,
+  eh_frame: Vec<u8>,
+  data: Vec<u8>,
+  bss_size: u64,
+  syms: Vec<MoObjSym>,
+  text_relocs: Vec<MoObjReloc>,
+) -> Vec<u8> ! Alloc {
+  let text_sz: u64 = text_bytes.len as u64
+  let ro_pad: u64 = XENC.x64_align_pad(text_sz, 16)
+  let ro_vm: u64 = text_sz +% ro_pad
+  let ro_sz: u64 = rodata.len as u64
+  let eh_pad: u64 = XENC.x64_align_pad(ro_vm +% ro_sz, 8)
+  let eh_vm: u64 = ro_vm +% ro_sz +% eh_pad
+  let eh_sz: u64 = eh_frame.len as u64
+  let data_pad: u64 = XENC.x64_align_pad(eh_vm +% eh_sz, 16)
+  let data_vm: u64 = eh_vm +% eh_sz +% data_pad
+  let data_sz: u64 = data.len as u64
+  let bss_pad: u64 = XENC.x64_align_pad(data_vm +% data_sz, 256)
+  let bss_vm: u64 = data_vm +% data_sz +% bss_pad
+  let seg_vmsz: u64 = bss_vm +% bss_size
+  let seg_filesz: u64 = data_vm +% data_sz
+  let sizeofcmds: u32 = 72 + 5 * 80 + 24 + 24
+  let hdr_end: u64 = 32 +% (sizeofcmds as u64)
+  let text_foff: u64 = hdr_end +% XENC.x64_align_pad(hdr_end, 16)
+  let ro_foff: u64 = text_foff +% ro_vm
+  let eh_foff: u64 = text_foff +% eh_vm
+  let data_foff: u64 = text_foff +% data_vm
+  let raw_rel_off: u64 = text_foff +% seg_filesz
+  let rel_pad: u64 = XENC.x64_align_pad(raw_rel_off, 8)
+  let rel_off: u64 = raw_rel_off +% rel_pad
+  let rel_bytes: u64 = (text_relocs.len as u64) *% 8
+  let sym_off: u64 = rel_off +% rel_bytes
+  var strtab: Vec<u8> = Vec.with_capacity(syms.len *% 16 +% 32)
+  strtab.push(0)
+  var sym_strx: Vec<u32> = Vec.with_capacity(syms.len)
+  for sym in syms {
+    sym_strx.push(strtab.len as% u32)
+    let nm = sym.name
+    strtab.extend_from_slice(nm)
+    strtab.push(0)
+  }
+  let st_pad = (8 - strtab.len % 8) % 8
+  elf_push_zeros(&strtab, st_pad)
+  let str_off: u64 = sym_off +% (syms.len as u64) *% 16
+  var out: Vec<u8> = Vec.with_capacity(str_off +% (strtab.len as u64) as% usize)
+  elf_push_u32(&out, 0xfeedfacf)
+  elf_push_u32(&out, if is_x64 { 0x01000007 } else { 0x0100000c })
+  elf_push_u32(&out, if is_x64 { 3 } else { 0 })
+  elf_push_u32(&out, 1)
+  elf_push_u32(&out, 3)
+  elf_push_u32(&out, sizeofcmds)
+  elf_push_u32(&out, 0)
+  elf_push_u32(&out, 0)
+  elf_push_u32(&out, 0x19)
+  elf_push_u32(&out, 72 + 5 * 80)
+  elf_push_zeros(&out, 16)
+  elf_push_u64(&out, 0)
+  elf_push_u64(&out, seg_vmsz)
+  elf_push_u64(&out, text_foff)
+  elf_push_u64(&out, seg_filesz)
+  elf_push_u32(&out, 7)
+  elf_push_u32(&out, 7)
+  elf_push_u32(&out, 5)
+  elf_push_u32(&out, 0)
+  MO64.mo_push_fixed_str(&out, "__text", 16)
+  MO64.mo_push_fixed_str(&out, "__TEXT", 16)
+  elf_push_u64(&out, 0)
+  elf_push_u64(&out, text_sz)
+  elf_push_u32(&out, text_foff as% u32)
+  elf_push_u32(&out, if is_x64 { 4 } else { 2 })
+  elf_push_u32(&out, if not text_relocs.is_empty { rel_off as% u32 } else { 0 })
+  elf_push_u32(&out, text_relocs.len as% u32)
+  elf_push_u32(&out, 0x80000400)
+  elf_push_zeros(&out, 12)
+  MO64.mo_write_section_64(
+    &out,
+    "__const",
+    "__TEXT",
+    ro_vm,
+    ro_sz,
+    if ro_sz > 0 { ro_foff as% u32 } else { 0 },
+    4,
+    0,
+  )
+  MO64.mo_write_section_64(
+    &out,
+    "__eh_frame",
+    "__TEXT",
+    eh_vm,
+    eh_sz,
+    if eh_sz > 0 { eh_foff as% u32 } else { 0 },
+    3,
+    0x6800000b,
+  )
+  MO64.mo_write_section_64(
+    &out,
+    "__data",
+    "__DATA",
+    data_vm,
+    data_sz,
+    if data_sz > 0 { data_foff as% u32 } else { 0 },
+    4,
+    0,
+  )
+  MO64.mo_write_section_64(&out, "__bss", "__DATA", bss_vm, bss_size, 0, 8, 1)
+  elf_push_u32(&out, 0x32)
+  elf_push_u32(&out, 24)
+  elf_push_u32(&out, 1)
+  elf_push_u32(&out, 0x000d0000)
+  elf_push_u32(&out, 0x000e0000)
+  elf_push_u32(&out, 0)
+  elf_push_u32(&out, 0x02)
+  elf_push_u32(&out, 24)
+  elf_push_u32(&out, sym_off as% u32)
+  elf_push_u32(&out, syms.len as% u32)
+  elf_push_u32(&out, str_off as% u32)
+  elf_push_u32(&out, strtab.len as% u32)
+  let tfoff_u = text_foff as% usize
+  if out.len < tfoff_u { elf_push_zeros(&out, tfoff_u - out.len) }
+  out.extend_from_slice(text_bytes)
+  elf_push_zeros(&out, ro_pad as% usize)
+  out.extend_from_slice(rodata)
+  elf_push_zeros(&out, eh_pad as% usize)
+  if not eh_frame.is_empty { out.extend_from_slice(eh_frame) }
+  elf_push_zeros(&out, data_pad as% usize)
+  out.extend_from_slice(data)
+  elf_push_zeros(&out, rel_pad as% usize)
+  for text_reloc in text_relocs { mf_push_mo_reloc(&out, text_reloc) }
+  for si in 0..syms.len {
+    let sx = if si < sym_strx.len { sym_strx[si] } else { 0 }
+    MO64.mo_write_nlist_64(
+      &out,
+      sx,
+      syms[si].n_type,
+      syms[si].n_sect,
+      syms[si].n_desc,
+      syms[si].n_value,
+    )
+  }
+  out.extend_from_slice(strtab)
+  out
+}
+
+fn mf_emit_a64_obj_funcs(
+  p: MProgram,
+  allocs: Vec<RA.FuncAlloc>,
+  exports: Vec<FFI.FfiSymbolMap>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  cabi_plans: Vec<FFI.FfiCAbiPlanMap>,
+  fn_ext_idx: Vec<u64>,
+  fn_ext_kind: Vec<u8>,
+  mut cb: A64.CodeBuf,
+  mut eh_funcs: Vec<CA.EhFuncInfo>,
+  mut exp_syms_out: Vec<MI.MachoExportSym>,
+) -> Result<(), Vec<u8>> ! Alloc
+  requires allocs.len >= p.funcs.len and
+    fn_ext_idx.len == p.funcs.len and fn_ext_kind.len == p.funcs.len
+{
+  for fi in 0..p.funcs.len {
+    let fstart = cb.words.len
+    if fi < cb.fn_word.len {
+      cb.fn_word[fi] = fstart
+    }
+    let fnm = p.funcs[fi].name
+    if fn_ext_idx[fi] != 0xffffffffffffffff {
+      if fn_ext_kind[fi] == 2 {
+        let gsite = CA.cabi_emit_a64_global_stub(&cb)
+        cb
+          .relocs
+          .push({
+            kind: ErAdrpAdd,
+            site: gsite,
+            target_sec: EsText,
+            target_off: fn_ext_idx[fi],
+            base_off: 3,
+          })
+      } else {
+        match FFI.ffi_find_cabi_plan_idx(cabi_plans, fnm) {
+          Some(pi) => {
+            let (bl_site, fsz, fp_off, pbytes) = if pi < cabi_plans.len {
+              CA.cabi_emit_a64_extern_thunk(&cb, cabi_plans[pi].plan)
+            } else {
+              (0, 0, 0, 0)
+            }
+            cb
+              .relocs
+              .push({
+                kind: ErBranch26,
+                site: bl_site,
+                target_sec: EsText,
+                target_off: fn_ext_idx[fi],
+                base_off: 2,
+              })
+            let ew = cb.words.len
+            if ew > fstart {
+              eh_funcs.push(
+                FFI.ffi_eh_from_a64_thunk(
+                  (fstart as u64) *% 4,
+                  (ew - fstart as u64) *% 4,
+                  fsz,
+                  fp_off,
+                  pbytes,
+                ),
+              )
+            }
+          }
+          None => {
+            let b_site = cb.words.len
+            A64.cb_emit(&cb, A64.enc_b(0))
+            cb
+              .relocs
+              .push({
+                kind: ErBranch26,
+                site: b_site,
+                target_sec: EsText,
+                target_off: fn_ext_idx[fi],
+                base_off: 2,
+              })
+          }
+        }
+      }
+    } else {
+      let dck = match FFI.lookup_extern_c_name_os(p.funcs[fi], externs, true) {
+        Some(cn) => FFI.ffi_dyn_call_kind(cn)
+        None => FFI.ffi_dyn_call_kind(fnm)
+      }
+      match dck {
+        Some(k) => FFI.ffi_emit_a64_dyn_call_tramp_os(&cb, k, true)
+        None => {
+          if A64.sync_name_matches(fnm, "linux_syscall6") {
+            MO64.mo_emit_darwin_linux_syscall6_a64(&cb)
+          } else if A64.sync_name_matches(fnm, "tcb_self") {
+            MO64.mo_emit_darwin_tcb_self(&cb)
+          } else {
+            let (pbytes, fr) = A64.cb_emit_func_eh(&cb, p.funcs[fi], allocs[fi])?
+            let ew = cb.words.len
+            if ew > fstart {
+              eh_funcs.push(
+                FFI.ffi_eh_from_a64_frame(
+                  (fstart as u64) *% 4,
+                  (ew - fstart as u64) *% 4,
+                  pbytes,
+                  fr,
+                ),
+              )
+            }
+          }
+          match FFI.lookup_ffi_c_name(exports, fnm) {
+            Some(cn) => {
+              let enm = MI.mi_prepend_underscore(cn)
+              match FFI.ffi_find_cabi_plan_idx(cabi_plans, fnm) {
+                Some(pi) => {
+                  let tstart = cb.words.len
+                  let (bl_site, fsz, fp_off, pbytes) = if pi < cabi_plans.len {
+                    CA.cabi_emit_a64_export_thunk(&cb, cabi_plans[pi].plan)
+                  } else {
+                    (0, 0, 0, 0)
+                  }
+                  mf_patch_a64_bl(&cb, bl_site, fstart)
+                  let tend = cb.words.len
+                  if tend > tstart {
+                    eh_funcs.push(
+                      FFI.ffi_eh_from_a64_thunk(
+                        (tstart as u64) *% 4,
+                        (tend - tstart as u64) *% 4,
+                        fsz,
+                        fp_off,
+                        pbytes,
+                      ),
+                    )
+                  }
+                  exp_syms_out.push({ name: enm, addr_off: (tstart as u64) *% 4 })
+                }
+                None => exp_syms_out.push({ name: enm, addr_off: (fstart as u64) *% 4 })
+              }
+            }
+            None => ()
+          }
+        }
+      }
+    }
+  }
+  Ok()
+}
+
+fn mf_build_a64_obj_relocs(
+  mut cb: A64.CodeBuf,
+  ext_sym_idx: Vec<u32>,
+  mut syms: Vec<MoObjSym>,
+  mut local_map: IndexMap<u64, u32>,
+  ro_vm: u64,
+  data_vm: u64,
+  bss_vm: u64,
+) -> Vec<MoObjReloc> ! Alloc {
+  var text_relocs: Vec<MoObjReloc> = Vec.with_capacity(cb.relocs.len)
+  for ri in 0..cb.relocs.len {
+    let r = cb.relocs[ri]
+    match r.kind {
+      ErBranch26 => {
+        if r.target_sec == EsText and r.base_off == 2 {
+          let eidx = r.target_off as% usize
+          if eidx < ext_sym_idx.len {
+            text_relocs.push({
+              r_addr: (r.site as% u32) *% 4,
+              r_sym: ext_sym_idx[eidx],
+              r_pcrel: 1,
+              r_len: 2,
+              r_extern: 1,
+              r_type: 2,
+            })
+          }
+        } else {
+          let tgt_off: u64 = if r.target_sec == EsText and r.base_off == 1 {
+            let fid = r.target_off as% usize
+            if fid < cb.fn_word.len { (cb.fn_word[fid] as u64) *% 4 } else { 0 }
+          } else {
+            r.target_off
+          }
+          if r.site < cb.words.len {
+            let pc_off: u64 = (r.site as u64) *% 4
+            let diff_w: i64 = (tgt_off -% pc_off as% i64) >> 2
+            let imm26: u32 = (diff_w as% u32) & 0x03ffffff
+            cb.words[r.site] = (cb.words[r.site] & 0xfc000000) | imm26
+          }
+        }
+      }
+      ErAdrpAdd => {
+        if r.target_sec == EsText and r.base_off == 3 {
+          let eidx = r.target_off as% usize
+          if eidx < ext_sym_idx.len {
+            let byte_off = (r.site as% u32) *% 4
+            text_relocs.push({
+              r_addr: byte_off,
+              r_sym: ext_sym_idx[eidx],
+              r_pcrel: 1,
+              r_len: 2,
+              r_extern: 1,
+              r_type: 5,
+            })
+            text_relocs.push({
+              r_addr: byte_off +% 4,
+              r_sym: ext_sym_idx[eidx],
+              r_pcrel: 0,
+              r_len: 2,
+              r_extern: 1,
+              r_type: 6,
+            })
+          }
+        } else {
+          let (sec_n, vm_addr) = match r.target_sec {
+            EsText => {
+              let toff = if r.base_off == 1 {
+                let fid = r.target_off as% usize
+                if fid < cb.fn_word.len { (cb.fn_word[fid] as u64) *% 4 } else { 0 }
+              } else {
+                r.target_off
+              }
+              (1 as u8, toff)
+            }
+            EsRodata => (2 as u8, ro_vm +% r.target_off)
+            EsData => (4 as u8, data_vm +% r.target_off)
+            EsBss => (5 as u8, bss_vm +% r.target_off)
+          }
+          let sidx = mf_obj_add_local_sym(&syms, &local_map, sec_n, vm_addr)
+          let byte_off = (r.site as% u32) *% 4
+          text_relocs.push({
+            r_addr: byte_off,
+            r_sym: sidx,
+            r_pcrel: 1,
+            r_len: 2,
+            r_extern: 1,
+            r_type: 3,
+          })
+          text_relocs.push({
+            r_addr: byte_off +% 4,
+            r_sym: sidx,
+            r_pcrel: 0,
+            r_len: 2,
+            r_extern: 1,
+            r_type: 4,
+          })
+        }
+      }
+      ErRodataRel32 => {
+        if r.site <= cb.rodata.len and cb.rodata.len - r.site >= 4 {
+          let diff: i64 = r.target_off -% r.base_off as% i64
+          elf_put_u32(&cb.rodata, r.site, diff as% u32)
+        }
+      }
+    }
+  }
+  text_relocs
+}
+
+@[allow(loop_clone)]
+fn mf_emit_a64_mh_object(
+  p: MProgram,
+  allocs: Vec<RA.FuncAlloc>,
+  exports: Vec<FFI.FfiSymbolMap>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  cabi_plans: Vec<FFI.FfiCAbiPlanMap>,
+  emit_main: bool,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), Vec<u8>> ! Alloc {
+  var cb: A64.CodeBuf = {
+    words: Vec.with_capacity(4096),
+    rodata: Vec.with_capacity(1024),
+    data: Vec.new(),
+    bss_size: 0,
+    relocs: Vec.with_capacity(1024),
+    ro_map: IndexMap.new(),
+    fn_word: Vec.filled(p.funcs.len, 0),
+    data_sec: Vec.filled(p.datas.len, EsRodata),
+    data_off: Vec.filled(p.datas.len, 0),
+    sys_word: 0,
+    call2_word: 0,
+    fiber_switch_word: 0,
+    fiber_tramp_word: 0,
+    clone_thread_word: 0,
+    rt_futex_wait: 0xffffffff,
+    rt_futex_wake: 0xffffffff,
+    rt_thread_spawn: 0xffffffff,
+    rt_thread_join: 0xffffffff,
+    rt_fiber_init: 0xffffffff,
+    rt_clock_ns: 0xffffffff,
+    rt_alloc: 0xffffffff,
+    rt_free: 0xffffffff,
+    trap_fn_id: p.trap_fn,
+    use_sve: false,
+  }
+  mf_init_a64_rt_and_datas(p, &cb)
+  let main_word: usize = 0
+  if emit_main {
+    A64.cb_emit(&cb, A64.enc_mov_reg(true, 19, 0))
+    A64.cb_emit(&cb, A64.enc_mov_reg(true, 20, 1))
+    A64.cb_emit(&cb, A64.enc_mrs_fpcr(1))
+    A64.cb_emit(&cb, A64.enc_log_imm(1, 1, 1, 39, 0, 1, 1))
+    A64.cb_emit(&cb, A64.enc_msr_fpcr(1))
+    A64.cb_emit(&cb, A64.enc_mov_reg(true, 0, 19))
+    A64.cb_emit(&cb, A64.enc_mov_reg(true, 1, 20))
+    let go_site = cb.words.len
+    A64.cb_emit(&cb, A64.enc_bl(0))
+    cb
+      .relocs
+      .push({
+        kind: ErBranch26,
+        site: go_site,
+        target_sec: EsText,
+        target_off: p.start_fn as u64,
+        base_off: 1,
+      })
+    A64.cb_emit(&cb, A64.enc_brk(1))
+  }
+  MO64.mo_emit_darwin_libsystem_sys_stub(&cb)
+  cb.call2_word = cb.words.len
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 16, 0))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 0, 1))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 1, 2))
+  A64.cb_emit(&cb, A64.enc_br(16))
+  cb.fiber_switch_word = cb.words.len
+  A64.cb_emit_fiber_switch_body(&cb)
+  cb.fiber_tramp_word = cb.words.len
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 0, 20))
+  A64.cb_emit(&cb, A64.enc_blr(19))
+  A64.cb_emit(&cb, A64.enc_brk(1))
+  cb.clone_thread_word = cb.words.len
+  A64.cb_emit(&cb, A64.enc_brk(1))
+  var sym_names = mf_collect_core_sym_names()
+  var sym_weak: Vec<u8> = Vec.filled(sym_names.len, 0)
+  var fn_ext_idx: Vec<u64> = Vec.filled(p.funcs.len, 0xffffffffffffffff)
+  var fn_ext_kind: Vec<u8> = Vec.filled(p.funcs.len, 0)
+  for fi in 0..p.funcs.len {
+    match FFI.lookup_extern_c_kind_sym_os(p.funcs[fi], externs, true) {
+      Some((ext_k, cn)) => {
+        let is_wk = ext_k == 3 or ext_k == 4
+        if ext_k == 2 or ext_k == 4 {
+          fn_ext_idx[fi] = mf_find_or_add_import_ex(&sym_names, &sym_weak, cn, is_wk)
+          fn_ext_kind[fi] = 2
+        } else {
+          match FFI.ffi_dyn_call_kind(cn) {
+            None => {
+              fn_ext_idx[fi] = mf_find_or_add_import_ex(&sym_names, &sym_weak, cn, is_wk)
+              fn_ext_kind[fi] = ext_k
+            }
+            Some(_) => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if allocs.len < p.funcs.len {
+    return Err(b"macho_ffi: obj allocs length mismatch".to_vec())
+  }
+  var eh_funcs: Vec<CA.EhFuncInfo> = Vec.with_capacity(p.funcs.len)
+  var exp_syms_out: Vec<MI.MachoExportSym> = Vec.new()
+  mf_emit_a64_obj_funcs(
+    p,
+    allocs,
+    exports,
+    externs,
+    cabi_plans,
+    fn_ext_idx,
+    fn_ext_kind,
+    &cb,
+    &eh_funcs,
+    &exp_syms_out,
+  )?
+  let text_sz: u64 = (cb.words.len as u64) *% 4
+  let ro_vm: u64 = text_sz +% XENC.x64_align_pad(text_sz, 16)
+  let eh_vm: u64 =
+    ro_vm +% (cb.rodata.len as u64) +% XENC.x64_align_pad(ro_vm +% (cb.rodata.len as u64), 8)
+  let (eh_raw, _) = CA.cabi_emit_eh_frame_linked(eh_funcs, false, 0, eh_vm, 0)
+  let eh_bytes = if eh_raw.len >= 4 { Vec.from_slice(eh_raw[0..eh_raw.len - 4]) } else { eh_raw }
+  let data_vm: u64 =
+    eh_vm +% (eh_bytes.len as u64) +% XENC.x64_align_pad(eh_vm +% (eh_bytes.len as u64), 16)
+  let bss_vm: u64 =
+    data_vm +% (cb.data.len as u64) +% XENC.x64_align_pad(data_vm +% (cb.data.len as u64), 256)
+  var syms: Vec<MoObjSym> = Vec.with_capacity(sym_names.len +% exports.len +% eh_funcs.len +% 32)
+  var local_map: IndexMap<u64, u32> = IndexMap.new()
+  var ext_sym_idx: Vec<u32> = Vec.with_capacity(sym_names.len)
+  for ii in 0..sym_names.len {
+    ext_sym_idx.push(syms.len as% u32)
+    let nd: u16 = if ii < sym_weak.len and sym_weak[ii] != 0 { 0x0040 } else { 0 }
+    syms.push({ name: sym_names[ii].clone(), n_type: 0x01, n_sect: 0, n_desc: nd, n_value: 0 })
+  }
+  var exported_names: Vec<Vec<u8>> = Vec.new()
+  var exported_offs: Vec<u64> = Vec.new()
+  if emit_main {
+    let mnm = b"_main".to_vec()
+    let moff = (main_word as u64) *% 4
+    syms.push({ name: mnm.clone(), n_type: 0x0f, n_sect: 1, n_desc: 0, n_value: moff })
+    exported_names.push(mnm)
+    exported_offs.push(moff)
+  }
+  for elem in exp_syms_out {
+    syms.push({
+      name: elem.name.clone(),
+      n_type: 0x0f,
+      n_sect: 1,
+      n_desc: 0,
+      n_value: elem.addr_off,
+    })
+    exported_names.push(elem.name.clone())
+    exported_offs.push(elem.addr_off)
+  }
+  mf_obj_add_eh_atoms(&syms, eh_funcs, exported_offs)
+  let text_relocs =
+    mf_build_a64_obj_relocs(&cb, ext_sym_idx, &syms, &local_map, ro_vm, data_vm, bss_vm)
+  var text_bytes: Vec<u8> = Vec.with_capacity(cb.words.len *% 4)
+  for wi in 0..cb.words.len { elf_push_u32(&text_bytes, cb.words[wi]) }
+  let obj_bytes = mf_serialize_mh_object(
+    false,
+    text_bytes,
+    cb.rodata,
+    eh_bytes,
+    cb.data,
+    cb.bss_size,
+    syms,
+    text_relocs,
+  )
+  Ok((obj_bytes, exported_names))
+}
+
+fn mf_emit_x64_obj_funcs(
+  p: MProgram,
+  allocs: Vec<XRA.XraFuncAlloc>,
+  exports: Vec<FFI.FfiSymbolMap>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  cabi_plans: Vec<FFI.FfiCAbiPlanMap>,
+  fn_ext_idx: Vec<u64>,
+  fn_ext_kind: Vec<u8>,
+  rt_clock_ns: u32,
+  rt_alloc: u32,
+  rt_free: u32,
+  mut cb: X64.XCodeBuf,
+  mut eh_funcs: Vec<CA.EhFuncInfo>,
+  mut exp_syms_out: Vec<MI.MachoExportSym>,
+) -> Result<(), Vec<u8>> ! Alloc
+  requires allocs.len >= p.funcs.len and
+    fn_ext_idx.len == p.funcs.len and fn_ext_kind.len == p.funcs.len
+{
+  for fi in 0..p.funcs.len {
+    let pad: usize = (16 - (cb.text.len & 15)) & 15
+    for _ in 0..pad { XENC.x64_nop(&cb.text) }
+    let fstart: u64 = cb.text.len as u64
+    if fi < cb.fn_off.len {
+      cb.fn_off[fi] = fstart
+    }
+    let fnm = p.funcs[fi].name
+    if fn_ext_idx[fi] != 0xffffffffffffffff {
+      if fn_ext_kind[fi] == 2 {
+        let disp_off = CA.cabi_emit_x64_global_stub(&cb.text)
+        cb
+          .relocs
+          .push({
+            kind: XENC.X64RelocKind.XrRel32,
+            site: disp_off,
+            target_sec: EsText,
+            target_off: fn_ext_idx[fi],
+            base_off: 3,
+          })
+      } else {
+        match FFI.ffi_find_cabi_plan_idx(cabi_plans, fnm) {
+          Some(pi) => {
+            let call_site = if pi < cabi_plans.len {
+              CA.cabi_emit_x64_extern_thunk(
+                &cb.text,
+                &cb.relocs,
+                cb.ret_spill_bss_off,
+                cabi_plans[pi].plan,
+              )
+            } else {
+              0
+            }
+            cb
+              .relocs
+              .push({
+                kind: XENC.X64RelocKind.XrRel32,
+                site: call_site,
+                target_sec: EsText,
+                target_off: fn_ext_idx[fi],
+                base_off: 2,
+              })
+            let end_off = cb.text.len as u64
+            if end_off > fstart {
+              eh_funcs.push(FFI.ffi_eh_from_x64(fstart, end_off - fstart, true))
+            }
+          }
+          None => {
+            let jsite = XENC.x64_jmp_rel32(&cb.text)
+            cb
+              .relocs
+              .push({
+                kind: XENC.X64RelocKind.XrRel32,
+                site: jsite,
+                target_sec: EsText,
+                target_off: fn_ext_idx[fi],
+                base_off: 2,
+              })
+          }
+        }
+      }
+    } else {
+      let dck = match FFI.lookup_extern_c_name_os(p.funcs[fi], externs, true) {
+        Some(cn) => FFI.ffi_dyn_call_kind(cn)
+        None => FFI.ffi_dyn_call_kind(fnm)
+      }
+      match dck {
+        Some(k) => FFI.ffi_emit_x64_dyn_call_tramp_os(&cb.text, k, true)
+        None => {
+          let was_sync =
+            X64.xcb_try_emit_sync_intrinsic(&cb, p.funcs[fi], true, rt_clock_ns, rt_alloc, rt_free)
+          if not was_sync {
+            X64.xcb_emit_func(&cb, p.funcs[fi], allocs[fi])?
+          }
+          let fn_end: u64 = cb.text.len as u64
+          if fn_end > fstart {
+            eh_funcs.push(
+              FFI.ffi_eh_from_x64_saves(fstart, fn_end - fstart, not was_sync, allocs[fi].saved_gp),
+            )
+          }
+          match FFI.lookup_ffi_c_name(exports, fnm) {
+            Some(cn) => {
+              let enm = MI.mi_prepend_underscore(cn)
+              match FFI.ffi_find_cabi_plan_idx(cabi_plans, fnm) {
+                Some(pi) => {
+                  let tpad: usize = (16 - (cb.text.len & 15)) & 15
+                  for _ in 0..tpad { XENC.x64_nop(&cb.text) }
+                  let tstart: u64 = cb.text.len as u64
+                  let call_site = if pi < cabi_plans.len {
+                    CA.cabi_emit_x64_export_thunk(
+                      &cb.text,
+                      &cb.relocs,
+                      cb.ret_spill_bss_off,
+                      cabi_plans[pi].plan,
+                    )
+                  } else {
+                    0
+                  }
+                  let rel32: i32 = fstart -% (call_site as u64 +% 4) as% i64 as% i32
+                  CA.cabi_patch_u32_le(&cb.text, call_site, rel32 as% u32)
+                  let tend: u64 = cb.text.len as u64
+                  if tend > tstart {
+                    eh_funcs.push(FFI.ffi_eh_from_x64(tstart, tend - tstart, true))
+                  }
+                  exp_syms_out.push({ name: enm, addr_off: tstart })
+                }
+                None => exp_syms_out.push({ name: enm, addr_off: fstart })
+              }
+            }
+            None => ()
+          }
+        }
+      }
+    }
+  }
+  Ok()
+}
+
+fn mf_build_x64_obj_relocs(
+  mut cb: X64.XCodeBuf,
+  ext_sym_idx: Vec<u32>,
+  mut syms: Vec<MoObjSym>,
+  mut local_map: IndexMap<u64, u32>,
+  ro_vm: u64,
+  data_vm: u64,
+  bss_vm: u64,
+) -> Vec<MoObjReloc> ! Alloc {
+  var text_relocs: Vec<MoObjReloc> = Vec.with_capacity(cb.relocs.len)
+  for ri in 0..cb.relocs.len {
+    let r = cb.relocs[ri]
+    match r.kind {
+      XrRel32 => {
+        if r.target_sec == EsText and r.base_off == 2 {
+          let eidx = r.target_off as% usize
+          if eidx < ext_sym_idx.len {
+            if r.site <= cb.text.len and cb.text.len - r.site >= 4 {
+              elf_put_u32(&cb.text, r.site, 0)
+            }
+            text_relocs.push({
+              r_addr: r.site as% u32,
+              r_sym: ext_sym_idx[eidx],
+              r_pcrel: 1,
+              r_len: 2,
+              r_extern: 1,
+              r_type: 2,
+            })
+          }
+        } else if r.target_sec == EsText and r.base_off == 3 {
+          let eidx = r.target_off as% usize
+          if eidx < ext_sym_idx.len {
+            if r.site <= cb.text.len and cb.text.len - r.site >= 4 {
+              elf_put_u32(&cb.text, r.site, 0)
+            }
+            text_relocs.push({
+              r_addr: r.site as% u32,
+              r_sym: ext_sym_idx[eidx],
+              r_pcrel: 1,
+              r_len: 2,
+              r_extern: 1,
+              r_type: 3,
+            })
+          }
+        } else if r.target_sec == EsText {
+          let toff = if r.base_off == 1 {
+            let fid = r.target_off as% usize
+            if fid < cb.fn_off.len { cb.fn_off[fid] } else { 0 }
+          } else {
+            r.target_off
+          }
+          if r.site <= cb.text.len and cb.text.len - r.site >= 4 {
+            let next_off = r.site as u64 +% 4
+            elf_put_u32(&cb.text, r.site, toff -% next_off as% u32)
+          }
+        } else {
+          let (sec_n, vm_addr) = match r.target_sec {
+            EsRodata => (2 as u8, ro_vm +% r.target_off)
+            EsData => (4 as u8, data_vm +% r.target_off)
+            EsBss => (5 as u8, bss_vm +% r.target_off)
+            EsText => (1 as u8, r.target_off)
+          }
+          let sidx = mf_obj_add_local_sym(&syms, &local_map, sec_n, vm_addr)
+          if r.site <= cb.text.len and cb.text.len - r.site >= 4 {
+            elf_put_u32(&cb.text, r.site, 0)
+          }
+          text_relocs.push({
+            r_addr: r.site as% u32,
+            r_sym: sidx,
+            r_pcrel: 1,
+            r_len: 2,
+            r_extern: 1,
+            r_type: 1,
+          })
+        }
+      }
+      XrRodataRel32 => {
+        if r.site <= cb.rodata.len and cb.rodata.len - r.site >= 4 {
+          let diff: i64 = r.target_off -% r.base_off as% i64
+          elf_put_u32(&cb.rodata, r.site, diff as% u32)
+        }
+      }
+    }
+  }
+  text_relocs
+}
+
+@[allow(loop_clone)]
+fn mf_emit_x64_mh_object(
+  p: MProgram,
+  allocs: Vec<XRA.XraFuncAlloc>,
+  exports: Vec<FFI.FfiSymbolMap>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  cabi_plans: Vec<FFI.FfiCAbiPlanMap>,
+  emit_main: bool,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), Vec<u8>> ! Alloc {
+  var cb: X64.XCodeBuf = {
+    text: Vec.with_capacity(8192),
+    rodata: Vec.with_capacity(1024),
+    data: Vec.new(),
+    bss_size: 0,
+    relocs: Vec.with_capacity(1024),
+    ro_map: IndexMap.new(),
+    fn_off: Vec.filled(p.funcs.len, 0),
+    data_sec: Vec.filled(p.datas.len, EsRodata),
+    data_off: Vec.filled(p.datas.len, 0),
+    sys_off: 0,
+    call2_off: 0,
+    ret_spill_bss_off: 0,
+    trap_fn_id: p.trap_fn,
+    ud2_traps: false,
+  }
+  let (rt_clock_ns, rt_alloc, rt_free) = mf_init_x64_rt_and_datas(p, &cb)
+  cb.ret_spill_bss_off = cb.bss_size +% XENC.x64_align_pad(cb.bss_size, 16)
+  cb.bss_size = cb.ret_spill_bss_off +% 128
+  if emit_main {
+    XENC.x64_push(&cb.text, XENC.X_RBP)
+    XENC.x64_mov_rr(&cb.text, true, XENC.X_RBP, XENC.X_RSP)
+    XENC.x64_mov_rr(&cb.text, true, XENC.X_RBX, XENC.X_RDI)
+    XENC.x64_mov_rr(&cb.text, true, XENC.X_R12, XENC.X_RSI)
+    XENC.x64_alu_ri(&cb.text, true, 4, XENC.X_RSP, -16)
+    XENC.x64_mov_rr(&cb.text, true, XENC.X_RDI, XENC.X_RBX)
+    XENC.x64_mov_rr(&cb.text, true, XENC.X_RSI, XENC.X_R12)
+    let s = XENC.x64_call_rel32(&cb.text)
+    cb
+      .relocs
+      .push({
+        kind: XENC.X64RelocKind.XrRel32,
+        site: s,
+        target_sec: EsText,
+        target_off: p.start_fn as u64,
+        base_off: 1,
+      })
+    XENC.x64_ud2(&cb.text)
+  }
+  cb.sys_off = cb.text.len as u64
+  XENC.x64_emit_darwin_libsystem_sys_stub(&cb.text, &cb.relocs)
+  cb.call2_off = cb.text.len as u64
+  XENC.x64_mov_rr(&cb.text, true, XENC.X_R11, XENC.X_RDI)
+  XENC.x64_mov_rr(&cb.text, true, XENC.X_RDI, XENC.X_RSI)
+  XENC.x64_mov_rr(&cb.text, true, XENC.X_RSI, XENC.X_RDX)
+  XENC.x64_jmp_r(&cb.text, XENC.X_R11)
+  var sym_names = mf_collect_x64_core_sym_names()
+  var sym_weak: Vec<u8> = Vec.filled(sym_names.len, 0)
+  var fn_ext_idx: Vec<u64> = Vec.filled(p.funcs.len, 0xffffffffffffffff)
+  var fn_ext_kind: Vec<u8> = Vec.filled(p.funcs.len, 0)
+  for fi in 0..p.funcs.len {
+    match FFI.lookup_extern_c_kind_sym_os(p.funcs[fi], externs, true) {
+      Some((ext_k, cn)) => {
+        let is_wk = ext_k == 3 or ext_k == 4
+        if ext_k == 2 or ext_k == 4 {
+          fn_ext_idx[fi] = mf_find_or_add_import_ex(&sym_names, &sym_weak, cn, is_wk)
+          fn_ext_kind[fi] = 2
+        } else {
+          match FFI.ffi_dyn_call_kind(cn) {
+            None => {
+              fn_ext_idx[fi] = mf_find_or_add_import_ex(&sym_names, &sym_weak, cn, is_wk)
+              fn_ext_kind[fi] = ext_k
+            }
+            Some(_) => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if allocs.len < p.funcs.len {
+    return Err(b"macho_ffi: x64 obj allocs length mismatch".to_vec())
+  }
+  var eh_funcs: Vec<CA.EhFuncInfo> = Vec.with_capacity(p.funcs.len)
+  var exp_syms_out: Vec<MI.MachoExportSym> = Vec.new()
+  mf_emit_x64_obj_funcs(
+    p,
+    allocs,
+    exports,
+    externs,
+    cabi_plans,
+    fn_ext_idx,
+    fn_ext_kind,
+    rt_clock_ns,
+    rt_alloc,
+    rt_free,
+    &cb,
+    &eh_funcs,
+    &exp_syms_out,
+  )?
+  let text_sz: u64 = cb.text.len as u64
+  let ro_vm: u64 = text_sz +% XENC.x64_align_pad(text_sz, 16)
+  let eh_vm: u64 =
+    ro_vm +% (cb.rodata.len as u64) +% XENC.x64_align_pad(ro_vm +% (cb.rodata.len as u64), 8)
+  let (eh_raw, _) = CA.cabi_emit_eh_frame_linked(eh_funcs, true, 0, eh_vm, 0)
+  let eh_bytes = if eh_raw.len >= 4 { Vec.from_slice(eh_raw[0..eh_raw.len - 4]) } else { eh_raw }
+  let data_vm: u64 =
+    eh_vm +% (eh_bytes.len as u64) +% XENC.x64_align_pad(eh_vm +% (eh_bytes.len as u64), 16)
+  let bss_vm: u64 =
+    data_vm +% (cb.data.len as u64) +% XENC.x64_align_pad(data_vm +% (cb.data.len as u64), 256)
+  var syms: Vec<MoObjSym> = Vec.with_capacity(sym_names.len +% exports.len +% eh_funcs.len +% 32)
+  var local_map: IndexMap<u64, u32> = IndexMap.new()
+  var ext_sym_idx: Vec<u32> = Vec.with_capacity(sym_names.len)
+  for ii in 0..sym_names.len {
+    ext_sym_idx.push(syms.len as% u32)
+    let nd: u16 = if ii < sym_weak.len and sym_weak[ii] != 0 { 0x0040 } else { 0 }
+    syms.push({ name: sym_names[ii].clone(), n_type: 0x01, n_sect: 0, n_desc: nd, n_value: 0 })
+  }
+  var exported_names: Vec<Vec<u8>> = Vec.new()
+  var exported_offs: Vec<u64> = Vec.new()
+  if emit_main {
+    let mnm = b"_main".to_vec()
+    syms.push({ name: mnm.clone(), n_type: 0x0f, n_sect: 1, n_desc: 0, n_value: 0 })
+    exported_names.push(mnm)
+    exported_offs.push(0)
+  }
+  for elem in exp_syms_out {
+    syms.push({
+      name: elem.name.clone(),
+      n_type: 0x0f,
+      n_sect: 1,
+      n_desc: 0,
+      n_value: elem.addr_off,
+    })
+    exported_names.push(elem.name.clone())
+    exported_offs.push(elem.addr_off)
+  }
+  mf_obj_add_eh_atoms(&syms, eh_funcs, exported_offs)
+  let text_relocs =
+    mf_build_x64_obj_relocs(&cb, ext_sym_idx, &syms, &local_map, ro_vm, data_vm, bss_vm)
+  let obj_bytes = mf_serialize_mh_object(
+    true,
+    cb.text,
+    cb.rodata,
+    eh_bytes,
+    cb.data,
+    cb.bss_size,
+    syms,
+    text_relocs,
+  )
+  Ok((obj_bytes, exported_names))
+}
+
+fn mf_ar_push_field(mut out: Vec<u8>, bs: Vec<u8>, width: usize) ! Alloc {
+  let n = if bs.len < width { bs.len } else { width }
+  for i in 0..n { out.push(bs[i]) }
+  for _ in n..width { out.push(b' ') }
+}
+
+fn mf_ar_push_dec(mut out: Vec<u8>, v: u64, width: usize) ! Alloc {
+  let ds = format(f"{v}")
+  mf_ar_push_field(&out, ds, width)
+}
+
+/// Wrap a Mach-O 64 `MH_OBJECT` `.o` in a BSD `ar` static library (`.a`) with a
+/// canonical `__.SYMDEF SORTED` symbol table (accepted directly by Apple `ld64`
+/// without requiring `ranlib`).
+struct MfSymName {
+  bytes: Vec<u8>
+}
+
+impl Ord<MfSymName> {
+  fn lt(a, b) = Slice.lex_lt_by((p: u8, q: u8) => p < q, a.bytes, b.bytes)
+}
+
+fn mf_build_bsd_staticlib(
+  obj_bytes: Vec<u8>,
+  member_name0: Vec<u8>,
+  own exported_names0: Vec<Vec<u8>>,
+) -> Vec<u8> ! Alloc {
+  var rem = exported_names0
+  let n_exp = rem.len
+  var names: Vec<MfSymName> = Vec.with_capacity(n_exp)
+  for _ in 0..n_exp {
+    if let Some(bytes) = rem.pop() { names.push({ bytes }) }
+  }
+  names.sort()
+  var strtab: Vec<u8> = Vec.with_capacity(names.len *% 16 +% 16)
+  var strx: Vec<u32> = Vec.with_capacity(names.len)
+  for name in names {
+    strx.push(strtab.len as% u32)
+    strtab.extend_from_slice(name.bytes)
+    strtab.push(0)
+  }
+  let st_pad = (4 - strtab.len % 4) % 4
+  elf_push_zeros(&strtab, st_pad)
+  let symdef_name = b"__.SYMDEF SORTED".to_vec()
+  let symdef_hdr_name_len = symdef_name.len
+  let ranlib_sz: u32 = (names.len as% u32) *% 8
+  let symdef_body_sz: usize = symdef_hdr_name_len +% 4 +% (ranlib_sz as usize) +% 4 +% strtab.len
+  let symdef_pad: usize = symdef_body_sz % 2
+  let member_off: u32 = 8 +% 60 +% symdef_body_sz +% symdef_pad as% u32
+  var mname = if not member_name0.is_empty { member_name0.clone() } else { b"godel.o".to_vec() }
+  if not mname.ends_with(".o".as_bytes) { mname.extend_from_slice(".o".as_bytes) }
+  let use_bsd_ext = mname.len > 16
+  let mname_pad_len = if use_bsd_ext { (mname.len +% 3) & (0 -% 4) } else { 0 }
+  let obj_member_sz: u64 = obj_bytes.len as u64 +% (mname_pad_len as u64)
+  var out: Vec<u8> = Vec.with_capacity(
+    8 +% 60 +% symdef_body_sz +% symdef_pad +% 60 +% (obj_member_sz as% usize) +% 4,
+  )
+  let magic = b"!<arch>\n".to_vec()
+  out.extend_from_slice(magic)
+  mf_ar_push_field(&out, b"#1/16".to_vec(), 16)
+  mf_ar_push_field(&out, b"0".to_vec(), 12)
+  mf_ar_push_field(&out, b"0".to_vec(), 6)
+  mf_ar_push_field(&out, b"0".to_vec(), 6)
+  mf_ar_push_field(&out, b"100644".to_vec(), 8)
+  mf_ar_push_dec(&out, symdef_body_sz as u64, 10)
+  out.push(0x60)
+  out.push(0x0a)
+  out.extend_from_slice(symdef_name)
+  elf_push_u32(&out, ranlib_sz)
+  for i in 0..names.len {
+    elf_push_u32(&out, if i < strx.len { strx[i] } else { 0 })
+    elf_push_u32(&out, member_off)
+  }
+  elf_push_u32(&out, strtab.len as% u32)
+  out.extend_from_slice(strtab)
+  if symdef_pad != 0 { out.push(0x0a) }
+  if use_bsd_ext {
+    mf_ar_push_field(&out, format(f"#1/{mname_pad_len as u64}"), 16)
+  } else {
+    mf_ar_push_field(&out, mname, 16)
+  }
+  mf_ar_push_field(&out, b"0".to_vec(), 12)
+  mf_ar_push_field(&out, b"0".to_vec(), 6)
+  mf_ar_push_field(&out, b"0".to_vec(), 6)
+  mf_ar_push_field(&out, b"100644".to_vec(), 8)
+  mf_ar_push_dec(&out, obj_member_sz, 10)
+  out.push(0x60)
+  out.push(0x0a)
+  if use_bsd_ext {
+    out.extend_from_slice(mname)
+    if mname_pad_len > mname.len {
+      elf_push_zeros(&out, mname_pad_len - mname.len)
+    }
+  }
+  out.extend_from_slice(obj_bytes)
+  if out.len % 2 != 0 { out.push(0x0a) }
+  out
+}
+
+/// Compile a `Lin.Program` into a Mach-O 64 relocatable object (`MH_OBJECT` `.o`)
+/// for `arm64-apple-darwin` or `x86_64-apple-darwin`.
+pub fn compile_lin_to_macho_obj(
+  own prog: L.Program,
+  checked: bool,
+  is_x64: bool,
+  exports: Vec<FFI.FfiSymbolMap>,
+  externs0: Vec<FFI.FfiSymbolMap>,
+  emit_main: bool,
+  use_libc_alloc: bool,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), Vec<u8>> ! Alloc {
+  let cabi_plans = mf_build_cabi_plans(prog, is_x64, exports, externs0)
+  var externs = mf_copy_sym_maps(externs0)
+  let exp_lin = mf_export_lin_names(exports)
+  if is_x64 {
+    let mp0 = if emit_main {
+      XRT.lower_lin_program_x86_64(prog, checked, true)
+    } else {
+      XRT.lower_lin_program_x86_64_ffi_for_os(prog, checked, exp_lin, true)
+    }
+    let mp_opt = if emit_main {
+      MO.opt_program(mp0)
+    } else {
+      let opt = FFI.opt_program_ffi(mp0, exports, externs)?
+      opt.prog
+    }
+    let mp_use = mf_harden_darwin_program(mp_opt, &externs, use_libc_alloc, true)
+    var allocs: Vec<XRA.XraFuncAlloc> = Vec.with_capacity(mp_use.funcs.len)
+    for fi in 0..mp_use.funcs.len {
+      allocs.push(XRA.x64_allocate_func_standalone(mp_use.funcs[fi]))
+    }
+    mf_emit_x64_mh_object(mp_use, allocs, exports, externs, cabi_plans, emit_main)
+  } else {
+    let mp0 = if emit_main {
+      RTD.lower_lin_program_darwin(prog, checked)
+    } else {
+      RTD.lower_lin_program_darwin_ffi(prog, checked, exp_lin)
+    }
+    let mp_opt = if emit_main {
+      MO.opt_program(mp0)
+    } else {
+      let opt = FFI.opt_program_ffi(mp0, exports, externs)?
+      opt.prog
+    }
+    let mp_use = mf_harden_darwin_a64(mp_opt, &externs, use_libc_alloc)
+    var allocs: Vec<RA.FuncAlloc> = Vec.with_capacity(mp_use.funcs.len)
+    for fi in 0..mp_use.funcs.len {
+      allocs.push(RA.allocate_func(mp_use.funcs[fi]))
+    }
+    mf_emit_a64_mh_object(mp_use, allocs, exports, externs, cabi_plans, emit_main)
+  }
+}
+
+/// Compile a `Lin.Program` into a BSD static archive (`.a` with `__.SYMDEF SORTED`)
+/// for `arm64-apple-darwin` or `x86_64-apple-darwin`.
+pub fn compile_lin_to_macho_staticlib(
+  own prog: L.Program,
+  checked: bool,
+  is_x64: bool,
+  exports: Vec<FFI.FfiSymbolMap>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  member_name: Vec<u8>,
+) -> Result<Vec<u8>, Vec<u8>> ! Alloc {
+  let (obj_bs, exp_names) =
+    compile_lin_to_macho_obj(prog, checked, is_x64, exports, externs, false, false)?
+  Ok(mf_build_bsd_staticlib(obj_bs, member_name, exp_names))
+}
+
+test "macho_ffi extern stub MFunc signature construction" {
+  let f = mf_build_extern_stub_mfunc("puts", 1usize, true)
+  assert_eq(f.params.len, 1usize)
+  assert_eq(f.rets.len, 1usize)
+  assert_eq(f.name.eq("puts".as_bytes), true)
+  let fv = mf_build_extern_stub_mfunc("abort", 0usize, false)
+  assert_eq(fv.params.len, 0usize)
+  assert_eq(fv.rets.len, 0usize)
+}

@@ -1,0 +1,710 @@
+//! Traffic-shaping, latency-telemetry, and consistent-hashing primitives (`svc.rate_limit`).
+//!
+//! - `GcraLimiter`: nanosecond integer Generic Cell Rate Algorithm (GCRA) rate
+//!   limiter, mathematically equivalent to a token bucket with burst tolerance.
+//!   O(1) time, zero allocation, zero floats, saturating arithmetic, and proved
+//!   TAT monotonicity.
+//! - `HdrHistogram`: logarithmic sub-bucketed latency histogram spanning
+//!   `1 ns .. 1 hr` (`3_600_000_000_000 ns`) with `< 1.6%` relative error.
+//!   Uses 2,432 fixed `u64` buckets (~19.5 KiB); `record`, `record_count`,
+//!   `merge`, and `reset` are O(1) / O(buckets) with zero heap allocation after
+//!   construction.
+//! - `JumpConsistentHash`: Lamping-Veach O(ln N) time, O(1) memory consistent
+//!   hash mapping keys to `[0, num_buckets)`.
+//! - `MaglevRouter`: Google Maglev 65,537-slot prime-modulus lookup table
+//!   (~256 KiB) providing O(1) consistent shard routing.
+//!
+//! ```godel
+//! import svc.rate_limit.{Allowed, GcraLimiter, Limited}
+//!
+//! var lim = GcraLimiter.from_interval(100, 2)
+//! assert_eq(GcraLimiter.check_at(&lim, 0), Allowed(1))
+//! assert_eq(GcraLimiter.check_at(&lim, 0), Allowed(0))
+//! assert_eq(GcraLimiter.check_at(&lim, 0), Limited(100))
+//! ```
+module svc.rate_limit
+import std.bits
+import std.hash_fast.{WyHash}
+import std.slice.*
+
+/// Decision returned by `GcraLimiter.check_at` and `GcraLimiter.check_n_at`.
+/// `Allowed(n)` reports remaining burst tokens; `Limited(ns)` reports the minimum
+/// wait in nanoseconds until the request can be admitted.
+pub enum GcraDecision {
+  Allowed(remaining_burst: u64)
+  Limited(retry_after_ns: u64)
+} deriving(Eq, Show)
+
+/// Nanosecond-resolution GCRA rate limiter (token-bucket equivalent, 24 bytes, zero alloc).
+/// - `emission_interval_ns` (`T`): nanoseconds per token (`> 0`).
+/// - `burst_offset_ns` (`tau`): burst window `burst * T`.
+/// - `tat_ns`: Theoretical Arrival Time; monotonically non-decreasing except on `reset`.
+pub struct GcraLimiter {
+  emission_interval_ns: u64
+  burst_offset_ns: u64
+  tat_ns: u64
+} deriving(Eq, Show)
+
+/// Saturating unsigned 64-bit addition (`min(a + b, u64.max)`).
+fn rl_sat_add(a: u64, b: u64) -> u64
+  ensures ge_a: result >= a
+  ensures ge_b: result >= b
+{
+  if b > 0xffffffffffffffff - a { 0xffffffffffffffff } else { a + b }
+}
+
+/// Saturating unsigned 64-bit multiplication (`min(a * b, u64.max)`).
+fn rl_sat_mul(a: u64, b: u64) -> u64 {
+  if a == 0 or b == 0 {
+    0
+  } else if a > 0xffffffffffffffff / b {
+    0xffffffffffffffff
+  } else {
+    a *% b
+  }
+}
+
+impl GcraLimiter {
+  /// Construct a GCRA limiter from `emission_interval_ns` (`T`) and `burst` capacity.
+  /// Admits up to `burst` back-to-back tokens, refilling at 1 token per `T` nanoseconds. O(1).
+  pub fn from_interval(emission_interval_ns: u64, burst: u64) -> GcraLimiter
+    requires emission_interval_ns > 0 and burst > 0
+    ensures pos_t: result.emission_interval_ns == emission_interval_ns
+  {
+    let burst_offset_ns = rl_sat_mul(emission_interval_ns, burst)
+    { emission_interval_ns, burst_offset_ns, tat_ns: 0 }
+  }
+
+  /// Construct a GCRA limiter for `rate_per_sec` requests/second with `burst` capacity.
+  /// Rates above `10^9` req/s clamp the emission interval to `1 ns`. O(1).
+  pub fn new(rate_per_sec: u64, burst: u64) -> GcraLimiter
+    requires rate_per_sec > 0 and burst > 0
+    ensures pos_t: result.emission_interval_ns > 0
+  {
+    let raw_t: u64 = 1000000000 / rate_per_sec
+    if raw_t > 0 {
+      GcraLimiter.from_interval(raw_t, burst)
+    } else {
+      GcraLimiter.from_interval(1, burst)
+    }
+  }
+
+  /// Reset the limiter's theoretical arrival time to `0`, restoring full burst capacity. O(1).
+  pub fn reset(mut self)
+    ensures cleared: self.tat_ns == 0
+  {
+    self.tat_ns = 0
+  }
+
+  /// Attempt to consume `cost` tokens at timestamp `now_ns` (nanoseconds).
+  /// Leaves `tat_ns` unchanged when limited; otherwise advances `tat_ns` monotonically. O(1).
+  pub fn check_n_at(mut self, now_ns: u64, cost: u64) -> GcraDecision
+    requires self.emission_interval_ns > 0 and cost > 0
+    ensures tat_mono: self.tat_ns >= old(self).tat_ns
+  {
+    let prev_tat = self.tat_ns
+    let inc = rl_sat_mul(self.emission_interval_ns, cost)
+    let base_tat = if prev_tat > now_ns { prev_tat } else { now_ns }
+    let new_tat = rl_sat_add(base_tat, inc)
+    let allow_at = if new_tat > self.burst_offset_ns { new_tat - self.burst_offset_ns } else { 0 }
+    if now_ns < allow_at {
+      let retry_after = allow_at - now_ns
+      return Limited(retry_after)
+    }
+    self.tat_ns = new_tat
+    let used_ns = if new_tat > now_ns { new_tat - now_ns } else { 0 }
+    let rem_ns = if self.burst_offset_ns > used_ns { self.burst_offset_ns - used_ns } else { 0 }
+    let rem_tokens = rem_ns / self.emission_interval_ns
+    Allowed(rem_tokens)
+  }
+
+  /// Attempt to consume a single token at timestamp `now_ns` (nanoseconds). O(1).
+  pub fn check_at(mut self, now_ns: u64) -> GcraDecision
+    requires self.emission_interval_ns > 0
+    ensures tat_mono: self.tat_ns >= old(self).tat_ns
+  { self.check_n_at(now_ns, 1) }
+}
+
+/// Maximum tracked latency: 1 hour in nanoseconds (`3_600_000_000_000 ns < 2^42`).
+const HDR_MAX_VALUE: u64 = 3600000000000
+
+/// Total sub-bucket count: 128 linear 1 ns buckets + 36 logarithmic octaves * 64 sub-buckets.
+const HDR_NUM_BUCKETS: usize = 2432
+
+fn hdr_msb_hi(v: u64) -> (u64, u64)
+  ensures b_bound: result.1 <= 56
+{
+  var x = v
+  var b: u64 = 0
+  if x >= 4294967296 {
+    x = x / 4294967296
+    b = b + 32
+  }
+  if x >= 65536 {
+    x = x / 65536
+    b = b + 16
+  }
+  if x >= 256 {
+    x = x / 256
+    b = b + 8
+  }
+  (x, b)
+}
+
+fn hdr_msb_lo(v: u64) -> u64
+  ensures b_bound: result <= 7
+{
+  var x = v
+  var b: u64 = 0
+  if x >= 16 {
+    x = x / 16
+    b = b + 4
+  }
+  if x >= 4 {
+    x = x / 4
+    b = b + 2
+  }
+  if x >= 2 {
+    b = b + 1
+  }
+  b
+}
+
+/// Branchless O(1) MSB index (`floor(log2(v))`) for `128 <= v <= 3_600_000_000_000`.
+fn hdr_msb_bounded(v: u64) -> u64
+  requires 128 <= v and v <= 3600000000000
+  ensures lo: 7 <= result
+  ensures hi: result <= 41
+{
+  let (x, b_hi) = hdr_msb_hi(v)
+  let b = b_hi + hdr_msb_lo(x)
+  if b < 7 { 7 } else if b > 41 { 41 } else { b }
+}
+
+/// Extract the 6-bit sub-bucket offset (`0..63`) for `v` shifted by `shift` (`1..35`).
+fn hdr_sub_bucket(v: u64, shift: u64) -> usize
+  requires 1 <= shift and shift <= 35
+  ensures bound: result < 64
+{ (v >> shift) & 63 as usize }
+
+/// Compute quantile target rank `ceil(total * ppm / 1_000_000)` safely without overflow.
+fn hdr_target_rank(total: u64, ppm: u64) -> u64
+  requires total > 0 and ppm <= 1000000
+  ensures pos: result >= 1
+{
+  let q: u64 = total / 1000000
+  let r: u64 = total % 1000000
+  let prod_lo: u64 = rl_sat_mul(r, ppm)
+  let hi_part: u64 = rl_sat_mul(q, ppm)
+  let lo_div: u64 = prod_lo / 1000000
+  let num_hi: u64 = rl_sat_add(hi_part, lo_div)
+  let rem: u64 = prod_lo % 1000000
+  let rank: u64 = if rem > 0 { rl_sat_add(num_hi, 1) } else { num_hi }
+  if rank > 0 { rank } else { 1 }
+}
+
+/// High-Dynamic-Range logarithmic latency histogram (`1 ns .. 1 hr`, `< 1.6%` error).
+pub struct HdrHistogram {
+  counts: Vec<u64>
+  total_count: u64
+  min_val: u64
+  max_val: u64
+}
+
+impl HdrHistogram {
+  /// Map a nanosecond latency value into its logarithmic bucket index (`0..2431`).
+  pub fn value_to_index(ns: u64) -> usize
+    ensures bound: result < 2432
+  {
+    let v = if ns > HDR_MAX_VALUE { HDR_MAX_VALUE } else { ns }
+    if v < 128 {
+      return v as usize
+    }
+    let msb = hdr_msb_bounded(v)
+    let shift = msb - 6
+    let sub = hdr_sub_bucket(v, shift)
+    128 + (shift - 1 as usize) * 64 + sub
+  }
+
+  /// Map a bucket index (`0..2431`) back to its bucket lower-bound nanosecond value.
+  pub fn index_to_value(idx: usize) -> u64
+    requires idx < 2432
+  {
+    if idx < 128 {
+      return idx as u64
+    }
+    let rem = idx - 128
+    let shift: u64 = rem / 64 + 1 as u64
+    let sub: u64 = rem % 64 + 64 as u64
+    sub << shift
+  }
+
+  /// Allocate a fresh `HdrHistogram` with 2432 pre-allocated zeroed buckets.
+  /// After construction, `record` and `record_count` perform ZERO heap allocations.
+  pub fn new() -> HdrHistogram ! Alloc
+    ensures buckets_ok: result.counts.len == 2432
+    ensures empty: result.total_count == 0
+  {
+    let counts: Vec<u64> = Vec.filled(HDR_NUM_BUCKETS, 0)
+    { counts, total_count: 0, min_val: 0xffffffffffffffff, max_val: 0 }
+  }
+
+  /// Record `count` observations of latency `ns` (nanoseconds) in O(1) with ZERO heap alloc.
+  pub fn record_count(mut self, ns: u64, count: u64)
+    requires self.counts.len == 2432
+    ensures len_kept: self.counts.len == 2432
+    ensures mono_count: self.total_count >= old(self).total_count
+  {
+    let v = if ns > HDR_MAX_VALUE { HDR_MAX_VALUE } else { ns }
+    let idx = HdrHistogram.value_to_index(v)
+    let prev_c = self.counts[idx]
+    self.counts[idx] = rl_sat_add(prev_c, count)
+    let prev_tot = self.total_count
+    self.total_count = rl_sat_add(prev_tot, count)
+    self.min_val = if count > 0 and v < self.min_val { v } else { self.min_val }
+    self.max_val = if count > 0 and v > self.max_val { v } else { self.max_val }
+  }
+
+  /// Record a single latency observation `ns` (nanoseconds) in O(1) with ZERO heap alloc.
+  pub fn record(mut self, ns: u64)
+    requires self.counts.len == 2432
+    ensures len_kept: self.counts.len == 2432
+    ensures mono_count: self.total_count >= old(self).total_count
+  { self.record_count(ns, 1) }
+
+  /// Reset all histogram counts and extrema without reallocating.
+  pub fn reset(mut self)
+    requires self.counts.len == 2432
+    ensures len_kept: self.counts.len == 2432
+    ensures cleared: self.total_count == 0
+  {
+    for i in 0..HDR_NUM_BUCKETS
+        invariant hlen: self.counts.len == 2432 {
+      self.counts[i] = 0
+    }
+    self.total_count = 0
+    self.min_val = 0xffffffffffffffff
+    self.max_val = 0
+  }
+
+  /// Merge another `HdrHistogram` into `self` with ZERO heap allocations.
+  pub fn merge(mut self, other: HdrHistogram)
+    requires self.counts.len == 2432 and other.counts.len == 2432
+    ensures len_kept: self.counts.len == 2432
+  {
+    for i in 0..HDR_NUM_BUCKETS
+        invariant hlen: self.counts.len == 2432 {
+      self.counts[i] = rl_sat_add(self.counts[i], other.counts[i])
+    }
+    let prev_tot = self.total_count
+    self.total_count = rl_sat_add(prev_tot, other.total_count)
+    self.min_val = if other.total_count > 0 and other.min_val < self.min_val {
+      other.min_val
+    } else {
+      self.min_val
+    }
+    self.max_val = if other.total_count > 0 and other.max_val > self.max_val {
+      other.max_val
+    } else {
+      self.max_val
+    }
+  }
+
+  /// Total number of recorded observations.
+  pub fn count(self) -> u64 = self.total_count
+
+  /// Minimum recorded latency (or `0` if empty).
+  pub fn min(self) -> u64 {
+    if self.total_count == 0 { 0 } else { self.min_val }
+  }
+
+  /// Maximum recorded latency (or `0` if empty).
+  pub fn max(self) -> u64 {
+    if self.total_count == 0 { 0 } else { self.max_val }
+  }
+
+  /// Query latency at quantile `ppm` in parts-per-million (`0..1_000_000`).
+  /// Examples: `500_000` = p50, `950_000` = p95, `990_000` = p99, `999_000` = p999.
+  pub fn value_at_ppm(self, ppm: u64) -> u64
+    requires self.counts.len == 2432 and ppm <= 1000000
+  {
+    if self.total_count == 0 {
+      return 0
+    }
+    let target = hdr_target_rank(self.total_count, ppm)
+    var acc: u64 = 0
+    for i in 0..HDR_NUM_BUCKETS {
+      let c = self.counts[i]
+      if c > 0 {
+        acc = rl_sat_add(acc, c)
+        if acc >= target {
+          return HdrHistogram.index_to_value(i)
+        }
+      }
+    }
+    self.max_val
+  }
+
+  /// Median (50th percentile) latency in nanoseconds.
+  pub fn p50(self) -> u64
+    requires self.counts.len == 2432
+  { self.value_at_ppm(500000) }
+
+  /// 95th percentile latency in nanoseconds.
+  pub fn p95(self) -> u64
+    requires self.counts.len == 2432
+  { self.value_at_ppm(950000) }
+
+  /// 99th percentile latency in nanoseconds.
+  pub fn p99(self) -> u64
+    requires self.counts.len == 2432
+  { self.value_at_ppm(990000) }
+
+  /// 99.9th percentile latency in nanoseconds.
+  pub fn p999(self) -> u64
+    requires self.counts.len == 2432
+  { self.value_at_ppm(999000) }
+}
+
+/// Compute one Lamping-Veach jump step `floor((b + 1) * 2^31 / ((k >> 33) + 1))`.
+/// Because `1 <= (k >> 33) + 1 <= 2^31`, the result is strictly greater than `b`.
+fn jump_next_bucket(b: u64, k: u64) -> u64
+  requires b < 4294967296
+  ensures strict_inc: result > b
+{
+  let denom: u64 = (k >> 33) + 1
+  if denom == 0 or denom > 2147483648 {
+    return b + 1
+  }
+  let num: u64 = (b + 1) * 2147483648
+  let j = num / denom
+  if j <= b { b + 1 } else { j }
+}
+
+/// `JumpConsistentHash` entry points and operations.
+pub struct JumpConsistentHash {
+}
+
+impl JumpConsistentHash {
+  /// Lamping-Veach Jump Consistent Hash mapping `key` into `[0, num_buckets)`.
+  /// O(ln(num_buckets)) time, O(1) space.
+  pub fn hash(key: u64, num_buckets: u32) -> u32
+    requires num_buckets > 0
+    ensures bound: result < num_buckets
+  {
+    let limit: u64 = num_buckets as u64
+    var k: u64 = key
+    var b: u64 = 0
+    var j: u64 = 0
+    while j < limit
+        invariant hb: b < limit
+        invariant hj: b <= j
+        decreases if j < limit { limit - j } else { 0 } {
+      b = j
+      k = k *% 2862933555777941757 +% 1
+      j = jump_next_bucket(b, k)
+    }
+    b as u32
+  }
+}
+
+/// Standard Maglev prime table size `M = 65537`.
+const MAGLEV_TABLE_SIZE: usize = 65537
+
+/// Sentinel indicating an unfilled Maglev slot during table population.
+const MAGLEV_EMPTY: u32 = 0xffffffff
+
+/// Google Maglev 65,537-slot (~256 KiB) O(1) consistent shard lookup router.
+pub struct MaglevRouter {
+  num_backends: usize
+  table: Vec<u32>
+}
+
+/// Compute Maglev `(offset, skip)` permutation parameters from two 64-bit hashes.
+/// `offset` is in `0..65536` and `skip` is in `1..65536` (always coprime to prime `65537`).
+fn maglev_perm_params(h1: u64, h2: u64) -> (usize, usize)
+  ensures off_ok: result.0 < 65537
+  ensures skip_lo: 1 <= result.1
+  ensures skip_hi: result.1 < 65537
+{
+  let off: usize = h1 % 65537 as usize
+  let skip: usize = h2 % 65536 + 1 as usize
+  (off, skip)
+}
+
+/// Advance one backend's Maglev permutation to its next unfilled slot in `table`.
+fn maglev_probe_one(
+  mut table: Vec<u32>,
+  off: usize,
+  skip: usize,
+  cur0: usize,
+  backend_id: u32,
+) -> (bool, usize)
+  requires table.len == 65537
+  ensures len_kept: table.len == 65537
+{
+  let o = off % MAGLEV_TABLE_SIZE
+  let sk = skip % (MAGLEV_TABLE_SIZE - 1) + 1
+  var cur = cur0 % MAGLEV_TABLE_SIZE
+  var probes: usize = 0
+  var c: usize = (o + cur * sk) % MAGLEV_TABLE_SIZE
+  while probes < MAGLEV_TABLE_SIZE and table[c] != MAGLEV_EMPTY
+      invariant hp: probes <= MAGLEV_TABLE_SIZE
+      invariant hc: c < MAGLEV_TABLE_SIZE
+      invariant ht: table.len == MAGLEV_TABLE_SIZE
+      decreases MAGLEV_TABLE_SIZE - probes {
+    cur = (cur + 1) % MAGLEV_TABLE_SIZE
+    c = (o + cur * sk) % MAGLEV_TABLE_SIZE
+    probes = probes + 1
+  }
+  if table[c] == MAGLEV_EMPTY {
+    table[c] = backend_id
+    return (true, (cur + 1) % MAGLEV_TABLE_SIZE)
+  }
+  (false, cur)
+}
+
+/// Execute one backend's probe step during a Maglev fill round.
+fn maglev_fill_one(
+  mut table: Vec<u32>,
+  mut next_idx: Vec<usize>,
+  i: usize,
+  off: usize,
+  skip: usize,
+  filled: usize,
+) -> usize
+  requires table.len == MAGLEV_TABLE_SIZE and i < next_idx.len and filled <= MAGLEV_TABLE_SIZE
+  ensures keep_tbl: table.len == MAGLEV_TABLE_SIZE
+  ensures keep_next: next_idx.len == old(next_idx).len
+  ensures rng: filled <= result and result <= MAGLEV_TABLE_SIZE
+{
+  if filled >= MAGLEV_TABLE_SIZE {
+    return filled
+  }
+  let bid = i as% u32
+  let (placed, new_cur) = maglev_probe_one(&table, off, skip, next_idx[i], bid)
+  next_idx[i] = new_cur
+  if placed { filled + 1 } else { filled }
+}
+
+/// Execute one round-robin Maglev table fill pass across all `m` backends.
+fn maglev_fill_round(
+  offsets: Slice<usize>,
+  skips: Slice<usize>,
+  mut table: Vec<u32>,
+  mut next_idx: Vec<usize>,
+  filled0: usize,
+) -> usize
+  requires offsets.len > 0 and offsets.len == skips.len and offsets.len < 4294967295
+  requires table.len == MAGLEV_TABLE_SIZE and next_idx.len == offsets.len
+  requires filled0 <= MAGLEV_TABLE_SIZE
+  ensures keep_tbl: table.len == MAGLEV_TABLE_SIZE
+  ensures keep_next: next_idx.len == offsets.len
+  ensures rng: filled0 <= result and result <= MAGLEV_TABLE_SIZE
+{
+  let m = offsets.len
+  var filled = filled0
+  for i in 0..m
+      invariant hf: filled0 <= filled and filled <= MAGLEV_TABLE_SIZE
+      invariant ht: table.len == MAGLEV_TABLE_SIZE
+      invariant hn: next_idx.len == m {
+    filled = maglev_fill_one(&table, &next_idx, i, offsets[i], skips[i], filled)
+  }
+  filled
+}
+
+/// Populate the 65537-slot Maglev lookup table from precomputed `(offsets, skips)` arrays.
+/// Terminates in strictly bounded steps (`0 ! Div`): each filled slot increases `filled`
+/// and each permutation probe checks at most `65537` positions.
+fn maglev_build_table(offsets: Slice<usize>, skips: Slice<usize>) -> MaglevRouter ! Alloc
+  requires offsets.len > 0 and offsets.len == skips.len and offsets.len < 4294967295
+  ensures tbl_len: result.table.len == 65537
+  ensures nb_eq: result.num_backends == offsets.len
+{
+  let m = offsets.len
+  var table: Vec<u32> = Vec.filled(MAGLEV_TABLE_SIZE, MAGLEV_EMPTY)
+  var next_idx: Vec<usize> = Vec.filled(m, 0)
+  var filled: usize = 0
+  while filled < MAGLEV_TABLE_SIZE
+      invariant hfilled: filled <= MAGLEV_TABLE_SIZE
+      invariant htbl: table.len == MAGLEV_TABLE_SIZE
+      invariant hnext: next_idx.len == m
+      decreases MAGLEV_TABLE_SIZE - filled {
+    let start_filled = filled
+    filled = maglev_fill_round(offsets, skips, &table, &next_idx, filled)
+    if filled <= start_filled {
+      filled = MAGLEV_TABLE_SIZE
+    }
+  }
+  for s in 0..MAGLEV_TABLE_SIZE
+      invariant ht4: table.len == MAGLEV_TABLE_SIZE {
+    if table[s] == MAGLEV_EMPTY {
+      table[s] = 0
+    }
+  }
+  { num_backends: m, table }
+}
+
+impl MaglevRouter {
+  /// Build a `MaglevRouter` from a slice of backend names.
+  pub fn from_names(backends: Slice<str>) -> MaglevRouter ! Alloc
+    requires backends.len > 0 and backends.len < 4294967295
+    ensures tbl_len: result.table.len == 65537
+    ensures nb_eq: result.num_backends == backends.len
+  {
+    let m = backends.len
+    var offsets: Vec<usize> = Vec.with_capacity(m)
+    var skips: Vec<usize> = Vec.with_capacity(m)
+    for i in 0..m
+        invariant ho_len: offsets.len == i
+        invariant hs_len: skips.len == i {
+      let h1 = WyHash.hash_with_seed(backends[i].as_bytes, 0x9e3779b97f4a7c15)
+      let h2 = WyHash.hash_with_seed(backends[i].as_bytes, 0x517cc1b727220a95)
+      let (off, skip) = maglev_perm_params(h1, h2)
+      offsets.push(off)
+      skips.push(skip)
+    }
+    maglev_build_table(offsets, skips)
+  }
+
+  /// Build a `MaglevRouter` from a slice of 64-bit backend identifiers.
+  pub fn from_ids(backend_ids: Slice<u64>) -> MaglevRouter ! Alloc
+    requires backend_ids.len > 0 and backend_ids.len < 4294967295
+    ensures tbl_len: result.table.len == 65537
+    ensures nb_eq: result.num_backends == backend_ids.len
+  {
+    let m = backend_ids.len
+    var offsets: Vec<usize> = Vec.with_capacity(m)
+    var skips: Vec<usize> = Vec.with_capacity(m)
+    for i in 0..m
+        invariant ho_len: offsets.len == i
+        invariant hs_len: skips.len == i {
+      let h1 = WyHash.hash_u64(backend_ids[i] ^ 0x9e3779b97f4a7c15)
+      let h2 = WyHash.hash_u64(backend_ids[i] ^ 0x517cc1b727220a95)
+      let (off, skip) = maglev_perm_params(h1, h2)
+      offsets.push(off)
+      skips.push(skip)
+    }
+    maglev_build_table(offsets, skips)
+  }
+
+  /// O(1) consistent shard lookup from a precomputed 64-bit key hash.
+  pub fn lookup_hash(self, h: u64) -> u32
+    requires self.num_backends > 0 and self.table.len == 65537
+  {
+    let slot: usize = h % 65537 as usize
+    self.table[slot]
+  }
+
+  /// O(1) consistent shard lookup for an arbitrary byte-slice routing key.
+  pub fn lookup(self, key: Slice<u8>) -> u32
+    requires self.num_backends > 0 and self.table.len == 65537
+  {
+    let h = WyHash.hash(key)
+    self.lookup_hash(h)
+  }
+}
+
+test "GcraLimiter burst, rate limiting, refill, multi-token cost, and reset" {
+  var lim = GcraLimiter.from_interval(100, 3)
+  assert_eq(GcraLimiter.check_at(&lim, 0), Allowed(2))
+  assert_eq(GcraLimiter.check_at(&lim, 0), Allowed(1))
+  assert_eq(GcraLimiter.check_at(&lim, 0), Allowed(0))
+  assert_eq(GcraLimiter.check_at(&lim, 0), Limited(100))
+  assert_eq(GcraLimiter.check_at(&lim, 40), Limited(60))
+  assert_eq(GcraLimiter.check_at(&lim, 100), Allowed(0))
+  assert_eq(GcraLimiter.check_at(&lim, 1000), Allowed(2))
+  assert_eq(GcraLimiter.check_n_at(&lim, 1000, 2), Allowed(0))
+  assert_eq(GcraLimiter.check_at(&lim, 1000), Limited(100))
+  GcraLimiter.reset(&lim)
+  assert_eq(lim.tat_ns, 0)
+  assert_eq(GcraLimiter.check_at(&lim, 0), Allowed(2))
+  var rps = GcraLimiter.new(1000, 2)
+  assert_eq(rps.emission_interval_ns, 1000000)
+  assert_eq(GcraLimiter.check_at(&rps, 0), Allowed(1))
+}
+
+test "HdrHistogram record, percentiles, clamping, merge, and reset" {
+  var h = HdrHistogram.new()
+  assert_eq(HdrHistogram.count(h), 0)
+  assert_eq(HdrHistogram.min(h), 0)
+  assert_eq(HdrHistogram.max(h), 0)
+  assert_eq(HdrHistogram.p50(h), 0)
+  for v in 1..101 { HdrHistogram.record(&h, v as u64) }
+  assert_eq(HdrHistogram.count(h), 100)
+  assert_eq(HdrHistogram.min(h), 1)
+  assert_eq(HdrHistogram.max(h), 100)
+  assert_eq(HdrHistogram.p50(h), 50)
+  assert_eq(HdrHistogram.p95(h), 95)
+  assert_eq(HdrHistogram.p99(h), 99)
+  var h2 = HdrHistogram.new()
+  HdrHistogram.record_count(&h2, 1000000, 10)
+  HdrHistogram.record(&h2, HDR_MAX_VALUE + 999)
+  assert_eq(HdrHistogram.max(h2), HDR_MAX_VALUE)
+  HdrHistogram.merge(&h, h2)
+  assert_eq(HdrHistogram.count(h), 111)
+  assert_eq(HdrHistogram.max(h), HDR_MAX_VALUE)
+  assert HdrHistogram.p99(h) >= 980000
+  HdrHistogram.reset(&h)
+  assert_eq(HdrHistogram.count(h), 0)
+  assert_eq(HdrHistogram.p99(h), 0)
+}
+
+test "JumpConsistentHash and MaglevRouter determinism and bounds" {
+  assert_eq(JumpConsistentHash.hash(42, 1), 0)
+  let b1 = JumpConsistentHash.hash(0xdeadbeef, 16)
+  let b2 = JumpConsistentHash.hash(0xdeadbeef, 16)
+  assert_eq(b1, b2)
+  assert b1 < 16
+  let b_next = JumpConsistentHash.hash(0xdeadbeef, 17)
+  assert b_next == b1 or b_next == 16
+  let (off, skip) = maglev_perm_params(123456789, 987654321)
+  assert off < MAGLEV_TABLE_SIZE
+  assert skip >= 1 and skip < MAGLEV_TABLE_SIZE
+  var tbl: Vec<u32> = Vec.filled(MAGLEV_TABLE_SIZE, MAGLEV_EMPTY)
+  let (placed, nxt) = maglev_probe_one(&tbl, off, skip, 0, 2)
+  assert placed
+  assert_eq(tbl[off], 2)
+  assert_eq(nxt, 1)
+  let router: MaglevRouter = { num_backends: 4, table: tbl }
+  assert_eq(MaglevRouter.lookup_hash(router, off as u64), 2)
+  let s1 = router.lookup("session-42".as_bytes)
+  let s2 = router.lookup("session-42".as_bytes)
+  assert_eq(s1, s2)
+}
+
+test "saturating arithmetic, GCRA overflow safety, and HdrHistogram decade accuracy" {
+  let u64_max: u64 = 0xffffffffffffffff
+  assert_eq(rl_sat_add(u64_max - 5, 10), u64_max)
+  assert_eq(rl_sat_add(u64_max, u64_max), u64_max)
+  assert_eq(rl_sat_add(40, 2), 42)
+  assert_eq(rl_sat_mul(u64_max, 2), u64_max)
+  assert_eq(rl_sat_mul(0, u64_max), 0)
+  var fast = GcraLimiter.new(2000000000, 2)
+  assert_eq(fast.emission_interval_ns, 1)
+  assert_eq(fast.check_n_at(0, 5), Limited(3))
+  assert_eq(fast.tat_ns, 0)
+  var near_max = GcraLimiter.from_interval(100, 4)
+  assert_eq(near_max.check_at(u64_max - 10), Allowed(3))
+  let probes: [u64; 8] = [0, 1, 127, 128, 1000, 1000000, 1000000000, HDR_MAX_VALUE]
+  var prev_idx: usize = 0
+  for i in 0..probes.len {
+    let v = probes[i]
+    let idx = HdrHistogram.value_to_index(v)
+    let lo = HdrHistogram.index_to_value(idx)
+    assert idx >= prev_idx
+    assert lo <= v
+    if v >= 128 {
+      let err = v - lo
+      assert err * 64 <= v
+    }
+    prev_idx = idx
+  }
+  var h = HdrHistogram.new()
+  h.record_count(100, 998)
+  h.record_count(5000, 2)
+  assert h.p999() >= 4900
+  let empty = HdrHistogram.new()
+  h.merge(empty)
+  assert_eq(h.count(), 1000)
+}

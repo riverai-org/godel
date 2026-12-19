@@ -1,0 +1,2184 @@
+//! Multi-tier content-addressed proof cache and Tarjan call-graph SCC partitioner.
+//!
+//! Stores verified proof artifacts under `target/cache/prove/` alongside sibling
+//! `meta/` (`GMET01`) and `ast/` (`GAST01`) directories:
+//! - `GFP02` (`fp_<sha256>.gfp`): stat-fingerprint dependency cache using zero-read
+//!   `newfstatat` checks with `GMET01` `spec_api_hash` early cutoff on edited imports.
+//! - `GPRF02` (`file_<sha256>.gprove`): whole-file verification summary keyed by
+//!   entry source hash and imported modules' `spec_api_hash`es.
+//! - `GPRV02` (`scc_<sha256>.gprove`): per-SCC and per-declaration Salsa cache built
+//!   from topological Tarjan SCCs (`sig_sha` for early cutoff, `scc_sha` for bodies).
+//! - `GAST01` (`ast_<sha256>.gast`): parsed `File` AST cache salted by compiler binary.
+module godelc.prove.cache
+import std.classes
+import std.format.{format}
+import std.graph.{DiGraph, GRAPH_MAX_NODES, scc}
+import std.hex_base64.{Base64}
+import std.intern.{Interner}
+import std.io.{BufWriter, IO, decode_le_u32, decode_le_u64, eprint_bytes}
+import std.seq
+import std.sha256.{Sha256, Sha256Hasher}
+import std.slice.*
+import std.sort
+import std.sync.{linux_syscall6, slice_mut_ptr, slice_ptr}
+import std.sys.{SYS_AT_FDCWD, SYS_CLOCK_REALTIME, Sys, sys_clock_gettime}
+import std.text.*
+import std.vec.*
+import godelc.elab.load.eload.{dec_gcmeta, eload_self_exe_fp, enc_gcmeta, gcmeta_key}
+import godelc.elab.load.gmeta.{gmeta_spec_api_hash_for_bytes}
+import godelc.elab.load.gmeta_paths as GP
+import godelc.front.syn.{
+  Alt,
+  Binder,
+  Block,
+  Contract,
+  ContractKind,
+  Decl,
+  DeclKind,
+  Expr,
+  ExprKind,
+  FieldDecl,
+  File,
+  FunBinder,
+  Ident,
+  Member,
+  Pattern,
+  Span,
+  Stmt,
+  StmtKind,
+}
+import godelc.front.target as TGT
+
+/// One cached declaration verification summary inside an SCC or file cache entry.
+pub struct CachedDeclSummary {
+  name: Vec<u8>
+  proved: usize
+  gkernel_ok: usize
+  failed: usize
+} deriving(Eq, Clone, Show)
+
+/// Decoded cache record for one verified SCC (`scc_<sha256>.gprove`).
+pub struct CachedSccRecord {
+  scc_sha: Vec<u8>
+  total_proved: usize
+  total_gkernel: usize
+  total_failed: usize
+  decls: Vec<CachedDeclSummary>
+} deriving(Eq, Clone, Show)
+
+/// Decoded cache record for one verified file (`file_<sha256>.gprove`).
+pub struct CachedFileRecord {
+  file_sha: Vec<u8>
+  total_proved: usize
+  total_gkernel: usize
+  total_failed: usize
+  scc_count: usize
+  decls: Vec<CachedDeclSummary>
+} deriving(Eq, Clone, Show)
+
+/// One strongly connected component of verifiable declarations in topological order.
+pub struct DeclScc {
+  decl_indices: Vec<usize>
+  dep_sccs: Vec<usize>
+  sig_sha: Vec<u8>
+  scc_sha: Vec<u8>
+} deriving(Eq, Clone, Show)
+
+/// One in-memory cached SCC entry.
+pub struct ProveCacheMemEntry {
+  key: Vec<u8>
+  record: CachedSccRecord
+}
+
+/// In-memory and on-disk incremental proof cache session.
+pub struct ProveCache {
+  enabled: bool = false
+  emit_puts: bool = false
+  cache_dir: Vec<u8>
+  meta_dir: Vec<u8>
+  exe_fp: Vec<u8>
+  mem_entries: Vec<ProveCacheMemEntry> = Vec.new()
+  hits: usize = 0
+  misses: usize = 0
+}
+
+/// File metadata snapshot returned by Linux `newfstatat`.
+pub struct PcStatInfo {
+  size: u64 = 0
+  ino: u64 = 0
+  mtime_sec: u64 = 0
+  mtime_nsec: u64 = 0
+} deriving(Copy, Eq, Clone, Show)
+
+/// One tracked dependency in a `GFP02` fingerprint record (`rt.gl`, entry, or import).
+/// Imported modules (`is_entry == false`) also record their 64-hex `GMET01` `spec_api_hash`
+/// so implementation-only edits inside imports hit early cutoff.
+pub struct FpDepEntry {
+  path: Vec<u8>
+  size: u64 = 0
+  ino: u64 = 0
+  mtime_sec: u64 = 0
+  mtime_nsec: u64 = 0
+  sha256: Vec<u8>
+  is_entry: bool = true
+  spec_api_hash: Vec<u8>
+} deriving(Eq, Clone, Show)
+
+/// Decoded `GFP02` fingerprint record.
+struct FpRecord {
+  fp_key: Vec<u8>
+  saved_sec: u64
+  deps: Vec<FpDepEntry>
+  payload: Vec<u8>
+}
+
+/// Successful `GFP02` fingerprint lookup hit.
+pub struct FpLookupHit {
+  payload: Vec<u8>
+  dep_count: usize = 0
+  early_cutoff_hits: usize = 0
+}
+
+/// Metadata/digest delta emitted when a tracked dependency refreshes on hit.
+struct FpDepUpdate {
+  size: u64
+  ino: u64
+  mtime_sec: u64
+  mtime_nsec: u64
+  new_sha: Vec<u8>?
+  early_cutoff: bool
+}
+
+/// Framing bounds for `GPRV02`/`GPRF02` cache records: any record of at least
+/// 80 bytes splits into non-overlapping body `[0..body_end)` and 72-byte
+/// `SHA256 <64-hex>\n` trailer.
+pub theorem theorem_t2_gprv_header_bounds(raw_len: usize, body_end: usize)
+  requires min_len: raw_len >= 80
+  requires split_def: body_end == raw_len - 72
+  ensures body_pos: body_end >= 8
+  ensures tag_ok: body_end + 7 <= raw_len - 1
+  ensures digest_ok: raw_len - 1 < raw_len
+  ensures digest_len: raw_len - 1 - (body_end + 7) == 64
+{}
+
+fn format_exe_salt(e0: u64, e1: u64, elen: u64, hmask: u64) -> Vec<u8> ! Alloc {
+  format(f"EXEFP:{e0}:{e1}:{elen}:H{hmask}\n")
+}
+
+fn self_exe_salt() -> Vec<u8> ! {IO, Alloc} {
+  let (e0, e1, elen) = eload_self_exe_fp()
+  format_exe_salt(e0, e1, elen, TGT.hygiene_flags_mask())
+}
+
+fn salt_cache_key(tag: Slice<u8>, exe_fp: Slice<u8>, base_sha: Slice<u8>) -> Vec<u8> ! Alloc {
+  var h = Sha256Hasher.new()
+  h.update(tag)
+  h.update(b"\n")
+  h.update(exe_fp)
+  h.update(base_sha)
+  h.finalize_hex()
+}
+
+fn cache_read_file(dir: Slice<u8>, name: Slice<u8>) -> Vec<u8>? ! {IO, Alloc} {
+  let full = format(f"{dir}{name}")
+  GP.gm_read_file(full)
+}
+
+fn cache_write_file(dir: Slice<u8>, name: Slice<u8>, mut payload: Vec<u8>) ! {IO, Alloc} {
+  if not dir.is_empty { GP.gm_write_file(dir, name, &payload) }
+}
+
+fn cache_emit_put(name: Slice<u8>, payload: Slice<u8>) ! {IO, Alloc} {
+  let b64 = Base64.encode(payload)
+  let line = format(f"\x01CACHE_PUT\x02{name}\x02{b64}\n")
+  eprint_bytes(line)
+}
+
+fn is_verifiable_decl_kind(k: DeclKind) -> bool {
+  match k {
+    .DkSpec | .DkTheorem | .DkDef => true
+    _ => false
+  }
+}
+
+fn push_unique_usize(mut xs: Vec<usize>, v: usize) ! Alloc {
+  if not xs.any(x => x == v) { xs.push(v) }
+}
+
+fn is_ascii_upper(b: u8) -> bool = b >= b'A' and b <= b'Z'
+
+fn is_known_primitive_type(nm: Slice<u8>) -> bool {
+  nm.eq(b"u8") or
+    nm.eq(b"u16") or
+      nm.eq(b"u32") or
+        nm.eq(b"u64") or
+          nm.eq(b"i8") or
+            nm.eq(b"i16") or
+              nm.eq(b"i32") or
+                nm.eq(b"i64") or
+                  nm.eq(b"usize") or
+                    nm.eq(b"isize") or
+                      nm.eq(b"f32") or nm.eq(b"f64") or nm.eq(b"bool") or nm.eq(b"str")
+}
+
+fn type_head_name(t: Expr) -> Vec<u8>? ! Alloc {
+  match t.kind {
+    .EkId(nm) => {
+      if not nm.is_empty and (is_ascii_upper(nm[0]) or is_known_primitive_type(nm)) {
+        Some(nm.clone())
+      } else {
+        None
+      }
+    }
+    .EkParen(inner) | .EkFtype(inner, _) | .EkSubset(_, inner, _) => type_head_name(inner)
+    .EkApp(f, _) => type_head_name(f)
+    .EkDot(_, .MbName(ident)) => {
+      if not ident.name.is_empty and
+        (is_ascii_upper(ident.name[0]) or is_known_primitive_type(ident.name)) {
+        Some(ident.name.clone())
+      } else {
+        None
+      }
+    }
+    .EkUn(op, inner) => if op.eq(b"?") { Some(b"Option".to_vec()) } else { type_head_name(inner) }
+    _ => None
+  }
+}
+
+fn count_explicit_params(d: Decl) -> usize {
+  var total: usize = 0
+  for b in d.binders {
+    if b.kind is .BkExplicit {
+      let n = b.names.len
+      if total <= 1073741824 and n <= 1073741824 {
+        total += n
+      }
+    }
+  }
+  total
+}
+
+struct RefIndex {
+  name_tab: Interner
+  decl_ids: Vec<Vec<usize>>
+  method_tab: Interner
+  method_ids: Vec<Vec<usize>>
+  prop_method_tab: Interner
+  prop_method_ids: Vec<Vec<usize>>
+  field_names: Interner
+  struct_field_tab: Interner
+  struct_field_tys: Vec<Vec<u8>>
+  fn_ret_tab: Interner
+  fn_ret_tys: Vec<Vec<u8>>
+  const_names: Interner
+  alias_names: Interner
+}
+
+impl RefIndex {
+  fn new() -> RefIndex ! Alloc {
+    {
+      name_tab: Interner.new(),
+      decl_ids: Vec.new(),
+      method_tab: Interner.new(),
+      method_ids: Vec.new(),
+      prop_method_tab: Interner.new(),
+      prop_method_ids: Vec.new(),
+      field_names: Interner.new(),
+      struct_field_tab: Interner.new(),
+      struct_field_tys: Vec.new(),
+      fn_ret_tab: Interner.new(),
+      fn_ret_tys: Vec.new(),
+      const_names: Interner.new(),
+      alias_names: Interner.new(),
+    }
+  }
+
+  fn push_slot(mut tab: Interner, mut ids: Vec<Vec<usize>>, key: Slice<u8>, nid: usize) ! Alloc {
+    if tab.ends.len < 1073741824 and tab.bytes.len + key.len <= 4294967295 {
+      let tid = tab.intern(key).raw as usize
+      if tid < 1073741824 {
+        let need = tid + 1
+        while ids.len < need
+            decreases need - ids.len { ids.push(Vec.new()) }
+        if tid < ids.len { push_unique_usize(&ids[tid], nid) }
+      }
+    }
+  }
+
+  fn set_name_val(
+    mut tab: Interner,
+    mut vals: Vec<Vec<u8>>,
+    key: Slice<u8>,
+    val: Slice<u8>,
+  ) ! Alloc {
+    if tab.ends.len < 1073741824 and tab.bytes.len + key.len <= 4294967295 {
+      let tid = tab.intern(key).raw as usize
+      if tid < 1073741824 {
+        let need = tid + 1
+        while vals.len < need
+            decreases need - vals.len { vals.push(Vec.new()) }
+        if tid < vals.len {
+          vals[tid] = Vec.from_slice(val)
+        }
+      }
+    }
+  }
+
+  fn intern_flag(mut tab: Interner, key: Slice<u8>) ! Alloc {
+    if tab.ends.len < 1073741824 and tab.bytes.len + key.len <= 4294967295 {
+      let _ = tab.intern(key)
+    }
+  }
+
+  fn register_struct(mut self, d: Decl) ! Alloc {
+    let Some(snm) = d.name else {
+      return
+    }
+    for fd in d.field_decls {
+      RefIndex.intern_flag(&self.field_names, fd.name.name)
+      let key = format(f"{snm}.{fd.name.name}")
+      let fty = type_head_name(fd.ty).unwrap_or(Vec.new())
+      RefIndex.set_name_val(&self.struct_field_tab, &self.struct_field_tys, key, fty)
+    }
+  }
+
+  fn register_type_alias(mut self, nm: Slice<u8>) ! Alloc {
+    RefIndex.intern_flag(&self.alias_names, nm)
+  }
+
+  fn register(mut self, d: Decl, nm: Slice<u8>, nid: usize) ! Alloc {
+    RefIndex.push_slot(&self.name_tab, &self.decl_ids, nm, nid)
+    if d.kind is .DkDef and d.binders.is_empty { RefIndex.intern_flag(&self.const_names, nm) }
+    if let Some(rty) = d.ty {
+      if let Some(rhead) = type_head_name(rty) {
+        RefIndex.set_name_val(&self.fn_ret_tab, &self.fn_ret_tys, nm, rhead)
+      }
+    }
+    if let Some(dot) = nm.rfind(b".") {
+      if nm.len > 1 and dot < nm.len - 1 {
+        let mname = nm[dot + 1..nm.len]
+        RefIndex.push_slot(&self.method_tab, &self.method_ids, mname, nid)
+        if count_explicit_params(d) == 1 {
+          RefIndex.push_slot(&self.prop_method_tab, &self.prop_method_ids, mname, nid)
+        }
+      }
+    }
+  }
+
+  fn push_exact(self, nm: Slice<u8>, mut out: Vec<usize>) -> bool ! Alloc {
+    let Some(sym) = self.name_tab.find(nm) else {
+      return false
+    }
+    let tid = sym.raw as usize
+    if tid < self.decl_ids.len {
+      for nid in self.decl_ids[tid] { push_unique_usize(&out, nid) }
+      return not self.decl_ids[tid].is_empty
+    }
+    false
+  }
+
+  fn push_method(self, nm: Slice<u8>, mut out: Vec<usize>) ! Alloc {
+    if let Some(sym) = self.method_tab.find(nm) {
+      let mid = sym.raw as usize
+      if mid < self.method_ids.len {
+        for nid in self.method_ids[mid] { push_unique_usize(&out, nid) }
+      }
+    }
+    let _ = self.push_exact(nm, &out)
+  }
+
+  fn push_prop_method(self, nm: Slice<u8>, mut out: Vec<usize>) ! Alloc {
+    if let Some(sym) = self.prop_method_tab.find(nm) {
+      let mid = sym.raw as usize
+      if mid < self.prop_method_ids.len {
+        for nid in self.prop_method_ids[mid] { push_unique_usize(&out, nid) }
+      }
+    }
+  }
+
+  fn is_known_field_or_len(self, nm: Slice<u8>) -> bool {
+    nm.eq(b"len") or nm.eq(b"length") or self.field_names.find(nm) is Some(_)
+  }
+
+  fn has_struct_field(self, ty_nm: Slice<u8>, field_nm: Slice<u8>) -> bool ! Alloc {
+    let key = format(f"{ty_nm}.{field_nm}")
+    self.struct_field_tab.find(key) is Some(_)
+  }
+
+  fn lookup_struct_field_ty(self, ty_nm: Slice<u8>, field_nm: Slice<u8>) -> Vec<u8>? ! Alloc {
+    let key = format(f"{ty_nm}.{field_nm}")
+    let Some(sym) = self.struct_field_tab.find(key) else {
+      return None
+    }
+    let tid = sym.raw as usize
+    if tid < self.struct_field_tys.len and not self.struct_field_tys[tid].is_empty {
+      return Some(self.struct_field_tys[tid].clone())
+    }
+    None
+  }
+
+  fn lookup_fn_ret_ty(self, nm: Slice<u8>) -> Vec<u8>? ! Alloc {
+    let Some(sym) = self.fn_ret_tab.find(nm) else {
+      return None
+    }
+    let tid = sym.raw as usize
+    if tid < self.fn_ret_tys.len and not self.fn_ret_tys[tid].is_empty {
+      return Some(self.fn_ret_tys[tid].clone())
+    }
+    None
+  }
+
+  fn is_uppercase_static_path(self, qname: Slice<u8>) -> bool {
+    if qname.is_empty or not is_ascii_upper(qname[0]) {
+      return false
+    }
+    let root = if let Some(dot) = qname.find(b".") {
+      if dot <= qname.len { qname[0..dot] } else { qname }
+    } else {
+      qname
+    }
+    self.const_names.find(root) is None
+  }
+}
+
+fn lookup_local_ty(locals: Slice<(Vec<u8>, Vec<u8>)>, nm: Slice<u8>) -> Vec<u8>? ! Alloc {
+  var i = locals.len
+  while i > 0
+      decreases i {
+    i -= 1
+    if locals[i].0.eq(nm) {
+      if locals[i].1.is_empty {
+        return None
+      }
+      return Some(locals[i].1.clone())
+    }
+  }
+  None
+}
+
+fn truncate_locals(mut locals: Vec<(Vec<u8>, Vec<u8>)>, saved: usize) {
+  while locals.len > saved
+      decreases locals.len - saved {
+    let _ = locals.pop()
+  }
+}
+
+fn push_pat_shadows(p: Pattern, mut locals: Vec<(Vec<u8>, Vec<u8>)>) ! Alloc {
+  match p.kind {
+    .PkVar(nm) => locals.push((nm.clone(), Vec.new()))
+    .PkCtor(_, ps) | .PkTuple(ps) | .PkList(ps) => {
+      for sub in ps { push_pat_shadows(sub, &locals) }
+    }
+    .PkCons(h, t) => {
+      push_pat_shadows(h, &locals)
+      push_pat_shadows(t, &locals)
+    }
+    .PkAs(nm, sub) => {
+      locals.push((nm.clone(), Vec.new()))
+      push_pat_shadows(sub, &locals)
+    }
+    .PkAscribe(sub, ty) => {
+      if let .PkVar(nm) = sub.kind {
+        locals.push((nm.clone(), type_head_name(ty).unwrap_or(Vec.new())))
+      } else {
+        push_pat_shadows(sub, &locals)
+      }
+    }
+    .PkRecord(fs) => {
+      for f in fs { push_pat_shadows(f.pat, &locals) }
+    }
+    _ => ()
+  }
+}
+
+fn push_fun_binder_shadows(fb: FunBinder, mut locals: Vec<(Vec<u8>, Vec<u8>)>) ! Alloc {
+  match fb {
+    .FbPlain(p) | .FbPat(p) => push_pat_shadows(p, &locals)
+    .FbBinder(b) => {
+      let head = if let Some(t) = b.ty { type_head_name(t).unwrap_or(Vec.new()) } else { Vec.new() }
+      for id in b.names { locals.push((id.name.clone(), head.clone())) }
+    }
+  }
+}
+
+fn flatten_dotted_qname(e: Expr) -> Vec<u8>? ! Alloc {
+  match e.kind {
+    .EkId(nm) => Some(nm.clone())
+    .EkDot(base, .MbName(ident)) => {
+      var out = flatten_dotted_qname(base)?
+      out.push(b'.')
+      out.extend_from_slice(ident.name)
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+fn infer_expr_head(e: Expr, idx: RefIndex, locals: Slice<(Vec<u8>, Vec<u8>)>) -> Vec<u8>? ! Alloc {
+  match e.kind {
+    .EkId(nm) => lookup_local_ty(locals, nm)
+    .EkParen(inner) | .EkUn(_, inner) | .EkNamed(_, inner) => infer_expr_head(inner, idx, locals)
+    .EkAscribe(_, ty) => type_head_name(ty)
+    .EkDot(base, .MbName(ident)) => {
+      let bty = infer_expr_head(base, idx, locals)?
+      idx.lookup_struct_field_ty(bty, ident.name)
+    }
+    .EkApp(f, _) => {
+      let fn_nm = flatten_dotted_qname(f)?
+      idx.lookup_fn_ret_ty(fn_nm)
+    }
+    _ => None
+  }
+}
+
+fn collect_refs_dot(
+  e: Expr,
+  x: Expr,
+  m: Member,
+  is_callee: bool,
+  idx: RefIndex,
+  mut locals: Vec<(Vec<u8>, Vec<u8>)>,
+  mut out: Vec<usize>,
+) ! Alloc {
+  collect_refs_expr(x, idx, &locals, &out)
+  let .MbName(ident) = m else {
+    return
+  }
+  if let Some(qname) = flatten_dotted_qname(e) {
+    if idx.push_exact(qname, &out) {
+      return
+    }
+    if idx.is_uppercase_static_path(qname) {
+      return
+    }
+  }
+  if let Some(recv_ty) = infer_expr_head(x, idx, locals) {
+    if idx.alias_names.find(recv_ty) is None {
+      if not is_callee and idx.has_struct_field(recv_ty, ident.name) {
+        return
+      }
+      let qualified = format(f"{recv_ty}.{ident.name}")
+      let _ = idx.push_exact(qualified, &out)
+      if is_callee {
+        let _ = idx.push_exact(ident.name, &out)
+      }
+      return
+    }
+  }
+  if is_callee {
+    idx.push_method(ident.name, &out)
+  } else if not idx.is_known_field_or_len(ident.name) {
+    idx.push_prop_method(ident.name, &out)
+  }
+}
+
+fn collect_refs_expr_ctl(
+  e: Expr,
+  idx: RefIndex,
+  mut locals: Vec<(Vec<u8>, Vec<u8>)>,
+  mut out: Vec<usize>,
+) ! Alloc {
+  let ek: ExprKind = e.kind
+  match ek {
+    .EkFun(bs, b) => {
+      let saved = locals.len
+      for fb in bs { push_fun_binder_shadows(fb, &locals) }
+      collect_refs_block(b, idx, &locals, &out)
+      truncate_locals(&locals, saved)
+    }
+    .EkBlock(b) => collect_refs_block(b, idx, &locals, &out)
+    .EkQuant(_, bs, body) => {
+      let saved = locals.len
+      for b in bs {
+        if let Some(t) = b.ty { collect_refs_expr(t, idx, &locals, &out) }
+        let head = if let Some(t) = b.ty {
+          type_head_name(t).unwrap_or(Vec.new())
+        } else {
+          Vec.new()
+        }
+        for id in b.names { locals.push((id.name.clone(), head.clone())) }
+      }
+      collect_refs_expr(body, idx, &locals, &out)
+      truncate_locals(&locals, saved)
+    }
+    .EkIf(_, cond, thn, els, _) => {
+      collect_refs_expr(cond, idx, &locals, &out)
+      collect_refs_block(thn, idx, &locals, &out)
+      if let Some(eb) = els { collect_refs_block(eb, idx, &locals, &out) }
+    }
+    .EkMatch(es, alts, _) => {
+      for x in es { collect_refs_expr(x, idx, &locals, &out) }
+      for alt in alts {
+        let saved = locals.len
+        for p in alt.pats { push_pat_shadows(p, &locals) }
+        if let Some(g) = alt.guard { collect_refs_expr(g, idx, &locals, &out) }
+        collect_refs_block(alt.body, idx, &locals, &out)
+        truncate_locals(&locals, saved)
+      }
+    }
+    .EkHandle(es, alts, cs) => {
+      for x in es { collect_refs_expr(x, idx, &locals, &out) }
+      for alt in alts {
+        let saved = locals.len
+        for p in alt.pats { push_pat_shadows(p, &locals) }
+        collect_refs_block(alt.body, idx, &locals, &out)
+        truncate_locals(&locals, saved)
+      }
+      for c in cs {
+        collect_refs_expr(c.expr, idx, &locals, &out)
+      }
+    }
+    .EkCalc(steps) => {
+      for st in steps {
+        collect_refs_expr(st.lhs, idx, &locals, &out)
+        collect_refs_expr(st.prf, idx, &locals, &out)
+      }
+    }
+    .EkDischarge(inner, _) => collect_refs_expr(inner, idx, &locals, &out)
+    _ => ()
+  }
+}
+
+fn collect_refs_expr(
+  e: Expr,
+  idx: RefIndex,
+  mut locals: Vec<(Vec<u8>, Vec<u8>)>,
+  mut out: Vec<usize>,
+) ! Alloc {
+  match e.kind {
+    .EkId(nm) => {
+      let _ = idx.push_exact(nm, &out)
+    }
+    .EkDot(x, m) => collect_refs_dot(e, x, m, false, idx, &locals, &out)
+    .EkUn(_, x) | .EkParen(x) | .EkNamed(_, x) => collect_refs_expr(x, idx, &locals, &out)
+    .EkIndex(a, b) | .EkBin(_, a, b) | .EkAscribe(a, b) | .EkArr(a, b) | .EkSubset(_, a, b) |
+    .EkPi(a, b) => {
+      collect_refs_expr(a, idx, &locals, &out)
+      collect_refs_expr(b, idx, &locals, &out)
+    }
+    .EkRange(lo, hi) => {
+      if let Some(l) = lo { collect_refs_expr(l, idx, &locals, &out) }
+      if let Some(h) = hi { collect_refs_expr(h, idx, &locals, &out) }
+    }
+    .EkApp(f, args) => {
+      if let .EkDot(x, m) = f.kind {
+        collect_refs_dot(f, x, m, true, idx, &locals, &out)
+      } else {
+        collect_refs_expr(f, idx, &locals, &out)
+      }
+      for a in args { collect_refs_expr(a, idx, &locals, &out) }
+    }
+    .EkFtype(x, cs) => {
+      collect_refs_expr(x, idx, &locals, &out)
+      for c in cs {
+        collect_refs_expr(c.expr, idx, &locals, &out)
+      }
+    }
+    .EkTuple(es) | .EkList(es) => {
+      for x in es { collect_refs_expr(x, idx, &locals, &out) }
+    }
+    .EkRecord(fs) => {
+      for f in fs {
+        collect_refs_expr(f.value, idx, &locals, &out)
+      }
+    }
+    .EkUpdate(base, fs) => {
+      collect_refs_expr(base, idx, &locals, &out)
+      for f in fs {
+        collect_refs_expr(f.value, idx, &locals, &out)
+      }
+    }
+    _ => collect_refs_expr_ctl(e, idx, &locals, &out)
+  }
+}
+
+fn collect_refs_stmt(
+  st: Stmt,
+  idx: RefIndex,
+  mut locals: Vec<(Vec<u8>, Vec<u8>)>,
+  mut out: Vec<usize>,
+) ! Alloc {
+  let sk: StmtKind = st.kind
+  match sk {
+    .SkLet(pat, ty, e) => {
+      if let Some(t) = ty { collect_refs_expr(t, idx, &locals, &out) }
+      collect_refs_expr(e, idx, &locals, &out)
+      if let .PkVar(nm) = pat.kind {
+        let inferred = if let Some(t) = ty {
+          type_head_name(t)
+        } else {
+          infer_expr_head(e, idx, locals)
+        }
+        locals.push((nm.clone(), inferred.unwrap_or(Vec.new())))
+      } else {
+        push_pat_shadows(pat, &locals)
+      }
+    }
+    .SkVar(ident, ty, e) => {
+      if let Some(t) = ty { collect_refs_expr(t, idx, &locals, &out) }
+      collect_refs_expr(e, idx, &locals, &out)
+      let inferred = if let Some(t) = ty {
+        type_head_name(t)
+      } else {
+        infer_expr_head(e, idx, locals)
+      }
+      locals.push((ident.name.clone(), inferred.unwrap_or(Vec.new())))
+    }
+    .SkHave(_, ty, e) => {
+      if let Some(t) = ty { collect_refs_expr(t, idx, &locals, &out) }
+      if let Some(v) = e { collect_refs_expr(v, idx, &locals, &out) }
+    }
+    .SkFor(_, pat, iter, cs, body) => {
+      collect_refs_expr(iter, idx, &locals, &out)
+      let saved = locals.len
+      push_pat_shadows(pat, &locals)
+      for c in cs {
+        collect_refs_expr(c.expr, idx, &locals, &out)
+      }
+      collect_refs_block(body, idx, &locals, &out)
+      truncate_locals(&locals, saved)
+    }
+    .SkWhile(iter, cs, body) => {
+      collect_refs_expr(iter, idx, &locals, &out)
+      for c in cs {
+        collect_refs_expr(c.expr, idx, &locals, &out)
+      }
+      collect_refs_block(body, idx, &locals, &out)
+    }
+    .SkReturn(e) => if let Some(v) = e { collect_refs_expr(v, idx, &locals, &out) }
+    .SkGhost(inner) => collect_refs_stmt(inner, idx, &locals, &out)
+    .SkRequire(e, _) | .SkExpr(e) | .SkWith(_, e) => collect_refs_expr(e, idx, &locals, &out)
+    .SkAssign(lhs, _, rhs) => {
+      collect_refs_expr(lhs, idx, &locals, &out)
+      collect_refs_expr(rhs, idx, &locals, &out)
+    }
+    _ => ()
+  }
+}
+
+fn collect_refs_block(
+  b: Block,
+  idx: RefIndex,
+  mut locals: Vec<(Vec<u8>, Vec<u8>)>,
+  mut out: Vec<usize>,
+) ! Alloc {
+  let saved = locals.len
+  for st in b.stmts { collect_refs_stmt(st, idx, &locals, &out) }
+  truncate_locals(&locals, saved)
+}
+
+fn collect_decl_refs(d: Decl, idx: RefIndex) -> Vec<usize> ! Alloc {
+  var out: Vec<usize> = Vec.new()
+  var locals: Vec<(Vec<u8>, Vec<u8>)> = Vec.new()
+  for b in d.binders {
+    if let Some(t) = b.ty {
+      collect_refs_expr(t, idx, &locals, &out)
+      if let Some(head) = type_head_name(t) {
+        for id in b.names { locals.push((id.name.clone(), head.clone())) }
+      }
+    }
+  }
+  if let Some(t) = d.ty {
+    collect_refs_expr(t, idx, &locals, &out)
+    if let Some(head) = type_head_name(t) { locals.push((b"result".to_vec(), head)) }
+  }
+  for c in d.contracts {
+    collect_refs_expr(c.expr, idx, &locals, &out)
+  }
+  if let Some(b) = d.body { collect_refs_block(b, idx, &locals, &out) }
+  if let Some(eb) = d.expr_body { collect_refs_expr(eb, idx, &locals, &out) }
+  out
+}
+
+fn append_span_slice(mut buf: Vec<u8>, src: Slice<u8>, sp: Span) ! Alloc {
+  let s = sp.start as usize
+  let e = sp.end as usize
+  if s < e and e <= src.len {
+    buf.extend_from_slice(src[s..e])
+  } else {
+    buf.write(f"{sp.line}:{sp.col}")
+  }
+}
+
+/// Single-byte tag identifying a declaration kind (`S` spec, `T` theorem, `D` def, `X` other) in
+/// cache keys.
+pub fn decl_kind_tag(k: DeclKind) -> u8 {
+  match k {
+    .DkSpec => b'S'
+    .DkTheorem => b'T'
+    .DkDef => b'D'
+    _ => b'X'
+  }
+}
+
+fn contract_kind_tag(k: ContractKind) -> u8 {
+  match k {
+    .CkRequires => b'R'
+    .CkEnsures => b'E'
+    .CkDecreases => b'D'
+    .CkInvariant => b'I'
+    .CkModel => b'M'
+  }
+}
+
+/// Append the Salsa early-cutoff contract signature of `d` to `buf`.
+/// Includes `spec` bodies (since `reveal` unfolds them), but excludes `def` and
+/// `theorem` proof bodies so body-only edits preserve `sig_sha`.
+fn hash_decl_sig(mut buf: Vec<u8>, src: Slice<u8>, d: Decl) ! Alloc {
+  buf.push(decl_kind_tag(d.kind))
+  buf.push(b':')
+  if let Some(nm) = d.name { buf.extend_from_slice(nm) }
+  buf.push(b'(')
+  for b in d.binders {
+    for id in b.names {
+      buf.extend_from_slice(id.name)
+      buf.push(b',')
+    }
+    if let Some(t) = b.ty { append_span_slice(&buf, src, t.span) }
+    buf.push(b';')
+  }
+  buf.push(b')')
+  if let Some(t) = d.ty { append_span_slice(&buf, src, t.span) }
+  for c in d.contracts {
+    buf.push(contract_kind_tag(c.kind))
+    buf.push(b':')
+    if let Some(cn) = c.name { buf.extend_from_slice(cn) }
+    buf.push(b'=')
+    append_span_slice(&buf, src, c.expr.span)
+    buf.push(b';')
+  }
+  if d.kind is .DkSpec {
+    if let Some(b) = d.body { append_span_slice(&buf, src, b.span) }
+    if let Some(eb) = d.expr_body { append_span_slice(&buf, src, eb.span) }
+  }
+  buf.push(b'\n')
+}
+
+fn hash_decl_full(mut buf: Vec<u8>, src: Slice<u8>, d: Decl) ! Alloc {
+  hash_decl_sig(&buf, src, d)
+  buf.push(b'{')
+  if let Some(b) = d.body { append_span_slice(&buf, src, b.span) }
+  if let Some(eb) = d.expr_body { append_span_slice(&buf, src, eb.span) }
+  buf.push(b'}')
+  buf.push(b'\n')
+}
+
+fn build_one_scc(
+  file: File,
+  src: Slice<u8>,
+  import_sig_sha: Slice<u8>,
+  vdecls: Slice<usize>,
+  adj: Slice<Vec<usize>>,
+  node_to_scc: Slice<usize>,
+  comp: Slice<usize>,
+  si: usize,
+  out: Slice<DeclScc>,
+) -> DeclScc ! Alloc {
+  var deps: Vec<usize> = Vec.new()
+  var decl_indices: Vec<usize> = Vec.with_capacity(comp.len)
+  for u in comp {
+    if u < vdecls.len { decl_indices.push(vdecls[u]) }
+    if u < adj.len {
+      for tgt in adj[u] {
+        if tgt < node_to_scc.len {
+          let ds = node_to_scc[tgt]
+          if ds != si { deps.push(ds) }
+        }
+      }
+    }
+  }
+  deps.sort()
+  deps.dedup()
+  var sig_buf = format(f"GPROVE_SIG_V1\n{import_sig_sha}\n")
+  var scc_buf = format(f"GPROVE_SCC_V1\n{import_sig_sha}\n")
+  for dep in deps {
+    if dep < out.len {
+      sig_buf.write(f"{out[dep].sig_sha}\n")
+      scc_buf.write(f"{out[dep].sig_sha}\n")
+    }
+  }
+  for idx in decl_indices {
+    if idx < file.decls.len {
+      hash_decl_sig(&sig_buf, src, file.decls[idx])
+      hash_decl_full(&scc_buf, src, file.decls[idx])
+    }
+  }
+  {
+    decl_indices,
+    dep_sccs: deps,
+    sig_sha: Sha256.hash_hex(sig_buf),
+    scc_sha: Sha256.hash_hex(scc_buf),
+  }
+}
+
+/// Compute a per-declaration proof cache key inside a multi-decl SCC.
+/// Depends on `scc_sig_sha` (imports, transitive dependency signatures, peer
+/// signatures, and `spec` bodies) plus only `d`'s own implementation body.
+pub fn compute_decl_cache_sha(scc_sig_sha: Slice<u8>, src: Slice<u8>, d: Decl) -> Vec<u8> ! Alloc {
+  var buf = format(f"GPROVE_DECL_V1\n{scc_sig_sha}\n")
+  hash_decl_full(&buf, src, d)
+  Sha256.hash_hex(buf)
+}
+
+fn index_verifiable_decls(file: File) -> (Vec<usize>, RefIndex) ! Alloc {
+  var vdecls: Vec<usize> = Vec.new()
+  var idx = RefIndex.new()
+  for di in 0..file.decls.len {
+    let d = file.decls[di]
+    if d.kind is .DkStruct {
+      idx.register_struct(d)
+    } else if d.kind is .DkType {
+      if let Some(nm) = d.name { idx.register_type_alias(nm) }
+    } else if is_verifiable_decl_kind(d.kind) {
+      let nid = vdecls.len
+      vdecls.push(di)
+      if let Some(nm) = d.name { idx.register(d, nm, nid) }
+    }
+  }
+  (vdecls, idx)
+}
+
+/// Partition verifiable declarations of `file` into topological Tarjan SCCs
+/// with per-SCC Salsa `sig_sha` and `scc_sha` SHA-256 keys.
+pub fn compute_decl_sccs(
+  file: File,
+  src: Slice<u8>,
+  import_sig_sha: Slice<u8>,
+) -> Vec<DeclScc> ! Alloc {
+  let (vdecls, ref_idx) = index_verifiable_decls(file)
+  let n = vdecls.len
+  if n > GRAPH_MAX_NODES {
+    return Vec.new()
+  }
+  var adj: Vec<Vec<usize>> = Vec.with_capacity(n)
+  var gb = DiGraph.new(n)
+  for i in 0..n {
+    let idx = vdecls[i]
+    if idx < file.decls.len {
+      let refs = collect_decl_refs(file.decls[idx], ref_idx)
+      for w in refs {
+        if w < n { DiGraph.add_edge(&gb, i, w) }
+      }
+      adj.push(refs)
+    } else {
+      adj.push(Vec.new())
+    }
+  }
+  let scc_res = scc(DiGraph.build(gb))
+  var out: Vec<DeclScc> = Vec.with_capacity(scc_res.comps.len)
+  for oi in 0..scc_res.comps.len {
+    var comp = Vec.from_slice(scc_res.comps[oi])
+    comp.sort()
+    out.push(build_one_scc(file, src, import_sig_sha, vdecls, adj, scc_res.comp_id, comp, oi, out))
+  }
+  out
+}
+
+fn compute_file_prove_key_with_mask(
+  entry_label: Slice<u8>,
+  entry_src: Slice<u8>,
+  import_labels: Slice<Vec<u8>>,
+  import_srcs: Slice<Vec<u8>>,
+  hmask: u64,
+) -> Vec<u8> ! Alloc {
+  let entry_hex = Sha256.hash_hex(entry_src)
+  var buf = format(f"GPROVE_FILE_V1\nH{hmask}\n{entry_label}:{entry_hex}\n")
+  for i in 0..import_labels.len {
+    if i < import_srcs.len {
+      let imp_hex = Sha256.hash_hex(import_srcs[i])
+      buf.write(f"{import_labels[i]}:{imp_hex}\n")
+    } else {
+      buf.write(f"{import_labels[i]}:\n")
+    }
+  }
+  Sha256.hash_hex(buf)
+}
+
+/// Compute composite SHA-256 over entry source and all imported unit sources (`GPROVE_FILE_V1`).
+pub fn compute_file_prove_key(
+  entry_label: Slice<u8>,
+  entry_src: Slice<u8>,
+  import_labels: Slice<Vec<u8>>,
+  import_srcs: Slice<Vec<u8>>,
+) -> Vec<u8> ! Alloc {
+  compute_file_prove_key_with_mask(
+    entry_label,
+    entry_src,
+    import_labels,
+    import_srcs,
+    TGT.hygiene_flags_mask(),
+  )
+}
+
+fn compute_file_prove_key_gmeta_with_mask(
+  entry_label: Slice<u8>,
+  entry_src: Slice<u8>,
+  import_labels: Slice<Vec<u8>>,
+  import_spec_shas: Slice<Vec<u8>>,
+  hmask: u64,
+) -> Vec<u8> ! Alloc {
+  let entry_hex = Sha256.hash_hex(entry_src)
+  var buf = format(f"GPROVE_FILE_V2\nH{hmask}\n{entry_label}:{entry_hex}\n")
+  for i in 0..import_labels.len {
+    if i < import_spec_shas.len {
+      buf.write(f"{import_labels[i]}:{import_spec_shas[i]}\n")
+    } else {
+      buf.write(f"{import_labels[i]}:\n")
+    }
+  }
+  Sha256.hash_hex(buf)
+}
+
+/// Compute assume-guarantee split-hash file verification key (`GPROVE_FILE_V2`).
+/// Hashes `entry_src` in full plus imported modules' `spec_api_hash`es only,
+/// ignoring implementation-body edits inside imported modules.
+pub fn compute_file_prove_key_gmeta(
+  entry_label: Slice<u8>,
+  entry_src: Slice<u8>,
+  import_labels: Slice<Vec<u8>>,
+  import_spec_shas: Slice<Vec<u8>>,
+) -> Vec<u8> ! Alloc {
+  compute_file_prove_key_gmeta_with_mask(
+    entry_label,
+    entry_src,
+    import_labels,
+    import_spec_shas,
+    TGT.hygiene_flags_mask(),
+  )
+}
+
+/// Compute assume-guarantee import signature digest (`IMP_GMETA_V2`) from
+/// imported modules' `spec_api_hash`es.
+pub fn compute_import_sig_sha_gmeta(
+  import_labels: Slice<Vec<u8>>,
+  import_spec_shas: Slice<Vec<u8>>,
+) -> Vec<u8> ! Alloc {
+  var buf = b"IMP_GMETA_V2\n".to_vec()
+  for i in 0..import_labels.len {
+    if i < import_spec_shas.len {
+      buf.write(f"{import_labels[i]}:{import_spec_shas[i]}\n")
+    }
+  }
+  Sha256.hash_hex(buf)
+}
+
+fn append_sha256_trailer(mut body: Vec<u8>) ! Alloc {
+  let digest = Sha256.hash_hex(body)
+  body.write(f"SHA256 {digest}\n")
+}
+
+fn verify_sha256_trailer(raw: Slice<u8>, min_len: usize) -> usize? ! Alloc
+  requires min_ok: min_len >= 80
+  ensures bounds: match result {
+    Some(be) => be <= raw.len and be + 72 == raw.len and raw.len >= min_len
+    None => true
+  }
+{
+  if raw.len < min_len {
+    return None
+  }
+  let body_end = raw.len - 72
+  if not raw[body_end..body_end + 7].eq(b"SHA256 ") {
+    return None
+  }
+  let expected_digest = raw[body_end + 7..raw.len - 1]
+  let actual_digest = Sha256.hash_hex(raw[0..body_end])
+  if not actual_digest.eq(expected_digest) {
+    return None
+  }
+  Some(body_end)
+}
+
+fn append_decl_summaries(mut body: Vec<u8>, decls: Slice<CachedDeclSummary>) ! Alloc {
+  for d in decls {
+    body.write(f"{d.proved} {d.gkernel_ok} {d.failed} {d.name}\n")
+  }
+}
+
+// Decimal counts in `GPRV02`/`GPRF02` headers and declaration lines use checked
+// `Slice.parse_u64()`, rejecting `u64` overflow as `None` instead of wrapping.
+fn decode_decl_line(line: Slice<u8>) -> CachedDeclSummary? ! Alloc {
+  let (s_proved, r1) = line.split_once(b' ')?
+  let (s_gk, r2) = r1.split_once(b' ')?
+  let (s_failed, name) = r2.split_once(b' ')?
+  let proved = s_proved.parse_u64()? as usize
+  let gkernel_ok = s_gk.parse_u64()? as usize
+  let failed = s_failed.parse_u64()? as usize
+  Some({ name: Vec.from_slice(name), proved, gkernel_ok, failed })
+}
+
+fn decode_decls(rest0: Slice<u8>, n_decls: usize) -> Vec<CachedDeclSummary>? ! Alloc {
+  if n_decls > rest0.len {
+    return None
+  }
+  var rest = rest0
+  var decls: Vec<CachedDeclSummary> = Vec.with_capacity(n_decls)
+  for _ in 0..n_decls {
+    let (line, next) = rest.split_once(b'\n')?
+    decls.push(decode_decl_line(line)?)
+    rest = next
+  }
+  Some(decls)
+}
+
+fn verify_text_header(rest: Slice<u8>, magic: Slice<u8>, expected_sha: Slice<u8>) -> Slice<u8>? {
+  let (m, r1) = rest.split_once(b'\n')?
+  if not m.eq(magic) {
+    return None
+  }
+  let (sha, r2) = r1.split_once(b'\n')?
+  if not sha.eq(expected_sha) {
+    return None
+  }
+  Some(r2)
+}
+
+impl CachedSccRecord {
+  /// Serialize this cached SCC verification record with its `GPRV02` header and SHA-256 integrity
+  /// trailer.
+  pub fn encode(self) -> Vec<u8> ! Alloc {
+    var body = format(
+      f"GPRV02\n{self.scc_sha}\n{self.total_proved} {self.total_gkernel} {self.total_failed} {self.decls.len}\n",
+    )
+    append_decl_summaries(&body, self.decls)
+    append_sha256_trailer(&body)
+    body
+  }
+
+  /// Decode and integrity-check a `GPRV02` SCC cache record against `expected_sha`.
+  pub fn decode(raw: Slice<u8>, expected_sha: Slice<u8>) -> CachedSccRecord? ! Alloc {
+    let body_end = verify_sha256_trailer(raw, 80)?
+    let after_hdr = verify_text_header(raw[0..body_end], b"GPRV02", expected_sha)?
+    let (hdr, rest) = after_hdr.split_once(b'\n')?
+    let (s_p, r1) = hdr.split_once(b' ')?
+    let (s_g, r2) = r1.split_once(b' ')?
+    let (s_f, s_n) = r2.split_once(b' ')?
+    let total_proved = s_p.parse_u64()? as usize
+    let total_gkernel = s_g.parse_u64()? as usize
+    let total_failed = s_f.parse_u64()? as usize
+    let n_decls = s_n.parse_u64()? as usize
+    let decls = decode_decls(rest, n_decls)?
+    Some({
+      scc_sha: Vec.from_slice(expected_sha),
+      total_proved,
+      total_gkernel,
+      total_failed,
+      decls,
+    })
+  }
+}
+
+impl CachedFileRecord {
+  /// Serialize this cached file verification record with its `GPRF02` header and SHA-256 integrity
+  /// trailer.
+  pub fn encode(self) -> Vec<u8> ! Alloc {
+    var body = format(
+      f"GPRF02\n{self.file_sha}\n{self.total_proved} {self.total_gkernel} {self.total_failed} {self.scc_count} {self.decls.len}\n",
+    )
+    append_decl_summaries(&body, self.decls)
+    append_sha256_trailer(&body)
+    body
+  }
+
+  /// Decode and integrity-check a `GPRF02` file cache record against `expected_sha`.
+  pub fn decode(raw: Slice<u8>, expected_sha: Slice<u8>) -> CachedFileRecord? ! Alloc {
+    let body_end = verify_sha256_trailer(raw, 80)?
+    let after_hdr = verify_text_header(raw[0..body_end], b"GPRF02", expected_sha)?
+    let (hdr, rest) = after_hdr.split_once(b'\n')?
+    let (s_p, r1) = hdr.split_once(b' ')?
+    let (s_g, r2) = r1.split_once(b' ')?
+    let (s_f, r3) = r2.split_once(b' ')?
+    let (s_scc, s_n) = r3.split_once(b' ')?
+    let total_proved = s_p.parse_u64()? as usize
+    let total_gkernel = s_g.parse_u64()? as usize
+    let total_failed = s_f.parse_u64()? as usize
+    let scc_count = s_scc.parse_u64()? as usize
+    let n_decls = s_n.parse_u64()? as usize
+    let decls = decode_decls(rest, n_decls)?
+    Some({
+      file_sha: Vec.from_slice(expected_sha),
+      total_proved,
+      total_gkernel,
+      total_failed,
+      scc_count,
+      decls,
+    })
+  }
+}
+
+/// Stat `path` via Linux `newfstatat` (`aarch64=79`, `x86_64=262`), returning
+/// `(size, ino, mtime_sec, mtime_nsec)` without reading file contents.
+/// Returns `None` on non-Linux hosts or if `path` does not exist.
+pub fn pc_stat_file(path: Slice<u8>) -> PcStatInfo? ! Alloc {
+  let nr: u64 = match Sys.arch() {
+    .ArchAarch64 => 79
+    .ArchX86_64 => 262
+    .ArchUnsupported => 0
+  }
+  if nr == 0 or path.is_empty {
+    return None
+  }
+  var cpath: Vec<u8> = Vec.with_capacity(path.len + 1)
+  cpath.extend_from_slice(path)
+  cpath.push(0)
+  var sbuf: Vec<u8> = Vec.filled(160, 0)
+  if sbuf.len < 104 {
+    return None
+  }
+  let rc = linux_syscall6(nr, SYS_AT_FDCWD, slice_ptr(cpath), slice_mut_ptr(&sbuf[..]), 0, 0, 0)
+  if rc != 0 {
+    return None
+  }
+  Some({
+    size: decode_le_u64(sbuf, 48),
+    ino: decode_le_u64(sbuf, 8),
+    mtime_sec: decode_le_u64(sbuf, 88),
+    mtime_nsec: decode_le_u64(sbuf, 96),
+  })
+}
+
+/// Read current `CLOCK_REALTIME` seconds for racy-clean mtime checks; returns `0`
+/// on non-Linux hosts to force content-hash verification.
+fn realtime_sec() -> u64 ! Alloc {
+  var ts: Vec<u8> = Vec.filled(16, 0)
+  if ts.len < 16 {
+    return 0
+  }
+  if sys_clock_gettime(SYS_CLOCK_REALTIME, slice_mut_ptr(&ts[..])) != 0 {
+    return 0
+  }
+  decode_le_u64(ts, 0)
+}
+
+/// Build one `FpDepEntry` capturing `stat()` metadata, SHA-256 content digest,
+/// entry/import role, and optional `GMET01` `spec_api_hash`.
+pub fn pc_make_dep_entry_ex(
+  path: Slice<u8>,
+  content: Slice<u8>,
+  is_entry: bool,
+  spec_api_hash: Slice<u8>,
+) -> FpDepEntry ! Alloc {
+  let sha256 = Sha256.hash_hex(content)
+  let sp = Vec.from_slice(spec_api_hash)
+  if let Some(st) = pc_stat_file(path) {
+    {
+      path: Vec.from_slice(path),
+      size: st.size,
+      ino: st.ino,
+      mtime_sec: st.mtime_sec,
+      mtime_nsec: st.mtime_nsec,
+      sha256,
+      is_entry,
+      spec_api_hash: sp,
+    }
+  } else {
+    {
+      path: Vec.from_slice(path),
+      size: content.len as u64,
+      sha256,
+      is_entry,
+      spec_api_hash: sp,
+      ..
+    }
+  }
+}
+
+/// Build one `FpDepEntry` for an entry or runtime file (invalidates on any content edit).
+pub fn pc_make_dep_entry(path: Slice<u8>, content: Slice<u8>) -> FpDepEntry ! Alloc {
+  pc_make_dep_entry_ex(path, content, true, b"")
+}
+
+fn write_len_bytes(mut w: BufWriter, xs: Slice<u8>) ! Alloc {
+  w.write_le_u32(xs.len as% u32)
+  w.write_bytes(xs)
+}
+
+fn take_u8(rest: Slice<u8>) -> (u8, Slice<u8>)? {
+  if rest.len < 1 { None } else { Some((rest[0], rest[1..rest.len])) }
+}
+
+fn take_u32_le(rest: Slice<u8>) -> (u32, Slice<u8>)? {
+  if rest.len < 4 {
+    None
+  } else {
+    Some((decode_le_u32(rest, 0), rest[4..rest.len]))
+  }
+}
+
+fn take_u64_le(rest: Slice<u8>) -> (u64, Slice<u8>)? {
+  if rest.len < 8 {
+    None
+  } else {
+    Some((decode_le_u64(rest, 0), rest[8..rest.len]))
+  }
+}
+
+fn take_exact(rest: Slice<u8>, n: usize) -> (Slice<u8>, Slice<u8>)? {
+  if rest.len < n { None } else { Some((rest[0..n], rest[n..rest.len])) }
+}
+
+fn take_len_bytes(rest: Slice<u8>) -> (Vec<u8>, Slice<u8>)? ! Alloc {
+  let (n, r1) = take_u32_le(rest)?
+  let (bs, r2) = take_exact(r1, n as usize)?
+  Some((Vec.from_slice(bs), r2))
+}
+
+fn encode_fp_parts(
+  fp_key: Slice<u8>,
+  saved_sec: u64,
+  deps: Slice<FpDepEntry>,
+  payload: Slice<u8>,
+) -> Vec<u8> ! Alloc {
+  var w = BufWriter.with_capacity(payload.len + deps.len * 196 + 160)
+  w.write_bytes(b"GFP02\n")
+  w.write_bytes(fp_key)
+  w.write_le_u64(saved_sec)
+  w.write_le_u32(deps.len as% u32)
+  for d in deps {
+    write_len_bytes(&w, d.path)
+    w.write_le_u64(d.size)
+    w.write_le_u64(d.ino)
+    w.write_le_u64(d.mtime_sec)
+    w.write_le_u64(d.mtime_nsec)
+    write_len_bytes(&w, d.sha256)
+    w.write_u8(if d.is_entry { 1 } else { 0 })
+    write_len_bytes(&w, d.spec_api_hash)
+  }
+  write_len_bytes(&w, payload)
+  var body = w.into_vec()
+  append_sha256_trailer(&body)
+  body
+}
+
+fn decode_fp_deps(rest0: Slice<u8>, n_deps: usize) -> (Vec<FpDepEntry>, Slice<u8>)? ! Alloc {
+  if n_deps > rest0.len {
+    return None
+  }
+  var rest = rest0
+  var deps: Vec<FpDepEntry> = Vec.with_capacity(n_deps)
+  for _ in 0..n_deps {
+    let (path, r1) = take_len_bytes(rest)?
+    let (size, r2) = take_u64_le(r1)?
+    let (ino, r3) = take_u64_le(r2)?
+    let (mtime_sec, r4) = take_u64_le(r3)?
+    let (mtime_nsec, r5) = take_u64_le(r4)?
+    let (sha256, r6) = take_len_bytes(r5)?
+    if sha256.len != 64 {
+      return None
+    }
+    let (entry_b, r7) = take_u8(r6)?
+    let (spec_api_hash, r8) = take_len_bytes(r7)?
+    deps.push({
+      path,
+      size,
+      ino,
+      mtime_sec,
+      mtime_nsec,
+      sha256,
+      is_entry: entry_b != 0,
+      spec_api_hash,
+    })
+    rest = r8
+  }
+  Some((deps, rest))
+}
+
+fn decode_fp_record(raw: Slice<u8>, expected_key: Slice<u8>) -> FpRecord? ! Alloc {
+  if expected_key.len != 64 {
+    return None
+  }
+  let body_end = verify_sha256_trailer(raw, 156)?
+  let (magic, r1) = take_exact(raw[0..body_end], 6)?
+  if not magic.eq(b"GFP02\n") {
+    return None
+  }
+  let (key, r2) = take_exact(r1, 64)?
+  if not key.eq(expected_key) {
+    return None
+  }
+  let (saved_sec, r3) = take_u64_le(r2)?
+  let (n_deps, r4) = take_u32_le(r3)?
+  let (deps, r5) = decode_fp_deps(r4, n_deps as usize)?
+  let (payload, r6) = take_len_bytes(r5)?
+  if r6.len != 0 {
+    return None
+  }
+  Some({ fp_key: Vec.from_slice(expected_key), saved_sec, deps, payload })
+}
+
+fn check_dep_early_cutoff(
+  dep: FpDepEntry,
+  cur_sha: Slice<u8>,
+  bs: Slice<u8>,
+  meta_dir: Slice<u8>,
+  st_opt: PcStatInfo?,
+) -> (bool, FpDepUpdate?) ! {IO, Alloc} {
+  if dep.is_entry or dep.spec_api_hash.len != 64 {
+    return (false, None)
+  }
+  let Some(cur_spec) = gmeta_spec_api_hash_for_bytes(meta_dir, dep.path, cur_sha, bs) else {
+    return (false, None)
+  }
+  if not cur_spec.eq(dep.spec_api_hash) {
+    return (false, None)
+  }
+  let upd: FpDepUpdate = if let Some(st) = st_opt {
+    {
+      size: st.size,
+      ino: st.ino,
+      mtime_sec: st.mtime_sec,
+      mtime_nsec: st.mtime_nsec,
+      new_sha: Some(Vec.from_slice(cur_sha)),
+      early_cutoff: true,
+    }
+  } else {
+    {
+      size: bs.len as u64,
+      ino: dep.ino,
+      mtime_sec: dep.mtime_sec,
+      mtime_nsec: dep.mtime_nsec,
+      new_sha: Some(Vec.from_slice(cur_sha)),
+      early_cutoff: true,
+    }
+  }
+  (true, Some(upd))
+}
+
+fn validate_one_fp_dep(
+  dep: FpDepEntry,
+  saved_sec: u64,
+  meta_dir: Slice<u8>,
+) -> (bool, FpDepUpdate?) ! {IO, Alloc} {
+  let st_opt = pc_stat_file(dep.path)
+  if let Some(st) = st_opt {
+    if st.size == dep.size and
+      saved_sec > 0 and
+        st.mtime_sec < saved_sec and
+          st.mtime_sec == dep.mtime_sec and st.mtime_nsec == dep.mtime_nsec and st.ino == dep.ino {
+      return (true, None)
+    }
+  }
+  let Some(bs) = GP.gm_read_file(dep.path) else {
+    return (false, None)
+  }
+  let cur_sha = Sha256.hash_hex(bs)
+  if cur_sha.eq(dep.sha256) {
+    if let Some(st) = st_opt {
+      let changed_meta = st.size != dep.size or
+        st.mtime_sec != dep.mtime_sec or st.mtime_nsec != dep.mtime_nsec or st.ino != dep.ino
+      if changed_meta {
+        return (
+          true,
+          Some({
+            size: st.size,
+            ino: st.ino,
+            mtime_sec: st.mtime_sec,
+            mtime_nsec: st.mtime_nsec,
+            new_sha: None,
+            early_cutoff: false,
+          }),
+        )
+      }
+    }
+    return (true, None)
+  }
+  check_dep_early_cutoff(dep, cur_sha, bs, meta_dir, st_opt)
+}
+
+fn find_mem_entry_idx(entries: Slice<ProveCacheMemEntry>, target: Slice<u8>) -> usize? {
+  for i in 0..entries.len {
+    if entries[i].key.eq(target) {
+      return Some(i)
+    }
+  }
+  None
+}
+
+impl ProveCache {
+  /// Create a proof cache session rooted at `cache_dir`.
+  pub fn new(enabled: bool, emit_puts: bool, cache_dir: Slice<u8>) -> ProveCache ! {IO, Alloc} {
+    let dir = GP.gmeta_ensure_slash(cache_dir)
+    let meta_dir = GP.gmeta_meta_dir_from_prove_dir(dir)
+    let exe_fp = if enabled { self_exe_salt() } else { Vec.new() }
+    { enabled, emit_puts, cache_dir: dir, meta_dir, exe_fp, .. }
+  }
+
+  /// Look up an SCC proof record in memory first, then on disk.
+  fn lookup_scc(mut self, scc_sha: Slice<u8>) -> CachedSccRecord? ! {IO, Alloc} {
+    if not self.enabled {
+      return None
+    }
+    let keyed = salt_cache_key(b"GPRV02", self.exe_fp, scc_sha)
+    if let Some(idx) = find_mem_entry_idx(self.mem_entries, keyed) {
+      if idx < self.mem_entries.len {
+        self.hits = self.hits +% 1
+        return Some(self.mem_entries[idx].record.clone())
+      }
+    }
+    let fname = format(f"scc_{keyed}.gprove")
+    let Some(raw) = cache_read_file(self.cache_dir, fname) else {
+      self.misses = self.misses +% 1
+      return None
+    }
+    let Some(rec) = CachedSccRecord.decode(raw, keyed) else {
+      self.misses = self.misses +% 1
+      return None
+    }
+    self.hits = self.hits +% 1
+    self.mem_entries.push({ key: keyed, record: rec.clone() })
+    Some(rec)
+  }
+
+  /// Record a verified SCC in memory and persist to disk (emitting `CACHE_PUT` if enabled).
+  fn store_scc(mut self, rec: CachedSccRecord) ! {IO, Alloc} {
+    if not self.enabled {
+      return
+    }
+    let keyed = salt_cache_key(b"GPRV02", self.exe_fp, rec.scc_sha)
+    let srec: CachedSccRecord = {
+      scc_sha: keyed.clone(),
+      total_proved: rec.total_proved,
+      total_gkernel: rec.total_gkernel,
+      total_failed: rec.total_failed,
+      decls: rec.decls.clone(),
+    }
+    self.mem_entries.push({ key: keyed.clone(), record: srec.clone() })
+    let fname = format(f"scc_{keyed}.gprove")
+    var encoded = srec.encode()
+    cache_write_file(self.cache_dir, fname, &encoded)
+    if self.emit_puts { cache_emit_put(fname, encoded) }
+  }
+
+  /// Look up a whole-file fast-path proof record on disk.
+  fn lookup_file(self, file_sha: Slice<u8>) -> CachedFileRecord? ! {IO, Alloc} {
+    if not self.enabled {
+      return None
+    }
+    let keyed = salt_cache_key(b"GPRF02", self.exe_fp, file_sha)
+    let fname = format(f"file_{keyed}.gprove")
+    let raw = cache_read_file(self.cache_dir, fname)?
+    CachedFileRecord.decode(raw, keyed)
+  }
+
+  /// Persist a whole-file fast-path proof record to disk.
+  fn store_file(self, rec: CachedFileRecord) ! {IO, Alloc} {
+    if not self.enabled {
+      return
+    }
+    let keyed = salt_cache_key(b"GPRF02", self.exe_fp, rec.file_sha)
+    let srec: CachedFileRecord = {
+      file_sha: keyed.clone(),
+      total_proved: rec.total_proved,
+      total_gkernel: rec.total_gkernel,
+      total_failed: rec.total_failed,
+      scc_count: rec.scc_count,
+      decls: rec.decls.clone(),
+    }
+    let fname = format(f"file_{keyed}.gprove")
+    var encoded = srec.encode()
+    cache_write_file(self.cache_dir, fname, &encoded)
+    if self.emit_puts { cache_emit_put(fname, encoded) }
+  }
+
+  /// Look up a `GFP02` stat-fingerprint record (`fp_<sha256>.gfp`), validating each
+  /// dependency via `newfstatat` with SHA-256 and `GMET01` early-cutoff fallback.
+  fn lookup_fp(self, fp_key: Slice<u8>) -> FpLookupHit? ! {IO, Alloc} {
+    if not self.enabled or fp_key.len != 64 {
+      return None
+    }
+    let fname = format(f"fp_{fp_key}.gfp")
+    let raw = cache_read_file(self.cache_dir, fname)?
+    let rec = decode_fp_record(raw, fp_key)?
+    var deps = rec.deps
+    var needs_resave = false
+    var early_cutoff_hits: usize = 0
+    for i in 0..deps.len {
+      let (ok, upd_opt) = validate_one_fp_dep(deps[i], rec.saved_sec, self.meta_dir)
+      if not ok {
+        return None
+      }
+      if let Some(upd) = upd_opt {
+        if upd.early_cutoff and early_cutoff_hits < deps.len {
+          early_cutoff_hits += 1
+        }
+        deps[i].size = upd.size
+        deps[i].ino = upd.ino
+        deps[i].mtime_sec = upd.mtime_sec
+        deps[i].mtime_nsec = upd.mtime_nsec
+        if let Some(new_sha) = upd.new_sha {
+          deps[i].sha256 = new_sha
+        }
+        needs_resave = true
+      }
+    }
+    if needs_resave {
+      var re_enc = encode_fp_parts(rec.fp_key, realtime_sec(), deps, rec.payload)
+      cache_write_file(self.cache_dir, fname, &re_enc)
+    }
+    Some({ payload: rec.payload, dep_count: deps.len, early_cutoff_hits })
+  }
+
+  /// Persist a `GFP02` stat-fingerprint record (`fp_<sha256>.gfp`).
+  fn store_fp(self, fp_key: Slice<u8>, deps: Slice<FpDepEntry>, payload: Slice<u8>) ! {IO, Alloc} {
+    if not self.enabled or fp_key.len != 64 {
+      return
+    }
+    let fname = format(f"fp_{fp_key}.gfp")
+    var encoded = encode_fp_parts(fp_key, realtime_sec(), deps, payload)
+    cache_write_file(self.cache_dir, fname, &encoded)
+    if self.emit_puts { cache_emit_put(fname, encoded) }
+  }
+
+  /// Look up a cached parsed `File` AST in the sibling `ast/` directory (`GAST01`).
+  fn lookup_ast(self, src_sha: Slice<u8>, gdi: bool, bw_sha: Slice<u8>) -> File? ! {IO, Alloc} {
+    if not self.enabled {
+      return None
+    }
+    let raw_key = gcmeta_key(Vec.from_slice(src_sha), gdi, Vec.from_slice(bw_sha))
+    let keyed = salt_cache_key(b"GAST01", self.exe_fp, raw_key)
+    let adir = GP.gmeta_ast_dir_from_prove_dir(self.cache_dir)
+    let fname = format(f"ast_{keyed}.gast")
+    let raw = cache_read_file(adir, fname)?
+    dec_gcmeta(raw, keyed)
+  }
+
+  /// Persist a parsed `File` AST to the sibling `ast/` directory (`GAST01`).
+  fn store_ast(self, src_sha: Slice<u8>, gdi: bool, bw_sha: Slice<u8>, f: File) ! {IO, Alloc} {
+    if not self.enabled {
+      return
+    }
+    let raw_key = gcmeta_key(Vec.from_slice(src_sha), gdi, Vec.from_slice(bw_sha))
+    let keyed = salt_cache_key(b"GAST01", self.exe_fp, raw_key)
+    let adir = GP.gmeta_ast_dir_from_prove_dir(self.cache_dir)
+    let fname = format(f"ast_{keyed}.gast")
+    var encoded = enc_gcmeta(keyed, f)
+    cache_write_file(adir, fname, &encoded)
+  }
+}
+
+/// Create a proof cache session rooted at `cache_dir`.
+pub fn prove_cache_new(
+  enabled: bool,
+  emit_puts: bool,
+  cache_dir: Slice<u8>,
+) -> ProveCache ! {IO, Alloc} = ProveCache.new(enabled, emit_puts, cache_dir)
+
+/// Look up an SCC proof record in memory first, then on disk.
+pub fn prove_cache_lookup_scc(
+  mut pc: ProveCache,
+  scc_sha: Slice<u8>,
+) -> CachedSccRecord? ! {IO, Alloc} = pc.lookup_scc(scc_sha)
+
+/// Record a verified SCC in memory and persist to disk.
+pub fn prove_cache_store_scc(mut pc: ProveCache, rec: CachedSccRecord) ! {IO, Alloc} {
+  pc.store_scc(rec)
+}
+
+/// Look up a whole-file fast-path proof record on disk.
+pub fn prove_cache_lookup_file(
+  pc: ProveCache,
+  file_sha: Slice<u8>,
+) -> CachedFileRecord? ! {IO, Alloc} = pc.lookup_file(file_sha)
+
+/// Persist a whole-file fast-path proof record to disk.
+pub fn prove_cache_store_file(pc: ProveCache, rec: CachedFileRecord) ! {IO, Alloc} {
+  pc.store_file(rec)
+}
+
+/// Look up a `GFP02` stat-fingerprint record (`fp_<sha256>.gfp`).
+pub fn prove_cache_lookup_fp(pc: ProveCache, fp_key: Slice<u8>) -> FpLookupHit? ! {IO, Alloc} {
+  pc.lookup_fp(fp_key)
+}
+
+/// Store a `GFP02` stat-fingerprint record (`fp_<sha256>.gfp`).
+pub fn prove_cache_store_fp(
+  pc: ProveCache,
+  fp_key: Slice<u8>,
+  deps: Slice<FpDepEntry>,
+  payload: Slice<u8>,
+) ! {IO, Alloc} = pc.store_fp(fp_key, deps, payload)
+
+/// Look up a cached parsed `File` AST in the sibling `ast/` directory (`GAST01`).
+pub fn prove_cache_lookup_ast(
+  pc: ProveCache,
+  src_sha: Slice<u8>,
+  gdi: bool,
+  bw_sha: Slice<u8>,
+) -> File? ! {IO, Alloc} = pc.lookup_ast(src_sha, gdi, bw_sha)
+
+/// Persist a parsed `File` AST to the sibling `ast/` directory (`GAST01`).
+pub fn prove_cache_store_ast(
+  pc: ProveCache,
+  src_sha: Slice<u8>,
+  gdi: bool,
+  bw_sha: Slice<u8>,
+  f: File,
+) ! {IO, Alloc} = pc.store_ast(src_sha, gdi, bw_sha, f)
+
+test "proof cache key computation and invalidation" {
+  let empty_lbls: Vec<Vec<u8>> = Vec.new()
+  let empty_srcs: Vec<Vec<u8>> = Vec.new()
+  let k1 = compute_file_prove_key(b"a.gl", b"fn f() = 1", empty_lbls, empty_srcs)
+  let k2 = compute_file_prove_key(b"a.gl", b"fn f() = 1", empty_lbls, empty_srcs)
+  let k3 = compute_file_prove_key(b"a.gl", b"fn f() = 2", empty_lbls, empty_srcs)
+  assert_eq(k1.len, 64usize)
+  assert_eq(k1.eq(k2), true)
+  assert_eq(k1.eq(k3), false)
+  var imp_lbls: Vec<Vec<u8>> = Vec.new()
+  imp_lbls.push(b"dep.gl".to_vec())
+  var spec_a: Vec<Vec<u8>> = Vec.new()
+  spec_a.push(Sha256.hash_hex(b"spec_v1"))
+  var spec_b: Vec<Vec<u8>> = Vec.new()
+  spec_b.push(Sha256.hash_hex(b"spec_v2"))
+  let gm1 = compute_file_prove_key_gmeta(b"a.gl", b"fn f() = 1", imp_lbls, spec_a)
+  let gm2 = compute_file_prove_key_gmeta(b"a.gl", b"fn f() = 1", imp_lbls, spec_b)
+  assert_eq(gm1.len, 64usize)
+  assert_eq(gm1.eq(gm2), false)
+  let isig1 = compute_import_sig_sha_gmeta(imp_lbls, spec_a)
+  let isig2 = compute_import_sig_sha_gmeta(imp_lbls, spec_b)
+  assert_eq(isig1.len, 64usize)
+  assert_eq(isig1.eq(isig2), false)
+  let s1 = salt_cache_key(b"GPRV02", b"EXEFP:1:2:3\n", k1)
+  let s2 = salt_cache_key(b"GPRF02", b"EXEFP:1:2:3\n", k1)
+  let s3 = salt_cache_key(b"GPRV02", b"EXEFP:9:2:3\n", k1)
+  assert_eq(s1.len, 64usize)
+  assert_eq(s1.eq(s2), false)
+  assert_eq(s1.eq(s3), false)
+  let salt_off = format_exe_salt(1u64, 2u64, 3u64, 0u64)
+  let salt_pub = format_exe_salt(1u64, 2u64, 3u64, 1u64)
+  let fk_off =
+    compute_file_prove_key_with_mask(b"a.gl", b"fn f() = 1", empty_lbls, empty_srcs, 0u64)
+  let fk_pub =
+    compute_file_prove_key_with_mask(b"a.gl", b"fn f() = 1", empty_lbls, empty_srcs, 1u64)
+  let gm_off =
+    compute_file_prove_key_gmeta_with_mask(b"a.gl", b"fn f() = 1", imp_lbls, spec_a, 0u64)
+  let gm_pub =
+    compute_file_prove_key_gmeta_with_mask(b"a.gl", b"fn f() = 1", imp_lbls, spec_a, 1u64)
+  assert_eq(salt_off.eq(salt_pub), false)
+  assert_eq(fk_off.eq(fk_pub), false)
+  assert_eq(gm_off.eq(gm_pub), false)
+}
+
+test "GPRV02 SCC record encode/decode round-trip and corruption rejection" {
+  let sha = Sha256.hash_hex(b"scc_key")
+  var decls: Vec<CachedDeclSummary> = Vec.new()
+  decls.push({ name: b"foo".to_vec(), proved: 3, gkernel_ok: 3, failed: 0 })
+  decls.push({ name: b"bar_baz".to_vec(), proved: 5, gkernel_ok: 5, failed: 0 })
+  let rec: CachedSccRecord =
+    { scc_sha: sha.clone(), total_proved: 8, total_gkernel: 8, total_failed: 0, decls }
+  let raw = rec.encode()
+  assert_eq(raw.len >= 80usize, true)
+  assert_eq(CachedSccRecord.decode(raw, sha), Some(rec))
+  let wrong_sha = Sha256.hash_hex(b"other_scc")
+  assert_eq(CachedSccRecord.decode(raw, wrong_sha) is None, true)
+  assert_eq(CachedSccRecord.decode(raw[0..79], sha) is None, true)
+  var tampered = raw.clone()
+  tampered[0] = b'X'
+  assert_eq(CachedSccRecord.decode(tampered, sha) is None, true)
+  var overflow_body = format(f"GPRV02\n{sha}\n18446744073709551616 0 0 0\n")
+  append_sha256_trailer(&overflow_body)
+  assert_eq(CachedSccRecord.decode(overflow_body, sha) is None, true)
+  assert_eq(decode_decl_line(b"18446744073709551616 0 0 foo") is None, true)
+}
+
+test "GPRF02 file record encode/decode round-trip and error paths" {
+  let sha = Sha256.hash_hex(b"file_key")
+  var decls: Vec<CachedDeclSummary> = Vec.new()
+  decls.push({ name: b"alpha".to_vec(), proved: 2, gkernel_ok: 2, failed: 0 })
+  let rec: CachedFileRecord = {
+    file_sha: sha.clone(),
+    total_proved: 2,
+    total_gkernel: 2,
+    total_failed: 0,
+    scc_count: 1,
+    decls,
+  }
+  let raw = rec.encode()
+  assert_eq(CachedFileRecord.decode(raw, sha), Some(rec))
+  let empty_rec: CachedFileRecord = {
+    file_sha: sha.clone(),
+    total_proved: 0,
+    total_gkernel: 0,
+    total_failed: 0,
+    scc_count: 0,
+    decls: Vec.new(),
+  }
+  let empty_raw = empty_rec.encode()
+  assert_eq(CachedFileRecord.decode(empty_raw, sha), Some(empty_rec))
+  assert_eq(CachedSccRecord.decode(raw, sha) is None, true)
+  var flipped = raw.clone()
+  flipped[raw.len - 2] = if flipped[raw.len - 2] == b'0' { b'1' } else { b'0' }
+  assert_eq(CachedFileRecord.decode(flipped, sha) is None, true)
+}
+
+test "GFP02 fingerprint record round-trip and integrity checks" {
+  let fp_key = Sha256.hash_hex(b"fp_key")
+  let spec_sha = Sha256.hash_hex(b"import_spec")
+  var deps: Vec<FpDepEntry> = Vec.new()
+  deps.push({
+    path: b"entry.gl".to_vec(),
+    size: 123,
+    ino: 456,
+    mtime_sec: 1700000000,
+    mtime_nsec: 42,
+    sha256: Sha256.hash_hex(b"entry_src"),
+    is_entry: true,
+    spec_api_hash: Vec.new(),
+  })
+  deps.push({
+    path: b"lib.gl".to_vec(),
+    size: 99,
+    ino: 789,
+    mtime_sec: 1700000001,
+    mtime_nsec: 7,
+    sha256: Sha256.hash_hex(b"lib_src"),
+    is_entry: false,
+    spec_api_hash: spec_sha.clone(),
+  })
+  let payload = b"report-payload-v1"
+  let raw = encode_fp_parts(fp_key, 1700000010, deps, payload)
+  if let Some(dec) = decode_fp_record(raw, fp_key) {
+    assert_eq(dec.saved_sec, 1700000010u64)
+    assert_eq(dec.deps.len, 2usize)
+    assert_eq(dec.deps[0], deps[0])
+    assert_eq(dec.deps[1], deps[1])
+    assert_eq(dec.payload.eq(payload), true)
+  } else {
+    assert_eq(true, false)
+  }
+  assert_eq(decode_fp_record(raw, b"short") is None, true)
+  assert_eq(decode_fp_record(raw, Sha256.hash_hex(b"other")) is None, true)
+  var bad = raw.clone()
+  bad[70] = bad[70] ^ 1
+  assert_eq(decode_fp_record(bad, fp_key) is None, true)
+}
+
+test "compute_decl_sccs partitions mutual recursion and preserves sig_sha on body-only edits" {
+  let src1 = b"def even = odd; def odd = even; def top = even + 1"
+  let src2 = b"def even = odd; def odd = even; def top = even + 2"
+  let d_even = Decl {
+    kind: .DkDef,
+    name: Some(b"even".to_vec()),
+    expr_body: Some(Expr { kind: .EkId(b"odd".to_vec()), span: Span { start: 11, end: 14, .. } }),
+    ..
+  }
+  let d_odd = Decl {
+    kind: .DkDef,
+    name: Some(b"odd".to_vec()),
+    expr_body: Some(Expr { kind: .EkId(b"even".to_vec()), span: Span { start: 26, end: 30, .. } }),
+    ..
+  }
+  let d_top = Decl {
+    kind: .DkDef,
+    name: Some(b"top".to_vec()),
+    expr_body: Some(Expr { kind: .EkId(b"even".to_vec()), span: Span { start: 42, end: 50, .. } }),
+    ..
+  }
+  var decls: Vec<Decl> = Vec.new()
+  decls.push(d_even.clone())
+  decls.push(d_odd)
+  decls.push(d_top.clone())
+  let file = File { decls, .. }
+  let imp_sha = Sha256.hash_hex(b"imports")
+  let sccs1 = compute_decl_sccs(file, src1, imp_sha)
+  let sccs2 = compute_decl_sccs(file, src2, imp_sha)
+  assert_eq(sccs1.len, 2usize)
+  assert_eq(sccs2.len, 2usize)
+  assert_eq(sccs1[0].decl_indices.len, 2usize)
+  assert_eq(sccs1[0].decl_indices[0], 0usize)
+  assert_eq(sccs1[0].decl_indices[1], 1usize)
+  assert_eq(sccs1[1].decl_indices.len, 1usize)
+  assert_eq(sccs1[1].decl_indices[0], 2usize)
+  assert_eq(sccs1[1].dep_sccs.len, 1usize)
+  assert_eq(sccs1[1].dep_sccs[0], 0usize)
+  assert_eq(sccs1[0].scc_sha.eq(sccs2[0].scc_sha), true)
+  assert_eq(sccs1[1].sig_sha.eq(sccs2[1].sig_sha), true)
+  assert_eq(sccs1[1].scc_sha.eq(sccs2[1].scc_sha), false)
+  let dk1 = compute_decl_cache_sha(sccs1[1].sig_sha, src1, d_top)
+  let dk2 = compute_decl_cache_sha(sccs2[1].sig_sha, src2, d_top)
+  assert_eq(dk1.eq(dk2), false)
+}
+
+test "compute_decl_sccs links EkDot method calls and invalidates callers on method edits" {
+  let src1 = b"ensures r > 0; ensures r > 1; x.helper(); T.helper(x)"
+  let src2 = b"ensures r > 9; ensures r > 1; x.helper(); T.helper(x)"
+  var c_t: Vec<Contract> = Vec.with_capacity(1)
+  c_t.push({
+    kind: .CkEnsures,
+    name: None,
+    expr: Expr { kind: .EkId(b"r".to_vec()), span: Span { start: 8, end: 13, .. } },
+  })
+  var c_u: Vec<Contract> = Vec.with_capacity(1)
+  c_u.push({
+    kind: .CkEnsures,
+    name: None,
+    expr: Expr { kind: .EkId(b"r".to_vec()), span: Span { start: 23, end: 28, .. } },
+  })
+  let d_t_helper = Decl { kind: .DkDef, name: Some(b"T.helper".to_vec()), contracts: c_t, .. }
+  let d_u_helper = Decl { kind: .DkDef, name: Some(b"U.helper".to_vec()), contracts: c_u, .. }
+  let dot_recv = Expr {
+    kind: .EkDot(
+      Expr { kind: .EkId(b"x".to_vec()), span: Span { start: 30, end: 31, .. } },
+      Member.MbName(Ident { name: b"helper".to_vec(), span: Span { start: 32, end: 38, .. } }),
+    ),
+    span: Span { start: 30, end: 38, .. },
+  }
+  let dot_static = Expr {
+    kind: .EkDot(
+      Expr { kind: .EkId(b"T".to_vec()), span: Span { start: 42, end: 43, .. } },
+      Member.MbName(Ident { name: b"helper".to_vec(), span: Span { start: 44, end: 50, .. } }),
+    ),
+    span: Span { start: 42, end: 50, .. },
+  }
+  let d_caller_recv = Decl {
+    kind: .DkDef,
+    name: Some(b"caller_recv".to_vec()),
+    expr_body: Some(Expr {
+      kind: .EkApp(dot_recv, Vec.new()),
+      span: Span { start: 30, end: 40, .. },
+    }),
+    ..
+  }
+  let d_caller_static = Decl {
+    kind: .DkDef,
+    name: Some(b"caller_static".to_vec()),
+    expr_body: Some(Expr {
+      kind: .EkApp(dot_static, Vec.new()),
+      span: Span { start: 42, end: 53, .. },
+    }),
+    ..
+  }
+  var decls: Vec<Decl> = Vec.with_capacity(4)
+  decls.push(d_t_helper)
+  decls.push(d_u_helper)
+  decls.push(d_caller_recv)
+  decls.push(d_caller_static)
+  let file = File { decls, .. }
+  let imp_sha = Sha256.hash_hex(b"imports")
+  let sccs1 = compute_decl_sccs(file, src1, imp_sha)
+  let sccs2 = compute_decl_sccs(file, src2, imp_sha)
+  assert_eq(sccs1.len, 4usize)
+  assert_eq(sccs2.len, 4usize)
+  var recv_scc1: DeclScc? = None
+  var recv_scc2: DeclScc? = None
+  var static_scc1: DeclScc? = None
+  var static_scc2: DeclScc? = None
+  var u_scc1: DeclScc? = None
+  var u_scc2: DeclScc? = None
+  for s in sccs1 {
+    if s.decl_indices.len == 1 {
+      if s.decl_indices[0] == 1 {
+        u_scc1 = Some(s.clone())
+      }
+      if s.decl_indices[0] == 2 {
+        recv_scc1 = Some(s.clone())
+      }
+      if s.decl_indices[0] == 3 {
+        static_scc1 = Some(s.clone())
+      }
+    }
+  }
+  for s in sccs2 {
+    if s.decl_indices.len == 1 {
+      if s.decl_indices[0] == 1 {
+        u_scc2 = Some(s.clone())
+      }
+      if s.decl_indices[0] == 2 {
+        recv_scc2 = Some(s.clone())
+      }
+      if s.decl_indices[0] == 3 {
+        static_scc2 = Some(s.clone())
+      }
+    }
+  }
+  var found_all = false
+  if let Some(r1) = recv_scc1 {
+    if let Some(r2) = recv_scc2 {
+      if let Some(st1) = static_scc1 {
+        if let Some(st2) = static_scc2 {
+          if let Some(u1) = u_scc1 {
+            if let Some(u2) = u_scc2 {
+              found_all = true
+              assert_eq(r1.dep_sccs.len, 2usize)
+              assert_eq(st1.dep_sccs.len, 1usize)
+              assert not r1.scc_sha.eq(r2.scc_sha)
+              assert not st1.scc_sha.eq(st2.scc_sha)
+              assert u1.scc_sha.eq(u2.scc_sha)
+            }
+          }
+        }
+      }
+    }
+  }
+  assert found_all
+}
+
+test "compute_decl_sccs separates field projections, imported statics, typed calls, and shadowing" {
+  let sp = Span { start: 0, end: 1, .. }
+  let mk_id = nm => Expr { kind: .EkId(Vec.from_slice(nm)), span: sp }
+  let mk_dot = (base, field) => {
+    Expr {
+      kind: .EkDot(base, Member.MbName(Ident { name: Vec.from_slice(field), span: sp })),
+      span: sp,
+    }
+  }
+  let mk_binder = (nm, ty_nm) => {
+    var names: Vec<Ident> = Vec.with_capacity(1)
+    names.push(Ident { name: Vec.from_slice(nm), span: sp })
+    Binder { kind: .BkExplicit, names, ty: Some(mk_id(ty_nm)), span: sp, .. }
+  }
+  var fields: Vec<FieldDecl> = Vec.with_capacity(2)
+  fields.push(FieldDecl {
+    name: Ident { name: b"depth".to_vec(), span: sp },
+    ty: mk_id(b"usize"),
+    ..
+  })
+  fields.push(FieldDecl {
+    name: Ident { name: b"items".to_vec(), span: sp },
+    ty: mk_id(b"Vec"),
+    ..
+  })
+  let d_struct = Decl { kind: .DkStruct, name: Some(b"Boxed".to_vec()), field_decls: fields, .. }
+  let d_boxed_new = Decl {
+    kind: .DkDef,
+    name: Some(b"Boxed.new".to_vec()),
+    expr_body: Some(Expr { kind: .EkApp(mk_dot(mk_id(b"Vec"), b"new"), Vec.new()), span: sp }),
+    ..
+  }
+  var b_m: Vec<Binder> = Vec.with_capacity(1)
+  b_m.push(mk_binder(b"m", b"Boxed"))
+  let d_boxed_depth = Decl {
+    kind: .DkDef,
+    name: Some(b"Boxed.depth".to_vec()),
+    binders: b_m.clone(),
+    expr_body: Some(mk_dot(mk_id(b"m"), b"depth")),
+    ..
+  }
+  let d_boxed_empty = Decl {
+    kind: .DkDef,
+    name: Some(b"Boxed.is_empty".to_vec()),
+    binders: b_m.clone(),
+    expr_body: Some(mk_dot(mk_dot(mk_id(b"m"), b"items"), b"len")),
+    ..
+  }
+  let d_other_new = Decl { kind: .DkDef, name: Some(b"Other.new".to_vec()), .. }
+  var b_o: Vec<Binder> = Vec.with_capacity(1)
+  b_o.push(mk_binder(b"o", b"Other"))
+  let d_other_push = Decl { kind: .DkDef, name: Some(b"Other.push".to_vec()), binders: b_o, .. }
+  var b_v: Vec<Binder> = Vec.with_capacity(1)
+  b_v.push(mk_binder(b"v", b"Vec"))
+  var vh_stmts: Vec<Stmt> = Vec.with_capacity(2)
+  vh_stmts.push(Stmt {
+    kind: .SkExpr(Expr { kind: .EkApp(mk_dot(mk_id(b"v"), b"push"), Vec.new()), span: sp }),
+    span: sp,
+    ..
+  })
+  vh_stmts.push(Stmt {
+    kind: .SkExpr(Expr { kind: .EkApp(mk_dot(mk_id(b"Vec"), b"new"), Vec.new()), span: sp }),
+    span: sp,
+    ..
+  })
+  let d_vec_helper = Decl {
+    kind: .DkDef,
+    name: Some(b"vec_helper".to_vec()),
+    binders: b_v.clone(),
+    body: Some(Block { stmts: vh_stmts, span: sp }),
+    ..
+  }
+  let d_prop_caller = Decl {
+    kind: .DkDef,
+    name: Some(b"prop_caller".to_vec()),
+    expr_body: Some(mk_dot(mk_id(b"x"), b"is_empty")),
+    ..
+  }
+  var inner_pats: Vec<Pattern> = Vec.with_capacity(1)
+  inner_pats.push(Pattern { kind: .PkVar(b"v".to_vec()), span: sp })
+  var arm_pats: Vec<Pattern> = Vec.with_capacity(1)
+  arm_pats.push(Pattern { kind: .PkCtor(b"Some".to_vec(), inner_pats), span: sp })
+  var arm_stmts: Vec<Stmt> = Vec.with_capacity(1)
+  arm_stmts.push(Stmt {
+    kind: .SkExpr(Expr { kind: .EkApp(mk_dot(mk_id(b"v"), b"push"), Vec.new()), span: sp }),
+    span: sp,
+    ..
+  })
+  var alts: Vec<Alt> = Vec.with_capacity(1)
+  alts.push(Alt { pats: arm_pats, body: Block { stmts: arm_stmts, span: sp }, .. })
+  var match_es: Vec<Expr> = Vec.with_capacity(1)
+  match_es.push(mk_id(b"opt"))
+  let d_shadow_caller = Decl {
+    kind: .DkDef,
+    name: Some(b"shadow_caller".to_vec()),
+    binders: b_v,
+    expr_body: Some(Expr { kind: .EkMatch(match_es, alts, Vec.new()), span: sp }),
+    ..
+  }
+  var decls: Vec<Decl> = Vec.with_capacity(9)
+  decls.push(d_struct)
+  decls.push(d_boxed_new)
+  decls.push(d_boxed_depth)
+  decls.push(d_boxed_empty)
+  decls.push(d_other_new)
+  decls.push(d_other_push)
+  decls.push(d_vec_helper)
+  decls.push(d_prop_caller)
+  decls.push(d_shadow_caller)
+  let file = File { decls, .. }
+  let sccs = compute_decl_sccs(file, b"src", Sha256.hash_hex(b"imp"))
+  assert_eq(sccs.len, 8usize)
+  for s in sccs {
+    assert_eq(s.decl_indices.len, 1usize)
+    let di = s.decl_indices[0]
+    if di == 1 or di == 2 or di == 3 or di == 6 { assert_eq(s.dep_sccs.len, 0usize) }
+    if di == 7 or di == 8 { assert_eq(s.dep_sccs.len, 1usize) }
+  }
+}
+
+test "cache session directory normalization, in-memory hits, and disk I/O edge cases" {
+  var off_pc = prove_cache_new(false, false, b"")
+  let sha = Sha256.hash_hex(b"disk_scc")
+  assert_eq(off_pc.enabled, false)
+  assert_eq(off_pc.exe_fp.len, 0usize)
+  assert_eq(prove_cache_lookup_scc(&off_pc, sha) is None, true)
+  assert_eq(prove_cache_lookup_file(off_pc, sha) is None, true)
+  assert_eq(prove_cache_lookup_fp(off_pc, sha) is None, true)
+  assert_eq(prove_cache_lookup_ast(off_pc, sha, false, sha) is None, true)
+  assert_eq(off_pc.hits, 0usize)
+  assert_eq(off_pc.misses, 0usize)
+  let norm1 = prove_cache_new(false, false, b"target/cache/prove")
+  let norm2 = prove_cache_new(false, false, b"target/cache/prove/")
+  assert_eq(norm1.cache_dir.eq(b"target/cache/prove/"), true)
+  assert_eq(norm2.cache_dir.eq(b"target/cache/prove/"), true)
+  assert_eq(norm1.meta_dir.eq(b"target/cache/meta/"), true)
+  var pc = prove_cache_new(true, false, b"target/cache/prove")
+  assert_eq(prove_cache_lookup_scc(&pc, sha) is None, true)
+  assert_eq(pc.misses, 1usize)
+  var dsum: Vec<CachedDeclSummary> = Vec.new()
+  dsum.push({ name: b"f".to_vec(), proved: 2, gkernel_ok: 2, failed: 0 })
+  prove_cache_store_scc(
+    &pc,
+    { scc_sha: sha.clone(), total_proved: 2, total_gkernel: 2, total_failed: 0, decls: dsum },
+  )
+  if let Some(hit) = prove_cache_lookup_scc(&pc, sha) {
+    assert_eq(hit.total_proved, 2usize)
+    assert_eq(hit.decls.len, 1usize)
+  } else {
+    assert_eq(true, false)
+  }
+  assert_eq(pc.hits, 1usize)
+  let other_sha = Sha256.hash_hex(b"other_scc")
+  assert_eq(prove_cache_lookup_scc(&pc, other_sha) is None, true)
+  assert_eq(pc.misses, 2usize)
+  assert_eq(pc_stat_file(b"") is None, true)
+  assert_eq(pc_stat_file(b"/nonexistent/godel/prove_cache_probe") is None, true)
+  let content = b"fn f() = 1\n"
+  let dep = pc_make_dep_entry(b"/nonexistent/godel/entry.gl", content)
+  assert_eq(dep.size, content.len as u64)
+  assert_eq(dep.is_entry, true)
+  assert_eq(dep.sha256.eq(Sha256.hash_hex(content)), true)
+  let spec_sha = Sha256.hash_hex(b"dep_spec")
+  let imp_dep = pc_make_dep_entry_ex(b"/nonexistent/godel/lib.gl", content, false, spec_sha)
+  assert_eq(imp_dep.is_entry, false)
+  assert_eq(imp_dep.spec_api_hash.eq(spec_sha), true)
+  assert_eq(prove_cache_lookup_fp(pc, b"short_key") is None, true)
+  assert_eq(prove_cache_lookup_file(pc, other_sha) is None, true)
+}

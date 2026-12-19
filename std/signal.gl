@@ -1,0 +1,912 @@
+//! Graceful-shutdown and deadline coordinator built directly on Linux syscalls
+//! (`std.sys`: `rt_sigaction`, `kill`, `getpid`, `nanosleep`, `mmap`,
+//! `mprotect`, `futex`) with `aarch64-linux` and `x86_64-linux` support and no
+//! libc wrappers.
+//!
+//! - `Signal.ignore_sigpipe()` installs `SIG_IGN` on `SIGPIPE` so writes to
+//!   closed peer sockets or pipes return `-EPIPE` instead of killing the process.
+//! - `Signal.install_shutdown_handler()` ignores `SIGPIPE` and registers a
+//!   lock-free, async-signal-safe W^X handler for `SIGINT` and `SIGTERM` backed
+//!   by a cache-line-aligned atomic `ShutdownToken` (`Send` and `Share`).
+//! - `ShutdownState` and `Deadline` carry monotonicity contracts across state
+//!   transitions and elapsed time.
+module std.signal
+import std.io.{IO}
+import std.slice
+import std.sync.{
+  Send,
+  Share,
+  atomic_fetch_add_u64,
+  atomic_load_u64,
+  atomic_store_u64,
+  clock_ns,
+  fn_addr_u64,
+  futex_wake,
+  jit_alloc_rx,
+  raw_alloc,
+  raw_load_u64,
+  raw_store_u64,
+  raw_store_u8,
+  slice_ptr,
+  tcb_self,
+}
+import std.sys.{
+  ArchUnsupported,
+  ArchX86_64,
+  SYS_MAP_ANONYMOUS,
+  SYS_MAP_PRIVATE,
+  SYS_PROT_EXEC,
+  SYS_PROT_READ,
+  SYS_PROT_WRITE,
+  Sys,
+  sys_getpid,
+  sys_kill,
+  sys_mmap,
+  sys_mprotect,
+  sys_munmap,
+  sys_nanosleep,
+  sys_rt_sigaction,
+}
+
+// Portable Linux Signal Numbers & TLS Slot
+inline const SIG_TLS_STATE_PTR: u64 = 1728
+inline const SIG_SIGSETSIZE: u64 = 8
+
+/// POSIX signal constants and graceful-shutdown handler operations.
+pub struct Signal {
+}
+
+impl Signal {
+  /// POSIX signal number `SIGINT` (`2`).
+  pub inline const SIGINT: i32 = 2
+
+  /// POSIX user-defined signal 1 (`SIGUSR1 = 10`).
+  pub inline const SIGUSR1: i32 = 10
+
+  /// POSIX user-defined signal 2 (`SIGUSR2 = 12`).
+  pub inline const SIGUSR2: i32 = 12
+
+  /// POSIX broken-pipe signal (`SIGPIPE = 13`).
+  pub inline const SIGPIPE: i32 = 13
+
+  /// POSIX signal number `SIGTERM` (`15`).
+  pub inline const SIGTERM: i32 = 15
+}
+
+// Errors
+/// Errors returned by POSIX signal configuration and delivery operations.
+pub enum SignalErr {
+  SigInvalidSignal
+  SigActionFailed(errno: i32)
+  SigKillFailed(errno: i32)
+  SigAllocFailed
+  SigUnsupportedBackend
+} deriving(Eq)
+
+// 1. Shutdown state machine and monotonicity theorems
+/// Lifecycle phase of a production service's graceful shutdown state machine.
+pub enum ShutdownPhase {
+  PhaseRunning
+  PhaseDraining
+  PhaseStopped
+} deriving(Eq)
+
+impl ShutdownPhase {
+  /// Ordinal rank of a `ShutdownPhase`: `Running = 0 < Draining = 1 < Stopped = 2`.
+  pub fn rank(p: ShutdownPhase) -> u8
+    ensures bounded: result <= 2
+    ensures running0: p == PhaseRunning ==> result == 0
+    ensures draining1: p == PhaseDraining ==> result == 1
+    ensures stopped2: p == PhaseStopped ==> result == 2
+  {
+    match p {
+      PhaseRunning => 0
+      PhaseDraining => 1
+      PhaseStopped => 2
+    }
+  }
+}
+
+/// Events observed by the graceful-shutdown coordinator.
+pub enum ShutdownEvent {
+  EvIgnoreSigpipe
+  EvSignal(sig: i32)
+  EvManualTrigger
+  EvDrainComplete
+} deriving(Eq)
+
+/// Pure specification model of the process shutdown coordinator state.
+pub struct ShutdownState {
+  phase: ShutdownPhase
+  triggered: bool
+  sigpipe_ignored: bool
+  last_signal: i32
+  signal_count: u64
+} deriving(Eq)
+
+impl ShutdownState {
+  /// Initial running state before any signal or shutdown trigger.
+  pub fn initial() -> ShutdownState
+    ensures running: result.phase == PhaseRunning and
+      result.triggered == false and result.sigpipe_ignored == false and result.signal_count == 0
+  {
+    {
+      phase: PhaseRunning,
+      triggered: false,
+      sigpipe_ignored: false,
+      last_signal: 0,
+      signal_count: 0,
+    }
+  }
+
+  /// Monotone state transition for graceful shutdown coordination.
+  /// Preserves `phase_monotone` (`Running -> Draining -> Stopped`),
+  /// `triggered_monotone`, `sigpipe_monotone`, `count_monotone`, and exact
+  /// per-event semantics (`ev_effect`).
+  @[allow(bool_simplifiable)]
+  pub fn step(s: ShutdownState, ev: ShutdownEvent) -> ShutdownState
+    ensures phase_monotone: ShutdownPhase.rank(result.phase) >= ShutdownPhase.rank(s.phase)
+    ensures triggered_monotone: s.triggered == true ==> result.triggered == true
+    ensures sigpipe_monotone: s.sigpipe_ignored == true ==> result.sigpipe_ignored == true
+    ensures count_monotone: result.signal_count >= s.signal_count
+    ensures ev_effect: match ev {
+      EvSignal(sig) => {
+        result.triggered == true and
+          result.last_signal == sig and ShutdownPhase.rank(result.phase) >= 1
+      }
+      EvManualTrigger => result.triggered == true and ShutdownPhase.rank(result.phase) >= 1
+      EvIgnoreSigpipe => result.sigpipe_ignored == true
+      EvDrainComplete => s.triggered == true ==> result.phase == PhaseStopped
+    }
+  {
+    let _r_old = ShutdownPhase.rank(s.phase)
+    match ev {
+      EvIgnoreSigpipe => { ...s, sigpipe_ignored: true }
+      EvSignal(sig) => {
+        let next_cnt: u64 = if s.signal_count < 4611686018427387903 {
+          s.signal_count + 1
+        } else {
+          s.signal_count
+        }
+        match s.phase {
+          PhaseRunning => {
+            let _r = ShutdownPhase.rank(PhaseDraining)
+            {
+              ...s,
+              phase: PhaseDraining,
+              triggered: true,
+              last_signal: sig,
+              signal_count: next_cnt,
+            }
+          }
+          PhaseDraining => {
+            let _r = ShutdownPhase.rank(PhaseDraining)
+            {
+              ...s,
+              phase: PhaseDraining,
+              triggered: true,
+              last_signal: sig,
+              signal_count: next_cnt,
+            }
+          }
+          PhaseStopped => {
+            let _r = ShutdownPhase.rank(PhaseStopped)
+            { ...s, phase: PhaseStopped, triggered: true, last_signal: sig, signal_count: next_cnt }
+          }
+        }
+      }
+      EvManualTrigger => {
+        match s.phase {
+          PhaseRunning => {
+            let _r = ShutdownPhase.rank(PhaseDraining)
+            { ...s, phase: PhaseDraining, triggered: true }
+          }
+          PhaseDraining => {
+            let _r = ShutdownPhase.rank(PhaseDraining)
+            { ...s, phase: PhaseDraining, triggered: true }
+          }
+          PhaseStopped => {
+            let _r = ShutdownPhase.rank(PhaseStopped)
+            { ...s, phase: PhaseStopped, triggered: true }
+          }
+        }
+      }
+      EvDrainComplete => {
+        if s.triggered == true {
+          let _r_stop = ShutdownPhase.rank(PhaseStopped)
+          { ...s, phase: PhaseStopped }
+        } else {
+          s
+        }
+      }
+    }
+  }
+
+  /// Composed 2-step shutdown monotonicity theorem (any pair of events `e1, e2`).
+  fn step2_monotone(s: ShutdownState, e1: ShutdownEvent, e2: ShutdownEvent) -> ShutdownState
+    ensures phase_monotone: ShutdownPhase.rank(result.phase) >= ShutdownPhase.rank(s.phase)
+    ensures triggered_monotone: s.triggered == true ==> result.triggered == true
+    ensures sigpipe_monotone: s.sigpipe_ignored == true ==> result.sigpipe_ignored == true
+    ensures count_monotone: result.signal_count >= s.signal_count
+  {
+    let s1 = ShutdownState.step(s, e1)
+    ShutdownState.step(s1, e2)
+  }
+
+  /// Verified idempotence & monotonicity of repeated OS shutdown signals (`SIGINT` + `SIGTERM`).
+  fn double_signal_monotone(s: ShutdownState, sig1: i32, sig2: i32) -> ShutdownState
+    ensures triggered: result.triggered == true
+    ensures last_sig: result.last_signal == sig2
+    ensures phase_at_least_draining: ShutdownPhase.rank(result.phase) >= 1
+    ensures count_ge: result.signal_count >= s.signal_count
+  {
+    let s1 = ShutdownState.step(s, EvSignal(sig1))
+    ShutdownState.step(s1, EvSignal(sig2))
+  }
+
+  /// Verified full production lifecycle: ignore `SIGPIPE` -> receive `SIGTERM` -> drain ->
+  /// `PhaseStopped`.
+  fn lifecycle_monotone() -> ShutdownState
+    ensures stopped: result.phase == PhaseStopped and
+      result.triggered == true and result.sigpipe_ignored == true
+  {
+    let s0 = ShutdownState.initial()
+    let s1 = ShutdownState.step(s0, EvIgnoreSigpipe)
+    let s2 = ShutdownState.step(s1, EvSignal(15))
+    ShutdownState.step(s2, EvDrainComplete)
+  }
+
+  /// Verified guard: `EvDrainComplete` is a no-op while shutdown is untriggered.
+  fn drain_requires_trigger(s: ShutdownState) -> ShutdownState
+    requires not_triggered: s.triggered == false
+    ensures unchanged: result.phase == s.phase and result.triggered == false
+  {
+    if s.triggered { s } else { s }
+  }
+}
+
+// 2. Monotonic deadline coordinator and theorems
+impl Deadline {
+  /// Saturating addition bounded by `4611686018427387903` (`~146 years` in nanoseconds).
+  fn sat_add_ns(a: u64, b: u64) -> u64
+    requires a_ok: a <= 4611686018427387903
+    requires b_ok: b <= 4611686018427387903
+    ensures ge_a: result >= a
+    ensures ge_b: result >= b
+    ensures bounded: result <= 4611686018427387903
+  {
+    if b > 4611686018427387903 - a { 4611686018427387903 } else { a + b }
+  }
+
+  /// Saturating conversion from milliseconds to nanoseconds (bounded by `4611686018427387903`).
+  fn ms_to_ns(ms: u64) -> u64
+    ensures bounded: result <= 4611686018427387903
+    ensures mono_small: ms <= 4611686018427 ==> result == ms * 1000000 and result >= ms
+  {
+    if ms > 4611686018427 { 4611686018427387903 } else { ms * 1000000 }
+  }
+}
+
+/// Monotonic nanosecond deadline anchored at `start_ns <= deadline_ns`.
+pub struct Deadline {
+  start_ns: u64
+  deadline_ns: u64
+} deriving(Eq)
+
+impl Deadline {
+  /// Construct a `Deadline` starting at `start_ns` with saturating duration `duration_ns`.
+  pub fn from_bounds(start_ns: u64, duration_ns: u64) -> Deadline
+    requires start_ok: start_ns <= 4611686018427387903
+    requires dur_ok: duration_ns <= 4611686018427387903
+    ensures valid: result.start_ns == start_ns and
+      result.deadline_ns >= start_ns and result.deadline_ns <= 4611686018427387903
+  {
+    { start_ns, deadline_ns: Deadline.sat_add_ns(start_ns, duration_ns) }
+  }
+
+  /// True iff `now_ns` has reached or passed `d.deadline_ns`.
+  @[allow(bool_simplifiable)]
+  pub fn is_expired_at(d: Deadline, now_ns: u64) -> bool
+    ensures expired_true: now_ns >= d.deadline_ns ==> result == true
+    ensures expired_false: now_ns < d.deadline_ns ==> result == false
+  {
+    if now_ns >= d.deadline_ns { true } else { false }
+  }
+
+  /// Remaining nanoseconds until `d.deadline_ns` at timestamp `now_ns` (clamped at `0`).
+  pub fn remaining_ns_at(d: Deadline, now_ns: u64) -> u64
+    ensures zero_when_expired: now_ns >= d.deadline_ns ==> result == 0
+    ensures pos_when_before: now_ns < d.deadline_ns ==>
+      result == d.deadline_ns - now_ns and result > 0
+  {
+    if now_ns >= d.deadline_ns { 0 } else { d.deadline_ns - now_ns }
+  }
+
+  /// Theorem: Deadline expiration is monotonically sticky as monotonic time advances (`t1 <= t2`).
+  fn check_expired_monotone(d: Deadline, t1: u64, t2: u64) -> bool
+    requires hle: t1 <= t2
+    requires hexp: t1 >= d.deadline_ns
+    ensures still_expired: result == true and t2 >= d.deadline_ns
+  { Deadline.is_expired_at(d, t2) }
+
+  /// Theorem: Remaining time is monotonically non-increasing (antitone) as time advances
+  /// (`t1 <= t2`).
+  fn check_remaining_antitone(d: Deadline, t1: u64, t2: u64) -> (u64, u64)
+    requires hle: t1 <= t2
+    ensures antitone: result.1 <= result.0
+  {
+    (Deadline.remaining_ns_at(d, t1), Deadline.remaining_ns_at(d, t2))
+  }
+
+  /// Theorem: A deadline is expired at `now_ns` iff its remaining time is `0`.
+  fn check_expired_iff_zero(d: Deadline, now_ns: u64) -> (bool, u64)
+    ensures expired_zero: now_ns >= d.deadline_ns ==> result.0 == true and result.1 == 0
+    ensures active_pos: now_ns < d.deadline_ns ==> result.0 == false and result.1 > 0
+  {
+    if now_ns >= d.deadline_ns {
+      (Deadline.is_expired_at(d, now_ns), Deadline.remaining_ns_at(d, now_ns))
+    } else {
+      (Deadline.is_expired_at(d, now_ns), Deadline.remaining_ns_at(d, now_ns))
+    }
+  }
+
+  /// Construct a live monotonic `Deadline` `duration_ns` nanoseconds from `clock_ns()`.
+  pub fn from_now_ns(duration_ns: u64) -> Deadline {
+    let now = clock_ns()
+    let d = now +% duration_ns
+    { start_ns: now, deadline_ns: if d < now { 4611686018427387903 } else { d } }
+  }
+
+  /// Construct a live monotonic `Deadline` `ms` milliseconds from `clock_ns()`.
+  pub fn from_now_ms(ms: u64) -> Deadline = Deadline.from_now_ns(Deadline.ms_to_ns(ms))
+
+  /// Check whether `d` has expired against the live monotonic clock (`clock_ns()`).
+  pub fn is_expired(self) -> bool = clock_ns() >= self.deadline_ns
+
+  /// Remaining nanoseconds until `d` expires against the live monotonic clock.
+  pub fn remaining_ns(self) -> u64 {
+    let now = clock_ns()
+    if now >= self.deadline_ns { 0 } else { self.deadline_ns - now }
+  }
+
+  /// Remaining milliseconds (rounded down) until `d` expires against the live monotonic clock.
+  pub fn remaining_ms(self) -> u64 = Deadline.remaining_ns(self) / 1000000
+}
+
+// 3. Verified AArch64 W^X Async-Signal-Safe Handler Encoder (21 instructions)
+/// Encode `movz x1, #imm16, lsl #0` (`0xd2800001 | (imm16 << 5)`).
+fn sig_enc_movz_x1(imm16: u32) -> u32
+  requires fits: imm16 <= 0xffff
+{
+  let sh = imm16 << 5
+  0xd2800001 | sh
+}
+
+/// Encode `movk x1, #imm16, lsl #(hw * 16)` (`hw in 1..3`).
+fn sig_enc_movk_x1(imm16: u32, hw: u32) -> u32
+  requires fits: imm16 <= 0xffff and hw >= 1 and hw <= 3
+{
+  let hbits = hw << 21
+  let ibits = imm16 << 5
+  0xf2800001 | hbits | ibits
+}
+
+/// Build the 21-instruction (84-byte) async-signal-safe AArch64 signal handler
+/// writing atomically to `state_addr` (process-wide across ALL threads):
+///   `state[+0]`  = `triggered` (`stlr 1`)
+///   `state[+8]`  = `last_signal` (`stlr x0`)
+///   `state[+16]` = `signal_mask` (`ldsetal (1 << (x0 & 63))`)
+///   `state[+24]` = `signal_count` (`ldaddal 1`)
+/// Followed by `futex(state_addr, FUTEX_WAKE_PRIVATE, 0x7fff)` and `ret`.
+fn sig_build_trampoline(state_addr: u64) -> [u32; 21]
+  ensures len_eq: result.len == 21
+  ensures ends_with_ret: result[20] == 0xd65f03c0
+{
+  let w0: u32 = state_addr as% u16 as u32
+  let w1: u32 = state_addr >> 16 as% u16 as u32
+  let w2: u32 = state_addr >> 32 as% u16 as u32
+  let w3: u32 = state_addr >> 48 as% u16 as u32
+  [
+    sig_enc_movz_x1(w0),
+    sig_enc_movk_x1(w1, 1),
+    sig_enc_movk_x1(w2, 2),
+    sig_enc_movk_x1(w3, 3),
+    0x91002022,
+    0xc89ffc40,
+    0x92401403,
+    0xd2800024,
+    0x9ac32084,
+    0x91004022,
+    0xf8e4305f,
+    0x91006022,
+    0xd2800023,
+    0xf8e3005f,
+    0xc89ffc23,
+    0xaa0103e0,
+    0xd2801021,
+    0xd28fffe2,
+    0xd2800c48,
+    0xd4000001,
+    0xd65f03c0,
+  ]
+}
+
+/// Build the 66-byte async-signal-safe x86_64 signal handler writing atomically to `state_addr`:
+///   `movabs r10, state_addr`
+///   `mov [r10+8], rdi` (`last_signal`)
+///   `lock or [r10+16], (1 << (edi & 63))` (`signal_mask`)
+///   `lock add [r10+24], 1` (`signal_count`)
+///   `mov qword [r10], 1` (`triggered`)
+///   `futex(r10, FUTEX_WAKE_PRIVATE, 0x7fffffff)` (`SYS_futex = 202`)
+///   `ret` (returns into `SA_RESTORER` `rt_sigreturn`)
+fn sig_build_x64_trampoline(state_addr: u64) -> [u8; 66]
+  ensures len_eq: result.len == 66
+  ensures ends_with_ret: result[65] == 0xc3
+{
+  [
+    0x49,
+    0xba,
+    state_addr as% u8,
+    state_addr >> 8 as% u8,
+    state_addr >> 16 as% u8,
+    state_addr >> 24 as% u8,
+    state_addr >> 32 as% u8,
+    state_addr >> 40 as% u8,
+    state_addr >> 48 as% u8,
+    state_addr >> 56 as% u8,
+    0x49,
+    0x89,
+    0x7a,
+    0x08,
+    0x89,
+    0xf9,
+    0x83,
+    0xe1,
+    0x3f,
+    0xb8,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    0x48,
+    0xd3,
+    0xe0,
+    0xf0,
+    0x49,
+    0x09,
+    0x42,
+    0x10,
+    0xf0,
+    0x49,
+    0x83,
+    0x42,
+    0x18,
+    0x01,
+    0x49,
+    0xc7,
+    0x02,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    0xb8,
+    0xca,
+    0x00,
+    0x00,
+    0x00,
+    0x4c,
+    0x89,
+    0xd7,
+    0xbe,
+    0x81,
+    0x00,
+    0x00,
+    0x00,
+    0xba,
+    0xff,
+    0xff,
+    0xff,
+    0x7f,
+    0x0f,
+    0x05,
+    0xc3,
+  ]
+}
+
+/// 7-byte x86_64 `SA_RESTORER` stub: `mov eax, 15 (SYS_rt_sigreturn); syscall`.
+fn sig_x64_restorer() -> [u8; 7]
+  ensures len_eq: result.len == 7
+{ [0xb8, 0x0f, 0x00, 0x00, 0x00, 0x0f, 0x05] }
+
+/// Fallback TLS-based async-signal-safe handler (used if W^X JIT pages are disallowed).
+fn sig_tls_handler(sig: u64) -> Unit {
+  let tcb = tcb_self()
+  if tcb != 0 {
+    let st = raw_load_u64(tcb +% SIG_TLS_STATE_PTR)
+    if st != 0 {
+      atomic_store_u64(st +% 8, sig)
+      let _ = atomic_fetch_add_u64(st +% 24, 1)
+      atomic_store_u64(st, 1)
+      let _ = futex_wake(st, 0x7fffffff)
+      ()
+    }
+  }
+}
+
+// 4. Lock-Free Atomic `ShutdownToken` (`Send` & `Share`)
+/// Lock-free atomic graceful-shutdown token (`Send` & `Share`).
+///
+/// On native AArch64 (`tcb_self() != 0`), backed by a 64-byte cache-line-aligned
+/// atomic state block shared across signal handlers, OS threads, and fibers.
+/// Under `--backend interp` (`tcb_self() == 0`), operates cleanly via `local_flag`.
+pub struct ShutdownToken {
+  state_addr: u64
+  local_flag: u64
+  local_sig: i32
+  local_count: u64
+}
+
+impl Send<ShutdownToken> {
+  fn send_ok() = ()
+}
+
+impl Share<ShutdownToken> {
+  fn share_ok() = ()
+}
+
+fn sig_alloc_state_block() -> u64 {
+  let addr = raw_alloc(64, 64)
+  if addr != 0 {
+    raw_store_u64(addr, 0)
+    raw_store_u64(addr +% 8, 0)
+    raw_store_u64(addr +% 16, 0)
+    raw_store_u64(addr +% 24, 0)
+    raw_store_u64(addr +% 32, 0)
+    raw_store_u64(addr +% 40, 0)
+    raw_store_u64(addr +% 48, 0)
+    raw_store_u64(addr +% 56, 0)
+  }
+  addr
+}
+
+impl ShutdownToken {
+  /// Create a standalone lock-free `ShutdownToken` (not yet triggered).
+  pub fn new() -> ShutdownToken ! Alloc {
+    let arch = Sys.arch()
+    if arch != ArchUnsupported {
+      let addr = sig_alloc_state_block()
+      { state_addr: addr, local_flag: 0, local_sig: 0, local_count: 0 }
+    } else {
+      { state_addr: 0, local_flag: 0, local_sig: 0, local_count: 0 }
+    }
+  }
+
+  /// Create a lightweight clone sharing the exact same underlying atomic shutdown state.
+  pub fn clone_handle(self) -> ShutdownToken {
+    {
+      state_addr: self.state_addr,
+      local_flag: self.local_flag,
+      local_sig: self.local_sig,
+      local_count: self.local_count,
+    }
+  }
+
+  /// Raw atomic state address (for sharing across threads/fibers).
+  pub fn addr(self) -> u64 = self.state_addr
+
+  /// Lock-free acquire-load checking whether graceful shutdown has been triggered.
+  pub fn is_triggered(self) -> bool {
+    let arch = Sys.arch()
+    if self.state_addr != 0 and arch != ArchUnsupported {
+      atomic_load_u64(self.state_addr) != 0
+    } else {
+      self.local_flag != 0
+    }
+  }
+
+  /// Return the last POSIX signal number observed (`SIGINT=2`, `SIGTERM=15`, or `0` if
+  /// manual/none).
+  pub fn last_signal(self) -> i32 {
+    let arch = Sys.arch()
+    if self.state_addr != 0 and arch != ArchUnsupported {
+      atomic_load_u64(self.state_addr +% 8) as% i32
+    } else {
+      self.local_sig
+    }
+  }
+
+  /// Return the bitmask of signals observed (`bit (sig & 63)`).
+  pub fn signal_mask(self) -> u64 {
+    let arch = Sys.arch()
+    if self.state_addr != 0 and arch != ArchUnsupported {
+      atomic_load_u64(self.state_addr +% 16)
+    } else {
+      0
+    }
+  }
+
+  /// Return the monotonic count of signals delivered to this token.
+  pub fn signal_count(self) -> u64 {
+    let arch = Sys.arch()
+    if self.state_addr != 0 and arch != ArchUnsupported {
+      atomic_load_u64(self.state_addr +% 24)
+    } else {
+      self.local_count
+    }
+  }
+
+  /// Manually trigger graceful shutdown on a shared `ShutdownToken` (lock-free, wakes waiters).
+  pub fn trigger_shared(self) {
+    let arch = Sys.arch()
+    if self.state_addr != 0 and arch != ArchUnsupported {
+      atomic_store_u64(self.state_addr, 1)
+      let _ = futex_wake(self.state_addr, 0x7fffffff)
+      ()
+    }
+  }
+
+  /// Trigger graceful shutdown (updates both atomic state on native and local state on interp).
+  pub fn trigger(mut self) {
+    self.local_flag = 1
+    let arch = Sys.arch()
+    if self.state_addr != 0 and arch != ArchUnsupported {
+      atomic_store_u64(self.state_addr, 1)
+      let _ = futex_wake(self.state_addr, 0x7fffffff)
+      ()
+    }
+  }
+}
+
+impl Deadline {
+  /// True iff either `tok` is triggered OR `d` has expired (ideal for graceful drain loops).
+  pub fn should_stop(self, tok: ShutdownToken) -> bool {
+    ShutdownToken.is_triggered(tok) or Deadline.is_expired(self)
+  }
+}
+
+// 5. Direct Portable Linux `rt_sigaction` / `kill` / `nanosleep` Coordinator
+impl Signal {
+  /// Validate a POSIX signal number (`1..=64`).
+  pub fn is_valid_signum(sig: i32) -> bool = sig >= 1 and sig <= 64
+}
+
+/// Pack a 2-word (`16`-byte) Linux `struct timespec { tv_sec, tv_nsec }`.
+fn sig_pack_timespec(secs: u64, nsecs: u64) -> [u8; 16]
+  ensures len_eq: result.len == 16
+{
+  [
+    secs as% u8,
+    secs >> 8 as% u8,
+    secs >> 16 as% u8,
+    secs >> 24 as% u8,
+    secs >> 32 as% u8,
+    secs >> 40 as% u8,
+    secs >> 48 as% u8,
+    secs >> 56 as% u8,
+    nsecs as% u8,
+    nsecs >> 8 as% u8,
+    nsecs >> 16 as% u8,
+    nsecs >> 24 as% u8,
+    nsecs >> 32 as% u8,
+    nsecs >> 40 as% u8,
+    nsecs >> 48 as% u8,
+    nsecs >> 56 as% u8,
+  ]
+}
+
+/// Install `handler_addr` (with optional `restorer_addr` for x86_64 `SA_RESTORER`)
+/// for POSIX signal `sig` via portable `rt_sigaction(sig, &sa, NULL, 8)`.
+fn sig_rt_sigaction_ex(sig: i32, handler_addr: u64, flags: u64, restorer_addr: u64) -> i64 {
+  if sig < 1 or sig > 64 {
+    return -22
+  }
+  let arch = Sys.arch()
+  let eff_flags = Sys.sigaction_flags_for(arch, flags, restorer_addr)
+  let sa = Sys.pack_sigaction(handler_addr, eff_flags, restorer_addr, 0)
+  sys_rt_sigaction(sig as% u64, slice_ptr(sa), 0, SIG_SIGSETSIZE)
+}
+
+/// Install `handler_addr` for POSIX signal `sig` via `rt_sigaction(sig, &sa, NULL, 8)`.
+fn sig_rt_sigaction_raw(sig: i32, handler_addr: u64, flags: u64) -> i64 {
+  sig_rt_sigaction_ex(sig, handler_addr, flags, 0)
+}
+
+impl Signal {
+  /// Set `SIGPIPE (13)` disposition to `SIG_IGN` so writes to broken TCP sockets or
+  /// closed pipes cleanly return `-EPIPE` instead of terminating the process.
+  pub fn ignore_sigpipe() -> Result<Unit, SignalErr> ! IO {
+    let arch = Sys.arch()
+    if arch == ArchUnsupported {
+      return Err(SigUnsupportedBackend)
+    }
+    let r = sig_rt_sigaction_raw(13, 1, 0)
+    if r < 0 {
+      return Err(SigActionFailed(0 -% r as% i32))
+    }
+    Ok()
+  }
+}
+
+fn sig_get_or_init_handler(st: u64) -> u64 {
+  let existing = raw_load_u64(st +% 40)
+  if existing != 0 {
+    return existing
+  }
+  let words = sig_build_trampoline(st)
+  let rx = jit_alloc_rx(words)
+  let h = if rx != 0 { rx } else { fn_addr_u64(sig_tls_handler, 1) }
+  raw_store_u64(st +% 40, h)
+  h
+}
+
+/// Allocate a strict W^X x86_64 code page containing the 66-byte atomic handler at `+0`
+/// and the 7-byte `rt_sigreturn` `SA_RESTORER` stub at `+80`. Returns `(handler, restorer)` or
+/// `(0, 0)`.
+fn sig_alloc_x64_wx_handler(st: u64) -> (u64, u64) {
+  let prot_rw = SYS_PROT_READ | SYS_PROT_WRITE
+  let map_flags = SYS_MAP_PRIVATE | SYS_MAP_ANONYMOUS
+  let page_i = sys_mmap(0, 4096, prot_rw, map_flags, 0xffffffffffffffff, 0)
+  if page_i < 0 and page_i > -4096 {
+    return (0, 0)
+  }
+  let page = page_i as% u64
+  let code = sig_build_x64_trampoline(st)
+  var i: usize = 0
+  while i < 66
+      invariant hi: i <= 66 and code.len == 66
+      decreases 66 - i {
+    raw_store_u8(page +% (i as u64), code[i])
+    i += 1
+  }
+  let rest = sig_x64_restorer()
+  var j: usize = 0
+  while j < 7
+      invariant hj: j <= 7 and rest.len == 7
+      decreases 7 - j {
+    raw_store_u8(page +% 80 +% (j as u64), rest[j])
+    j += 1
+  }
+  let prot_rx = SYS_PROT_READ | SYS_PROT_EXEC
+  let mp = sys_mprotect(page, 4096, prot_rx)
+  if mp < 0 {
+    let _ = sys_munmap(page, 4096)
+    return (0, 0)
+  }
+  (page, page +% 80)
+}
+
+impl Signal {
+  /// Install the production graceful-shutdown handler:
+  ///   1. Sets `SIGPIPE (13)` -> `SIG_IGN` (prevents broken-socket death),
+  ///   2. Allocates (or reuses) the cache-line-aligned atomic shutdown state block,
+  ///   3. Emits a W^X async-signal-safe handler (AArch64 LSE on `aarch64-linux`,
+  ///      or x86_64 `LOCK` + `SA_RESTORER` `rt_sigreturn` on `x86_64-linux`),
+  ///   4. Installs it on `SIGINT (2)` and `SIGTERM (15)` via `rt_sigaction`,
+  ///   5. Returns the live `ShutdownToken`.
+  pub fn install_shutdown_handler() -> Result<ShutdownToken, SignalErr> ! {IO, Alloc} {
+    let arch = Sys.arch()
+    if arch == ArchUnsupported {
+      return Err(SigUnsupportedBackend)
+    }
+    let r_pipe = sig_rt_sigaction_raw(13, 1, 0)
+    if r_pipe < 0 {
+      return Err(SigActionFailed(0 -% r_pipe as% i32))
+    }
+    if arch == ArchX86_64 {
+      let st = sig_alloc_state_block()
+      if st == 0 {
+        return Err(SigAllocFailed)
+      }
+      atomic_store_u64(st +% 32, 1)
+      let (h_addr, r_addr) = sig_alloc_x64_wx_handler(st)
+      if h_addr == 0 or r_addr == 0 {
+        return Err(SigAllocFailed)
+      }
+      raw_store_u64(st +% 40, h_addr)
+      let r_int = sig_rt_sigaction_ex(2, h_addr, 0, r_addr)
+      if r_int < 0 {
+        return Err(SigActionFailed(0 -% r_int as% i32))
+      }
+      let r_term = sig_rt_sigaction_ex(15, h_addr, 0, r_addr)
+      if r_term < 0 {
+        return Err(SigActionFailed(0 -% r_term as% i32))
+      }
+      return Ok({ state_addr: st, local_flag: 0, local_sig: 0, local_count: 0 })
+    }
+    let tcb = tcb_self()
+    if tcb == 0 {
+      return Err(SigUnsupportedBackend)
+    }
+    var st = raw_load_u64(tcb +% SIG_TLS_STATE_PTR)
+    if st == 0 {
+      st = sig_alloc_state_block()
+      if st == 0 {
+        return Err(SigAllocFailed)
+      }
+      raw_store_u64(tcb +% SIG_TLS_STATE_PTR, st)
+    }
+    atomic_store_u64(st +% 32, 1)
+    let handler_addr = sig_get_or_init_handler(st)
+    let r_int = sig_rt_sigaction_raw(2, handler_addr, 0)
+    if r_int < 0 {
+      return Err(SigActionFailed(0 -% r_int as% i32))
+    }
+    let r_term = sig_rt_sigaction_raw(15, handler_addr, 0)
+    if r_term < 0 {
+      return Err(SigActionFailed(0 -% r_term as% i32))
+    }
+    Ok({ state_addr: st, local_flag: 0, local_sig: 0, local_count: 0 })
+  }
+
+  /// Return the current OS process ID (`getpid`), or `0` on interpreter.
+  pub fn current_pid() -> i32 {
+    let arch = Sys.arch()
+    if arch == ArchUnsupported { 0 } else { sys_getpid() as% i32 }
+  }
+
+  /// Send POSIX signal `sig` to process `pid` via `kill(pid, sig)`.
+  pub fn send_signal(pid: i32, sig: i32) -> Result<Unit, SignalErr> ! IO {
+    if not Signal.is_valid_signum(sig) {
+      return Err(SigInvalidSignal)
+    }
+    let arch = Sys.arch()
+    if arch == ArchUnsupported {
+      return Err(SigUnsupportedBackend)
+    }
+    let r = sys_kill(pid as% u64, sig as% u64)
+    if r < 0 {
+      return Err(SigKillFailed(0 -% r as% i32))
+    }
+    Ok()
+  }
+
+  /// Sleep up to `ms` milliseconds via `nanosleep` (returns early on signal delivery `EINTR`).
+  pub fn sleep_ms(ms: u64) {
+    let arch = Sys.arch()
+    if arch == ArchUnsupported or ms == 0 {
+      return ()
+    }
+    let secs: u64 = ms / 1000
+    let nsecs: u64 = ms % 1000 * 1000000
+    let ts = sig_pack_timespec(secs, nsecs)
+    let _ = sys_nanosleep(slice_ptr(ts), 0)
+    ()
+  }
+}
+
+impl ShutdownToken {
+  /// Wait until `tok` is triggered or `timeout_ms` elapses.
+  /// Returns `true` if shutdown was triggered, `false` on deadline timeout.
+  pub fn wait_timeout_ms(tok: ShutdownToken, timeout_ms: u64) -> bool {
+    if ShutdownToken.is_triggered(tok) {
+      return true
+    }
+    let arch = Sys.arch()
+    if arch == ArchUnsupported {
+      return false
+    }
+    let dl = Deadline.from_now_ms(timeout_ms)
+    var spins: usize = 0
+    while not ShutdownToken.is_triggered(tok) and not Deadline.is_expired(dl) and spins < 1000000
+        decreases 1000000 - spins {
+      spins += 1
+      let rem_ms = Deadline.remaining_ms(dl)
+      let step_ms: u64 = if rem_ms == 0 { 1 } else if rem_ms > 10 { 10 } else { rem_ms }
+      Signal.sleep_ms(step_ms)
+    }
+    ShutdownToken.is_triggered(tok)
+  }
+}
+
+test "std.signal signum validation, ShutdownToken trigger, and current_pid" {
+  assert_eq(Signal.is_valid_signum(2), true)
+  assert_eq(Signal.is_valid_signum(15), true)
+  assert_eq(Signal.is_valid_signum(0), false)
+  assert_eq(Signal.is_valid_signum(999), false)
+  var tok = ShutdownToken.new()
+  assert_eq(tok.is_triggered(), false)
+  tok.trigger()
+  assert_eq(tok.is_triggered(), true)
+  assert_eq(tok.wait_timeout_ms(1), true)
+  assert_ne(Signal.current_pid(), -1 as i32)
+}

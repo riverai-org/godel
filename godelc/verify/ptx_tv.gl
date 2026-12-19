@@ -1,0 +1,1721 @@
+//! Symbolic PTX basic-block translation validator (`--bake=gpu` safety gate).
+//!
+//! Symbolically executes `(base, cand)` PTX modules block-by-block into a single hash-consed
+//! DAG so equal node IDs witness semantic equivalence. Certifies cache-hint erasure,
+//! commutative/associative rewrites, and pure read-only global load reordering while rejecting
+//! unsafe `.nc` hints on written buffers, mismatched effect chains, or divergent live-outs.
+module godelc.verify.ptx_tv
+import std.seq
+import std.slice.*
+import std.text
+import std.vec.*
+
+struct Node {
+  op: u64
+  a0: u32
+  a1: u32
+  a2: u32
+  a3: u32
+} deriving(Copy, Eq)
+
+struct Dag {
+  nodes: Vec<Node>
+  tab: Vec<u32>
+  full: bool
+}
+
+/// One open-addressed slot in `RegMap` (`key == 0` is empty).
+struct RegSlot {
+  key: u64
+  val: u32
+  gen: u32
+} deriving(Copy, Eq)
+
+/// Register / root map: open addressing on 64-bit name hashes with O(1) generation clear.
+struct RegMap {
+  slots: Vec<RegSlot>
+  full: bool
+}
+
+/// Per-block symbolic summary in a `Prog`.
+struct BlockSummary {
+  label: u64
+  term: u32
+  eff: u32
+  def_lo: u32
+  def_hi: u32
+} deriving(Copy, Eq)
+
+/// One live-out register definition recorded in a block.
+struct RegDef {
+  key: u64
+  val: u32
+} deriving(Copy, Eq)
+
+struct Prog {
+  blocks: Vec<BlockSummary>
+  defs: Vec<RegDef>
+  decl: u64
+  insts: u32
+  nc_unsafe: u32
+  pure_loads: u32
+  effects: u32
+}
+
+const TAB_SIZE: usize = 16384
+const TAB_MASK: usize = 16383
+
+fn NONE() -> u32 = 0xffffffff
+
+/// FNV-1a over `src[lo..hi)` (clipped to `src`), continuing from `h0`.
+fn fnv_more(h0: u64, src: Slice<u8>, lo: usize, hi: usize) -> u64 {
+  let e = if hi < src.len { hi } else { src.len }
+  var h = h0
+  for i in lo..e {
+    h = (h ^ (src[i] as u64)) *% 0x100000001b3
+  }
+  h
+}
+
+fn fnv_span(src: Slice<u8>, lo: usize, hi: usize) -> u64 {
+  fnv_more(0xcbf29ce484222325, src, lo, hi) | 1
+}
+
+fn fnv_str(s: str) -> u64 = fnv_span(s.as_bytes, 0, s.len)
+
+fn mix(h: u64, x: u64) -> u64 {
+  var z = (h ^ x) *% 0x9e3779b97f4a7c15
+  z = (z ^ (z >> 29)) *% 0xbf58476d1ce4e5b9
+  z ^ (z >> 32)
+}
+
+fn node_eq(n: Node, op: u64, a0: u32, a1: u32, a2: u32, a3: u32) -> bool {
+  n.op == op and n.a0 == a0 and n.a1 == a1 and n.a2 == a2 and n.a3 == a3
+}
+
+impl Dag {
+  fn new() -> Dag ! Alloc {
+    { nodes: Vec.with_capacity(8192), tab: Vec.filled(TAB_SIZE, NONE()), full: false }
+  }
+
+  /// Hash-consed node constructor: structurally equal nodes share one id.
+  fn node(mut self, op: u64, a0: u32, a1: u32, a2: u32, a3: u32) -> u32 ! Alloc {
+    if self.tab.is_empty {
+      self.full = true
+      return NONE()
+    }
+    var slot = (mix(
+      mix(mix(op, a0 as u64 | ((a1 as u64) << 32)), a2 as u64 | ((a3 as u64) << 32)),
+      7,
+    ) as usize) & TAB_MASK
+    var probes: usize = 0
+    var res = NONE()
+    while probes < self.tab.len and res == NONE()
+        decreases self.tab.len - probes {
+      if slot >= self.tab.len {
+        slot = 0
+      }
+      let id = self.tab[slot]
+      if id == NONE() and self.nodes.len < 0x7fffffff {
+        let nid = self.nodes.len as u32
+        self.nodes.push({ op, a0, a1, a2, a3 })
+        self.tab[slot] = nid
+        res = nid
+      } else if id as usize < self.nodes.len and
+        node_eq(self.nodes[id as usize], op, a0, a1, a2, a3) {
+        res = id
+      } else {
+        slot = (slot + 1) & TAB_MASK
+      }
+      probes += 1
+    }
+    if res == NONE() {
+      self.full = true
+    }
+    res
+  }
+
+  /// A leaf carrying a 64-bit payload (register-in, immediate, symbol, label).
+  fn leaf(mut self, tag: u64, payload: u64) -> u32 ! Alloc {
+    self.node(tag, payload & 0xffffffff as u32, payload >> 32 as u32, NONE(), NONE())
+  }
+}
+
+impl RegMap {
+  fn new(bits: u64) -> RegMap ! Alloc {
+    let n = 1 << bits as usize
+    { slots: Vec.filled(n, { key: 0, val: NONE(), gen: 0 }), full: false }
+  }
+
+  fn slot(self, k: u64, g: u32) -> (usize, bool) {
+    let n = self.slots.len
+    if n == 0 {
+      return (0, false)
+    }
+    var s = (mix(k, 3) as usize) & (n - 1)
+    var probes: usize = 0
+    var found = false
+    while probes < n and not found
+        decreases n - probes {
+      if s >= n {
+        s = 0
+      }
+      let cur = self.slots[s]
+      if cur.key == k or cur.key == 0 or cur.gen != g {
+        found = true
+      } else {
+        s = (s + 1) & (n - 1)
+      }
+      probes += 1
+    }
+    (s, found)
+  }
+
+  /// Value of `k` if it was set in generation `g`, else NONE.
+  fn get(self, k: u64, g: u32) -> u32 {
+    let (s, ok) = self.slot(k, g)
+    if ok and s < self.slots.len {
+      let cur = self.slots[s]
+      if cur.key == k and cur.gen == g { cur.val } else { NONE() }
+    } else {
+      NONE()
+    }
+  }
+
+  fn set(mut self, k: u64, v: u32, g: u32) {
+    let (s, ok) = self.slot(k, g)
+    if ok and s < self.slots.len {
+      self.slots[s] = { key: k, val: v, gen: g }
+    } else {
+      self.full = true
+    }
+  }
+}
+
+// Line tokenizer: every PTX instruction line becomes (pred, opcode span, operand spans).
+fn is_ws(c: u8) -> bool = c == b' ' or c == b'\t' or c == b'\r'
+
+struct Line {
+  lo: usize
+  hi: usize
+}
+
+/// Operand spans of `src[lo..hi)` split at top-level commas (braces and brackets nest).
+fn split_ops(src: Slice<u8>, lo: usize, hi: usize, mut out: Vec<usize>) ! Alloc {
+  out.clear()
+  var depth: u32 = 0
+  var s = lo
+  var i = lo
+  while i < hi and i < src.len
+      decreases hi - i {
+    let c = src[i]
+    if (c == b'{' or c == b'[') and depth < 65536 {
+      depth += 1
+    }
+    if (c == b'}' or c == b']') and depth > 0 {
+      depth -= 1
+    }
+    if c == b',' and depth == 0 {
+      push_trim(src, s, i, &out)
+      s = i + 1
+    }
+    i += 1
+  }
+  if s < hi { push_trim(src, s, hi, &out) }
+}
+
+/// `[lo, hi)` without surrounding whitespace, clipped to `src`.
+fn trim_span(src: Slice<u8>, lo: usize, hi: usize) -> (usize, usize) {
+  let e = if hi < src.len { hi } else { src.len }
+  var a = if lo < e { lo } else { e }
+  var b = e
+  while a < b and is_ws(src[a])
+      decreases b - a {
+    a += 1
+  }
+  while b > a and is_ws(src[b - 1])
+      decreases b - a {
+    b -= 1
+  }
+  (a, b)
+}
+
+fn push_trim(src: Slice<u8>, lo: usize, hi: usize, mut out: Vec<usize>) ! Alloc {
+  let (a, b) = trim_span(src, lo, hi)
+  out.push(a)
+  out.push(b)
+}
+
+fn starts(src: Slice<u8>, lo: usize, hi: usize, s: str) -> bool {
+  let sb = s.as_bytes
+  if hi < lo or lo > src.len or hi > src.len or hi - lo < sb.len {
+    return false
+  }
+  var k: usize = 0
+  while k < sb.len and lo + k < src.len and src[lo + k] == sb[k]
+      decreases sb.len - k {
+    k += 1
+  }
+  k == sb.len
+}
+
+fn find_byte(src: Slice<u8>, lo: usize, hi: usize, b: u8) -> usize {
+  var i = lo
+  while i < hi and i < src.len and src[i] != b
+      decreases hi - i {
+    i += 1
+  }
+  i
+}
+
+/// Normalised opcode hash: drop cache / eviction / prefetch qualifiers. Returns (hash, had_nc,
+/// had_cache_hint).
+fn norm_op(src: Slice<u8>, lo: usize, hi: usize) -> (u64, bool, bool) {
+  var h: u64 = 0xcbf29ce484222325
+  var nc = false
+  var hint = false
+  var s = lo
+  while s < hi
+      decreases hi - s {
+    var e = s + 1
+    while e < hi and e < src.len and src[e] != b'.'
+        invariant e > s
+        decreases hi - e {
+      e += 1
+    }
+    if e > hi {
+      e = hi
+    }
+    let seg_lo = if s > lo { s + 1 } else { s }
+    let drop = starts(src, seg_lo, e, "L1::") or
+      starts(src, seg_lo, e, "L2::") or
+        seg_is(src, seg_lo, e, "ca") or
+          seg_is(src, seg_lo, e, "cg") or
+            seg_is(src, seg_lo, e, "cs") or
+              seg_is(src, seg_lo, e, "lu") or
+                seg_is(src, seg_lo, e, "wb") or
+                  seg_is(src, seg_lo, e, "wt") or seg_is(src, seg_lo, e, "nc")
+    if seg_is(src, seg_lo, e, "nc") {
+      nc = true
+    }
+    if seg_is(src, seg_lo, e, "L2::cache_hint") {
+      hint = true
+    }
+    if not drop {
+      h = (fnv_more(h, src, seg_lo, e) ^ 46) *% 0x100000001b3
+    }
+    s = e
+  }
+  (h | 1, nc, hint)
+}
+
+fn seg_is(src: Slice<u8>, lo: usize, hi: usize, s: str) -> bool {
+  hi >= lo and hi - lo == s.len and starts(src, lo, hi, s)
+}
+
+// Opcode classes
+/// Effects that define no destination register.
+fn no_dst(src: Slice<u8>, lo: usize, hi: usize) -> bool {
+  starts(src, lo, hi, "st.") or
+    starts(src, lo, hi, "bar") or
+      starts(src, lo, hi, "red.") or
+        starts(src, lo, hi, "membar") or
+          starts(src, lo, hi, "fence") or
+            starts(src, lo, hi, "prefetch") or
+              starts(src, lo, hi, "trap") or
+                starts(src, lo, hi, "exit") or
+                  starts(src, lo, hi, "nanosleep") or
+                    starts(src, lo, hi, "griddepcontrol") or
+                      starts(src, lo, hi, "cp.") or
+                        starts(src, lo, hi, "tcgen05.st") or starts(src, lo, hi, "stmatrix")
+}
+
+fn has_volatile_ld_qual(src: Slice<u8>, lo: usize, hi: usize) -> bool {
+  if not starts(src, lo, hi, "ld.") {
+    return false
+  }
+  var s = lo
+  while s < hi
+      decreases hi - s {
+    var e = s + 1
+    while e < hi and e < src.len and src[e] != b'.'
+        invariant e > s
+        decreases hi - e {
+      e += 1
+    }
+    if e > hi {
+      e = hi
+    }
+    let seg_lo = if s > lo { s + 1 } else { s }
+    if seg_is(src, seg_lo, e, "cv") or
+      seg_is(src, seg_lo, e, "volatile") or
+        seg_is(src, seg_lo, e, "acquire") or seg_is(src, seg_lo, e, "relaxed") {
+      return true
+    }
+    s = e
+  }
+  false
+}
+
+fn effectful(src: Slice<u8>, lo: usize, hi: usize) -> bool {
+  starts(src, lo, hi, "st.") or
+    starts(src, lo, hi, "bar") or
+      starts(src, lo, hi, "shfl") or
+        starts(src, lo, hi, "atom") or
+          starts(src, lo, hi, "red.") or
+            starts(src, lo, hi, "membar") or
+              starts(src, lo, hi, "fence") or
+                starts(src, lo, hi, "vote") or
+                  starts(src, lo, hi, "match") or
+                    starts(src, lo, hi, "redux") or
+                      starts(src, lo, hi, "cp.") or
+                        starts(src, lo, hi, "mbarrier") or
+                          starts(src, lo, hi, "tcgen05") or
+                            starts(src, lo, hi, "wgmma") or
+                              starts(src, lo, hi, "activemask") or
+                                starts(src, lo, hi, "trap") or
+                                  starts(src, lo, hi, "exit") or
+                                    starts(src, lo, hi, "nanosleep") or
+                                      starts(src, lo, hi, "elect") or
+                                        starts(src, lo, hi, "prefetch") or
+                                          starts(src, lo, hi, "griddepcontrol") or
+                                            starts(src, lo, hi, "stmatrix") or
+                                              starts(src, lo, hi, "ldmatrix") or
+                                                starts(src, lo, hi, "clock") or
+                                                  starts(src, lo, hi, "mov.u32 %clock") or
+                                                    starts(src, lo, hi, "mapa") or
+                                                      has_volatile_ld_qual(src, lo, hi)
+}
+
+fn is_store_like(src: Slice<u8>, lo: usize, hi: usize) -> bool {
+  starts(src, lo, hi, "st.global") or
+    starts(src, lo, hi, "st.") and
+      not starts(src, lo, hi, "st.shared") and not starts(src, lo, hi, "st.local") or
+      starts(src, lo, hi, "atom") or
+        starts(src, lo, hi, "red.") or
+          starts(src, lo, hi, "cp.reduce.") or starts(src, lo, hi, "cp.async.bulk.global")
+}
+
+/// Integer associative-commutative trees (exact modulo 2^n) — always flattened.
+fn int_ac(src: Slice<u8>, lo: usize, hi: usize) -> bool {
+  let ac = starts(src, lo, hi, "add.u") or
+    starts(src, lo, hi, "add.s") or
+      starts(src, lo, hi, "xor.") or starts(src, lo, hi, "and.") or starts(src, lo, hi, "or.")
+  ac and not starts(src, lo, hi, "add.sat")
+}
+
+fn fp_add(src: Slice<u8>, lo: usize, hi: usize) -> bool {
+  starts(src, lo, hi, "add.rn.f32") or
+    starts(src, lo, hi, "add.f32") or
+      starts(src, lo, hi, "add.rn.f64") or starts(src, lo, hi, "add.f64")
+}
+
+/// Opcode class bits, computed once per instruction with a first-byte dispatch.
+fn C_EFF() -> u32 = 1
+
+fn C_NODST() -> u32 = 2
+
+fn C_COMM() -> u32 = 4
+
+fn C_INTAC() -> u32 = 8
+
+fn C_FPADD() -> u32 = 16
+
+fn C_FMA() -> u32 = 32
+
+fn is_known_pure_op(src: Slice<u8>, lo: usize, hi: usize) -> bool {
+  starts(src, lo, hi, "mov.") or
+    starts(src, lo, hi, "add.") or
+      starts(src, lo, hi, "sub.") or
+        starts(src, lo, hi, "mul.") or
+          starts(src, lo, hi, "mad.") or
+            starts(src, lo, hi, "fma.") or
+              starts(src, lo, hi, "div.") or
+                starts(src, lo, hi, "rem.") or
+                  starts(src, lo, hi, "abs.") or
+                    starts(src, lo, hi, "neg.") or
+                      starts(src, lo, hi, "min.") or
+                        starts(src, lo, hi, "max.") or
+                          starts(src, lo, hi, "rcp.") or
+                            starts(src, lo, hi, "sqrt.") or
+                              starts(src, lo, hi, "rsqrt.") or
+                                starts(src, lo, hi, "sin.") or
+                                  starts(src, lo, hi, "cos.") or
+                                    starts(src, lo, hi, "lg2.") or
+                                      starts(src, lo, hi, "ex2.") or
+                                        starts(src, lo, hi, "tanh.") or
+                                          starts(src, lo, hi, "and.") or
+                                            starts(src, lo, hi, "or.") or
+                                              starts(src, lo, hi, "xor.") or
+                                                starts(src, lo, hi, "not.") or
+                                                  starts(src, lo, hi, "cnot.") or
+                                                    starts(src, lo, hi, "lop3.") or
+                                                      starts(src, lo, hi, "shl.") or
+                                                        starts(src, lo, hi, "shr.") or
+                                                          starts(src, lo, hi, "shf.") or
+                                                            starts(src, lo, hi, "prmt.") or
+                                                              starts(src, lo, hi, "bfe.") or
+                                                                starts(src, lo, hi, "bfi.") or
+                                                                  starts(src, lo, hi, "brev.") or
+                                                                    starts(src, lo, hi, "popc.") or
+                                                                      starts(
+                                                                        src,
+                                                                        lo,
+                                                                        hi,
+                                                                        "clz.",
+                                                                      ) or
+                                                                        starts(
+                                                                          src,
+                                                                          lo,
+                                                                          hi,
+                                                                          "bfind.",
+                                                                        ) or
+                                                                          starts(
+                                                                            src,
+                                                                            lo,
+                                                                            hi,
+                                                                            "fns.",
+                                                                          ) or
+                                                                            starts(
+                                                                              src,
+                                                                              lo,
+                                                                              hi,
+                                                                              "dp4a.",
+                                                                            ) or
+                                                                              starts(
+                                                                                src,
+                                                                                lo,
+                                                                                hi,
+                                                                                "dp2a.",
+                                                                              ) or
+                                                                                starts(
+                                                                                  src,
+                                                                                  lo,
+                                                                                  hi,
+                                                                                  "setp.",
+                                                                                ) or
+                                                                                  starts(
+                                                                                    src,
+                                                                                    lo,
+                                                                                    hi,
+                                                                                    "set.",
+                                                                                  ) or
+                                                                                    starts(
+                                                                                      src,
+                                                                                      lo,
+                                                                                      hi,
+                                                                                      "selp.",
+                                                                                    ) or
+                                                                                      starts(
+                                                                                        src,
+                                                                                        lo,
+                                                                                        hi,
+                                                                                        "slct.",
+                                                                                      ) or
+                                                                                        starts(
+                                                                                          src,
+                                                                                          lo,
+                                                                                          hi,
+                                                                                          "cvt.",
+                                                                                        ) or
+                                                                                          starts(
+                                                                                            src,
+                                                                                            lo,
+                                                                                            hi,
+                                                                                            "cvta.",
+                                                                                          ) or
+                                                                                            starts(
+                                                                                              src,
+                                                                                              lo,
+                                                                                              hi,
+                                                                                              "ld.",
+                                                                                            ) or
+                                                                                              starts(
+                                                                                                src,
+                                                                                                lo,
+                                                                                                hi,
+                                                                                                "addc.",
+                                                                                              ) or
+                                                                                                starts(
+                                                                                                  src,
+                                                                                                  lo,
+                                                                                                  hi,
+                                                                                                  "subc.",
+                                                                                                ) or
+                                                                                                  starts(
+                                                                                                    src,
+                                                                                                    lo,
+                                                                                                    hi,
+                                                                                                    "madc.",
+                                                                                                  )
+}
+
+fn op_class(src: Slice<u8>, lo: usize, hi: usize) -> u32 {
+  if lo >= hi or lo >= src.len {
+    return 0
+  }
+  if effectful(src, lo, hi) {
+    var ek: u32 = C_EFF()
+    if no_dst(src, lo, hi) {
+      ek = ek | C_NODST()
+    }
+    return ek
+  }
+  let c = src[lo]
+  var k: u32 = 0
+  if c == b'a' {
+    if starts(src, lo, hi, "add.") {
+      k = C_COMM()
+      if int_ac(src, lo, hi) {
+        k = k | C_INTAC()
+      }
+      if fp_add(src, lo, hi) {
+        k = k | C_FPADD()
+      }
+    } else if starts(src, lo, hi, "and.") {
+      k = C_COMM() | C_INTAC()
+    } else if starts(src, lo, hi, "atom") or starts(src, lo, hi, "activemask") {
+      k = C_EFF()
+    }
+  } else if c == b'o' or c == b'x' {
+    if starts(src, lo, hi, "or.") or starts(src, lo, hi, "xor.") {
+      k = C_COMM() | C_INTAC()
+    }
+  } else if c == b'm' {
+    if starts(src, lo, hi, "mul.") or starts(src, lo, hi, "min.") or starts(src, lo, hi, "max.") {
+      k = C_COMM()
+    } else if starts(src, lo, hi, "mad.") {
+      k = C_FMA()
+    } else if starts(src, lo, hi, "membar") {
+      k = C_EFF() | C_NODST()
+    } else if starts(src, lo, hi, "match") or starts(src, lo, hi, "mbarrier") {
+      k = C_EFF()
+    }
+  } else if c == b'f' {
+    if starts(src, lo, hi, "fma.") {
+      k = C_FMA()
+    } else if starts(src, lo, hi, "fence") {
+      k = C_EFF() | C_NODST()
+    }
+  } else if effectful(src, lo, hi) {
+    k = C_EFF()
+    if no_dst(src, lo, hi) {
+      k = k | C_NODST()
+    }
+  }
+  k
+}
+
+// Node tags
+fn T_IN() -> u64 = 0x10
+
+fn T_IMM() -> u64 = 0x11
+
+fn T_ADDR() -> u64 = 0x12
+
+fn T_PACK() -> u64 = 0x13
+
+fn T_PROJ() -> u64 = 0x14
+
+fn T_SEL() -> u64 = 0x15
+
+fn T_NSEL() -> u64 = 0x16
+
+fn T_EFF0() -> u64 = 0x17
+
+fn T_TERM() -> u64 = 0x18
+
+fn T_FALL() -> u64 = 0x19
+
+fn T_RET() -> u64 = 0x1a
+
+/// Pack a list of node ids (from `xs[lo..hi)`) into nested 3-ary nodes.
+fn pack(mut d: Dag, xs: Slice<u32>, lo: usize, hi: usize) -> u32 ! Alloc
+  decreases hi - lo
+{
+  if hi <= lo or hi > xs.len {
+    NONE()
+  } else if hi - lo <= 3 {
+    let a0 = xs[lo]
+    let a1 = if lo + 1 < hi { xs[lo + 1] } else { NONE() }
+    let a2 = if lo + 2 < hi { xs[lo + 2] } else { NONE() }
+    d.node(T_PACK(), a0, a1, a2, NONE())
+  } else {
+    let rest = pack(&d, xs, lo + 3, hi)
+    d.node(T_PACK(), xs[lo], xs[lo + 1], xs[lo + 2], rest)
+  }
+}
+
+/// Sort a small list of u32 in place (insertion sort; operand lists are tiny).
+fn sort_u32(mut xs: Vec<u32>) {
+  let n = xs.len
+  for i in 1..n {
+    var j = i
+    while j > 0 and j < xs.len and xs[j - 1] > xs[j]
+        decreases j {
+      let t = xs[j - 1]
+      xs[j - 1] = xs[j]
+      xs[j] = t
+      j -= 1
+    }
+  }
+}
+
+/// Collect the leaves of an AC tree rooted at `n` with operator `op` into `out` (bounded DFS).
+fn ac_leaves(d: Dag, n: u32, op: u64, mut out: Vec<u32>, mut stack: Vec<u32>) ! Alloc {
+  stack.clear()
+  stack.push(n)
+  var budget: usize = 4096
+  while stack.len > 0 and budget > 0
+      decreases budget {
+    budget -= 1
+    let x = stack[stack.len - 1]
+    stack.truncate(stack.len - 1)
+    if x as usize < d.nodes.len and
+      d.nodes[x as usize].op == op and d.nodes[x as usize].a2 == NONE() and out.len < 256 {
+      stack.push(d.nodes[x as usize].a0)
+      stack.push(d.nodes[x as usize].a1)
+    } else {
+      out.push(x)
+    }
+  }
+}
+
+/// Build `op(a, b)` canonically: commutative args sorted; AC trees flattened, sorted, rebuilt
+/// left-deep.
+fn mk_bin(
+  mut d: Dag,
+  op: u64,
+  a: u32,
+  b: u32,
+  comm: bool,
+  ac: bool,
+  mut tmp: Vec<u32>,
+  mut stack: Vec<u32>,
+) -> u32 ! Alloc {
+  if ac {
+    tmp.clear()
+    ac_leaves(d, a, op, &tmp, &stack)
+    ac_leaves(d, b, op, &tmp, &stack)
+    sort_u32(&tmp)
+    if tmp.is_empty {
+      return NONE()
+    }
+    var acc = tmp[0]
+    for i in 1..tmp.len {
+      acc = d.node(op, acc, tmp[i], NONE(), NONE())
+    }
+    acc
+  } else if comm and b < a {
+    d.node(op, b, a, NONE(), NONE())
+  } else {
+    d.node(op, a, b, NONE(), NONE())
+  }
+}
+
+// Pointer-root analysis (flow-insensitive): register -> `.param` name hash (1 = conflicting).
+struct Roots {
+  map: RegMap
+  written: Vec<u64>
+  unknown_store: bool
+}
+
+fn reg_hash(src: Slice<u8>, lo: usize, hi: usize) -> u64 = fnv_span(src, lo, hi)
+
+/// Base register / symbol span of an address operand `[base+off]`.
+fn addr_base(src: Slice<u8>, lo: usize, hi: usize) -> (usize, usize) {
+  var a = lo
+  if a < hi and a < src.len and src[a] == b'[' {
+    a += 1
+  }
+  var b = a
+  while b < hi and b < src.len and src[b] != b'+' and src[b] != b']' and src[b] != b'-'
+      decreases hi - b {
+    b += 1
+  }
+  (a, b)
+}
+
+/// Roots are stored as 32-bit name hashes in `vals` (gen 1 = present). 0 = none, 1 = conflict.
+fn root32(r: Roots, k: u64) -> u32 {
+  let v = r.map.get(k, 1)
+  if v == NONE() { 0 } else { v }
+}
+
+fn poison_dst_span(mut r: Roots, src: Slice<u8>, lo: usize, hi: usize) {
+  var i = lo
+  while i < hi and i < src.len
+      decreases hi - i {
+    if src[i] == b'%' {
+      var j = i + 1
+      while j < hi and j < src.len and not is_ws(src[j]) and src[j] != b',' and src[j] != b'}'
+          invariant j > i
+          decreases hi - j {
+        j += 1
+      }
+      set_root(&r, reg_hash(src, i, j), 1)
+      i = j
+    } else {
+      i += 1
+    }
+  }
+}
+
+fn compute_roots(src: Slice<u8>, lines: Vec<Line>, mut ops: Vec<usize>) -> Roots ! Alloc {
+  var r: Roots = { map: RegMap.new(11), written: Vec.new(), unknown_store: false }
+  for pass in 0..4 {
+    for li in 0..lines.len {
+      let ln = lines[li]
+      let (plo, olo, ohi, rlo, rhi) = parse_head(src, ln.lo, ln.hi)
+      if ohi > olo {
+        split_ops(src, rlo, rhi, &ops)
+        if starts(src, olo, ohi, "ld.param.u64") and ops.len >= 4 {
+          let (pb, pe) = addr_base(src, ops[2], ops[3])
+          let name = fnv_span(src, pb, pe) & 0xfffffff0 as u32 | 2
+          set_root(&r, reg_hash(src, ops[0], ops[1]), name)
+        } else if (starts(src, olo, ohi, "add.") or
+          starts(src, olo, ohi, "sub.") or
+            starts(src, olo, ohi, "mov.") or
+              starts(src, olo, ohi, "mad.wide") or starts(src, olo, ohi, "cvta")) and ops.len >= 4 {
+          var found: u32 = 0
+          var k: usize = 2
+          while k + 1 < ops.len
+              decreases ops.len - k {
+            if ops[k] < src.len and src[ops[k]] == b'%' {
+              let rv = root32(r, reg_hash(src, ops[k], ops[k + 1]))
+              if rv > 1 {
+                if found == 0 {
+                  found = rv
+                } else if found != rv {
+                  found = 1
+                }
+              }
+            }
+            k += 2
+          }
+          if found > 1 {
+            set_root(&r, reg_hash(src, ops[0], ops[1]), found)
+          } else {
+            poison_dst_span(&r, src, ops[0], ops[1])
+          }
+        } else if ops.len >= 2 and not no_dst(src, olo, ohi) {
+          poison_dst_span(&r, src, ops[0], ops[1])
+        }
+        let _ = plo
+        let _ = pass
+      }
+    }
+  }
+  for li in 0..lines.len {
+    let ln = lines[li]
+    let (_plo, olo, ohi, rlo, rhi) = parse_head(src, ln.lo, ln.hi)
+    if ohi > olo and is_store_like(src, olo, ohi) {
+      split_ops(src, rlo, rhi, &ops)
+      let ai: usize = if starts(src, olo, ohi, "atom") { 2 } else { 0 }
+      if ai + 1 < ops.len {
+        let (bb, be) = addr_base(src, ops[ai], ops[ai + 1])
+        let rv = root32(r, reg_hash(src, bb, be))
+        if rv > 1 {
+          r.written.push(rv as u64)
+        } else {
+          r.unknown_store = true
+        }
+      }
+    }
+  }
+  r
+}
+
+fn set_root(mut r: Roots, k: u64, v: u32) {
+  let old = root32(r, k)
+  if old == 0 { r.map.set(k, v, 1) } else if old != v { r.map.set(k, 1, 1) }
+}
+
+fn is_written(r: Roots, v: u32) -> bool {
+  var w = r.unknown_store
+  for i in 0..r.written.len {
+    if r.written[i] == v as u64 {
+      w = true
+    }
+  }
+  w
+}
+
+/// Split a line into (pred_lo, op_lo, op_hi, rest_lo, rest_hi); pred_lo == op_lo when unpredicated.
+fn parse_head(src: Slice<u8>, lo: usize, hi: usize) -> (usize, usize, usize, usize, usize) {
+  var i = lo
+  while i < hi and i < src.len and is_ws(src[i])
+      decreases hi - i {
+    i += 1
+  }
+  let plo = i
+  if i < hi and i < src.len and src[i] == b'@' {
+    while i < hi and i < src.len and not is_ws(src[i])
+        decreases hi - i {
+      i += 1
+    }
+    while i < hi and i < src.len and is_ws(src[i])
+        decreases hi - i {
+      i += 1
+    }
+  }
+  let olo = i
+  while i < hi and i < src.len and not is_ws(src[i]) and src[i] != b';'
+      decreases hi - i {
+    i += 1
+  }
+  let ohi = i
+  let semi = find_byte(src, ohi, hi, b';')
+  (plo, olo, ohi, ohi, semi)
+}
+
+// Line classification & splitting
+fn skip_line_comment(src: Slice<u8>, i0: usize) -> usize
+  requires i0 < src.len
+  ensures result > i0 and result <= src.len
+{
+  var i = i0 + 1
+  while i < src.len and src[i] != b'\n'
+      invariant i > i0 and i <= src.len
+      decreases src.len - i {
+    i += 1
+  }
+  i
+}
+
+fn skip_block_comment(src: Slice<u8>, i0: usize) -> usize
+  requires i0 + 1 < src.len
+  ensures result > i0 and result <= src.len
+{
+  var i = i0 + 2
+  while i < src.len and (i + 1 >= src.len or not (src[i] == b'*' and src[i + 1] == b'/'))
+      invariant i > i0 and i <= src.len
+      decreases src.len - i {
+    i += 1
+  }
+  if i < src.len and src.len - i >= 2 { i + 2 } else { src.len }
+}
+
+fn span_is_ws_only(src: Slice<u8>, lo: usize, hi: usize) -> bool
+  requires lo <= hi and hi <= src.len
+{
+  var k = lo
+  while k < hi
+      invariant lo <= k and k <= hi
+      decreases hi - k {
+    if not is_ws(src[k]) {
+      return false
+    }
+    k += 1
+  }
+  true
+}
+
+fn scrub_comments(src: Slice<u8>) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(src.len)
+  var mode: u8 = 0
+  var skip: bool = false
+  for i in 0..src.len {
+    if skip {
+      out.push(b' ')
+      skip = false
+    } else if mode == 1 {
+      let c = src[i]
+      if c == b'\n' {
+        out.push(b'\n')
+        mode = 0
+      } else {
+        out.push(b' ')
+      }
+    } else if mode == 2 {
+      let c = src[i]
+      if c == b'*' and src.len - i >= 2 and src[i + 1] == b'/' {
+        out.push(b' ')
+        skip = true
+        mode = 0
+      } else {
+        out.push(if c == b'\n' { b'\n' } else { b' ' })
+      }
+    } else {
+      let c = src[i]
+      if c == b'/' and src.len - i >= 2 and src[i + 1] == b'/' {
+        out.push(b' ')
+        skip = true
+        mode = 1
+      } else if c == b'/' and src.len - i >= 2 and src[i + 1] == b'*' {
+        out.push(b' ')
+        skip = true
+        mode = 2
+      } else {
+        out.push(c)
+      }
+    }
+  }
+  out
+}
+
+fn span_is_vec_brace(src: Slice<u8>, s: usize, i: usize, c: u8) -> bool
+  requires s <= i and i < src.len
+{
+  if c == b'}' {
+    var k = s
+    while k < i
+        invariant s <= k and k <= i
+        decreases i - k {
+      if src[k] == b'{' {
+        return true
+      }
+      k += 1
+    }
+    false
+  } else {
+    var p0 = s
+    while p0 < i and is_ws(src[p0])
+        invariant s <= p0 and p0 <= i
+        decreases i - p0 {
+      p0 += 1
+    }
+    if p0 >= i or
+      src[p0] == b'.' or
+        starts(src, p0, i, ".visible") or
+          starts(src, p0, i, ".entry") or starts(src, p0, i, ".func") {
+      return false
+    }
+    var last_nw: u8 = 0
+    var u = p0
+    while u < i
+        invariant p0 <= u and u <= i
+        decreases i - u {
+      if not is_ws(src[u]) {
+        last_nw = src[u]
+      }
+      u += 1
+    }
+    if last_nw == b':' or last_nw == b';' or last_nw == b')' {
+      return false
+    }
+    var m = i + 1
+    while m < src.len and src[m] != b'\n' and src[m] != b'}'
+        invariant i < m and m <= src.len
+        decreases src.len - m {
+      if src[m] == b';' or src[m] == b'{' {
+        return false
+      }
+      m += 1
+    }
+    m < src.len and src[m] == b'}'
+  }
+}
+
+fn span_is_inline_label(src: Slice<u8>, s: usize, i: usize) -> bool
+  requires s <= i and i < src.len
+{
+  if i == s or src[i - 1] == b':' or src.len - i >= 2 and src[i + 1] == b':' {
+    return false
+  }
+  var p0 = s
+  while p0 < i and is_ws(src[p0])
+      invariant s <= p0 and p0 <= i
+      decreases i - p0 {
+    p0 += 1
+  }
+  if p0 >= i or src[p0] == b'.' or src[p0] == b'@' {
+    return false
+  }
+  var k = p0
+  while k < i
+      invariant p0 <= k and k <= i
+      decreases i - k {
+    let b = src[k]
+    if is_ws(b) or
+      b == b'[' or b == b']' or b == b'(' or b == b')' or b == b',' or b == b'{' or b == b'}' {
+      return false
+    }
+    k += 1
+  }
+  true
+}
+
+fn lines_step(src: Slice<u8>, s: usize, i: usize, mut out: Vec<Line>) -> (usize, usize) ! Alloc
+  requires s <= i and i < src.len
+  ensures result.0 <= result.1 and result.1 > i and result.1 <= src.len
+{
+  let c = src[i]
+  if c == b'/' and src.len - i >= 2 and src[i + 1] == b'/' {
+    (s, skip_line_comment(src, i))
+  } else if c == b'/' and src.len - i >= 2 and src[i + 1] == b'*' {
+    (s, skip_block_comment(src, i))
+  } else if c == b'\n' {
+    out.push({ lo: s, hi: i })
+    (i + 1, i + 1)
+  } else if c == b';' {
+    out.push({ lo: s, hi: i + 1 })
+    (i + 1, i + 1)
+  } else if c == b':' and span_is_inline_label(src, s, i) {
+    out.push({ lo: s, hi: i + 1 })
+    (i + 1, i + 1)
+  } else if c == b'{' or c == b'}' {
+    if span_is_ws_only(src, s, i) {
+      out.push({ lo: i, hi: i + 1 })
+      (i + 1, i + 1)
+    } else if span_is_vec_brace(src, s, i, c) {
+      (s, i + 1)
+    } else {
+      out.push({ lo: s, hi: i })
+      out.push({ lo: i, hi: i + 1 })
+      (i + 1, i + 1)
+    }
+  } else {
+    (s, i + 1)
+  }
+}
+
+fn lines_of(src: Slice<u8>) -> Vec<Line> ! Alloc {
+  var out: Vec<Line> = Vec.new()
+  var s: usize = 0
+  var i: usize = 0
+  while i < src.len
+      invariant s <= i and i <= src.len
+      decreases src.len - i {
+    let (ns, ni) = lines_step(src, s, i, &out)
+    s = ns
+    i = ni
+  }
+  if s < src.len { out.push({ lo: s, hi: src.len }) }
+  out
+}
+
+/// 0 = skip, 1 = instruction, 2 = label, 3 = entry header, 4 = checked declaration
+fn classify(src: Slice<u8>, lo: usize, hi: usize) -> (u32, usize, usize) {
+  var a = lo
+  while a < hi and a < src.len and is_ws(src[a])
+      decreases hi - a {
+    a += 1
+  }
+  var b = if hi < src.len { hi } else { src.len }
+  while b > a and is_ws(src[b - 1])
+      decreases b - a {
+    b -= 1
+  }
+  if a >= b or b > src.len {
+    return (0, a, b)
+  }
+  let c = src[a]
+  if starts(src, a, b, "//") {
+    return (0, a, b)
+  }
+  if starts(src, a, b, ".visible") or starts(src, a, b, ".entry") or starts(src, a, b, ".func") {
+    return (3, a, b)
+  }
+  if starts(src, a, b, ".shared") or
+    starts(src, a, b, ".const") or
+      starts(src, a, b, ".global") or
+        starts(src, a, b, ".target") or
+          starts(src, a, b, ".param") or
+            starts(src, a, b, ".version") or
+              starts(src, a, b, ".address_size") or starts(src, a, b, ".reqntid") {
+    return (4, a, b)
+  }
+  if c == b'.' or c == b'{' or c == b'}' or c == b'(' or c == b')' {
+    return (0, a, b)
+  }
+  if src[b - 1] == b':' {
+    return (2, a, b - 1)
+  }
+  if starts(src, a, b, "createpolicy") {
+    return (0, a, b)
+  }
+  (1, a, b)
+}
+
+// Symbolic execution of one module
+struct Exec {
+  regs: RegMap
+  gen: u32
+  defs: Vec<u64>
+  ops: Vec<usize>
+  tmp: Vec<u32>
+  tmp2: Vec<u32>
+  stack: Vec<u32>
+}
+
+/// Value of a register or immediate/symbol operand.
+fn scalar_val(mut d: Dag, ex: Exec, src: Slice<u8>, lo: usize, hi: usize) -> u32 ! Alloc {
+  if lo >= hi or lo >= src.len {
+    return NONE()
+  }
+  if src[lo] == b'%' {
+    let k = reg_hash(src, lo, hi)
+    let v = ex.regs.get(k, ex.gen)
+    if v == NONE() { d.leaf(T_IN(), k) } else { v }
+  } else {
+    d.leaf(T_IMM(), fnv_span(src, lo, hi))
+  }
+}
+
+fn val_of(mut d: Dag, ex: Exec, src: Slice<u8>, lo: usize, hi: usize) -> u32 ! Alloc {
+  if lo >= hi or hi > src.len {
+    return NONE()
+  }
+  let c = src[lo]
+  if c == b'%' {
+    let k = reg_hash(src, lo, hi)
+    let v = ex.regs.get(k, ex.gen)
+    if v == NONE() { d.leaf(T_IN(), k) } else { v }
+  } else if c == b'[' {
+    let (bb, be) = addr_base(src, lo, hi)
+    let base = scalar_val(&d, ex, src, bb, be)
+    let off_h = if be < hi and be < src.len and (src[be] == b'+' or src[be] == b'-') {
+      fnv_span(src, be, hi)
+    } else {
+      fnv_str("+0]")
+    }
+    let off = d.leaf(T_IMM(), off_h)
+    d.node(T_ADDR(), base, off, NONE(), NONE())
+  } else if c == b'{' {
+    var ids: Vec<u32> = Vec.new()
+    var items: Vec<usize> = Vec.new()
+    split_ops(src, lo + 1, find_byte(src, lo, hi, b'}'), &items)
+    for j in 0..items.len / 2 {
+      if 2 * j + 1 < items.len and items[2 * j] < items[2 * j + 1] {
+        let k = reg_hash(src, items[2 * j], items[2 * j + 1])
+        let v = ex.regs.get(k, ex.gen)
+        ids.push(if v == NONE() { d.leaf(T_IN(), k) } else { v })
+      }
+    }
+    pack(&d, ids, 0, ids.len)
+  } else {
+    d.leaf(T_IMM(), fnv_span(src, lo, hi))
+  }
+}
+
+fn def_reg(mut ex: Exec, k: u64, v: u32) ! Alloc {
+  if ex.regs.get(k, ex.gen) == NONE() { ex.defs.push(k) }
+  ex.regs.set(k, v, ex.gen)
+}
+
+/// Assign `v` to the destination operand (single register or `{...}` vector via projections),
+/// guarded by predicate `guard` (NONE = unpredicated; `neg` = `@!p`).
+fn assign(
+  mut d: Dag,
+  mut ex: Exec,
+  src: Slice<u8>,
+  lo: usize,
+  hi: usize,
+  v: u32,
+  guard: u32,
+  neg: bool,
+) ! Alloc {
+  if lo >= hi or hi > src.len {
+    return
+  }
+  if src[lo] == b'{' {
+    var items: Vec<usize> = Vec.new()
+    split_ops(src, lo + 1, find_byte(src, lo, hi, b'}'), &items)
+    var idx: u64 = 0
+    for j in 0..items.len / 2 {
+      if 2 * j + 1 < items.len and items[2 * j] < items[2 * j + 1] {
+        let p = d.node(T_PROJ(), v, d.leaf(T_IMM(), idx), NONE(), NONE())
+        assign_one(&d, &ex, reg_hash(src, items[2 * j], items[2 * j + 1]), p, guard, neg)
+        idx = idx +% 1
+      }
+    }
+  } else {
+    let bar = find_byte(src, lo, hi, b'|')
+    if bar < hi {
+      assign_one(
+        &d,
+        &ex,
+        reg_hash(src, lo, bar),
+        d.node(T_PROJ(), v, d.leaf(T_IMM(), 0), NONE(), NONE()),
+        guard,
+        neg,
+      )
+      assign_one(
+        &d,
+        &ex,
+        reg_hash(src, bar + 1, hi),
+        d.node(T_PROJ(), v, d.leaf(T_IMM(), 1), NONE(), NONE()),
+        guard,
+        neg,
+      )
+    } else {
+      assign_one(&d, &ex, reg_hash(src, lo, hi), v, guard, neg)
+    }
+  }
+}
+
+fn assign_one(mut d: Dag, mut ex: Exec, k: u64, v: u32, guard: u32, neg: bool) ! Alloc {
+  if guard == NONE() {
+    def_reg(&ex, k, v)
+  } else {
+    let old0 = ex.regs.get(k, ex.gen)
+    let old = if old0 == NONE() { d.leaf(T_IN(), k) } else { old0 }
+    def_reg(&ex, k, d.node(if neg { T_NSEL() } else { T_SEL() }, guard, v, old, NONE()))
+  }
+}
+
+/// Close the current block: record label, terminator, effect chain, and its register definitions.
+fn close_block(mut p: Prog, mut ex: Exec, label: u64, term: u32, eff: u32) ! Alloc {
+  let def_lo = p.defs.len as u32
+  ex.defs.for_each(k => p.defs.push({ key: k, val: ex.regs.get(k, ex.gen) }))
+  let def_hi = p.defs.len as u32
+  p.blocks.push({ label, term, eff, def_lo, def_hi })
+  ex.defs.clear()
+  ex.gen = ex.gen +% 1
+}
+
+/// Canonical DAG node of a pure (non-effect, non-memory) instruction over its source values
+/// `ex.tmp2`.
+fn pure_value(
+  mut d: Dag,
+  mut ex: Exec,
+  oph: u64,
+  cls: u32,
+  args: u32,
+  fp_reassoc: bool,
+) -> u32 ! Alloc {
+  if ex.tmp2.len == 2 and (cls & C_COMM()) != 0 {
+    let ac = (cls & C_INTAC()) != 0 or fp_reassoc and (cls & C_FPADD()) != 0
+    let (a0, a1) = (ex.tmp2[0], ex.tmp2[1])
+    mk_bin(&d, oph, a0, a1, true, ac, &ex.tmp, &ex.stack)
+  } else if ex.tmp2.len == 3 and (cls & C_FMA()) != 0 {
+    let x = if ex.tmp2[1] < ex.tmp2[0] { ex.tmp2[1] } else { ex.tmp2[0] }
+    let y = if ex.tmp2[1] < ex.tmp2[0] { ex.tmp2[0] } else { ex.tmp2[1] }
+    d.node(oph, x, y, ex.tmp2[2], NONE())
+  } else {
+    d.node(oph, args, NONE(), NONE(), NONE())
+  }
+}
+
+fn KEY_CC_CF() -> u64 = 0x43435f4346
+
+fn has_cc_write(src: Slice<u8>, lo: usize, hi: usize) -> bool {
+  let e = if hi < src.len { hi } else { src.len }
+  if lo >= e {
+    return false
+  }
+  var k = lo
+  while k < e
+      invariant lo <= k and k <= e
+      decreases e - k {
+    if e - k >= 3 and
+      src[k] == b'.' and
+        src[k + 1] == b'c' and src[k + 2] == b'c' and (e - k == 3 or src[k + 3] == b'.') {
+      return true
+    }
+    k += 1
+  }
+  false
+}
+
+fn has_cc_read(src: Slice<u8>, lo: usize, hi: usize) -> bool {
+  starts(src, lo, hi, "addc.") or starts(src, lo, hi, "subc.") or starts(src, lo, hi, "madc.")
+}
+
+/// One non-control instruction: sources -> canonical DAG node -> destination(s); returns the new
+/// effect chain.
+fn exec_op(
+  mut d: Dag,
+  mut ex: Exec,
+  mut p: Prog,
+  roots: Roots,
+  src: Slice<u8>,
+  olo: usize,
+  ohi: usize,
+  guard: u32,
+  neg: bool,
+  oph: u64,
+  had_nc: bool,
+  nops: usize,
+  eff: u32,
+  fp_reassoc: bool,
+) -> u32 ! Alloc {
+  var cls = op_class(src, olo, ohi)
+  let reads_cf = has_cc_read(src, olo, ohi)
+  let writes_cf = has_cc_write(src, olo, ohi)
+  if reads_cf {
+    cls = cls & (0xffffffff ^ (C_COMM() | C_INTAC()))
+  }
+  let nd = (cls & C_NODST()) != 0
+  let first_src: usize = if nd { 0 } else { 1 }
+  ex.tmp2.clear()
+  var k = first_src
+  while k < nops and 2 * k + 1 < ex.ops.len
+      decreases nops - k {
+    let s0 = ex.ops[2 * k]
+    let s1 = ex.ops[2 * k + 1]
+    if starts(src, s0, s1, "%clock") or
+      starts(src, s0, s1, "%globaltimer") or
+        starts(src, s0, s1, "%smid") or starts(src, s0, s1, "%pm") {
+      cls = cls | C_EFF()
+    }
+    let v = val_of(&d, ex, src, s0, s1)
+    ex.tmp2.push(v)
+    k += 1
+  }
+  if (cls & C_EFF()) == 0 and not is_known_pure_op(src, olo, ohi) {
+    d.full = true
+  }
+  if reads_cf {
+    let cf0 = ex.regs.get(KEY_CC_CF(), ex.gen)
+    if cf0 == NONE() {
+      d.full = true
+    } else {
+      ex.tmp2.push(cf0)
+    }
+  }
+  let is_ld = starts(src, olo, ohi, "ld.")
+  var pure_ld = false
+  if is_ld and starts(src, olo, ohi, "ld.global") and nops >= 2 and ex.ops.len >= 4 {
+    let (bb, be) = addr_base(src, ex.ops[2], ex.ops[3])
+    let rv = root32(roots, reg_hash(src, bb, be))
+    pure_ld = rv > 1 and not is_written(roots, rv)
+    if had_nc and not pure_ld {
+      p.nc_unsafe = p.nc_unsafe +% 1
+    }
+  }
+  if is_ld and starts(src, olo, ohi, "ld.param") {
+    pure_ld = true
+  }
+  if is_ld and starts(src, olo, ohi, "ld.const") {
+    pure_ld = true
+  }
+  if pure_ld and starts(src, olo, ohi, "ld.global") {
+    p.pure_loads = p.pure_loads +% 1
+  }
+  let args = pack(&d, ex.tmp2, 0, ex.tmp2.len)
+  if (cls & C_EFF()) != 0 {
+    p.effects = p.effects +% 1
+    let g = if guard == NONE() { NONE() } else { guard }
+    let e = d.node(oph, eff, args, g, NONE())
+    if not nd and nops > 0 and ex.ops.len >= 2 {
+      let (o0, o1) = (ex.ops[0], ex.ops[1])
+      assign(&d, &ex, src, o0, o1, e, guard, neg)
+    }
+    if writes_cf {
+      let cf_n = d.node(mix(oph, 0xcc), e, args, NONE(), NONE())
+      assign_one(&d, &ex, KEY_CC_CF(), cf_n, guard, neg)
+    }
+    return e
+  } else if is_ld and not pure_ld {
+    let v = d.node(oph, args, eff, NONE(), NONE())
+    if nops > 0 and ex.ops.len >= 2 {
+      let (o0, o1) = (ex.ops[0], ex.ops[1])
+      assign(&d, &ex, src, o0, o1, v, guard, neg)
+    }
+  } else {
+    let v = pure_value(&d, &ex, oph, cls, args, fp_reassoc)
+    if nops > 0 and ex.ops.len >= 2 {
+      let (o0, o1) = (ex.ops[0], ex.ops[1])
+      assign(&d, &ex, src, o0, o1, v, guard, neg)
+    }
+    if writes_cf {
+      let cf_n = d.node(mix(oph, 0xcc), v, args, NONE(), NONE())
+      assign_one(&d, &ex, KEY_CC_CF(), cf_n, guard, neg)
+    }
+  }
+  eff
+}
+
+/// End of the whitespace-free token starting at `lo` (bounded by `hi` and `src.len`).
+fn scan_token_end(src: Slice<u8>, lo: usize, hi: usize) -> usize {
+  var e = lo
+  while e < hi and e < src.len and not is_ws(src[e])
+      decreases hi - e {
+    e += 1
+  }
+  e
+}
+
+fn exec_prog(mut d: Dag, src0: Slice<u8>, fp_reassoc: bool) -> Prog ! Alloc {
+  let scrubbed = scrub_comments(src0)
+  let src = scrubbed[..]
+  let lines = lines_of(src)
+  var ops0: Vec<usize> = Vec.new()
+  let roots = compute_roots(src, lines, &ops0)
+  var p: Prog = {
+    blocks: Vec.new(),
+    defs: Vec.new(),
+    decl: 0xcbf29ce484222325,
+    insts: 0,
+    nc_unsafe: 0,
+    pure_loads: 0,
+    effects: 0,
+  }
+  var ex: Exec = {
+    regs: RegMap.new(12),
+    gen: 2,
+    defs: Vec.new(),
+    ops: Vec.new(),
+    tmp: Vec.new(),
+    tmp2: Vec.new(),
+    stack: Vec.new(),
+  }
+  var label: u64 = fnv_str("<entry>")
+  var eff = d.leaf(T_EFF0(), 0)
+  var open = false
+  for li in 0..lines.len {
+    let ln = lines[li]
+    let (kind, a, b) = classify(src, ln.lo, ln.hi)
+    if kind == 2 or kind == 3 {
+      if open {
+        close_block(&p, &ex, label, d.leaf(T_FALL(), 0), eff)
+      }
+      label = if kind == 2 {
+        fnv_span(src, a, b)
+      } else {
+        mix(fnv_str("<entry>"), fnv_span(src, a, b))
+      }
+      eff = d.leaf(T_EFF0(), label)
+      open = true
+    } else if kind == 4 {
+      p.decl = mix(p.decl, fnv_span(src, a, b))
+    } else if kind == 1 {
+      open = true
+      p.insts = p.insts +% 1
+      let (plo, olo, ohi, rlo, rhi) = parse_head(src, a, b)
+      if olo >= ohi or rhi >= b {
+        d.full = true
+      }
+      var guard = NONE()
+      var neg = false
+      if plo < olo {
+        neg = plo + 1 < src.len and src[plo + 1] == b'!'
+        let rs = if neg and plo + 2 <= src.len {
+          plo + 2
+        } else if plo < src.len {
+          plo + 1
+        } else {
+          src.len
+        }
+        let re = scan_token_end(src, rs, if olo < src.len { olo } else { src.len })
+        guard = val_of(&d, ex, src, rs, re)
+      }
+      split_ops(src, rlo, rhi, &ex.ops)
+      let (oph0, had_nc, had_hint) = norm_op(src, olo, ohi)
+      let oph = if neg { mix(oph0, 0x4e4547) } else { oph0 }
+      var nops = ex.ops.len / 2
+      if had_hint and nops > 0 {
+        nops -= 1
+      }
+      if starts(src, olo, ohi, "bra") {
+        let tgt = if nops > 0 and ex.ops.len >= 2 {
+          d.leaf(T_IMM(), fnv_span(src, ex.ops[0], ex.ops[1]))
+        } else {
+          NONE()
+        }
+        let term = d.node(
+          T_TERM(),
+          if guard == NONE() { NONE() } else { guard },
+          tgt,
+          if neg { 1 } else { 0 },
+          NONE(),
+        )
+        close_block(&p, &ex, label, term, eff)
+        label = mix(label, 0x6661)
+        eff = d.leaf(T_EFF0(), label)
+        open = false
+      } else if starts(src, olo, ohi, "ret") {
+        if rhi <= src.len and rlo <= rhi and not span_is_ws_only(src, rlo, rhi) {
+          d.full = true
+        }
+        let ret_pol: u32 = if guard == NONE() { 0 } else if neg { 2 } else { 1 }
+        let ret_term =
+          d.node(T_RET(), if guard == NONE() { NONE() } else { guard }, ret_pol, NONE(), NONE())
+        close_block(&p, &ex, label, ret_term, eff)
+        label = mix(label, 0x6662)
+        eff = d.leaf(T_EFF0(), label)
+        open = false
+      } else {
+        eff = exec_op(
+          &d,
+          &ex,
+          &p,
+          roots,
+          src,
+          olo,
+          ohi,
+          guard,
+          neg,
+          oph,
+          had_nc,
+          nops,
+          eff,
+          fp_reassoc,
+        )
+      }
+    }
+  }
+  if open {
+    close_block(&p, &ex, label, d.leaf(T_FALL(), 0), eff)
+  }
+  if ex.regs.full or roots.map.full {
+    d.full = true
+  }
+  p
+}
+
+// Certificate check
+fn find_def(p: Prog, lo: u32, hi: u32, k: u64) -> u32 {
+  var r = NONE()
+  var i = lo as usize
+  while i < hi as usize and i < p.defs.len and r == NONE()
+      decreases hi as usize - i {
+    if p.defs[i].key == k {
+      r = p.defs[i].val
+    }
+    i += 1
+  }
+  r
+}
+
+/// 0 = equal; otherwise a reason code (1 blocks, 2 label, 3 term, 4 effects, 5 live-out, 6 decl, 7
+/// unsafe .nc).
+fn compare(mut d: Dag, a: Prog, b: Prog) -> (u32, usize) ! Alloc {
+  if d.full {
+    return (8, 0)
+  }
+  if a.decl != b.decl {
+    return (6, 0)
+  }
+  if b.nc_unsafe > a.nc_unsafe {
+    return (7, 0)
+  }
+  if a.blocks.len != b.blocks.len {
+    return (1, 0)
+  }
+  for i in 0..a.blocks.len {
+    let ba = a.blocks[i]
+    let bb = b.blocks[i]
+    if ba.label != bb.label {
+      return (2, i)
+    }
+    if ba.term != bb.term {
+      return (3, i)
+    }
+    if ba.eff != bb.eff {
+      return (4, i)
+    }
+    var j = ba.def_lo as usize
+    while j < ba.def_hi as usize and j < a.defs.len
+        decreases ba.def_hi as usize - j {
+      let def_a = a.defs[j]
+      let vb0 = find_def(b, bb.def_lo, bb.def_hi, def_a.key)
+      let vb = if vb0 == NONE() { d.leaf(T_IN(), def_a.key) } else { vb0 }
+      if def_a.val != vb {
+        return (5, i)
+      }
+      j += 1
+    }
+    var m = bb.def_lo as usize
+    while m < bb.def_hi as usize and m < b.defs.len
+        decreases bb.def_hi as usize - m {
+      let def_b = b.defs[m]
+      if find_def(a, ba.def_lo, ba.def_hi, def_b.key) == NONE() {
+        if def_b.val != d.leaf(T_IN(), def_b.key) {
+          return (5, i)
+        }
+      }
+      m += 1
+    }
+  }
+  (0, 0)
+}
+
+fn reason(c: u32) -> str {
+  if c == 1 {
+    "cfg-shape"
+  } else if c == 2 {
+    "label"
+  } else if c == 3 {
+    "terminator"
+  } else if c == 4 {
+    "effect-chain"
+  } else if c == 5 {
+    "live-out"
+  } else if c == 6 {
+    "declarations"
+  } else if c == 7 {
+    "unsafe-nc-on-written-buffer"
+  } else if c == 8 {
+    "dag-capacity"
+  } else {
+    "ok"
+  }
+}
+
+/// Translation-validation verdict for one `(base, candidate)` PTX module pair.
+struct TvResult {
+  code: u32
+  block: usize
+  blocks: usize
+  base_insts: u32
+  cand_insts: u32
+  dag_nodes: usize
+  pure_ro_loads: u32
+  effects: u32
+}
+
+/// Certify that `cand` is a semantics-preserving rewrite of `base` (block-wise symbolic execution
+/// into
+/// one hash-consed DAG; see the module header). `fp_reassoc` additionally flattens f32/f64 add
+/// trees
+/// (opt-in: not bit-exact). `result.code == 0` iff the candidate is certified.
+fn check(base: Slice<u8>, cand: Slice<u8>, fp_reassoc: bool) -> TvResult ! Alloc {
+  var d = Dag.new()
+  let pa = exec_prog(&d, base, fp_reassoc)
+  let pb = exec_prog(&d, cand, fp_reassoc)
+  let (c, bi) = compare(&d, pa, pb)
+  {
+    code: c,
+    block: bi,
+    blocks: pa.blocks.len,
+    base_insts: pa.insts,
+    cand_insts: pb.insts,
+    dag_nodes: d.nodes.len,
+    pure_ro_loads: pb.pure_loads,
+    effects: pb.effects,
+  }
+}
+
+test "ptx_tv certifies commutative rewrites and cache hints, rejects divergence" {
+  let base = """
+    .target sm_103a
+    .visible .entry k(.param .u64 out, .param .u64 inp) {
+      ld.param.u64 %rd1, [out];
+      ld.param.u64 %rd2, [inp];
+      ld.global.u32 %r1, [%rd2];
+      add.u32 %r2, %r1, 7;
+      st.global.u32 [%rd1], %r2;
+      ret;
+    }
+  """.as_bytes
+  let cand_ok = """
+    .target sm_103a
+    .visible .entry k(.param .u64 out, .param .u64 inp) {
+      ld.param.u64 %rd1, [out];
+      ld.param.u64 %rd2, [inp];
+      ld.global.nc.u32 %r1, [%rd2];
+      add.u32 %r2, 7, %r1;
+      st.global.wb.u32 [%rd1], %r2;
+      ret;
+    }
+  """.as_bytes
+  let cand_bad = """
+    .target sm_103a
+    .visible .entry k(.param .u64 out, .param .u64 inp) {
+      ld.param.u64 %rd1, [out];
+      ld.param.u64 %rd2, [inp];
+      ld.global.u32 %r1, [%rd2];
+      add.u32 %r2, %r1, 8;
+      st.global.u32 [%rd1], %r2;
+      ret;
+    }
+  """.as_bytes
+  let r_ok = check(base, cand_ok, false)
+  assert_eq(r_ok.code, 0u32)
+  assert_eq(reason(r_ok.code).as_bytes.eq("ok".as_bytes), true)
+  let r_bad = check(base, cand_bad, false)
+  assert_ne(r_bad.code, 0u32)
+}

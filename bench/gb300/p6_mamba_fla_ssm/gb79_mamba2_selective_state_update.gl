@@ -1,0 +1,191 @@
+module bench.gb300.p6_mamba_fla_ssm.gb79_mamba2_selective_state_update
+import std.gpu.{DevMem, Gpu, Simt, Vec4F32, Vec4U32, Warp}
+import std.gpu.tensor.{TensorCore}
+
+/* GB300 Pack 6 — Deliverable GB79: Mamba-2 multi-head SSD single-token decode, exact semantics of
+   `mamba_ssm.ops.triton.selective_state_update.selective_state_update(state, x, dt, A, B, C, D, z,
+   dt_bias, dt_softplus=True)` in the Mamba-2 `TIE_HDIM` layout (`dt`, `dt_bias`, `A`, `D` per head,
+   broadcast over `headdim` / `dstate` with stride 0, `ngroups = 1`):
+
+     dt'  = softplus(dt[b, h] + dt_bias[h])  (identity above 20),   dA = exp(A[h] * dt')
+     state[b, h, p, n] = state * dA + (B[b, n] * dt') * x[b, h, p]                  (in place)
+     out[b, h, p] = (sum_n state[b, h, p, n] * C[b, n] + D[h] * x[b, h, p]) * silu(z[b, h, p])
+
+   `state: [B = 256, H = 64, P = 64, N = 128]` FP32 (`512 MiB`, read + written in place),
+   `x, z, out: [B, H, P]` BF16, `dt: [B, H]` BF16, `B, C: [B, 1, N]` BF16, `A, D, dt_bias: [H]` FP32.
+
+   Streaming design (`1 GiB` of HBM3e traffic, pure bandwidth):
+     - One CTA of `8` warps owns one `(b, h)` head; warp `w` owns the `8` state rows `p = 8w .. 8w + 8`,
+       lane `l` owns `dstate` columns `4l .. 4l + 4`, so every row is one fully coalesced `512 B` warp
+       access. All `8` evict-first `ld.global.cs.v4.f32` row loads are in flight before any math.
+     - `x[p]`, `z[p]` for the warp's 8 rows arrive as one broadcast `16 B` load each; `B * dt'` and `C`
+       are `8 B` per lane; the per-head scalars (`softplus`, `exp`) are warp-uniform SFU ops.
+     - Row dot products `state . C` are reduced with a transposing butterfly (`16, 8, 4` exchanges halve
+       the live rows per step, then `2, 1`): `11` shuffles for `8` rows instead of `40`.
+     - Lane 0 of each warp writes the warp's `8` gated BF16 outputs as one `16 B` store.
+     - Grid `16384` CTAs x `256` threads. */
+/// Verified `16 B`-vector index of `state[b, h, p, 4 * l ..]` (`32` vectors per `N = 128` row).
+@[gpu_device]
+fn gb79_state_idx(bh: u32, p: u32, l: u32) -> u32
+  requires bh < 16384
+  requires p < 64
+  requires l < 32
+  ensures bound: result < 33554432
+{ (bh * 64 + p) * 32 + l }
+
+/// Verified `16 B`-vector index of the 8 BF16 values `x[b, h, 8w .. 8w + 8]`.
+@[gpu_device]
+fn gb79_row8_idx(bh: u32, w: u32) -> u32
+  requires bh < 16384
+  requires w < 8
+  ensures bound: result < 131072
+{ bh * 8 + w }
+
+/// One updated state row slice: `s * dA + bdt * xp`.
+@[gpu_device]
+fn gb79_upd(s: Vec4F32, da: f32, bdt: Vec4F32, xp: f32) -> Vec4F32 ! DevMem {
+  {
+    x: DevMem.fma_rn_f32(s.x, da, bdt.x * xp),
+    y: DevMem.fma_rn_f32(s.y, da, bdt.y * xp),
+    z: DevMem.fma_rn_f32(s.z, da, bdt.z * xp),
+    w: DevMem.fma_rn_f32(s.w, da, bdt.w * xp),
+  }
+}
+
+/// Partial row dot product `s . c` over the lane's 4 columns.
+@[gpu_device]
+fn gb79_dot(s: Vec4F32, c: Vec4F32) -> f32 ! DevMem {
+  DevMem.fma_rn_f32(s.w, c.w, DevMem.fma_rn_f32(s.z, c.z, DevMem.fma_rn_f32(s.y, c.y, s.x * c.x)))
+}
+
+/// Transposing butterfly step: lanes with bit `m` clear keep value `a` (and receive the partner's
+/// `a`),
+/// lanes with bit `m` set keep `b`; returns the partial sum of the kept row.
+@[gpu_device]
+fn gb79_fold(a: f32, b: f32, lane: u32, m: u32) -> f32 ! Warp {
+  let up = (lane & m) != 0
+  let send = if up { a } else { b }
+  let keep = if up { b } else { a }
+  keep + Warp.shfl_xor(0xffffffff, send, m)
+}
+
+/// `silu(z) * (acc + D * x)` for one output.
+@[gpu_device]
+fn gb79_gate(acc: f32, d: f32, xp: f32, zp: f32) -> f32 ! DevMem {
+  DevMem.fma_rn_f32(d, xp, acc) * (zp * DevMem.rcp_f32(1.0 + DevMem.exp2_ftz_f32(zp * (-1.442695))))
+}
+
+@[gpu_kernel("sm_103a")]
+@[reqntid(256)]
+@[min_ctas(3)]
+fn gb79_mamba2_selective_state_update(
+  st_ptr: u64,
+  x_ptr: u64,
+  dt_ptr: u64,
+  a_ptr: u64,
+  b_ptr: u64,
+  c_ptr: u64,
+  d_ptr: u64,
+  z_ptr: u64,
+  dtb_ptr: u64,
+  out_ptr: u64,
+) -> Unit ! {Simt, Warp, DevMem, TensorCore} {
+  let bh = Gpu.block_x() % 16384
+  let b = bh / 64
+  let h = bh % 64
+  let tid = Gpu.thread_x() % 256
+  let w = tid / 32
+  let lane = tid % 32
+  let i0 = gb79_state_idx(bh, w * 8, lane)
+  let r0 = DevMem.ld_cs_v4_f32(st_ptr, i0)
+  let r1 = DevMem.ld_cs_v4_f32(st_ptr, i0 +% 32)
+  let r2 = DevMem.ld_cs_v4_f32(st_ptr, i0 +% 64)
+  let r3 = DevMem.ld_cs_v4_f32(st_ptr, i0 +% 96)
+  let r4 = DevMem.ld_cs_v4_f32(st_ptr, i0 +% 128)
+  let r5 = DevMem.ld_cs_v4_f32(st_ptr, i0 +% 160)
+  let r6 = DevMem.ld_cs_v4_f32(st_ptr, i0 +% 192)
+  let r7 = DevMem.ld_cs_v4_f32(st_ptr, i0 +% 224)
+  let xw = DevMem.ld_nc_v4_u32(x_ptr, gb79_row8_idx(bh, w))
+  let zw = DevMem.ld_nc_v4_u32(z_ptr, gb79_row8_idx(bh, w))
+  let bw = DevMem.ld_nc_v2_u32(b_ptr, b * 32 + lane)
+  let cw = DevMem.ld_nc_v2_u32(c_ptr, b * 32 + lane)
+  let dtw = DevMem.ld_nc_u32(dt_ptr, bh / 2)
+  let dt_raw = (if bh % 2 == 0 {
+    TensorCore.cvt_bf16_lo_to_f32(dtw)
+  } else {
+    TensorCore.cvt_bf16_hi_to_f32(dtw)
+  }) + DevMem.ld_nc_f32(dtb_ptr, h)
+  let sp = DevMem.log2_ftz_f32(1.0 + DevMem.exp2_ftz_f32(dt_raw * 1.442695)) * 0.6931472
+  let dt = if dt_raw <= 20.0 { sp } else { dt_raw }
+  let da = DevMem.exp2_ftz_f32(DevMem.ld_nc_f32(a_ptr, h) * dt * 1.442695)
+  let dcoef = DevMem.ld_nc_f32(d_ptr, h)
+  let bdt: Vec4F32 = {
+    x: TensorCore.cvt_bf16_lo_to_f32(bw.x) * dt,
+    y: TensorCore.cvt_bf16_hi_to_f32(bw.x) * dt,
+    z: TensorCore.cvt_bf16_lo_to_f32(bw.y) * dt,
+    w: TensorCore.cvt_bf16_hi_to_f32(bw.y) * dt,
+  }
+  let cv: Vec4F32 = {
+    x: TensorCore.cvt_bf16_lo_to_f32(cw.x),
+    y: TensorCore.cvt_bf16_hi_to_f32(cw.x),
+    z: TensorCore.cvt_bf16_lo_to_f32(cw.y),
+    w: TensorCore.cvt_bf16_hi_to_f32(cw.y),
+  }
+  let x0 = TensorCore.cvt_bf16_lo_to_f32(xw.x)
+  let x1 = TensorCore.cvt_bf16_hi_to_f32(xw.x)
+  let x2 = TensorCore.cvt_bf16_lo_to_f32(xw.y)
+  let x3 = TensorCore.cvt_bf16_hi_to_f32(xw.y)
+  let x4 = TensorCore.cvt_bf16_lo_to_f32(xw.z)
+  let x5 = TensorCore.cvt_bf16_hi_to_f32(xw.z)
+  let x6 = TensorCore.cvt_bf16_lo_to_f32(xw.w)
+  let x7 = TensorCore.cvt_bf16_hi_to_f32(xw.w)
+  let n0 = gb79_upd(r0, da, bdt, x0)
+  let n1 = gb79_upd(r1, da, bdt, x1)
+  let n2 = gb79_upd(r2, da, bdt, x2)
+  let n3 = gb79_upd(r3, da, bdt, x3)
+  let n4 = gb79_upd(r4, da, bdt, x4)
+  let n5 = gb79_upd(r5, da, bdt, x5)
+  let n6 = gb79_upd(r6, da, bdt, x6)
+  let n7 = gb79_upd(r7, da, bdt, x7)
+  DevMem.st_cs_v4_f32(st_ptr, i0, n0)
+  DevMem.st_cs_v4_f32(st_ptr, i0 +% 32, n1)
+  DevMem.st_cs_v4_f32(st_ptr, i0 +% 64, n2)
+  DevMem.st_cs_v4_f32(st_ptr, i0 +% 96, n3)
+  DevMem.st_cs_v4_f32(st_ptr, i0 +% 128, n4)
+  DevMem.st_cs_v4_f32(st_ptr, i0 +% 160, n5)
+  DevMem.st_cs_v4_f32(st_ptr, i0 +% 192, n6)
+  DevMem.st_cs_v4_f32(st_ptr, i0 +% 224, n7)
+  let f0 = gb79_fold(gb79_dot(n0, cv), gb79_dot(n4, cv), lane, 16)
+  let f1 = gb79_fold(gb79_dot(n1, cv), gb79_dot(n5, cv), lane, 16)
+  let f2 = gb79_fold(gb79_dot(n2, cv), gb79_dot(n6, cv), lane, 16)
+  let f3 = gb79_fold(gb79_dot(n3, cv), gb79_dot(n7, cv), lane, 16)
+  let g0 = gb79_fold(f0, f2, lane, 8)
+  let g1 = gb79_fold(f1, f3, lane, 8)
+  let h0 = gb79_fold(g0, g1, lane, 4)
+  let h1 = h0 + Warp.shfl_xor(0xffffffff, h0, 2)
+  let row_sum = h1 + Warp.shfl_xor(0xffffffff, h1, 1)
+  let s1 = Warp.shfl_idx(0xffffffff, row_sum, 4)
+  let s2 = Warp.shfl_idx(0xffffffff, row_sum, 8)
+  let s3 = Warp.shfl_idx(0xffffffff, row_sum, 12)
+  let s4 = Warp.shfl_idx(0xffffffff, row_sum, 16)
+  let s5 = Warp.shfl_idx(0xffffffff, row_sum, 20)
+  let s6 = Warp.shfl_idx(0xffffffff, row_sum, 24)
+  let s7 = Warp.shfl_idx(0xffffffff, row_sum, 28)
+  if lane == 0 {
+    let o0 = gb79_gate(row_sum, dcoef, x0, TensorCore.cvt_bf16_lo_to_f32(zw.x))
+    let o1 = gb79_gate(s1, dcoef, x1, TensorCore.cvt_bf16_hi_to_f32(zw.x))
+    let o2 = gb79_gate(s2, dcoef, x2, TensorCore.cvt_bf16_lo_to_f32(zw.y))
+    let o3 = gb79_gate(s3, dcoef, x3, TensorCore.cvt_bf16_hi_to_f32(zw.y))
+    let o4 = gb79_gate(s4, dcoef, x4, TensorCore.cvt_bf16_lo_to_f32(zw.z))
+    let o5 = gb79_gate(s5, dcoef, x5, TensorCore.cvt_bf16_hi_to_f32(zw.z))
+    let o6 = gb79_gate(s6, dcoef, x6, TensorCore.cvt_bf16_lo_to_f32(zw.w))
+    let o7 = gb79_gate(s7, dcoef, x7, TensorCore.cvt_bf16_hi_to_f32(zw.w))
+    let ov: Vec4U32 = {
+      x: TensorCore.cvt_f32x2_to_bf16x2(o0, o1),
+      y: TensorCore.cvt_f32x2_to_bf16x2(o2, o3),
+      z: TensorCore.cvt_f32x2_to_bf16x2(o4, o5),
+      w: TensorCore.cvt_f32x2_to_bf16x2(o6, o7),
+    }
+    TensorCore.st_global_v4_u32(out_ptr, gb79_row8_idx(bh, w), ov)
+  }
+}

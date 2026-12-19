@@ -1,0 +1,1522 @@
+//! Whole-program interprocedural register clobber-mask ABI, bottom-up Tarjan
+//!
+//! SCC wave scheduler, and Mach-IR ABI optimization facade.
+//!
+//! Computes exact post-regalloc AArch64 GP/FP clobber masks bottom-up across
+//! call-graph SCC waves, tracks transitive 128-bit `q8..q15` preservation for
+//! pure-GP internal callees, and re-exports Mach-IR `args_blk` rematerialization,
+//! affine offset grouping, stack-slot coalescing, loop store hoisting, and
+//! read-only memcpy forwarding. Allocation certification lives in
+//! `godelc.verify.regalloc_cert.ipa_certify_program`.
+module godelc.mach.regalloc.regalloc_ipa_abi
+import std.classes
+import std.slice.*
+import std.vec.*
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.linir.{Block, RCall, SFor, SJoin, SLet, SVar, TCase, TLoop}
+import godelc.mach.ir.mach as M
+import godelc.mach.ir.mach.{
+  MF32,
+  MF64,
+  MI64,
+  MbAdd,
+  McalCall2,
+  McalCloneThread,
+  McalFiberSwitch,
+  McalFn,
+  McalIndirect,
+  McalNeonAnyNonzeroU8x16,
+  McalNeonBcax,
+  McalNeonBinF32,
+  McalNeonBinF64,
+  McalNeonBinInt,
+  McalNeonCmpeqU8x16,
+  McalNeonCmpgtU8x16,
+  McalNeonCopy128,
+  McalNeonEor3,
+  McalNeonFmlaF32,
+  McalNeonFmlaF64,
+  McalNeonHsumF32,
+  McalNeonHsumF64,
+  McalNeonHsumInt,
+  McalNeonMovemask64U8x16,
+  McalNeonMovemaskU8x16,
+  McalNeonShiftInt,
+  McalNeonSplatF32,
+  McalNeonSplatF64,
+  McalNeonSplatGp,
+  McalNeonTbl16,
+  McalNeonTestMask16,
+  McalNeonUnF32,
+  McalNeonUnF64,
+  McalNeonUnInt,
+  McalSys,
+  MiCall,
+  MoReg,
+  MtRet,
+  MtTrap,
+}
+import godelc.mach.regalloc.regalloc as RA
+import godelc.mach.regalloc.regalloc.{AiInst, AiMove, LocSpill, LocV, LocX}
+import godelc.mach.regalloc.regalloc_ipa_abi_hoist as IHoist
+import godelc.mach.regalloc.regalloc_ipa_abi_opt as IOpt
+
+/// Full conservative caller-saved GP mask: `x0..x17` (bits 0..17) and `x30`/lr (bit 30).
+/// Callee-saved GP registers `x19..x29` (bits 19..29) are always 0.
+pub inline const IPA_FULL_GP_CLOBBER: u32 = 0x4003ffff
+
+/// Full conservative caller-saved FP mask: `v0..v7` (bits 0..7) and `v16..v31` (bits 16..31).
+/// Callee-saved FP registers `d8..d15` (bits 8..15) are always 0.
+pub inline const IPA_FULL_FP_CLOBBER: u32 = 0xffff00ff
+
+/// Emitter scratch GP + link register always clobbered by any `bl`: `x16`, `x17`, `x30`.
+inline const IPA_CALL_SCRATCH_GP: u32 = 0x40030000
+
+/// GP register `x8` clobbered by recursive-header stack-growth trampolines (`SYS_munmap`).
+inline const IPA_REC_GROW_STACK_GP: u32 = 0x00000100
+
+/// Physical GP and FP register clobber bitmasks for one callee.
+pub struct IpaClobberMask: Data {
+  gp: u32
+  fp: u32
+} deriving(Eq, Clone)
+
+impl IpaClobberMask {
+  /// Conservative full caller-saved GP and FP clobber mask.
+  pub fn full() -> IpaClobberMask = { gp: IPA_FULL_GP_CLOBBER, fp: IPA_FULL_FP_CLOBBER }
+
+  /// Empty clobber mask (no registers clobbered).
+  pub fn empty() -> IpaClobberMask = { gp: 0, fp: 0 }
+
+  /// Bitwise union of two clobber masks.
+  pub fn union_with(self, other: IpaClobberMask) -> IpaClobberMask {
+    { gp: self.gp | other.gp, fp: self.fp | other.fp }
+  }
+}
+
+/// Per-function GP and FP register clobber mask tables for a whole program.
+pub struct IpaClobberTable: Data {
+  gp: Vec<u32>
+  fp: Vec<u32>
+} deriving(Clone)
+
+impl IpaClobberTable {
+  /// Construct an empty clobber table.
+  pub fn empty() -> IpaClobberTable ! Alloc = { gp: Vec.new(), fp: Vec.new() }
+}
+
+/// Entry-block immutable `args_blk` load candidate for rematerialization.
+pub type IpaArgLoadCand = IOpt.IpaArgLoadCand
+
+/// Single-def copy and immediate-constant map used for loop-invariant store hoisting.
+pub type IpaHoistCopyMap = IHoist.IpaHoistCopyMap
+
+/// Shared liveness, copy-map, and eligible-slot environment for loop store hoisting.
+pub type IpaHoistEnv = IHoist.IpaHoistEnv
+
+/// Return true if physical register `r` is set in `mask` (or out of range `>= 32`).
+fn ipa_reg_in_mask(mask: u32, r: u8) -> bool {
+  if r < 32 { (mask & ((1: u32) << (r as u32))) != 0 } else { true }
+}
+
+/// Return true if physical register `r` is preserved by `mask`.
+fn ipa_reg_preserved(mask: u32, r: u8) -> bool = not ipa_reg_in_mask(mask, r)
+
+/// Look up function `fid`'s GP clobber mask, falling back to `IPA_FULL_GP_CLOBBER`.
+fn ipa_callee_gp(callee_gp: Vec<u32>, fid: u32) -> u32 {
+  let fu = fid as usize
+  if fu < callee_gp.len { callee_gp[fu] } else { IPA_FULL_GP_CLOBBER }
+}
+
+/// Look up function `fid`'s FP clobber mask, falling back to `IPA_FULL_FP_CLOBBER`.
+fn ipa_callee_fp(callee_fp: Vec<u32>, fid: u32) -> u32 {
+  let fu = fid as usize
+  if fu < callee_fp.len { callee_fp[fu] } else { IPA_FULL_FP_CLOBBER }
+}
+
+/// Return true if `c` is an inline NEON SIMD callee.
+pub fn ipa_is_neon_callee(c: M.MCallee) -> bool {
+  match c {
+    McalNeonCopy128 | McalNeonSplatF32 | McalNeonSplatF64 | McalNeonSplatGp(_) | McalNeonBinF32(_) |
+    McalNeonBinF64(_) | McalNeonUnF32(_) | McalNeonUnF64(_) | McalNeonBinInt(_, _) |
+    McalNeonUnInt(_, _) | McalNeonShiftInt(_, _) | McalNeonHsumInt(_) | McalNeonHsumF32 |
+    McalNeonHsumF64 | McalNeonFmlaF32 | McalNeonFmlaF64 | McalNeonTbl16 | McalNeonTestMask16 |
+    McalNeonCmpeqU8x16 | McalNeonCmpgtU8x16 | McalNeonMovemaskU8x16 | McalNeonMovemask64U8x16 |
+    McalNeonAnyNonzeroU8x16 | McalNeonEor3 | McalNeonBcax => true
+    _ => false
+  }
+}
+
+/// Look up the GP/FP clobber mask of `callee` against per-function tables.
+fn ipa_call_clobbers(
+  callee: M.MCallee,
+  callee_gp: Vec<u32>,
+  callee_fp: Vec<u32>,
+) -> IpaClobberMask {
+  match callee {
+    McalFn(fid) => { gp: ipa_callee_gp(callee_gp, fid), fp: ipa_callee_fp(callee_fp, fid) }
+    McalIndirect(_) | McalSys | McalCall2 | McalFiberSwitch | McalCloneThread => {
+      IpaClobberMask.full()
+    }
+    _ => IpaClobberMask.empty()
+  }
+}
+
+/// Every AArch64 callee-saved GP register (`x19..x29`) is guaranteed preserved
+/// under the conservative full caller-saved GP mask.
+pub theorem ipa_thm_callee_saved_gp_preserved(r: u8)
+  requires 19 <= r and r <= 29
+  ensures ((0x4003ffff: u32) & ((1: u32) << (r as u32))) == 0
+{ () }
+
+/// Every AArch64 callee-saved FP register (`d8..d15`) is guaranteed preserved
+/// under the conservative full caller-saved FP mask.
+pub theorem ipa_thm_callee_saved_fp_preserved(r: u8)
+  requires 8 <= r and r <= 15
+  ensures ((0xffff00ff: u32) & ((1: u32) << (r as u32))) == 0
+{ () }
+
+/// Clearing a callee-saved GP register `r` (`x19..x29`) leaves bit `r` at 0
+/// even after OR-ing `IPA_CALL_SCRATCH_GP` (`x16`, `x17`, `x30`).
+pub theorem ipa_thm_saved_gp_cleared(r: u8)
+  requires 19 <= r and r <= 29
+  ensures cleared: ((0x40030000: u32) & ((1: u32) << (r as u32))) == 0
+{ () }
+
+/// Boolean monotonicity of clobber-mask preservation across a union of call sites.
+pub theorem ipa_thm_union_preserved(c1: bool, c2: bool)
+  requires not (c1 or c2)
+  ensures m1_ok: not c1
+  ensures m2_ok: not c2
+{ () }
+
+/// A pure-GP internal callee (`not touches_fp` and `callee_q_clob == 0`) preserves
+/// all 128 bits `[127:0]` of `q8..q15` and publishes a zero FP clobber mask.
+pub theorem ipa_thm_pure_gp_preserves_q8_15(touches_fp: bool, callee_q_clob: u8)
+  requires no_fp: not touches_fp
+  requires no_callee_q: callee_q_clob == 0
+  ensures q_preserved: (if touches_fp or callee_q_clob != 0 { (1: u8) } else { 0 }) == 0
+{ () }
+
+/// Soundness of loop-invariant outgoing `args_blk` stack store hoisting:
+/// hoisting a store of a loop-invariant value to a single-entry preheader
+/// preserves the exact slot value observed at every loop iteration.
+pub theorem ipa_thm_hoist_args_blk_sound(
+  pre_val: u64,
+  iter_val: u64,
+  slot_after_pre: u64,
+  slot_at_call: u64,
+)
+  requires inv_vreg: iter_val == pre_val
+  requires pre_store: slot_after_pre == pre_val
+  requires slot_readonly: slot_at_call == slot_after_pre
+  ensures call_sees_exact: slot_at_call == iter_val
+{ () }
+
+/// Soundness of copy-chased loop-invariant `args_blk` store hoisting:
+/// hoisting the store of a loop-invariant root behind a single-def copy
+/// preserves the exact value observed at every loop call iteration.
+pub theorem ipa_thm_hoist_copy_args_blk_sound(
+  pre_val: u64,
+  tmp_val: u64,
+  slot_after_pre: u64,
+  slot_at_call: u64,
+)
+  requires copy_eq: tmp_val == pre_val
+  requires pre_store: slot_after_pre == pre_val
+  requires slot_readonly: slot_at_call == slot_after_pre
+  ensures call_sees_exact: slot_at_call == tmp_val
+{ () }
+
+/// Soundness of read-only memcpy-to-slot load forwarding:
+/// when a slot is populated solely by `memcpy(dp, sp, sz)` and no memory write
+/// intervenes before a load, reading `[sp + off]` equals reading `[slot + off]`.
+pub theorem ipa_thm_ro_memcpy_fwd_sound(src_at_copy: u64, slot_after_copy: u64, src_at_load: u64)
+  requires copy_eq: slot_after_copy == src_at_copy
+  requires no_write: src_at_load == src_at_copy
+  ensures load_eq: src_at_load == slot_after_copy
+{ () }
+
+/// Soundness of write-only slot-to-memcpy forwarding:
+/// when a slot is initialized solely by stores with no intervening memory read
+/// or call before `memcpy(dst, slot, sz)`, writing directly to `[dst + off]`
+/// produces the exact same bytes in `dst` as initializing `slot` and copying.
+pub theorem ipa_thm_wo_memcpy_fwd_sound(init_val: u64, slot_val: u64, dst_after_copy: u64)
+  requires init_eq: slot_val == init_val
+  requires copy_eq: dst_after_copy == slot_val
+  ensures direct_eq: dst_after_copy == init_val
+{ () }
+
+/// Soundness of recursive-SCC clobber-mask fixpoint: if `(claimed_gp, claimed_fp)`
+/// is a post-fixpoint covering the actual physical registers written by every function
+/// in the SCC, any register preserved by `claimed` is preserved by the actual execution.
+pub theorem ipa_thm_rec_fixpoint_sound(actual_gp: u32, claimed_gp: u32, bit: u32)
+  requires subset: (actual_gp & claimed_gp) == actual_gp
+  requires preserved: (claimed_gp & bit) == 0
+  ensures actual_preserved: (actual_gp & bit) == 0
+{
+  proof {
+    assert (actual_gp & bit) == (actual_gp & claimed_gp & bit)
+    assert (actual_gp & claimed_gp & bit) == (actual_gp & (claimed_gp & bit))
+    assert (actual_gp & (claimed_gp & bit)) == (actual_gp & (0: u32))
+  }
+}
+
+/// Soundness of leaf/caller register-class anti-interference: when a leaf callee
+/// only writes caller-saved registers in `leaf_mask` disjoint from `caller_pref`,
+/// every register in `caller_pref` is preserved across calls to that leaf.
+pub theorem ipa_thm_leaf_clobber_disjoint(leaf_mask: u32, caller_pref: u32)
+  requires disjoint: (leaf_mask & caller_pref) == 0
+  ensures preserved: (leaf_mask & caller_pref) == 0
+{ () }
+
+/// Return true if byte vector `name` equals literal slice `lb`.
+fn ipa_name_matches_lit(name: Vec<u8>, lb: Slice<u8>) -> bool = name.eq(lb)
+
+/// Return true if `name` equals `lb` or starts with `lb` followed by `_h...`.
+pub fn ipa_name_matches_sync(name: Vec<u8>, lb: Slice<u8>) -> bool {
+  if name.eq(lb) {
+    return true
+  }
+  name.len > lb.len + 2 and
+    name.starts_with(lb) and name[lb.len] == b'_' and name[lb.len + 1] == b'h'
+}
+
+/// Return true if byte vector `name` starts with literal slice `lb`.
+fn ipa_name_starts_with_lit(name: Vec<u8>, lb: Slice<u8>) -> bool = name.starts_with(lb)
+
+/// Exact or conservative clobber masks for functions whose emitted body is replaced
+/// at codegen/link time by intrinsic stubs or autosized runtime helpers.
+fn ipa_special_stub_clobbers(name: Vec<u8>) -> IpaClobberMask? {
+  let full = IpaClobberMask.full()
+  let leaf_gp3: IpaClobberMask = { gp: IPA_CALL_SCRATCH_GP | 0x7, fp: 0 }
+  let leaf_gp8: IpaClobberMask = { gp: IPA_CALL_SCRATCH_GP | 0xff, fp: 0 }
+  if ipa_name_matches_lit(name, b"rt.memcpy") or
+    ipa_name_matches_lit(name, b"rt.fiber_switch") or
+      ipa_name_matches_sync(name, b"fiber_switch") or
+        ipa_name_matches_sync(name, b"linux_syscall6") or
+          ipa_name_matches_sync(name, b"futex_wait") or
+            ipa_name_matches_sync(name, b"futex_wake") or
+              ipa_name_matches_sync(name, b"thread_spawn_raw") or
+                ipa_name_matches_sync(name, b"thread_spawn") or
+                  ipa_name_matches_sync(name, b"thread_join") or
+                    ipa_name_matches_sync(name, b"fiber_init_raw") or
+                      ipa_name_matches_sync(name, b"fiber_init") or
+                        ipa_name_matches_sync(name, b"task_fn_stack_hint") or
+                          ipa_name_matches_sync(name, b"clock_ns") or
+                            ipa_name_matches_sync(name, b"raw_alloc") or
+                              ipa_name_matches_sync(name, b"raw_free") {
+    return Some(full)
+  }
+  if ipa_name_starts_with_lit(name, b"Simd_") or
+    ipa_name_matches_sync(name, b"dot_f32_neon") or
+      ipa_name_matches_sync(name, b"l2_norm_sq_f32") or
+        ipa_name_matches_sync(name, b"sum_f64_neon") or
+          ipa_name_matches_sync(name, b"axpy_f32_neon") {
+    return Some(full)
+  }
+  if ipa_name_matches_sync(name, b"tcb_self") {
+    return Some(leaf_gp8)
+  }
+  if ipa_name_starts_with_lit(name, b"atomic_") or
+    ipa_name_matches_sync(name, b"dmb_ish") or
+      ipa_name_matches_sync(name, b"cpu_relax") or
+        ipa_name_matches_sync(name, b"fn_addr_u64") or
+          ipa_name_matches_sync(name, b"slice_ptr") or
+            ipa_name_matches_sync(name, b"slice_mut_ptr") or
+              ipa_name_matches_sync(name, b"vec_into_raw") or
+                ipa_name_matches_sync(name, b"vec_from_raw") or
+                  ipa_name_matches_sync(name, b"raw_load_u64") or
+                    ipa_name_matches_sync(name, b"raw_store_u64") or
+                      ipa_name_matches_sync(name, b"raw_load_u8") or
+                        ipa_name_matches_sync(name, b"raw_store_u8") {
+    return Some(leaf_gp3)
+  }
+  None
+}
+
+/// Return true if `name` has a special codegen/link-time clobber stub override.
+pub fn ipa_is_special_clobber_name(name: Vec<u8>) -> bool {
+  ipa_special_stub_clobbers(name) is Some(_)
+}
+
+fn mark_loc_write(l: RA.Loc, mut gp: u32, mut fp: u32) {
+  match l {
+    LocX(r) => {
+      if r < 31 {
+        gp = gp | ((1: u32) << (r as u32))
+      }
+    }
+    LocV(r) => {
+      if r < 32 {
+        fp = fp | ((1: u32) << (r as u32))
+      }
+    }
+    LocSpill(_) => ()
+  }
+}
+
+fn mark_ret_abi(rets: Vec<M.MTy>, mut gp: u32, mut fp: u32) {
+  var ni: u8 = 0
+  var nf: u8 = 0
+  for ret in rets {
+    match ret {
+      MF32 | MF64 => {
+        if nf < 32 {
+          fp = fp | ((1: u32) << (nf as u32))
+          nf = nf + 1
+        }
+      }
+      _ => {
+        if ni < 31 {
+          gp = gp | ((1: u32) << (ni as u32))
+          ni = ni + 1
+        }
+      }
+    }
+  }
+}
+
+fn saved_mask_x(saved_x: Vec<u8>) -> u32 {
+  var m: u32 = 0
+  for i in 0..saved_x.len {
+    let r = saved_x[i]
+    if r >= 19 and r <= 29 {
+      m = m | ((1: u32) << (r as u32))
+    }
+  }
+  m
+}
+
+fn saved_mask_v(saved_v: Vec<u8>) -> u32 {
+  var m: u32 = 0
+  for i in 0..saved_v.len {
+    let r = saved_v[i]
+    if r >= 8 and r <= 15 {
+      m = m | ((1: u32) << (r as u32))
+    }
+  }
+  m
+}
+
+fn scan_block_clobbers(
+  insns: Vec<M.MInst>,
+  ba: RA.BlockAlloc,
+  callee_gp: Vec<u32>,
+  callee_fp: Vec<u32>,
+  mut gp: u32,
+  mut fp: u32,
+) {
+  for ii in 0..ba.items.len {
+    match ba.items[ii] {
+      AiMove(m) => mark_loc_write(m.dst, &gp, &fp)
+      AiInst(idx, _, ds) => {
+        for k in 0..ds.len { mark_loc_write(ds[k], &gp, &fp) }
+        let iu = idx as usize
+        if iu < insns.len {
+          if let MiCall(_, callee, _) = insns[iu] {
+            if ipa_is_neon_callee(callee) {
+              fp = fp | IPA_FULL_FP_CLOBBER
+            } else if not callee.is_inline() {
+              let cm = ipa_call_clobbers(callee, callee_gp, callee_fp)
+              gp = gp | cm.gp
+              fp = fp | cm.fp
+            }
+          }
+        }
+      }
+    }
+  }
+  for k in 0..ba.term_moves.len {
+    mark_loc_write(ba.term_moves[k].dst, &gp, &fp)
+  }
+}
+
+/// Return true if `f` is an opaque/stub function body (`@[extern_c]`, `.goln` cross-SCC stub,
+/// or empty body) whose real implementation may clobber all caller-saved ABI registers.
+fn ipa_is_opaque_stub_body(f: M.MFunc) -> bool {
+  if f.blocks.is_empty {
+    return true
+  }
+  f.blocks.len == 1 and f.blocks[0].insts.is_empty and f.blocks[0].term is MtTrap(_)
+}
+
+/// Compute exact physical GP and FP register clobber masks for `(f, a)` given
+/// its callees' verified clobber masks, excluding registers restored by `f`'s prologue.
+pub fn ipa_compute_func_clobbers(
+  f: M.MFunc,
+  a: RA.FuncAlloc,
+  callee_gp: Vec<u32>,
+  callee_fp: Vec<u32>,
+) -> IpaClobberMask {
+  if ipa_is_opaque_stub_body(f) {
+    return IpaClobberMask.full()
+  }
+  if let Some(cm) = ipa_special_stub_clobbers(f.name) {
+    return cm
+  }
+  var gp: u32 = IPA_CALL_SCRATCH_GP
+  var fp: u32 = 0
+  let nb = if f.blocks.len < a.blocks.len { f.blocks.len } else { a.blocks.len }
+  for b in 0..nb {
+    scan_block_clobbers(f.blocks[b].insts, a.blocks[b], callee_gp, callee_fp, &gp, &fp)
+  }
+  mark_ret_abi(f.rets, &gp, &fp)
+  let sx = saved_mask_x(a.saved_x)
+  let sv = saved_mask_v(a.saved_v)
+  let all_u32: u32 = 0xffffffff
+  gp = (gp & (sx ^ all_u32)) | IPA_CALL_SCRATCH_GP
+  fp = fp & (sv ^ all_u32)
+  { gp, fp }
+}
+
+/// Return true if `f` directly touches any FP/SIMD register, NEON op, or indirect/special call.
+fn ipa_mfunc_touches_fp_or_indirect(f: M.MFunc) -> bool {
+  for i in 0..f.vregs.len {
+    if f.vregs[i] is MF32 or f.vregs[i] is MF64 {
+      return true
+    }
+  }
+  for b in 0..f.blocks.len {
+    let insns = f.blocks[b].insts
+    for i in 0..insns.len {
+      if let MiCall(_, callee, _) = insns[i] {
+        if ipa_is_neon_callee(callee) {
+          return true
+        }
+        match callee {
+          McalIndirect(_) | McalCall2 | McalFiberSwitch | McalCloneThread => {
+            return true
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  false
+}
+
+/// Compute conservative GP/FP clobber masks for `rt.*` runtime stubs:
+/// full caller-saved GP, and transitive FP summary (`0` for pure-integer stubs).
+pub fn ipa_rt_func_clobbers(rt_mfuncs: Vec<M.MFunc>, nf: usize) -> (Vec<u32>, Vec<u32>) ! Alloc {
+  let nr = rt_mfuncs.len
+  let gp: Vec<u32> = Vec.filled(nr, IPA_FULL_GP_CLOBBER)
+  var uses_fp: Vec<u8> = Vec.filled(nr, 0)
+  for ri in 0..nr {
+    if ipa_mfunc_touches_fp_or_indirect(rt_mfuncs[ri]) and ri < uses_fp.len {
+      uses_fp[ri] = 1
+    }
+  }
+  var changed = true
+  var rem: usize = nr + 4
+  while changed and rem > 0
+      decreases rem {
+    rem = rem - 1
+    changed = false
+    for ri in 0..nr {
+      if ri < uses_fp.len and uses_fp[ri] == 0 {
+        let f = rt_mfuncs[ri]
+        var hit = false
+        for b in 0..f.blocks.len {
+          let insns = f.blocks[b].insts
+          for i in 0..insns.len {
+            if let MiCall(_, McalFn(fid), _) = insns[i] {
+              let fu = fid as usize
+              if fu < nf {
+                hit = true
+              } else {
+                let tri = fu - nf
+                if tri >= uses_fp.len or uses_fp[tri] != 0 {
+                  hit = true
+                }
+              }
+            }
+          }
+        }
+        if hit {
+          uses_fp[ri] = 1
+          changed = true
+        }
+      }
+    }
+  }
+  var fp: Vec<u32> = Vec.with_capacity(nr)
+  for ri in 0..nr {
+    let m: u32 = if ri < uses_fp.len and uses_fp[ri] == 0 { 0 } else { IPA_FULL_FP_CLOBBER }
+    fp.push(m)
+  }
+  (gp, fp)
+}
+
+/// Verify that `(claimed_gp, claimed_fp)` is a sound superset of the actual
+/// physical registers clobbered by `(f, a)`.
+pub fn ipa_verify_func_clobbers(
+  f: M.MFunc,
+  a: RA.FuncAlloc,
+  callee_gp: Vec<u32>,
+  callee_fp: Vec<u32>,
+  claimed_gp: u32,
+  claimed_fp: u32,
+) -> bool {
+  let actual = ipa_compute_func_clobbers(f, a, callee_gp, callee_fp)
+  (actual.gp & claimed_gp) == actual.gp and (actual.fp & claimed_fp) == actual.fp
+}
+
+/// Bottom-up SCC wave schedule and recursion flags for a call graph.
+pub struct IpaWavePlan: Data {
+  waves: Vec<Vec<usize>>
+  is_rec: Vec<u8>
+  fn_wave: Vec<usize>
+  direct_callees: Vec<Vec<usize>>
+}
+
+fn push_unique_usize(mut xs: Vec<usize>, v: usize) ! Alloc {
+  for elem in xs {
+    if elem == v {
+      return ()
+    }
+  }
+  xs.push(v)
+}
+
+fn scan_lin_rhs(rhs: L.Rhs, nf: usize, mut cs: Vec<usize>) ! Alloc {
+  if let RCall(fid, _) = rhs {
+    let fu = fid.raw as usize
+    if fu < nf { push_unique_usize(&cs, fu) }
+  }
+}
+
+fn scan_lin_block(blk: Block, nf: usize, mut cs: Vec<usize>) ! Alloc {
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SLet(_, rhs, _) | SVar(_, rhs, _) => scan_lin_rhs(rhs, nf, &cs)
+      SJoin(_, _, jb) | SFor(_, _, _, _, _, jb) => scan_lin_block(jb, nf, &cs)
+      _ => ()
+    }
+  }
+  match blk.term {
+    TCase(_, arms, def_) => {
+      for i in 0..arms.len { scan_lin_block(arms[i].body, nf, &cs) }
+      if let Some(db) = def_ { scan_lin_block(db, nf, &cs) }
+    }
+    TLoop(_, _, _, lb) => scan_lin_block(lb, nf, &cs)
+    _ => ()
+  }
+}
+
+/// Extract direct call-graph adjacency lists from a `Lin` program.
+fn ipa_extract_lin_callees(prog: L.Program) -> Vec<Vec<usize>> ! Alloc {
+  let nf = prog.fns.elems.len
+  var edges: Vec<Vec<usize>> = Vec.with_capacity(nf)
+  for fi in 0..nf {
+    var cs: Vec<usize> = Vec.new()
+    scan_lin_block(prog.fns.elems[fi].body, nf, &cs)
+    edges.push(cs)
+  }
+  edges
+}
+
+/// Extract direct call-graph adjacency lists from a `Mach` program.
+fn ipa_extract_mach_callees(mp: M.MProgram) -> Vec<Vec<usize>> ! Alloc {
+  let nf = mp.funcs.len
+  var edges: Vec<Vec<usize>> = Vec.with_capacity(nf)
+  for fi in 0..nf {
+    var cs: Vec<usize> = Vec.new()
+    let f = mp.funcs[fi]
+    for b in 0..f.blocks.len {
+      let insns = f.blocks[b].insts
+      for i in 0..insns.len {
+        if let MiCall(_, McalFn(tid), _) = insns[i] {
+          let tu = tid as usize
+          if tu < nf { push_unique_usize(&cs, tu) }
+        }
+      }
+    }
+    edges.push(cs)
+  }
+  edges
+}
+
+fn has_self_edge(edges: Vec<Vec<usize>>, u: usize) -> bool {
+  if u >= edges.len {
+    return false
+  }
+  let cs = edges[u]
+  for i in 0..cs.len {
+    if cs[i] == u {
+      return true
+    }
+  }
+  false
+}
+
+fn tarjan_pop_scc(
+  u: usize,
+  edges: Vec<Vec<usize>>,
+  mut t_stk: Vec<usize>,
+  mut on_stk: Vec<u8>,
+  mut scc_id: Vec<usize>,
+  mut scc_is_rec: Vec<u8>,
+  cid: usize,
+) ! Alloc {
+  var sz: usize = 0
+  var done_pop = false
+  var pop_rem: usize = t_stk.len + 1
+  while not done_pop and t_stk.len > 0 and pop_rem > 0
+      decreases pop_rem {
+    pop_rem = pop_rem - 1
+    if let Some(w) = t_stk.pop() {
+      if w < on_stk.len {
+        on_stk[w] = 0
+      }
+      if w < scc_id.len {
+        scc_id[w] = cid
+      }
+      sz = sz +% 1
+      if w == u {
+        done_pop = true
+      }
+    }
+  }
+  let rec: u8 = if sz > 1 or has_self_edge(edges, u) { 1 } else { 0 }
+  scc_is_rec.push(rec)
+}
+
+/// Iterative Tarjan SCC decomposition in reverse topological order
+/// (for every cross-SCC edge `u -> v`, `scc_id[v] < scc_id[u]`).
+fn ipa_tarjan_scc(edges: Vec<Vec<usize>>) -> (Vec<usize>, Vec<u8>, usize) ! Alloc {
+  let n = edges.len
+  let undef: usize = 0xffffffff
+  var disc: Vec<usize> = Vec.filled(n, undef)
+  var low: Vec<usize> = Vec.filled(n, undef)
+  var on_stk: Vec<u8> = Vec.filled(n, 0)
+  var scc_id: Vec<usize> = Vec.filled(n, 0)
+  var scc_is_rec: Vec<u8> = Vec.new()
+  var t_stk: Vec<usize> = Vec.with_capacity(n)
+  var dfs_u: Vec<usize> = Vec.with_capacity(n)
+  var dfs_ei: Vec<usize> = Vec.with_capacity(n)
+  var total_edges: usize = 0
+  for i in 0..n {
+    total_edges = total_edges +% edges[i].len
+  }
+  var timer: usize = 0
+  var num_sccs: usize = 0
+  var steps_rem: usize = n *% 4 +% total_edges *% 2 +% 64
+  for start in 0..n {
+    if start < disc.len and disc[start] == undef and steps_rem > 0 {
+      disc[start] = timer
+      if start < low.len {
+        low[start] = timer
+      }
+      timer = timer +% 1
+      t_stk.push(start)
+      if start < on_stk.len {
+        on_stk[start] = 1
+      }
+      dfs_u.push(start)
+      dfs_ei.push(0)
+      while dfs_u.len > 0 and steps_rem > 0
+          decreases steps_rem {
+        steps_rem = steps_rem - 1
+        let top = dfs_u.len - 1
+        let u = dfs_u[top]
+        let ei = if top < dfs_ei.len { dfs_ei[top] } else { 0 }
+        if u < edges.len and ei < edges[u].len {
+          if top < dfs_ei.len {
+            dfs_ei[top] = ei + 1
+          }
+          let v = edges[u][ei]
+          if v < n and v < disc.len {
+            if disc[v] == undef {
+              disc[v] = timer
+              if v < low.len {
+                low[v] = timer
+              }
+              timer = timer +% 1
+              t_stk.push(v)
+              if v < on_stk.len {
+                on_stk[v] = 1
+              }
+              dfs_u.push(v)
+              dfs_ei.push(0)
+            } else if v < on_stk.len and on_stk[v] != 0 and u < low.len and disc[v] < low[u] {
+              low[u] = disc[v]
+            }
+          }
+        } else {
+          let _ = dfs_u.pop()
+          let _ = dfs_ei.pop()
+          if dfs_u.len > 0 {
+            let p = dfs_u[dfs_u.len - 1]
+            if p < low.len and u < low.len and low[u] < low[p] {
+              low[p] = low[u]
+            }
+          }
+          if u < low.len and u < disc.len and low[u] == disc[u] {
+            let cid = num_sccs
+            num_sccs = num_sccs +% 1
+            tarjan_pop_scc(u, edges, &t_stk, &on_stk, &scc_id, &scc_is_rec, cid)
+          }
+        }
+      }
+    }
+  }
+  if steps_rem == 0 {
+    for i in 0..scc_is_rec.len {
+      scc_is_rec[i] = 1
+    }
+  }
+  (scc_id, scc_is_rec, num_sccs)
+}
+
+/// Build bottom-up SCC wave plan from call-graph adjacency lists.
+pub fn ipa_build_waves_from_edges(own edges: Vec<Vec<usize>>) -> IpaWavePlan ! Alloc {
+  let n = edges.len
+  if n == 0 {
+    return { waves: Vec.new(), is_rec: Vec.new(), fn_wave: Vec.new(), direct_callees: edges }
+  }
+  let (scc_id, scc_is_rec, num_sccs) = ipa_tarjan_scc(edges)
+  var is_rec: Vec<u8> = Vec.filled(n, 0)
+  var scc_members: Vec<Vec<usize>> = Vec.with_capacity(num_sccs)
+  for _ in 0..num_sccs { scc_members.push(Vec.new()) }
+  for u in 0..n {
+    if u < scc_id.len {
+      let cid = scc_id[u]
+      if cid < scc_is_rec.len and u < is_rec.len {
+        is_rec[u] = scc_is_rec[cid]
+      }
+      if cid < scc_members.len { scc_members[cid].push(u) }
+    }
+  }
+  var scc_lvl: Vec<usize> = Vec.filled(num_sccs, 0)
+  var max_lvl: usize = 0
+  for cid in 0..num_sccs {
+    var best: usize = 0
+    if cid < scc_members.len {
+      let mems = scc_members[cid]
+      for mi in 0..mems.len {
+        let u = mems[mi]
+        if u < edges.len {
+          let cs = edges[u]
+          for ei in 0..cs.len {
+            let v = cs[ei]
+            if v < scc_id.len {
+              let vcid = scc_id[v]
+              if vcid != cid and vcid < scc_lvl.len {
+                let cand = scc_lvl[vcid] +% 1
+                if cand > best {
+                  best = cand
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if cid < scc_lvl.len {
+      scc_lvl[cid] = best
+    }
+    if best > max_lvl {
+      max_lvl = best
+    }
+  }
+  let nwaves = max_lvl +% 1
+  var waves: Vec<Vec<usize>> = Vec.with_capacity(nwaves)
+  for _ in 0..nwaves { waves.push(Vec.new()) }
+  var fn_wave: Vec<usize> = Vec.filled(n, 0)
+  for u in 0..n {
+    let w: usize = if u < scc_id.len and scc_id[u] < scc_lvl.len { scc_lvl[scc_id[u]] } else { 0 }
+    if u < fn_wave.len {
+      fn_wave[u] = w
+    }
+    if w < waves.len { waves[w].push(u) }
+  }
+  { waves, is_rec, fn_wave, direct_callees: edges }
+}
+
+/// Build bottom-up SCC wave plan for a `Lin` program.
+pub fn ipa_build_lin_wave_plan(prog: L.Program) -> IpaWavePlan ! Alloc {
+  ipa_build_waves_from_edges(ipa_extract_lin_callees(prog))
+}
+
+/// Build bottom-up SCC wave plan for a `Mach` program.
+pub fn ipa_build_mach_wave_plan(mp: M.MProgram) -> IpaWavePlan ! Alloc {
+  ipa_build_waves_from_edges(ipa_extract_mach_callees(mp))
+}
+
+/// Return true if `f` directly touches any FP/SIMD register, NEON op, special FP stub,
+/// or indirect/external call (sound over-approximation for 128-bit `q8..q15` preservation).
+fn ipa_mfunc_clobbers_q8_15_direct(f: M.MFunc) -> bool {
+  if ipa_is_opaque_stub_body(f) {
+    return true
+  }
+  if let Some(cm) = ipa_special_stub_clobbers(f.name) {
+    if cm.fp != 0 {
+      return true
+    }
+  }
+  ipa_mfunc_touches_fp_or_indirect(f)
+}
+
+/// Whole-program transitive 128-bit `q8..q15` preservation summary over `MProgram`.
+/// `0` = pure-GP function preserving full 128-bit `q8..q15`; `1` = may clobber FP/NEON.
+@[allow(unused_pub)]
+pub fn ipa_program_clobbers_q8_15(mp: M.MProgram) -> Vec<u8> ! Alloc {
+  let nf = mp.funcs.len
+  var clob: Vec<u8> = Vec.filled(nf, 0)
+  for fi in 0..nf {
+    if ipa_mfunc_clobbers_q8_15_direct(mp.funcs[fi]) and fi < clob.len {
+      clob[fi] = 1
+    }
+  }
+  var changed = true
+  var rem: usize = nf +% 4
+  while changed and rem > 0
+      decreases rem {
+    rem = rem - 1
+    changed = false
+    for fi in 0..nf {
+      if fi < clob.len and clob[fi] == 0 {
+        let f = mp.funcs[fi]
+        var hit = false
+        for b in 0..f.blocks.len {
+          let insns = f.blocks[b].insts
+          for i in 0..insns.len {
+            if let MiCall(_, McalFn(tid), _) = insns[i] {
+              let tu = tid as usize
+              if tu >= clob.len or clob[tu] != 0 {
+                hit = true
+              }
+            }
+          }
+        }
+        if hit {
+          clob[fi] = 1
+          changed = true
+        }
+      }
+    }
+  }
+  if changed {
+    for fi in 0..clob.len {
+      clob[fi] = 1
+    }
+  }
+  clob
+}
+
+fn mark_q8_15_loc(l: RA.Loc, mut qm: u8) {
+  if let LocV(r) = l {
+    if r >= 8 and r <= 15 {
+      qm = qm | ((1: u8) << (r - 8))
+    }
+  }
+}
+
+/// Exact 8-bit bitmask of callee-saved NEON registers `q8..q15` (bit `k` = `q(8+k)`)
+/// whose upper 64 bits `[127:64]` may be clobbered by `(f, a)`.
+@[allow(unused_pub)]
+pub fn ipa_func_clobbers_q8_15_mask(f: M.MFunc, a: RA.FuncAlloc, callee_q_mask: Vec<u8>) -> u8 {
+  if ipa_is_opaque_stub_body(f) {
+    return 0xff
+  }
+  if let Some(cm) = ipa_special_stub_clobbers(f.name) {
+    return if cm.fp != 0 { 0xff } else { 0 }
+  }
+  var qm: u8 = 0
+  let nb = if f.blocks.len < a.blocks.len { f.blocks.len } else { a.blocks.len }
+  for b in 0..nb {
+    let insns = f.blocks[b].insts
+    let ba = a.blocks[b]
+    for ii in 0..ba.items.len {
+      match ba.items[ii] {
+        AiMove(m) => mark_q8_15_loc(m.dst, &qm)
+        AiInst(idx, _, ds) => {
+          for k in 0..ds.len { mark_q8_15_loc(ds[k], &qm) }
+          let iu = idx as usize
+          if iu < insns.len {
+            if let MiCall(_, callee, _) = insns[iu] {
+              if ipa_is_neon_callee(callee) {
+                qm = 0xff
+              } else {
+                match callee {
+                  McalFn(fid) => {
+                    let fu = fid as usize
+                    let cm_q: u8 = if fu < callee_q_mask.len { callee_q_mask[fu] } else { 0xff }
+                    qm = qm | cm_q
+                  }
+                  McalIndirect(_) | McalSys | McalCall2 | McalFiberSwitch | McalCloneThread => {
+                    qm = 0xff
+                  }
+                  _ => ()
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    for k in 0..ba.term_moves.len { mark_q8_15_loc(ba.term_moves[k].dst, &qm) }
+  }
+  qm
+}
+
+fn fixpoint_rec_clobber_masks(
+  mp: M.MProgram,
+  allocs: Vec<RA.FuncAlloc>,
+  w: Vec<usize>,
+  is_rec: Vec<u8>,
+  mut gp_masks: Vec<u32>,
+  mut fp_masks: Vec<u32>,
+) {
+  let nf = mp.funcs.len
+  var changed = true
+  var rem: usize = w.len +% 4
+  while changed and rem > 0
+      decreases rem {
+    rem = rem - 1
+    changed = false
+    for k in 0..w.len {
+      let fi = w[k]
+      if fi < nf and
+        fi < is_rec.len and
+          is_rec[fi] != 0 and fi < allocs.len and fi < gp_masks.len and fi < fp_masks.len {
+        let cm = ipa_compute_func_clobbers(mp.funcs[fi], allocs[fi], gp_masks, fp_masks)
+        let ngp = gp_masks[fi] | cm.gp | IPA_REC_GROW_STACK_GP
+        let nfp = fp_masks[fi] | cm.fp
+        if ngp != gp_masks[fi] or nfp != fp_masks[fi] {
+          gp_masks[fi] = ngp
+          fp_masks[fi] = nfp
+          changed = true
+        }
+      }
+    }
+  }
+  if changed {
+    for k in 0..w.len {
+      let fi = w[k]
+      if fi < is_rec.len and is_rec[fi] != 0 {
+        if fi < gp_masks.len {
+          gp_masks[fi] = IPA_FULL_GP_CLOBBER
+        }
+        if fi < fp_masks.len {
+          fp_masks[fi] = IPA_FULL_FP_CLOBBER
+        }
+      }
+    }
+  }
+}
+
+fn ipa_try_refine_rec_wave(
+  mp: M.MProgram,
+  w: Vec<usize>,
+  is_rec: Vec<u8>,
+  mut allocs: Vec<RA.FuncAlloc>,
+  mut gp_masks: Vec<u32>,
+  mut fp_masks: Vec<u32>,
+) ! Alloc {
+  let nf = mp.funcs.len
+  let any_tight = w.any(fi => {
+    fi < nf and
+      fi < is_rec.len and
+        is_rec[fi] != 0 and
+          fi < gp_masks.len and
+            fi < fp_masks.len and
+              (gp_masks[fi] != IPA_FULL_GP_CLOBBER or fp_masks[fi] != IPA_FULL_FP_CLOBBER)
+  })
+  if not any_tight {
+    return ()
+  }
+  var cand_allocs: Vec<RA.FuncAlloc> = allocs.clone()
+  for fi in w {
+    if fi < nf and fi < is_rec.len and is_rec[fi] != 0 and fi < cand_allocs.len {
+      let a2 = RA.allocate_func_with_clobbers(mp.funcs[fi], gp_masks, fp_masks)
+      let a1 = allocs[fi]
+      let cost1 = (a1.nspills as usize) *% 4 +% a1.saved_x.len +% a1.saved_v.len
+      let cost2 = (a2.nspills as usize) *% 4 +% a2.saved_x.len +% a2.saved_v.len
+      if cost2 <= cost1 {
+        cand_allocs[fi] = a2
+      }
+    }
+  }
+  var cand_gp = gp_masks.clone()
+  var cand_fp = fp_masks.clone()
+  for fi in w {
+    if fi < nf and fi < is_rec.len and is_rec[fi] != 0 {
+      if fi < cand_gp.len {
+        cand_gp[fi] = IPA_CALL_SCRATCH_GP | IPA_REC_GROW_STACK_GP
+      }
+      if fi < cand_fp.len {
+        cand_fp[fi] = 0
+      }
+    }
+  }
+  fixpoint_rec_clobber_masks(mp, cand_allocs, w, is_rec, &cand_gp, &cand_fp)
+  var all_sound = true
+  for fi in w {
+    if fi < nf and
+      fi < is_rec.len and
+        is_rec[fi] != 0 and fi < cand_allocs.len and fi < gp_masks.len and fi < fp_masks.len {
+      let subset_ok =
+        (cand_gp[fi] & gp_masks[fi]) == cand_gp[fi] and (cand_fp[fi] & fp_masks[fi]) == cand_fp[fi]
+      let ver_ok = ipa_verify_func_clobbers(
+        mp.funcs[fi],
+        cand_allocs[fi],
+        cand_gp,
+        cand_fp,
+        cand_gp[fi],
+        cand_fp[fi],
+      )
+      if not subset_ok or not ver_ok {
+        all_sound = false
+      }
+    }
+  }
+  if all_sound {
+    for fi in w {
+      if fi < nf and
+        fi < is_rec.len and is_rec[fi] != 0 and fi < allocs.len and fi < cand_allocs.len {
+        allocs[fi] = cand_allocs[fi].clone()
+        if fi < gp_masks.len and fi < cand_gp.len {
+          gp_masks[fi] = cand_gp[fi]
+        }
+        if fi < fp_masks.len and fi < cand_fp.len {
+          fp_masks[fi] = cand_fp[fi]
+        }
+      }
+    }
+  }
+}
+
+/// Whole-program bottom-up SCC register allocation on an in-memory `MProgram`.
+/// Allocates leaves first, publishes exact verified `(gp, fp)` clobber masks
+/// (including least fixed-point GP/FP masks across recursive SCCs), and returns
+/// `(allocs, clobber_table)`.
+pub fn ipa_allocate_program(mp: M.MProgram) -> (Vec<RA.FuncAlloc>, IpaClobberTable) ! Alloc {
+  let nf = mp.funcs.len
+  let plan = ipa_build_mach_wave_plan(mp)
+  var gp_masks: Vec<u32> = Vec.filled(nf, IPA_FULL_GP_CLOBBER)
+  var fp_masks: Vec<u32> = Vec.filled(nf, IPA_FULL_FP_CLOBBER)
+  var allocs: Vec<RA.FuncAlloc> = Vec.with_capacity(nf)
+  for _ in 0..nf {
+    allocs.push({
+      saved_x: Vec.new(),
+      saved_v: Vec.new(),
+      nspills: 0,
+      makes_calls: false,
+      blocks: Vec.new(),
+    })
+  }
+  for wi in 0..plan.waves.len {
+    let w = plan.waves[wi]
+    for k in 0..w.len {
+      let fi = w[k]
+      if fi < nf and fi < allocs.len {
+        allocs[fi] = RA.allocate_func_with_clobbers(mp.funcs[fi], gp_masks, fp_masks)
+      }
+    }
+    var has_rec = false
+    for k in 0..w.len {
+      let fi = w[k]
+      if fi < nf and fi < allocs.len {
+        let is_r = fi < plan.is_rec.len and plan.is_rec[fi] != 0
+        if is_r {
+          has_rec = true
+          if fi < gp_masks.len {
+            gp_masks[fi] = IPA_CALL_SCRATCH_GP | IPA_REC_GROW_STACK_GP
+          }
+          if fi < fp_masks.len {
+            fp_masks[fi] = 0
+          }
+        } else {
+          let cm = ipa_compute_func_clobbers(mp.funcs[fi], allocs[fi], gp_masks, fp_masks)
+          if fi < gp_masks.len {
+            gp_masks[fi] = cm.gp
+          }
+          if fi < fp_masks.len {
+            fp_masks[fi] = cm.fp
+          }
+        }
+      }
+    }
+    if has_rec {
+      fixpoint_rec_clobber_masks(mp, allocs, w, plan.is_rec, &gp_masks, &fp_masks)
+      ipa_try_refine_rec_wave(mp, w, plan.is_rec, &allocs, &gp_masks, &fp_masks)
+    }
+  }
+  (allocs, { gp: gp_masks, fp: fp_masks })
+}
+
+/// Rematerialize immutable `args_blk` entry loads in non-loop call-free segments.
+pub fn ipa_opt_args_blk_loads(
+  mut blocks: Vec<M.MBlock>,
+  mut vregs: Vec<M.MTy>,
+  params: Vec<u32>,
+  args_blk_mode: u8,
+) ! Alloc = IOpt.ipa_opt_args_blk_loads(&blocks, &vregs, params, args_blk_mode)
+
+/// Group indexed memory accesses sharing an affine `(root_base, root_idx, sc)`
+/// into a single base pointer plus immediate byte offsets.
+pub fn ipa_opt_indexed_offset_groups(
+  mut blocks: Vec<M.MBlock>,
+  mut vregs: Vec<M.MTy>,
+  params: Vec<u32>,
+) ! Alloc = IOpt.ipa_opt_indexed_offset_groups(&blocks, &vregs, params)
+
+/// Coalesce disjoint outgoing call-argument stack slots (`size >= 16`) into one
+/// reused stack slot per function and reclaim zero-ref slots.
+pub fn ipa_opt_coalesce_out_arg_slots(
+  mut blocks: Vec<M.MBlock>,
+  mut slots: Vec<M.MSlot>,
+  nv: usize,
+) ! Alloc = IOpt.ipa_opt_coalesce_out_arg_slots(&blocks, &slots, nv)
+
+/// Forward read-only `rt.fn_memcpy(slot_addr, src_ptr, const_sz)` copies directly
+/// to `MiLoad(MbaseReg(src_ptr) + off)` when the slot is read-only and no write intervenes.
+pub fn ipa_opt_ro_memcpy_slot_fwd(
+  mut blocks: Vec<M.MBlock>,
+  slots: Vec<M.MSlot>,
+  nv: usize,
+  params: Vec<u32>,
+  args_blk_fids: Vec<u8>,
+) ! Alloc {
+  IHoist.ipa_opt_ro_memcpy_slot_fwd(&blocks, slots, nv, params, args_blk_fids)
+}
+
+/// Hoist loop-invariant outgoing `args_blk` stack slot stores out of single-entry
+/// natural loops to the preheader, after running read-only memcpy slot forwarding.
+pub fn ipa_opt_hoist_args_blk_stores(
+  mut blocks: Vec<M.MBlock>,
+  slots: Vec<M.MSlot>,
+  nv: usize,
+  params: Vec<u32>,
+  args_blk_fids: Vec<u8>,
+) ! Alloc {
+  IHoist.ipa_opt_hoist_args_blk_stores(&blocks, slots, nv, params, args_blk_fids)
+}
+
+/// Hoist loop-invariant read-only `MbaseSlot` loads out of call-free single-entry
+/// natural loops into the preheader.
+pub fn ipa_opt_hoist_ro_slot_loads(
+  mut blocks: Vec<M.MBlock>,
+  mut vregs: Vec<M.MTy>,
+  slots: Vec<M.MSlot>,
+  is_x64: bool,
+) ! Alloc = IHoist.ipa_opt_hoist_ro_slot_loads(&blocks, &vregs, slots, is_x64)
+
+test "clobber masks and name matching classify stubs accurately" {
+  assert_eq(ipa_reg_preserved(IPA_FULL_GP_CLOBBER, 19), true)
+  assert_eq(ipa_reg_in_mask(IPA_FULL_GP_CLOBBER, 0), true)
+  assert_eq(ipa_reg_preserved(IPA_FULL_FP_CLOBBER, 8), true)
+  assert_eq(ipa_reg_in_mask(IPA_FULL_FP_CLOBBER, 32), true)
+  assert_eq(ipa_name_matches_sync(b"clock_ns".to_vec(), b"clock_ns"), true)
+  assert_eq(ipa_name_matches_sync(b"clock_ns_h1a2b".to_vec(), b"clock_ns"), true)
+  assert_eq(ipa_name_matches_sync(b"clock_ns_x".to_vec(), b"clock_ns"), false)
+  assert_eq(ipa_is_special_clobber_name(b"rt.memcpy".to_vec()), true)
+  if let Some(m) = ipa_special_stub_clobbers(b"rt.memcpy".to_vec()) {
+    assert_eq(m.gp, IPA_FULL_GP_CLOBBER)
+    assert_eq(m.fp, IPA_FULL_FP_CLOBBER)
+  } else {
+    assert_eq(true, false)
+  }
+  assert_eq(ipa_is_special_clobber_name(b"rt.fiber_switch".to_vec()), true)
+  assert_eq(ipa_is_special_clobber_name(b"atomic_add".to_vec()), true)
+  assert_eq(ipa_is_special_clobber_name(b"user_helper".to_vec()), false)
+}
+
+test "ipa_tarjan_scc and wave scheduler order DAG and mark mutual recursion" {
+  var edges: Vec<Vec<usize>> = Vec.new()
+  edges.push(Vec.new().push(1))
+  edges.push(Vec.new().push(2))
+  edges.push(Vec.new().push(1))
+  edges.push(Vec.new())
+  let plan = ipa_build_waves_from_edges(edges)
+  assert_eq(plan.is_rec[0], 0)
+  assert_eq(plan.is_rec[1], 1)
+  assert_eq(plan.is_rec[2], 1)
+  assert_eq(plan.is_rec[3], 0)
+  assert_eq(plan.fn_wave[3], 0)
+  assert_eq(plan.fn_wave[1], plan.fn_wave[2])
+  assert_eq(plan.fn_wave[0] > plan.fn_wave[1], true)
+}
+
+test "ipa_allocate_program narrows leaf clobbers and verifies masks" {
+  var fb0 = M.fb_new(b"leaf".to_vec(), Vec.new().push(M.MTy.MI64))
+  let p0 = M.fb_param(&fb0, MI64)
+  let p1 = M.fb_param(&fb0, MI64)
+  let s = M.fb_bin(&fb0, MbAdd, MI64, p0, MoReg(p1))
+  M.fb_end(&fb0, MtRet(Vec.new().push(s)))
+  var fb1 = M.fb_new(b"caller".to_vec(), Vec.new().push(M.MTy.MI64))
+  let a = M.fb_param(&fb1, MI64)
+  let b = M.fb_param(&fb1, MI64)
+  let res = M.fb_call1(&fb1, 0, Vec.new().push(a).push(b), MI64)
+  M.fb_end(&fb1, MtRet(Vec.new().push(res)))
+  var funcs: Vec<M.MFunc> = Vec.new()
+  funcs.push(M.fb_finish(fb0))
+  funcs.push(M.fb_finish(fb1))
+  let mp: M.MProgram = { funcs, datas: Vec.new(), main_fn: 1, start_fn: 1, stack_fn: 1, trap_fn: 1 }
+  let (allocs, clobbers) = ipa_allocate_program(mp)
+  assert_eq(clobbers.fp[0], 0)
+  assert_ne(clobbers.gp[0], IPA_FULL_GP_CLOBBER)
+  assert_eq(
+    ipa_verify_func_clobbers(
+      mp.funcs[0],
+      allocs[0],
+      clobbers.gp,
+      clobbers.fp,
+      clobbers.gp[0],
+      clobbers.fp[0],
+    ),
+    true,
+  )
+}
+
+test "ipa_allocate_program computes exact GP/FP fixpoint clobbers for recursive SCC" {
+  var fb0 = M.fb_new(b"rec_gp".to_vec(), Vec.new().push(M.MTy.MI64))
+  let p0 = M.fb_param(&fb0, MI64)
+  let r0 = M.fb_call1(&fb0, 0, Vec.new().push(p0), MI64)
+  M.fb_end(&fb0, MtRet(Vec.new().push(r0)))
+  var fb1 = M.fb_new(b"entry".to_vec(), Vec.new().push(M.MTy.MI64))
+  let a = M.fb_param(&fb1, MI64)
+  let res = M.fb_call1(&fb1, 0, Vec.new().push(a), MI64)
+  M.fb_end(&fb1, MtRet(Vec.new().push(res)))
+  var funcs: Vec<M.MFunc> = Vec.new()
+  funcs.push(M.fb_finish(fb0))
+  funcs.push(M.fb_finish(fb1))
+  let mp: M.MProgram = { funcs, datas: Vec.new(), main_fn: 1, start_fn: 1, stack_fn: 1, trap_fn: 1 }
+  let (allocs, clobbers) = ipa_allocate_program(mp)
+  assert_eq(clobbers.fp[0], 0)
+  assert_ne(clobbers.gp[0], IPA_FULL_GP_CLOBBER)
+  assert_ne(clobbers.gp[0] & IPA_REC_GROW_STACK_GP, 0)
+  assert_eq(
+    ipa_verify_func_clobbers(
+      mp.funcs[0],
+      allocs[0],
+      clobbers.gp,
+      clobbers.fp,
+      clobbers.gp[0],
+      clobbers.fp[0],
+    ),
+    true,
+  )
+}
+
+test "opaque extern_c and empty stub bodies conservatively clobber full GP/FP and q8..q15" {
+  var fb_ext = M.fb_new(b"c_sin".to_vec(), Vec.new().push(M.MTy.MF64))
+  M.fb_end(&fb_ext, MtTrap(b"__extern_c__:sin".to_vec()))
+  let f_ext = M.fb_finish(fb_ext)
+  let empty_alloc: RA.FuncAlloc =
+    { saved_x: Vec.new(), saved_v: Vec.new(), nspills: 0, makes_calls: false, blocks: Vec.new() }
+  let cm_ext = ipa_compute_func_clobbers(f_ext.clone(), empty_alloc.clone(), Vec.new(), Vec.new())
+  assert_eq(cm_ext.gp, IPA_FULL_GP_CLOBBER)
+  assert_eq(cm_ext.fp, IPA_FULL_FP_CLOBBER)
+  assert_eq(ipa_func_clobbers_q8_15_mask(f_ext, empty_alloc.clone(), Vec.new()), 0xffu8)
+  let f_empty: M.MFunc = {
+    name: b"goln_stub".to_vec(),
+    params: Vec.new(),
+    rets: Vec.new(),
+    vregs: Vec.new(),
+    slots: Vec.new(),
+    blocks: Vec.new(),
+  }
+  let cm_empty =
+    ipa_compute_func_clobbers(f_empty.clone(), empty_alloc.clone(), Vec.new(), Vec.new())
+  assert_eq(cm_empty.gp, IPA_FULL_GP_CLOBBER)
+  assert_eq(cm_empty.fp, IPA_FULL_FP_CLOBBER)
+  assert_eq(ipa_func_clobbers_q8_15_mask(f_empty, empty_alloc, Vec.new()), 0xffu8)
+}
+
+test "ipa_allocate_program refines mutually recursive SCC clobbers and verifies soundness" {
+  var fb0 = M.fb_new(b"rec_a".to_vec(), Vec.new().push(M.MTy.MI64))
+  let a0 = M.fb_param(&fb0, MI64)
+  let r0 = M.fb_call1(&fb0, 1, Vec.new().push(a0), MI64)
+  let s0 = M.fb_bin(&fb0, MbAdd, MI64, a0, MoReg(r0))
+  M.fb_end(&fb0, MtRet(Vec.new().push(s0)))
+  var fb1 = M.fb_new(b"rec_b".to_vec(), Vec.new().push(M.MTy.MI64))
+  let b0 = M.fb_param(&fb1, MI64)
+  let r1 = M.fb_call1(&fb1, 0, Vec.new().push(b0), MI64)
+  M.fb_end(&fb1, MtRet(Vec.new().push(r1)))
+  var funcs: Vec<M.MFunc> = Vec.new()
+  funcs.push(M.fb_finish(fb0))
+  funcs.push(M.fb_finish(fb1))
+  let mp: M.MProgram = { funcs, datas: Vec.new(), main_fn: 0, start_fn: 0, stack_fn: 0, trap_fn: 0 }
+  let (allocs, clobbers) = ipa_allocate_program(mp)
+  assert_eq(clobbers.fp[0], 0u32)
+  assert_eq(clobbers.fp[1], 0u32)
+  assert_ne(clobbers.gp[0], IPA_FULL_GP_CLOBBER)
+  assert_eq(
+    ipa_verify_func_clobbers(
+      mp.funcs[0],
+      allocs[0],
+      clobbers.gp,
+      clobbers.fp,
+      clobbers.gp[0],
+      clobbers.fp[0],
+    ),
+    true,
+  )
+  assert_eq(
+    ipa_verify_func_clobbers(
+      mp.funcs[1],
+      allocs[1],
+      clobbers.gp,
+      clobbers.fp,
+      clobbers.gp[1],
+      clobbers.fp[1],
+    ),
+    true,
+  )
+}
+
+test "ipa_try_refine_rec_wave keeps verified non-expanding clobber masks" {
+  var fb = M.fb_new(b"self_rec".to_vec(), Vec.new().push(M.MTy.MI64))
+  let p0 = M.fb_param(&fb, MI64)
+  let p1 = M.fb_param(&fb, MI64)
+  let r = M.fb_call1(&fb, 0, Vec.new().push(p0).push(p1), MI64)
+  let out = M.fb_bin(&fb, MbAdd, MI64, r, MoReg(p1))
+  M.fb_end(&fb, MtRet(Vec.new().push(out)))
+  let mp: M.MProgram = {
+    funcs: Vec.new().push(M.fb_finish(fb)),
+    datas: Vec.new(),
+    main_fn: 0,
+    start_fn: 0,
+    stack_fn: 0,
+    trap_fn: 0,
+  }
+  let (allocs, clobbers) = ipa_allocate_program(mp)
+  assert_eq(clobbers.fp[0], 0u32)
+  assert_ne(clobbers.gp[0] & IPA_REC_GROW_STACK_GP, 0u32)
+  assert_eq(
+    ipa_verify_func_clobbers(
+      mp.funcs[0],
+      allocs[0],
+      clobbers.gp,
+      clobbers.fp,
+      clobbers.gp[0],
+      clobbers.fp[0],
+    ),
+    true,
+  )
+}
+
+test "ipa_allocate_program reuses dead ABI arg regs in leaf callee keeping x8..x12 clean" {
+  var fb0 = M.fb_new(b"leaf4".to_vec(), [MI64])
+  let p0 = M.fb_param(&fb0, MI64)
+  let p1 = M.fb_param(&fb0, MI64)
+  let p2 = M.fb_param(&fb0, MI64)
+  let p3 = M.fb_param(&fb0, MI64)
+  let s0 = M.fb_bin(&fb0, MbAdd, MI64, p0, MoReg(p1))
+  let s1 = M.fb_bin(&fb0, MbAdd, MI64, s0, MoReg(p2))
+  let s2 = M.fb_bin(&fb0, MbAdd, MI64, s1, MoReg(p3))
+  M.fb_end(&fb0, MtRet([s2]))
+  var fb1 = M.fb_new(b"caller4".to_vec(), [MI64])
+  let a = M.fb_param(&fb1, MI64)
+  let b = M.fb_param(&fb1, MI64)
+  let c = M.fb_param(&fb1, MI64)
+  let d = M.fb_param(&fb1, MI64)
+  let r = M.fb_call1(&fb1, 0u32, [a, b, c, d], MI64)
+  let out = M.fb_bin(&fb1, MbAdd, MI64, r, MoReg(d))
+  M.fb_end(&fb1, MtRet([out]))
+  let mp: M.MProgram = {
+    funcs: [M.fb_finish(fb0), M.fb_finish(fb1)],
+    datas: Vec.new(),
+    main_fn: 1,
+    start_fn: 1,
+    stack_fn: 1,
+    trap_fn: 1,
+  }
+  let (allocs, clobbers) = ipa_allocate_program(mp)
+  assert_eq(clobbers.gp[0] & 0x1f00u32, 0u32)
+  assert_eq(allocs[1].saved_x.len, 0usize)
+  assert_eq(
+    ipa_verify_func_clobbers(
+      mp.funcs[0],
+      allocs[0],
+      clobbers.gp,
+      clobbers.fp,
+      clobbers.gp[0],
+      clobbers.fp[0],
+    ),
+    true,
+  )
+}
+
+test "ipa_allocate_program overlaps FP clobbers across 3-level call chain preserving d1..d7" {
+  var fb0 = M.fb_new(b"fp_leaf".to_vec(), [MF64])
+  let x0 = M.fb_param(&fb0, MF64)
+  let t0 = M.fb_bin(&fb0, MbAdd, MF64, x0, MoReg(x0))
+  let t1 = M.fb_bin(&fb0, MbAdd, MF64, t0, MoReg(x0))
+  M.fb_end(&fb0, MtRet([t1]))
+  var fb1 = M.fb_new(b"fp_mid".to_vec(), [MF64])
+  let y0 = M.fb_param(&fb1, MF64)
+  let r0 = M.fb_call1(&fb1, 0u32, [y0], MF64)
+  let y1 = M.fb_bin(&fb1, MbAdd, MF64, r0, MoReg(r0))
+  M.fb_end(&fb1, MtRet([y1]))
+  var fb2 = M.fb_new(b"fp_top".to_vec(), [MF64])
+  let z0 = M.fb_param(&fb2, MF64)
+  let z1 = M.fb_param(&fb2, MF64)
+  let r1 = M.fb_call1(&fb2, 1u32, [z0], MF64)
+  let z2 = M.fb_bin(&fb2, MbAdd, MF64, r1, MoReg(z1))
+  M.fb_end(&fb2, MtRet([z2]))
+  let mp: M.MProgram = {
+    funcs: [M.fb_finish(fb0), M.fb_finish(fb1), M.fb_finish(fb2)],
+    datas: Vec.new(),
+    main_fn: 2,
+    start_fn: 2,
+    stack_fn: 2,
+    trap_fn: 2,
+  }
+  let (allocs, clobbers) = ipa_allocate_program(mp)
+  assert_eq(clobbers.fp[1] & 0x000000feu32, 0u32)
+  assert_eq(allocs[2].saved_v.len, 0usize)
+  assert_eq(
+    ipa_verify_func_clobbers(
+      mp.funcs[1],
+      allocs[1],
+      clobbers.gp,
+      clobbers.fp,
+      clobbers.gp[1],
+      clobbers.fp[1],
+    ),
+    true,
+  )
+}
+
+test "ipa_allocate_program verifies clobber soundness on shrink-wrapped early-exit function" {
+  var fb0 = M.fb_new(b"sw_callee".to_vec(), [MI64])
+  let a0 = M.fb_param(&fb0, MI64)
+  let r0 = M.fb_bin(&fb0, MbAdd, MI64, a0, MoReg(a0))
+  M.fb_end(&fb0, MtRet([r0]))
+  var fb1 = M.fb_new(b"sw_entry".to_vec(), [MI64])
+  let p = M.fb_param(&fb1, MI64)
+  let d = M.fb_bin(&fb1, MbAdd, MI64, p, MoReg(p))
+  let b_fast = M.fb_block(&fb1)
+  let b_slow = M.fb_block(&fb1)
+  M.fb_end(&fb1, M.MTerm.MtBr(M.MCond.McEq, d, M.MOpnd.MoImm(0), b_fast, b_slow))
+  M.fb_start(&fb1, b_fast)
+  M.fb_end(&fb1, MtRet([d]))
+  M.fb_start(&fb1, b_slow)
+  let r1 = M.fb_call1(&fb1, 0u32, [d], MI64)
+  let out = M.fb_bin(&fb1, MbAdd, MI64, r1, MoReg(p))
+  M.fb_end(&fb1, MtRet([out]))
+  let mp: M.MProgram = {
+    funcs: [M.fb_finish(fb0), M.fb_finish(fb1)],
+    datas: Vec.new(),
+    main_fn: 1,
+    start_fn: 1,
+    stack_fn: 1,
+    trap_fn: 1,
+  }
+  let (allocs, clobbers) = ipa_allocate_program(mp)
+  assert_eq(
+    ipa_verify_func_clobbers(
+      mp.funcs[1],
+      allocs[1],
+      clobbers.gp,
+      clobbers.fp,
+      clobbers.gp[1],
+      clobbers.fp[1],
+    ),
+    true,
+  )
+}

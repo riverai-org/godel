@@ -1,0 +1,2202 @@
+//! Dynamic CUDA Driver API v2 loader (`libcuda.so.1` / macOS fallback) with
+//! automatic CPU fallback (`GpuBackend.CpuFallback`) and linear `StreamTicket`
+//! host wrappers.
+//!
+//! Resolves every CUDA entry point at runtime through `std.dynlib` (`dlopen` +
+//! `dlsym`), eliminating hard `DT_NEEDED: libcuda.so.1` dependencies so binaries
+//! built against `std.gpu.driver` run cleanly on CPU-only hosts.
+module std.gpu.driver
+import std.dynlib.{
+  DynLib,
+  DynSym,
+  RTLD_DEFAULT_DARWIN,
+  RTLD_LAZY,
+  c_dlopen,
+  c_dlsym,
+  c_os_kind,
+  cstr_frame_checked,
+  cstr_frame_large,
+  dyn_bytes_mut_ptr,
+  dyn_bytes_ptr,
+  dyn_call1,
+  dyn_call2,
+  dyn_call3,
+  dyn_call4,
+  dyn_callv,
+  dyn_f32_mut_ptr,
+  dyn_f32_ptr,
+  dyn_read_u8,
+  dyn_u64_mut_ptr,
+  dyn_u64_ptr,
+  rtld_combine,
+  rtld_global,
+}
+import std.gpu.{Gpu, LaunchConfig, mul_bound_nat}
+import std.slice.*
+import std.string.*
+import std.sync.{atomic_store_u64}
+import std.vec.*
+
+// 1. CUDA Driver API Status Codes & Verified Safety Constants
+/// CUDA Driver API success status code (`0`).
+pub const CUDA_SUCCESS: i32 = 0
+const CUDA_ERROR_INVALID_VALUE: i32 = 1
+const CUDA_ERROR_NO_DEVICE: i32 = 100
+const CUDA_ERROR_INVALID_DEVICE: i32 = 101
+
+// Function attributes (`cuFuncSetAttribute`).
+const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: u32 = 8
+const CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED: u32 = 14
+const CU_FUNC_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE: u32 = 15
+
+// Extended launch attributes (`cuLaunchKernelEx`).
+const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: u32 = 4
+
+// Hopper / Blackwell TMA tensor-map encoding enums (`cuTensorMapEncodeTiled`).
+// CUDA JIT linker input types (`cuLinkAddData_v2`).
+const CU_JIT_INPUT_PTX: u32 = 1
+
+// 2. Proved Arithmetic, Grid-Validation & Status-Decoding Helpers (`0` Open Obligations)
+/// Major CUDA driver version (`13010 -> 13`).
+fn cuda_driver_major(version: i32) -> i32
+  requires version >= 0
+  ensures result >= 0
+{ version / 1000 }
+
+/// Minor CUDA driver version (`13010 -> 1`).
+fn cuda_driver_minor(version: i32) -> i32
+  requires version >= 0
+  ensures result >= 0 and result < 100
+{ version % 1000 / 10 }
+
+/// Checked byte size of `count` contiguous `f32` elements (`count * 4`, overflow-free).
+fn cuda_f32_bytes(count: usize) -> u64
+  requires count <= 268435456
+  ensures result == (count as u64) * 4
+{ (count as u64) * 4 }
+
+/// Checked byte size of `count` contiguous `u64` elements (`count * 8`, overflow-free).
+fn cuda_u64_bytes(count: usize) -> u64
+  requires count <= 268435456
+  ensures result == (count as u64) * 8
+{ (count as u64) * 8 }
+
+fn cuda_dims_nonzero(gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32) -> bool
+  ensures gx_pos: result ==> gx > 0
+  ensures gy_pos: result ==> gy > 0
+  ensures gz_pos: result ==> gz > 0
+  ensures bx_pos: result ==> bx > 0
+  ensures by_pos: result ==> by > 0
+  ensures bz_pos: result ==> bz > 0
+{
+  gx > 0 and gy > 0 and gz > 0 and bx > 0 and by > 0 and bz > 0
+}
+
+/// Validate 3D grid & block dimensions for `cuLaunchKernel`:
+/// non-zero axes, grid dimensions `<= 65535`, and CTA thread count `<= 1024`.
+fn cuda_launch_dims_valid(gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32) -> bool
+  ensures gx_pos: result ==> gx > 0
+  ensures gy_pos: result ==> gy > 0
+  ensures gz_pos: result ==> gz > 0
+  ensures bx_pos: result ==> bx > 0
+  ensures by_pos: result ==> by > 0
+  ensures bz_pos: result ==> bz > 0
+{
+  if not cuda_dims_nonzero(gx, gy, gz, bx, by, bz) {
+    return false
+  }
+  if gx > 2147483647 or gy > 65535 or gz > 65535 {
+    return false
+  }
+  if bx > 1024 or by > 1024 or bz > 1024 {
+    return false
+  }
+  let xy: u64 = (bx as u64) *% (by as u64)
+  if xy > 1024 {
+    return false
+  }
+  xy *% (bz as u64) <= 1024
+}
+
+fn cuda_div_u32(a: u32, b: u32) -> u32
+  requires b > 0
+{ a / b }
+
+/// Checked 1D launch block count: `ceil(n / block_x)` with overflow-free arithmetic.
+pub fn cuda_grid_1d(n: u32, block_x: u32) -> u32
+  requires block_x > 0 and block_x <= 1024
+  requires n <= 2147483647
+  ensures zero_eq: n == 0 ==> result == 0
+  ensures pos_gt: n > 0 ==> result > 0
+{
+  if n == 0 {
+    0
+  } else {
+    let n1: u32 = n - 1
+    let q: u32 = cuda_div_u32(n1, block_x)
+    if q > n1 { n } else { q + 1 }
+  }
+}
+
+/// Convert an `f32` scalar argument into a `u64` parameter slot for `CudaDriver.launch`.
+pub fn cuda_param_f32(x: f32) -> u64 = x.bits as u64
+
+/// Convert a `u32` scalar argument into a `u64` parameter slot for `CudaDriver.launch`.
+pub fn cuda_param_u32(x: u32) -> u64 = x as u64
+
+/// Pack two little-endian `u32` words into a single 64-bit word (`lo` at +0, `hi` at +4).
+fn cuda_pack_u32_pair(lo: u32, hi: u32) -> u64 = lo as u64 | ((hi as u64) << 32)
+
+/// Validate Hopper/Blackwell CTA cluster dimensions (`1..=16` CTAs total, evenly dividing grid
+/// axes).
+fn cuda_cluster_dims_valid(gx: u32, gy: u32, gz: u32, cx: u32, cy: u32, cz: u32) -> bool
+  ensures cx_pos: result ==> cx > 0 and cx <= 16
+  ensures cy_pos: result ==> cy > 0 and cy <= 16
+  ensures cz_pos: result ==> cz > 0 and cz <= 16
+  ensures gx_div: result ==> gx % cx == 0
+  ensures gy_div: result ==> gy % cy == 0
+  ensures gz_div: result ==> gz % cz == 0
+{
+  if cx == 0 or cy == 0 or cz == 0 or cx > 16 or cy > 16 or cz > 16 {
+    return false
+  }
+  let cxy: u64 = (cx as u64) *% (cy as u64)
+  if cxy > 16 {
+    return false
+  }
+  if cxy *% (cz as u64) > 16 {
+    return false
+  }
+  gx % cx == 0 and gy % cy == 0 and gz % cz == 0
+}
+
+/// Compute the byte offset `off < 64` into a 256-byte scratch buffer so `base +% off` is 64-byte
+/// aligned
+/// as required by `CUtensorMap` (`__align__(64)`).
+fn cuda_tmap_align64_offset(base: u64) -> usize
+  ensures bound: result < 64
+  ensures fits_256: result + 128 <= 256
+  ensures zero_when_aligned: base % 64 == 0 ==> result == 0
+{
+  let rem: u64 = base % 64
+  if rem == 0 { 0 } else { 64 - rem as usize }
+}
+
+/// Validate `cuTensorMapEncodeTiled` rank, 16-byte global address alignment, and descriptor slice
+/// bounds.
+fn cuda_tmap_params_valid(
+  rank: u32,
+  global_addr: u64,
+  gdim_len: usize,
+  gstride_len: usize,
+  box_len: usize,
+  estride_len: usize,
+  out_len: usize,
+) -> bool
+  ensures rank_range: result ==> rank >= 1 and rank <= 5
+  ensures addr_ok: result ==> global_addr != 0 and (global_addr & 15) == 0
+  ensures gdim_ok: result ==> gdim_len >= rank as usize
+  ensures box_ok: result ==> box_len >= rank as usize
+  ensures estride_ok: result ==> estride_len >= rank as usize
+  ensures gstride_ok: result and rank > 1 ==> gstride_len >= rank - 1 as usize
+  ensures out_ok: result ==> out_len >= 128
+{
+  if rank < 1 or rank > 5 or global_addr == 0 or (global_addr & 15) != 0 {
+    return false
+  }
+  let r: usize = rank as usize
+  if gdim_len < r or box_len < r or estride_len < r or out_len < 128 {
+    return false
+  }
+  if rank > 1 {
+    if gstride_len < rank - 1 as usize {
+      return false
+    }
+  }
+  true
+}
+
+// 3. CUDA Driver API v2 Function Table & Handle Types
+/// Resolved CUDA Driver API v2 symbol table plus optional Hopper/Blackwell capabilities.
+pub struct CudaVTable {
+  fn_init: DynSym
+  fn_driver_get_version: DynSym
+  fn_device_get_count: DynSym
+  fn_device_get: DynSym
+  fn_device_get_name: DynSym
+  fn_device_compute_cap: DynSym
+  fn_ctx_create: DynSym
+  fn_ctx_destroy: DynSym
+  fn_ctx_set_current: DynSym
+  fn_module_load_data_ex: DynSym
+  fn_module_load_data: DynSym
+  fn_module_unload: DynSym
+  fn_module_get_function: DynSym
+  fn_mem_alloc: DynSym
+  fn_mem_free: DynSym
+  fn_memcpy_htod: DynSym
+  fn_memcpy_dtoh: DynSym
+  fn_launch_kernel: DynSym
+  fn_ctx_synchronize: DynSym
+  fn_tensor_map_encode_tiled: DynSym
+  fn_launch_kernel_ex: DynSym
+  fn_func_set_attribute: DynSym
+  fn_link_create: DynSym
+  fn_link_add_data: DynSym
+  fn_link_complete: DynSym
+  fn_link_destroy: DynSym
+}
+
+/// Verified device metadata queried from `libcuda.so.1`.
+pub struct CudaDeviceInfo {
+  ordinal: i32
+  device_handle: i32
+  name: String
+  sm_major: i32
+  sm_minor: i32
+}
+
+/// Opaque CUDA context handle (`handle != 0` when live).
+pub struct CudaContext {
+  handle: u64
+  ordinal: i32
+} deriving(Eq)
+
+/// Opaque JIT-compiled CUDA PTX module handle (`handle != 0` when live).
+pub struct CudaModule {
+  handle: u64
+} deriving(Eq)
+
+/// Opaque CUDA kernel function handle (`handle != 0` when live).
+pub struct CudaFunction {
+  handle: u64
+} deriving(Eq)
+
+/// Opaque CUDA JIT linker state (`CUlinkState`, `handle != 0` when live).
+struct CudaLinkState {
+  handle: u64
+} deriving(Eq)
+
+/// Device global-memory allocation with tracked byte size (`byte_len > 0` when live).
+pub struct CudaBuf {
+  dptr: u64
+  byte_len: u64
+} deriving(Eq)
+
+/// Zero-copy pinned host+device mapped allocation (`CU_MEMHOSTALLOC_PORTABLE | DEVICEMAP`).
+pub struct CudaHostMappedBuf {
+  hptr: u64
+  dptr: u64
+  byte_len: u64
+} deriving(Eq)
+
+/// Active dynamically-loaded CUDA Driver v2 runtime handle.
+pub struct CudaDriver {
+  lib: DynLib
+  vt: CudaVTable
+  driver_version: i32
+  device_count: i32
+}
+
+/// Universal runtime backend selection: either live NVIDIA CUDA Driver or clean CPU fallback.
+pub enum GpuBackend {
+  CpuFallback(reason: String)
+  CudaDriver(drv: CudaDriver)
+}
+
+// 4. Internal Candidate Paths & Symbol Resolution Helpers
+/// Ordered candidate shared-library search list across standard Linux distros and macOS.
+fn cuda_driver_candidates() -> Vec<String> ! Alloc {
+  var xs: Vec<String> = Vec.with_capacity(8)
+  xs.push("libcuda.so.1".to_string())
+  xs.push("/usr/lib/aarch64-linux-gnu/libcuda.so.1".to_string())
+  xs.push("/lib/aarch64-linux-gnu/libcuda.so.1".to_string())
+  xs.push("/usr/lib/x86_64-linux-gnu/libcuda.so.1".to_string())
+  xs.push("/lib/x86_64-linux-gnu/libcuda.so.1".to_string())
+  xs.push("/usr/lib64/libcuda.so.1".to_string())
+  xs.push("libcuda.dylib".to_string())
+  xs.push("/usr/local/cuda/lib/libcuda.dylib".to_string())
+  xs
+}
+
+fn cuda_sym_req(lib: DynLib, name: str) -> DynSym? ! {Alloc, FFI} = lib.sym(name.as_bytes)
+
+fn cuda_sym_fallback(lib: DynLib, primary: str, secondary: str) -> DynSym? ! {Alloc, FFI} {
+  match lib.sym(primary.as_bytes) {
+    Some(s) => Some(s)
+    None => lib.sym(secondary.as_bytes)
+  }
+}
+
+fn cuda_sym_opt(lib: DynLib, name: str) -> DynSym ! {Alloc, FFI} {
+  lib.sym(name.as_bytes) ?: DynSym.null()
+}
+
+fn cuda_sym_opt_fallback(lib: DynLib, primary: str, secondary: str) -> DynSym ! {Alloc, FFI} {
+  cuda_sym_fallback(lib, primary, secondary) ?: DynSym.null()
+}
+
+/// Resolve the complete CUDA Driver API v2 table from a loaded `libcuda.so.1` handle.
+fn cuda_resolve_vtable(lib: DynLib) -> CudaVTable? ! {Alloc, FFI} {
+  let fn_init = cuda_sym_req(lib, "cuInit")?
+  let fn_driver_get_version = cuda_sym_req(lib, "cuDriverGetVersion")?
+  let fn_device_get_count = cuda_sym_req(lib, "cuDeviceGetCount")?
+  let fn_device_get = cuda_sym_req(lib, "cuDeviceGet")?
+  let fn_device_get_name = cuda_sym_req(lib, "cuDeviceGetName")?
+  let fn_device_compute_cap = cuda_sym_req(lib, "cuDeviceComputeCapability")?
+  let fn_ctx_create = cuda_sym_fallback(lib, "cuCtxCreate_v2", "cuCtxCreate")?
+  let fn_ctx_destroy = cuda_sym_fallback(lib, "cuCtxDestroy_v2", "cuCtxDestroy")?
+  let fn_ctx_set_current = cuda_sym_req(lib, "cuCtxSetCurrent")?
+  let fn_module_load_data_ex = cuda_sym_opt(lib, "cuModuleLoadDataEx")
+  let fn_module_load_data = cuda_sym_opt(lib, "cuModuleLoadData")
+  if not fn_module_load_data_ex.is_valid and not fn_module_load_data.is_valid {
+    return None
+  }
+  let fn_module_unload = cuda_sym_req(lib, "cuModuleUnload")?
+  let fn_module_get_function = cuda_sym_req(lib, "cuModuleGetFunction")?
+  let fn_mem_alloc = cuda_sym_fallback(lib, "cuMemAlloc_v2", "cuMemAlloc")?
+  let fn_mem_free = cuda_sym_fallback(lib, "cuMemFree_v2", "cuMemFree")?
+  let fn_memcpy_htod = cuda_sym_fallback(lib, "cuMemcpyHtoD_v2", "cuMemcpyHtoD")?
+  let fn_memcpy_dtoh = cuda_sym_fallback(lib, "cuMemcpyDtoH_v2", "cuMemcpyDtoH")?
+  let fn_launch_kernel = cuda_sym_req(lib, "cuLaunchKernel")?
+  let fn_ctx_synchronize = cuda_sym_req(lib, "cuCtxSynchronize")?
+  let fn_tensor_map_encode_tiled = cuda_sym_opt(lib, "cuTensorMapEncodeTiled")
+  let fn_launch_kernel_ex = cuda_sym_opt(lib, "cuLaunchKernelEx")
+  let fn_func_set_attribute = cuda_sym_opt(lib, "cuFuncSetAttribute")
+  let fn_link_create = cuda_sym_opt_fallback(lib, "cuLinkCreate_v2", "cuLinkCreate")
+  let fn_link_add_data = cuda_sym_opt_fallback(lib, "cuLinkAddData_v2", "cuLinkAddData")
+  let fn_link_complete = cuda_sym_opt(lib, "cuLinkComplete")
+  let fn_link_destroy = cuda_sym_opt(lib, "cuLinkDestroy")
+  Some({
+    fn_init,
+    fn_driver_get_version,
+    fn_device_get_count,
+    fn_device_get,
+    fn_device_get_name,
+    fn_device_compute_cap,
+    fn_ctx_create,
+    fn_ctx_destroy,
+    fn_ctx_set_current,
+    fn_module_load_data_ex,
+    fn_module_load_data,
+    fn_module_unload,
+    fn_module_get_function,
+    fn_mem_alloc,
+    fn_mem_free,
+    fn_memcpy_htod,
+    fn_memcpy_dtoh,
+    fn_launch_kernel,
+    fn_ctx_synchronize,
+    fn_tensor_map_encode_tiled,
+    fn_launch_kernel_ex,
+    fn_func_set_attribute,
+    fn_link_create,
+    fn_link_add_data,
+    fn_link_complete,
+    fn_link_destroy,
+  })
+}
+
+// Local typed pointer & call helpers so every sort bound is tracked inside this module.
+fn cu_bytes_ptr(xs: Slice<u8>) -> u64 = dyn_bytes_ptr(xs)
+
+fn cu_bytes_mut_ptr(mut xs: Slice<u8>) -> u64 = dyn_bytes_mut_ptr(&xs)
+
+fn cu_u64_ptr(xs: Slice<u64>) -> u64 = dyn_u64_ptr(xs)
+
+fn cu_u64_mut_ptr(mut xs: Slice<u64>) -> u64 = dyn_u64_mut_ptr(&xs)
+
+fn cu_f32_ptr(xs: Slice<f32>) -> u64 = dyn_f32_ptr(xs)
+
+fn cu_f32_mut_ptr(mut xs: Slice<f32>) -> u64 = dyn_f32_mut_ptr(&xs)
+
+fn cu_slot_i32(slot: Slice<u64>) -> i32
+  requires slot.len >= 1
+{ slot[0] & 0xffffffff as% i32 }
+
+fn cu_cstr_from_buf(buf: Slice<u8>) -> String ! Alloc {
+  var n: usize = 0
+  while n < buf.len
+      invariant n <= buf.len
+      decreases buf.len - n {
+    if buf[n] == 0 {
+      break
+    }
+    n = n + 1
+  }
+  String.from_bytes(buf[..n])
+}
+
+fn cu_call0_rc(sym: DynSym) -> i32 ! FFI
+  requires sym.addr != 0
+{ sym.call0() & 0xffffffff as% i32 }
+
+fn cu_call1_rc(sym: DynSym, a0: u64) -> i32 ! FFI
+  requires sym.addr != 0
+{ sym.call1(a0) & 0xffffffff as% i32 }
+
+fn cu_call2_rc(sym: DynSym, a0: u64, a1: u64) -> i32 ! FFI
+  requires sym.addr != 0
+{ sym.call2(a0, a1) & 0xffffffff as% i32 }
+
+fn cu_call3_rc(sym: DynSym, a0: u64, a1: u64, a2: u64) -> i32 ! FFI
+  requires sym.addr != 0
+{ sym.call3(a0, a1, a2) & 0xffffffff as% i32 }
+
+fn cu_call4_rc(sym: DynSym, a0: u64, a1: u64, a2: u64, a3: u64) -> i32 ! FFI
+  requires sym.addr != 0
+{
+  sym.call4(a0, a1, a2, a3) & 0xffffffff as% i32
+}
+
+fn cu_call5_rc(sym: DynSym, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i32 ! FFI
+  requires sym.addr != 0
+{
+  sym.call5(a0, a1, a2, a3, a4) & 0xffffffff as% i32
+}
+
+fn cu_callv_rc(sym: DynSym, args: Slice<u64>) -> i32 ! FFI
+  requires sym.addr != 0
+  requires args.len <= 16
+{ sym.callv(args) & 0xffffffff as% i32 }
+
+fn cuda_open_first_candidate(cands: Vec<String>) -> DynLib? ! {Alloc, FFI} {
+  var i: usize = 0
+  while i < cands.len
+      invariant i <= cands.len
+      decreases cands.len - i {
+    if let Some(lib) = DynLib.open(cands[i].bytes) {
+      return Some(lib)
+    }
+    i = i + 1
+  }
+  None
+}
+
+// 5. Public Universal Probe & Driver Operations
+impl CudaDriver {
+  /// Probe the host at runtime for `libcuda.so.1` and live NVIDIA GPUs.
+  /// Never crashes on CPU-only machines: returns `GpuBackend.CpuFallback(reason)`.
+  pub fn probe() -> GpuBackend ! {Alloc, FFI} {
+    let cands = cuda_driver_candidates()
+    var lib = match cuda_open_first_candidate(cands) {
+      Some(l) => l
+      None => {
+        return GpuBackend.CpuFallback("libcuda.so.1 not found on host".to_string())
+      }
+    }
+    let Some(vt) = cuda_resolve_vtable(lib) else {
+      let _ = lib.close
+      return GpuBackend.CpuFallback(
+        "libcuda.so.1 missing required CUDA Driver API v2 symbols".to_string(),
+      )
+    }
+    if vt.fn_init.addr == 0 or
+      vt.fn_driver_get_version.addr == 0 or vt.fn_device_get_count.addr == 0 {
+      let _ = lib.close
+      return GpuBackend.CpuFallback("invalid CUDA Driver vtable entry".to_string())
+    }
+    let rc_init = cu_call1_rc(vt.fn_init, 0)
+    if rc_init != CUDA_SUCCESS {
+      let _ = lib.close
+      return GpuBackend.CpuFallback("cuInit(0) reported no CUDA device".to_string())
+    }
+    var ver_slot: [u64; 1] = [0]
+    let ver_ptr = cu_u64_mut_ptr(&ver_slot[..])
+    let rc_ver = cu_call1_rc(vt.fn_driver_get_version, ver_ptr)
+    let driver_version = if rc_ver == CUDA_SUCCESS { cu_slot_i32(ver_slot) } else { 0 }
+    var cnt_slot: [u64; 1] = [0]
+    let cnt_ptr = cu_u64_mut_ptr(&cnt_slot[..])
+    let rc_cnt = cu_call1_rc(vt.fn_device_get_count, cnt_ptr)
+    if rc_cnt != CUDA_SUCCESS {
+      let _ = lib.close
+      return GpuBackend.CpuFallback("cuDeviceGetCount failed".to_string())
+    }
+    let device_count = cu_slot_i32(cnt_slot)
+    if device_count <= 0 {
+      let _ = lib.close
+      return GpuBackend.CpuFallback("0 CUDA devices detected".to_string())
+    }
+    GpuBackend.CudaDriver({ lib, vt, driver_version, device_count })
+  }
+
+  /// True iff this driver exports Hopper/Blackwell TMA (`cuTensorMapEncodeTiled`).
+  pub fn has_tma(self) -> bool = self.vt.fn_tensor_map_encode_tiled.addr != 0
+
+  /// True iff this driver exports extended cluster/Blackwell launch (`cuLaunchKernelEx`).
+  pub fn has_launch_ex(self) -> bool = self.vt.fn_launch_kernel_ex.addr != 0
+
+  /// True iff this driver exports the in-driver PTX-to-cubin JIT linker
+  /// (`cuLinkCreate_v2`/`cuLinkAddData`/`cuLinkComplete`).
+  fn has_linker(self) -> bool {
+    self.vt.fn_link_create.addr != 0 and
+      self.vt.fn_link_add_data.addr != 0 and
+        self.vt.fn_link_complete.addr != 0 and self.vt.fn_link_destroy.addr != 0
+  }
+
+  /// Driver major version (e.g. `13` for CUDA 13.1).
+  pub fn version_major(self) -> i32 {
+    if self.driver_version >= 0 { cuda_driver_major(self.driver_version) } else { 0 }
+  }
+
+  /// Driver minor version (e.g. `1` for CUDA 13.1).
+  pub fn version_minor(self) -> i32 {
+    if self.driver_version >= 0 { cuda_driver_minor(self.driver_version) } else { 0 }
+  }
+
+  /// Query device name and compute capability (`sm_major`, `sm_minor`) for `ordinal`.
+  pub fn device_info(self, ordinal: i32) -> Result<CudaDeviceInfo, i32> ! {Alloc, FFI} {
+    if ordinal < 0 or ordinal >= self.device_count {
+      return Err(CUDA_ERROR_INVALID_DEVICE)
+    }
+    if self.vt.fn_device_get.addr == 0 or
+      self.vt.fn_device_get_name.addr == 0 or self.vt.fn_device_compute_cap.addr == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    var dev_slot: [u64; 1] = [0]
+    let dev_ptr = cu_u64_mut_ptr(&dev_slot[..])
+    let rc_dev = cu_call2_rc(self.vt.fn_device_get, dev_ptr, ordinal as u64)
+    if rc_dev != CUDA_SUCCESS {
+      return Err(rc_dev)
+    }
+    let dev = cu_slot_i32(dev_slot)
+    let dev_u64: u64 = dev as% u32 as u64
+    var name_buf: Vec<u8> = Vec.filled(256, 0)
+    let name_ptr = cu_bytes_mut_ptr(&name_buf[..])
+    let rc_nm = cu_call3_rc(self.vt.fn_device_get_name, name_ptr, 256, dev_u64)
+    if rc_nm != CUDA_SUCCESS {
+      return Err(rc_nm)
+    }
+    let name = cu_cstr_from_buf(name_buf)
+    var maj_slot: [u64; 1] = [0]
+    var min_slot: [u64; 1] = [0]
+    let maj_ptr = cu_u64_mut_ptr(&maj_slot[..])
+    let min_ptr = cu_u64_mut_ptr(&min_slot[..])
+    let rc_cc = cu_call3_rc(self.vt.fn_device_compute_cap, maj_ptr, min_ptr, dev_u64)
+    if rc_cc != CUDA_SUCCESS {
+      return Err(rc_cc)
+    }
+    let sm_major = cu_slot_i32(maj_slot)
+    let sm_minor = cu_slot_i32(min_slot)
+    Ok({ ordinal, device_handle: dev, name, sm_major, sm_minor })
+  }
+
+  /// Create and make current a CUDA context on GPU `ordinal`.
+  pub fn create_context(self, ordinal: i32) -> Result<CudaContext, i32> ! {Alloc, FFI} {
+    if ordinal < 0 or ordinal >= self.device_count {
+      return Err(CUDA_ERROR_INVALID_DEVICE)
+    }
+    if self.vt.fn_device_get.addr == 0 or self.vt.fn_ctx_create.addr == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    var dev_slot: [u64; 1] = [0]
+    let dev_ptr = cu_u64_mut_ptr(&dev_slot[..])
+    let rc_dev = cu_call2_rc(self.vt.fn_device_get, dev_ptr, ordinal as u64)
+    if rc_dev != CUDA_SUCCESS {
+      return Err(rc_dev)
+    }
+    let dev = cu_slot_i32(dev_slot)
+    let dev_u64: u64 = dev as% u32 as u64
+    var ctx_slot: [u64; 1] = [0]
+    let ctx_ptr = cu_u64_mut_ptr(&ctx_slot[..])
+    let rc_ctx = cu_call3_rc(self.vt.fn_ctx_create, ctx_ptr, 0, dev_u64)
+    let h = ctx_slot[0]
+    if rc_ctx != CUDA_SUCCESS {
+      return Err(rc_ctx)
+    }
+    if h == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    Ok({ handle: h, ordinal })
+  }
+
+  /// Make `ctx` current on the calling host thread.
+  pub fn set_current(self, ctx: CudaContext) -> i32 ! FFI {
+    if ctx.handle == 0 or self.vt.fn_ctx_set_current.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    cu_call1_rc(self.vt.fn_ctx_set_current, ctx.handle)
+  }
+
+  /// Safely and idempotently destroy a CUDA context.
+  pub fn destroy_context(self, mut ctx: CudaContext) -> i32 ! FFI
+    ensures ctx.handle == 0
+  {
+    let h = ctx.handle
+    ctx.handle = 0
+    if h == 0 or self.vt.fn_ctx_destroy.addr == 0 {
+      CUDA_SUCCESS
+    } else {
+      cu_call1_rc(self.vt.fn_ctx_destroy, h)
+    }
+  }
+
+  /// JIT-compile an embedded PTX source string onto the current CUDA context's GPU.
+  pub fn load_ptx(self, ptx: Slice<u8>) -> Result<CudaModule, i32> ! {Alloc, FFI} {
+    if ptx.is_empty or ptx.len >= 33554432 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    let c_ptx = cstr_frame_large(ptx)
+    let img_ptr = cu_bytes_ptr(c_ptx)
+    var mod_slot: [u64; 1] = [0]
+    let mod_ptr = cu_u64_mut_ptr(&mod_slot[..])
+    let rc: i32 = if self.vt.fn_module_load_data_ex.addr != 0 {
+      cu_call5_rc(self.vt.fn_module_load_data_ex, mod_ptr, img_ptr, 0, 0, 0)
+    } else if self.vt.fn_module_load_data.addr != 0 {
+      cu_call2_rc(self.vt.fn_module_load_data, mod_ptr, img_ptr)
+    } else {
+      CUDA_ERROR_INVALID_VALUE
+    }
+    let h = mod_slot[0]
+    if c_ptx.len == 0 or rc != CUDA_SUCCESS {
+      return Err(rc)
+    }
+    if h == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    Ok({ handle: h })
+  }
+
+  /// Load a precompiled binary CUDA cubin ELF directly onto the current context with zero heap
+  /// allocation.
+  fn load_cubin(self, cubin: Slice<u8>) -> Result<CudaModule, i32> ! FFI {
+    if cubin.is_empty or cubin.len >= 33554432 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    let img_ptr = cu_bytes_ptr(cubin)
+    var mod_slot: [u64; 1] = [0]
+    let mod_ptr = cu_u64_mut_ptr(&mod_slot[..])
+    let rc: i32 = if self.vt.fn_module_load_data_ex.addr != 0 {
+      cu_call5_rc(self.vt.fn_module_load_data_ex, mod_ptr, img_ptr, 0, 0, 0)
+    } else if self.vt.fn_module_load_data.addr != 0 {
+      cu_call2_rc(self.vt.fn_module_load_data, mod_ptr, img_ptr)
+    } else {
+      CUDA_ERROR_INVALID_VALUE
+    }
+    let h = mod_slot[0]
+    if rc != CUDA_SUCCESS {
+      return Err(rc)
+    }
+    if h == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    Ok({ handle: h })
+  }
+
+  /// Safely and idempotently unload a JIT-compiled CUDA module.
+  pub fn unload_module(self, mut m: CudaModule) -> i32 ! FFI
+    ensures m.handle == 0
+  {
+    let h = m.handle
+    m.handle = 0
+    if h == 0 or self.vt.fn_module_unload.addr == 0 {
+      CUDA_SUCCESS
+    } else {
+      cu_call1_rc(self.vt.fn_module_unload, h)
+    }
+  }
+
+  /// Resolve a `.visible .entry` kernel function from a loaded `CudaModule`.
+  pub fn get_function(self, m: CudaModule, name: str) -> Result<CudaFunction, i32> ! {Alloc, FFI} {
+    if m.handle == 0 or self.vt.fn_module_get_function.addr == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    let Some(cname) = cstr_frame_checked(name.as_bytes) else {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    var fn_slot: [u64; 1] = [0]
+    let fn_ptr = cu_u64_mut_ptr(&fn_slot[..])
+    let rc = cu_call3_rc(self.vt.fn_module_get_function, fn_ptr, m.handle, cu_bytes_ptr(cname))
+    let h = fn_slot[0]
+    if cname.len == 0 or rc != CUDA_SUCCESS {
+      return Err(rc)
+    }
+    if h == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    Ok({ handle: h })
+  }
+
+  /// Allocate `byte_len` bytes of GPU global memory (`byte_len > 0`).
+  pub fn alloc_bytes(self, byte_len: u64) -> Result<CudaBuf, i32> ! {Alloc, FFI} {
+    if byte_len == 0 or self.vt.fn_mem_alloc.addr == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    var ptr_slot: [u64; 1] = [0]
+    let out_ptr = cu_u64_mut_ptr(&ptr_slot[..])
+    let rc = cu_call2_rc(self.vt.fn_mem_alloc, out_ptr, byte_len)
+    let dptr = ptr_slot[0]
+    if rc != CUDA_SUCCESS {
+      return Err(rc)
+    }
+    if dptr == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    Ok({ dptr, byte_len })
+  }
+
+  /// Allocate GPU global memory for `count` contiguous `f32` elements (`count > 0`).
+  pub fn alloc_f32(self, count: usize) -> Result<CudaBuf, i32> ! {Alloc, FFI} {
+    if count == 0 or count > 268435456 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    self.alloc_bytes(cuda_f32_bytes(count))
+  }
+
+  /// Safely and idempotently free a GPU global-memory buffer.
+  pub fn free(self, mut buf: CudaBuf) -> i32 ! FFI
+    ensures buf.dptr == 0 and buf.byte_len == 0
+  {
+    let p = buf.dptr
+    buf.dptr = 0
+    buf.byte_len = 0
+    if p == 0 or self.vt.fn_mem_free.addr == 0 {
+      CUDA_SUCCESS
+    } else {
+      cu_call1_rc(self.vt.fn_mem_free, p)
+    }
+  }
+
+  /// Bounds-checked host-to-device `f32` copy (`cuMemcpyHtoD_v2`).
+  pub fn htod_f32(self, dst: CudaBuf, src: Slice<f32>) -> i32 ! FFI {
+    if src.is_empty {
+      return CUDA_SUCCESS
+    }
+    if dst.dptr == 0 or src.len > 268435456 or self.vt.fn_memcpy_htod.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    let nbytes = cuda_f32_bytes(src.len)
+    if nbytes > dst.byte_len {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    cu_call3_rc(self.vt.fn_memcpy_htod, dst.dptr, cu_f32_ptr(src), nbytes)
+  }
+
+  /// Bounds-checked device-to-host `f32` copy (`cuMemcpyDtoH_v2`).
+  pub fn dtoh_f32(self, mut dst: Slice<f32>, src: CudaBuf) -> i32 ! FFI {
+    if dst.is_empty {
+      return CUDA_SUCCESS
+    }
+    if src.dptr == 0 or dst.len > 268435456 or self.vt.fn_memcpy_dtoh.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    let nbytes = cuda_f32_bytes(dst.len)
+    if nbytes > src.byte_len {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    cu_call3_rc(self.vt.fn_memcpy_dtoh, cu_f32_mut_ptr(&dst), src.dptr, nbytes)
+  }
+
+  /// Allocate GPU global memory for `count` contiguous `u64` elements (`count > 0`).
+  pub fn alloc_u64(self, count: usize) -> Result<CudaBuf, i32> ! {Alloc, FFI} {
+    if count == 0 or count > 268435456 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    self.alloc_bytes(cuda_u64_bytes(count))
+  }
+
+  /// Bounds-checked host-to-device `u64` copy (`cuMemcpyHtoD_v2`).
+  pub fn htod_u64(self, dst: CudaBuf, src: Slice<u64>) -> i32 ! FFI {
+    if src.is_empty {
+      return CUDA_SUCCESS
+    }
+    if dst.dptr == 0 or src.len > 268435456 or self.vt.fn_memcpy_htod.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    let nbytes = cuda_u64_bytes(src.len)
+    if nbytes > dst.byte_len {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    cu_call3_rc(self.vt.fn_memcpy_htod, dst.dptr, cu_u64_ptr(src), nbytes)
+  }
+
+  /// Bounds-checked device-to-host `u64` copy (`cuMemcpyDtoH_v2`).
+  pub fn dtoh_u64(self, mut dst: Slice<u64>, src: CudaBuf) -> i32 ! FFI {
+    if dst.is_empty {
+      return CUDA_SUCCESS
+    }
+    if src.dptr == 0 or dst.len > 268435456 or self.vt.fn_memcpy_dtoh.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    let nbytes = cuda_u64_bytes(dst.len)
+    if nbytes > src.byte_len {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    cu_call3_rc(self.vt.fn_memcpy_dtoh, cu_u64_mut_ptr(&dst), src.dptr, nbytes)
+  }
+
+  /// Bounds-checked host-to-device byte copy (`cuMemcpyHtoD_v2`).
+  pub fn htod_bytes(self, dst: CudaBuf, src: Slice<u8>) -> i32 ! FFI {
+    if src.is_empty {
+      return CUDA_SUCCESS
+    }
+    if dst.dptr == 0 or self.vt.fn_memcpy_htod.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    let nbytes = src.len as u64
+    if nbytes > dst.byte_len {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    cu_call3_rc(self.vt.fn_memcpy_htod, dst.dptr, cu_bytes_ptr(src), nbytes)
+  }
+
+  /// Bounds-checked device-to-host byte copy (`cuMemcpyDtoH_v2`).
+  fn dtoh_bytes(self, mut dst: Slice<u8>, src: CudaBuf) -> i32 ! FFI {
+    if dst.is_empty {
+      return CUDA_SUCCESS
+    }
+    if src.dptr == 0 or self.vt.fn_memcpy_dtoh.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    let nbytes = dst.len as u64
+    if nbytes > src.byte_len {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    cu_call3_rc(self.vt.fn_memcpy_dtoh, cu_bytes_mut_ptr(&dst), src.dptr, nbytes)
+  }
+
+  /// Set an integer attribute on a CUDA kernel function (`cuFuncSetAttribute`), zero heap
+  /// allocation.
+  fn set_func_attribute(self, func: CudaFunction, attr: u32, value: i32) -> i32 ! FFI {
+    if func.handle == 0 or self.vt.fn_func_set_attribute.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    cu_call3_rc(self.vt.fn_func_set_attribute, func.handle, attr as u64, value as% u32 as u64)
+  }
+
+  /// Opt a kernel into `> 48 KiB` dynamic shared memory (up to `228 KiB` on Blackwell `sm_103a`!),
+  /// zero heap allocation.
+  pub fn set_max_dyn_smem(self, func: CudaFunction, max_bytes: u32) -> i32 ! FFI {
+    if func.handle == 0 or self.vt.fn_func_set_attribute.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    cu_call3_rc(
+      self.vt.fn_func_set_attribute,
+      func.handle,
+      CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES as u64,
+      max_bytes as u64,
+    )
+  }
+
+  /// Encode a 128-byte Hopper/Blackwell tiled TMA descriptor (`cuTensorMapEncodeTiled`) into
+  /// `out_tmap`
+  /// using a proved 64-byte-aligned stack scratch buffer with zero heap allocations.
+  fn tensor_map_encode_tiled(
+    self,
+    mut out_tmap: Slice<u8>,
+    tensor_dtype: u32,
+    tensor_rank: u32,
+    global_addr: u64,
+    global_dim: Slice<u64>,
+    global_strides: Slice<u64>,
+    box_dim: Slice<u32>,
+    elem_strides: Slice<u32>,
+    interleave: u32,
+    swizzle: u32,
+    l2_promo: u32,
+    oob_fill: u32,
+  ) -> i32 ! FFI {
+    if self.vt.fn_tensor_map_encode_tiled.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    if not cuda_tmap_params_valid(
+      tensor_rank,
+      global_addr,
+      global_dim.len,
+      global_strides.len,
+      box_dim.len,
+      elem_strides.len,
+      out_tmap.len,
+    ) {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    let r: usize = tensor_rank as usize
+    var raw_tmap: [u8; 256] = [0; 256]
+    let raw_base = cu_bytes_mut_ptr(&raw_tmap[..])
+    let off = cuda_tmap_align64_offset(raw_base)
+    let tmap_ptr = raw_base +% (off as u64)
+    var gdim: [u64; 5] = [0; 5]
+    var gstr: [u64; 4] = [0; 4]
+    var box_u32: [u32; 6] = [0; 6]
+    var est_u32: [u32; 6] = [0; 6]
+    var i: usize = 0
+    while i < r
+        invariant i <= r
+        decreases r - i {
+      gdim[i] = global_dim[i]
+      box_u32[i] = box_dim[i]
+      est_u32[i] = elem_strides[i]
+      i = i + 1
+    }
+    if tensor_rank > 1 {
+      let ns: usize = tensor_rank - 1 as usize
+      var s: usize = 0
+      while s < ns
+          invariant s <= ns
+          decreases ns - s {
+        gstr[s] = global_strides[s]
+        s = s + 1
+      }
+    }
+    let box_packed: [u64; 3] = [
+      cuda_pack_u32_pair(box_u32[0], box_u32[1]),
+      cuda_pack_u32_pair(box_u32[2], box_u32[3]),
+      cuda_pack_u32_pair(box_u32[4], box_u32[5]),
+    ]
+    let est_packed: [u64; 3] = [
+      cuda_pack_u32_pair(est_u32[0], est_u32[1]),
+      cuda_pack_u32_pair(est_u32[2], est_u32[3]),
+      cuda_pack_u32_pair(est_u32[4], est_u32[5]),
+    ]
+    let gstr_ptr: u64 = cu_u64_ptr(gstr)
+    let call_args: [u64; 12] = [
+      tmap_ptr,
+      tensor_dtype as u64,
+      tensor_rank as u64,
+      global_addr,
+      cu_u64_ptr(gdim),
+      gstr_ptr,
+      cu_u64_ptr(box_packed),
+      cu_u64_ptr(est_packed),
+      interleave as u64,
+      swizzle as u64,
+      l2_promo as u64,
+      oob_fill as u64,
+    ]
+    let rc = cu_callv_rc(self.vt.fn_tensor_map_encode_tiled, call_args)
+    if rc != CUDA_SUCCESS {
+      return rc
+    }
+    var k: usize = 0
+    while k < 128
+        invariant k <= 128
+        invariant out_tmap.len >= 128
+        decreases 128 - k {
+      out_tmap[k] = raw_tmap[off + k]
+      k = k + 1
+    }
+    CUDA_SUCCESS
+  }
+
+  /// Create an in-driver CUDA JIT linker state (`cuLinkCreate_v2`) with default options, zero heap
+  /// allocation.
+  fn link_create(self) -> Result<CudaLinkState, i32> ! FFI {
+    if self.vt.fn_link_create.addr == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    var st_slot: [u64; 1] = [0]
+    let st_ptr = cu_u64_mut_ptr(&st_slot[..])
+    let rc = cu_call4_rc(self.vt.fn_link_create, 0, 0, 0, st_ptr)
+    let h = st_slot[0]
+    if rc != CUDA_SUCCESS {
+      return Err(rc)
+    }
+    if h == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    Ok({ handle: h })
+  }
+
+  /// Add a PTX/cubin/object/library input image to an active CUDA JIT link state
+  /// (`cuLinkAddData_v2`).
+  fn link_add_data(
+    self,
+    state: CudaLinkState,
+    input_type: u32,
+    data: Slice<u8>,
+    name: str,
+  ) -> i32 ! {Alloc, FFI} {
+    if state.handle == 0 or
+      self.vt.fn_link_add_data.addr == 0 or data.is_empty or data.len >= 33554432 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    let Some(cname) = cstr_frame_checked(name.as_bytes) else {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    if input_type == CU_JIT_INPUT_PTX {
+      let c_ptx = cstr_frame_large(data)
+      let call_args: [u64; 8] = [
+        state.handle,
+        input_type as u64,
+        cu_bytes_ptr(c_ptx),
+        c_ptx.len as u64,
+        cu_bytes_ptr(cname),
+        0,
+        0,
+        0,
+      ]
+      let rc = cu_callv_rc(self.vt.fn_link_add_data, call_args)
+      if c_ptx.len == 0 or cname.len == 0 { CUDA_ERROR_INVALID_VALUE } else { rc }
+    } else {
+      let call_args: [u64; 8] = [
+        state.handle,
+        input_type as u64,
+        cu_bytes_ptr(data),
+        data.len as u64,
+        cu_bytes_ptr(cname),
+        0,
+        0,
+        0,
+      ]
+      let rc = cu_callv_rc(self.vt.fn_link_add_data, call_args)
+      if cname.len == 0 { CUDA_ERROR_INVALID_VALUE } else { rc }
+    }
+  }
+
+  /// Finalize a CUDA JIT link (`cuLinkComplete`) and copy the linked binary cubin into an owned
+  /// `Vec<u8>`.
+  fn link_complete(self, state: CudaLinkState) -> Result<Vec<u8>, i32> ! {Alloc, FFI} {
+    if state.handle == 0 or self.vt.fn_link_complete.addr == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    var ptr_slot: [u64; 1] = [0]
+    var sz_slot: [u64; 1] = [0]
+    let rc = cu_call3_rc(
+      self.vt.fn_link_complete,
+      state.handle,
+      cu_u64_mut_ptr(&ptr_slot[..]),
+      cu_u64_mut_ptr(&sz_slot[..]),
+    )
+    if rc != CUDA_SUCCESS {
+      return Err(rc)
+    }
+    let cptr = ptr_slot[0]
+    let csz = sz_slot[0]
+    if cptr == 0 or csz == 0 or csz >= 33554432 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    let n: usize = csz as usize
+    var out: Vec<u8> = Vec.with_capacity(n)
+    var i: usize = 0
+    while i < n
+        invariant i <= n
+        decreases n - i {
+      out.push(dyn_read_u8(cptr +% (i as u64)))
+      i = i + 1
+    }
+    Ok(out)
+  }
+
+  /// Safely and idempotently destroy a CUDA JIT linker state (`cuLinkDestroy`).
+  fn link_destroy(self, mut state: CudaLinkState) -> i32 ! FFI
+    ensures state.handle == 0
+  {
+    let h = state.handle
+    state.handle = 0
+    if h == 0 or self.vt.fn_link_destroy.addr == 0 {
+      CUDA_SUCCESS
+    } else {
+      cu_call1_rc(self.vt.fn_link_destroy, h)
+    }
+  }
+
+  /// One-shot in-driver PTX -> binary cubin compilation via
+  /// `cuLinkCreate_v2`/`cuLinkAddData_v2`/`cuLinkComplete`.
+  fn link_ptx_to_cubin(self, ptx: Slice<u8>, name: str) -> Result<Vec<u8>, i32> ! {Alloc, FFI} {
+    if not self.has_linker {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    var st = match self.link_create {
+      Ok(s) => s
+      Err(rc) => {
+        return Err(rc)
+      }
+    }
+    let rc_add = self.link_add_data(st, CU_JIT_INPUT_PTX, ptx, name)
+    if rc_add != CUDA_SUCCESS {
+      let _ = self.link_destroy(&st)
+      return Err(rc_add)
+    }
+    let res = self.link_complete(st)
+    let _ = self.link_destroy(&st)
+    res
+  }
+
+  /// Enable non-portable `16`-CTA Blackwell GPC Thread Block Clusters
+  /// (`CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED = 14`)
+  /// and request 1-CTA-per-SM cluster spread
+  /// (`CU_FUNC_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE = 15`, `SPREAD = 1`).
+  pub fn enable_cluster_16_spread(self, func: CudaFunction) -> i32 ! FFI {
+    if func.handle == 0 or self.vt.fn_func_set_attribute.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    let rc0 = cu_call3_rc(
+      self.vt.fn_func_set_attribute,
+      func.handle,
+      CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED as u64,
+      1,
+    )
+    if rc0 != CUDA_SUCCESS {
+      return rc0
+    }
+    let _ = cu_call3_rc(
+      self.vt.fn_func_set_attribute,
+      func.handle,
+      CU_FUNC_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE as u64,
+      1,
+    )
+    CUDA_SUCCESS
+  }
+
+  /// Enable direct NVLink peer-to-peer memory access from the current context to `peer`.
+  pub fn enable_peer_access(self, peer: CudaContext) -> i32 ! {Alloc, FFI} {
+    if peer.handle == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    match cuda_sym_req(self.lib, "cuCtxEnablePeerAccess") {
+      Some(sym) => {
+        if sym.addr == 0 { CUDA_ERROR_INVALID_VALUE } else { cu_call2_rc(sym, peer.handle, 0) }
+      }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+  }
+
+  /// Create a non-blocking CUDA stream (`CU_STREAM_NON_BLOCKING = 1`) on the current context.
+  pub fn stream_create(self) -> Result<u64, i32> ! {Alloc, FFI} {
+    match cuda_sym_req(self.lib, "cuStreamCreate") {
+      Some(sym) => {
+        if sym.addr == 0 {
+          return Err(CUDA_ERROR_INVALID_VALUE)
+        }
+        var st_slot: [u64; 1] = [0]
+        let st_ptr = cu_u64_mut_ptr(&st_slot[..])
+        let rc = cu_call2_rc(sym, st_ptr, 1)
+        let h = st_slot[0]
+        if rc != CUDA_SUCCESS {
+          Err(rc)
+        } else if h == 0 {
+          Err(CUDA_ERROR_INVALID_VALUE)
+        } else {
+          Ok(h)
+        }
+      }
+      None => Err(CUDA_ERROR_INVALID_VALUE)
+    }
+  }
+
+  /// Synchronize a specific CUDA stream (`cuStreamSynchronize`).
+  pub fn stream_sync(self, stream_h: u64) -> i32 ! {Alloc, FFI} {
+    match cuda_sym_req(self.lib, "cuStreamSynchronize") {
+      Some(sym) => {
+        if sym.addr == 0 { CUDA_ERROR_INVALID_VALUE } else { cu_call1_rc(sym, stream_h) }
+      }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+  }
+
+  /// Destroy a CUDA stream (`cuStreamDestroy_v2`).
+  pub fn stream_destroy(self, stream_h: u64) -> i32 ! {Alloc, FFI} {
+    if stream_h == 0 {
+      return CUDA_SUCCESS
+    }
+    match cuda_sym_fallback(self.lib, "cuStreamDestroy_v2", "cuStreamDestroy") {
+      Some(sym) => {
+        if sym.addr == 0 { CUDA_ERROR_INVALID_VALUE } else { cu_call1_rc(sym, stream_h) }
+      }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+  }
+
+  /// Create a lightweight hardware semaphore CUDA event (`CU_EVENT_DISABLE_TIMING = 2`).
+  fn event_create_fast(self) -> Result<u64, i32> ! {Alloc, FFI} {
+    match cuda_sym_req(self.lib, "cuEventCreate") {
+      Some(sym) => {
+        if sym.addr == 0 {
+          return Err(CUDA_ERROR_INVALID_VALUE)
+        }
+        var ev_slot: [u64; 1] = [0]
+        let ev_ptr = cu_u64_mut_ptr(&ev_slot[..])
+        let rc = cu_call2_rc(sym, ev_ptr, 2)
+        let h = ev_slot[0]
+        if rc != CUDA_SUCCESS {
+          Err(rc)
+        } else if h == 0 {
+          Err(CUDA_ERROR_INVALID_VALUE)
+        } else {
+          Ok(h)
+        }
+      }
+      None => Err(CUDA_ERROR_INVALID_VALUE)
+    }
+  }
+
+  /// Record event `ev_h` on `stream_h` (`cuEventRecord`).
+  fn event_record(self, ev_h: u64, stream_h: u64) -> i32 ! {Alloc, FFI} {
+    if ev_h == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    match cuda_sym_req(self.lib, "cuEventRecord") {
+      Some(sym) => {
+        if sym.addr == 0 { CUDA_ERROR_INVALID_VALUE } else { cu_call2_rc(sym, ev_h, stream_h) }
+      }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+  }
+
+  /// Make `stream_h` wait in GPU hardware on `ev_h` (`cuStreamWaitEvent`, including cross-GPU
+  /// P2P!).
+  fn stream_wait_event(self, stream_h: u64, ev_h: u64) -> i32 ! {Alloc, FFI} {
+    if ev_h == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    match cuda_sym_req(self.lib, "cuStreamWaitEvent") {
+      Some(sym) => {
+        if sym.addr == 0 { CUDA_ERROR_INVALID_VALUE } else { cu_call3_rc(sym, stream_h, ev_h, 0) }
+      }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+  }
+
+  /// Destroy a CUDA event (`cuEventDestroy_v2`).
+  fn event_destroy(self, ev_h: u64) -> i32 ! {Alloc, FFI} {
+    if ev_h == 0 {
+      return CUDA_SUCCESS
+    }
+    match cuda_sym_fallback(self.lib, "cuEventDestroy_v2", "cuEventDestroy") {
+      Some(sym) => if sym.addr == 0 { CUDA_ERROR_INVALID_VALUE } else { cu_call1_rc(sym, ev_h) }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+  }
+
+  /// Launch a CUDA kernel on `stream_h` (`0` = default stream) with up to 32 parameters.
+  /// Uses fixed stack storage (`[u64; 32]`) with **zero heap allocations** (`! FFI` only).
+  pub fn launch_stream(
+    self,
+    func: CudaFunction,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    shared_mem_bytes: u32,
+    stream_h: u64,
+    params: Slice<u64>,
+  ) -> i32 ! FFI {
+    if func.handle == 0 or self.vt.fn_launch_kernel.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    if not cuda_launch_dims_valid(gx, gy, gz, bx, by, bz) {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    if params.len > 32 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    var val_slots: [u64; 32] = [0xffffffffffffffff; 32]
+    var ptr_slots: [u64; 32] = [0xffffffffffffffff; 32]
+    var i: usize = 0
+    while i < params.len
+        invariant i <= params.len
+        decreases params.len - i {
+      val_slots[i] = params[i]
+      i = i + 1
+    }
+    let vals_base: u64 = cu_u64_ptr(val_slots)
+    var j: usize = 0
+    while j < params.len
+        invariant j <= params.len
+        decreases params.len - j {
+      ptr_slots[j] = vals_base +% (j as u64) *% 8
+      j = j + 1
+    }
+    let kparams_ptr: u64 = if params.is_empty { 0 } else { cu_u64_ptr(ptr_slots) }
+    let call_args: [u64; 11] = [
+      func.handle,
+      gx as u64,
+      gy as u64,
+      gz as u64,
+      bx as u64,
+      by as u64,
+      bz as u64,
+      shared_mem_bytes as u64,
+      stream_h,
+      kparams_ptr,
+      0,
+    ]
+    let rc_k = cu_callv_rc(self.vt.fn_launch_kernel, call_args)
+    let keep = val_slots[31] ^ ptr_slots[31] ^ call_args[10]
+    if keep == 0xdeadbeefcafebabe and rc_k == -999999 { CUDA_ERROR_INVALID_VALUE } else { rc_k }
+  }
+
+  /// Zero-allocation stack-packed kernel launch on `stream_h` (alias for
+  /// `CudaDriver.launch_stream`).
+  fn launch_fast(
+    self,
+    func: CudaFunction,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    shared_mem_bytes: u32,
+    stream_h: u64,
+    params: Slice<u64>,
+  ) -> i32 ! FFI {
+    self.launch_stream(func, gx, gy, gz, bx, by, bz, shared_mem_bytes, stream_h, params)
+  }
+
+  /// Launch a CUDA kernel on the default stream (`hStream = 0`) with zero heap allocations.
+  pub fn launch(
+    self,
+    func: CudaFunction,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    shared_mem_bytes: u32,
+    params: Slice<u64>,
+  ) -> i32 ! FFI {
+    self.launch_stream(func, gx, gy, gz, bx, by, bz, shared_mem_bytes, 0, params)
+  }
+
+  /// Launch a Hopper/Blackwell CTA-cluster kernel via `cuLaunchKernelEx` with
+  /// `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`
+  /// (e.g. `(cx, cy, cz) = (2, 1, 1)` for Blackwell `cta_group::2` `tcgen05`), zero heap
+  /// allocations (`! FFI` only).
+  fn launch_cluster_ex(
+    self,
+    func: CudaFunction,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    cx: u32,
+    cy: u32,
+    cz: u32,
+    shared_mem_bytes: u32,
+    stream_h: u64,
+    params: Slice<u64>,
+  ) -> i32 ! FFI {
+    if func.handle == 0 or self.vt.fn_launch_kernel_ex.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    if not cuda_launch_dims_valid(gx, gy, gz, bx, by, bz) or
+      not cuda_cluster_dims_valid(gx, gy, gz, cx, cy, cz) {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    if params.len > 32 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    var val_slots: [u64; 32] = [0xffffffffffffffff; 32]
+    var ptr_slots: [u64; 32] = [0xffffffffffffffff; 32]
+    var i: usize = 0
+    while i < params.len
+        invariant i <= params.len
+        decreases params.len - i {
+      val_slots[i] = params[i]
+      i = i + 1
+    }
+    let vals_base: u64 = cu_u64_ptr(val_slots)
+    var j: usize = 0
+    while j < params.len
+        invariant j <= params.len
+        decreases params.len - j {
+      ptr_slots[j] = vals_base +% (j as u64) *% 8
+      j = j + 1
+    }
+    let kparams_ptr: u64 = if params.is_empty { 0 } else { cu_u64_ptr(ptr_slots) }
+    var cfg: [u64; 20] = [0xffffffffffffffff; 20]
+    cfg[0] = cuda_pack_u32_pair(gx, gy)
+    cfg[1] = cuda_pack_u32_pair(gz, bx)
+    cfg[2] = cuda_pack_u32_pair(by, bz)
+    cfg[3] = shared_mem_bytes as u64
+    cfg[4] = stream_h
+    let cfg_base: u64 = cu_u64_mut_ptr(&cfg[..])
+    let attr_ptr: u64 = cfg_base +% 64
+    cfg[5] = attr_ptr
+    cfg[6] = 1
+    cfg[7] = 0
+    cfg[8] = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION as u64
+    cfg[9] = cuda_pack_u32_pair(cx, cy)
+    cfg[10] = cz as u64
+    for z in 11..20 {
+      cfg[z] = 0
+    }
+    let rc_ex = cu_call4_rc(self.vt.fn_launch_kernel_ex, cfg_base, func.handle, kparams_ptr, 0)
+    let keep = val_slots[31] ^ ptr_slots[31] ^ cfg[19]
+    if keep == 0xdeadbeefcafebabe and rc_ex == -999999 { CUDA_ERROR_INVALID_VALUE } else { rc_ex }
+  }
+
+  /// Launch a grid-wide cooperative CUDA kernel (`cuLaunchCooperativeKernel`) on `stream_h`.
+  pub fn launch_cooperative_stream(
+    self,
+    func: CudaFunction,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    shared_mem_bytes: u32,
+    stream_h: u64,
+    params: Slice<u64>,
+  ) -> i32 ! {Alloc, FFI} {
+    if func.handle == 0 or not cuda_launch_dims_valid(gx, gy, gz, bx, by, bz) or params.len > 32 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    let Some(sym) = cuda_sym_req(self.lib, "cuLaunchCooperativeKernel") else {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    if sym.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    var val_slots: [u64; 32] = [0xffffffffffffffff; 32]
+    var ptr_slots: [u64; 32] = [0xffffffffffffffff; 32]
+    var i: usize = 0
+    while i < params.len
+        invariant i <= params.len
+        decreases params.len - i {
+      val_slots[i] = params[i]
+      i = i + 1
+    }
+    let vals_base: u64 = cu_u64_ptr(val_slots)
+    var j: usize = 0
+    while j < params.len
+        invariant j <= params.len
+        decreases params.len - j {
+      ptr_slots[j] = vals_base +% (j as u64) *% 8
+      j = j + 1
+    }
+    let kparams_ptr: u64 = if params.is_empty { 0 } else { cu_u64_ptr(ptr_slots) }
+    let call_args: [u64; 10] = [
+      func.handle,
+      gx as u64,
+      gy as u64,
+      gz as u64,
+      bx as u64,
+      by as u64,
+      bz as u64,
+      shared_mem_bytes as u64,
+      stream_h,
+      kparams_ptr,
+    ]
+    let rc_k = cu_callv_rc(sym, call_args)
+    let keep = val_slots[31] ^ ptr_slots[31] ^ call_args[9]
+    if keep == 0xdeadbeefcafebabe and rc_k == -999999 { CUDA_ERROR_INVALID_VALUE } else { rc_k }
+  }
+
+  /// Launch a grid-wide cooperative CUDA kernel on the default stream (`hStream = 0`).
+  fn launch_cooperative(
+    self,
+    func: CudaFunction,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    shared_mem_bytes: u32,
+    params: Slice<u64>,
+  ) -> i32 ! {Alloc, FFI} {
+    self.launch_cooperative_stream(func, gx, gy, gz, bx, by, bz, shared_mem_bytes, 0, params)
+  }
+
+  /// Query whether `src_ord -> dst_ord` supports native hardware P2P atomics
+  /// (`CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC_SUPPORTED = 3`).
+  pub fn p2p_native_atomic_supported(self, src_ord: i32, dst_ord: i32) -> bool ! {Alloc, FFI} {
+    if src_ord < 0 or src_ord >= self.device_count or dst_ord < 0 or dst_ord >= self.device_count {
+      return false
+    }
+    if src_ord == dst_ord {
+      return true
+    }
+    if self.vt.fn_device_get.addr == 0 {
+      return false
+    }
+    var s_slot: [u64; 1] = [0]
+    var d_slot: [u64; 1] = [0]
+    if cu_call2_rc(self.vt.fn_device_get, cu_u64_mut_ptr(&s_slot[..]), src_ord as u64) !=
+      CUDA_SUCCESS {
+      return false
+    }
+    if cu_call2_rc(self.vt.fn_device_get, cu_u64_mut_ptr(&d_slot[..]), dst_ord as u64) !=
+      CUDA_SUCCESS {
+      return false
+    }
+    let s_dev: u64 = cu_slot_i32(s_slot) as% u32 as u64
+    let d_dev: u64 = cu_slot_i32(d_slot) as% u32 as u64
+    var v_slot: [u64; 1] = [0]
+    let v_ptr = cu_u64_mut_ptr(&v_slot[..])
+    let rc = match cuda_sym_req(self.lib, "cuDeviceGetP2PAttribute") {
+      Some(sym) => {
+        if sym.addr == 0 {
+          CUDA_ERROR_INVALID_VALUE
+        } else {
+          sym.call4(v_ptr, 3, s_dev, d_dev) & 0xffffffff as% i32
+        }
+      }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+    rc == CUDA_SUCCESS and cu_slot_i32(v_slot) != 0
+  }
+
+  /// Allocate zero-copy host-mapped pinned coherent memory (`CU_MEMHOSTALLOC_PORTABLE=1 | DEVICEMAP=2 = 3`)
+  /// visible across all CUDA contexts via `.sys`-scope loads and CPU `atomic_store_u64` release
+  /// stores.
+  pub fn alloc_host_mapped_u64(
+    self,
+    count: usize,
+  ) -> Result<CudaHostMappedBuf, i32> ! {Alloc, FFI} {
+    let words: u64 = if count == 0 { 1 } else { count as u64 }
+    if words > 2305843009213693951 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    let nbytes: u64 = words *% 8
+    var h_slot: [u64; 1] = [0]
+    let h_ptr = cu_u64_mut_ptr(&h_slot[..])
+    let rc_a = match cuda_sym_req(self.lib, "cuMemHostAlloc") {
+      Some(sym) => {
+        if sym.addr == 0 { CUDA_ERROR_INVALID_VALUE } else { cu_call3_rc(sym, h_ptr, nbytes, 3) }
+      }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+    if rc_a != CUDA_SUCCESS {
+      return Err(rc_a)
+    }
+    let hptr = h_slot[0]
+    if hptr == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    for wi in 0..words as usize {
+      atomic_store_u64(hptr +% (wi as u64) *% 8, 0)
+    }
+    var d_slot: [u64; 1] = [0]
+    let d_ptr = cu_u64_mut_ptr(&d_slot[..])
+    let rc_d = match cuda_sym_fallback(
+      self.lib,
+      "cuMemHostGetDevicePointer_v2",
+      "cuMemHostGetDevicePointer",
+    ) {
+      Some(sym) => {
+        if sym.addr == 0 { CUDA_ERROR_INVALID_VALUE } else { cu_call3_rc(sym, d_ptr, hptr, 0) }
+      }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+    if rc_d != CUDA_SUCCESS {
+      match cuda_sym_req(self.lib, "cuMemFreeHost") {
+        Some(fsym) => {
+          if fsym.addr != 0 {
+            let _ = cu_call1_rc(fsym, hptr)
+          }
+        }
+        None => ()
+      }
+      return Err(rc_d)
+    }
+    Ok({ hptr, dptr: d_slot[0], byte_len: nbytes })
+  }
+
+  /// Free zero-copy host-mapped memory allocated by `alloc_host_mapped_u64`.
+  pub fn free_host_mapped(self, mut buf: CudaHostMappedBuf) -> i32 ! {Alloc, FFI} {
+    if buf.hptr == 0 {
+      return CUDA_SUCCESS
+    }
+    let h = buf.hptr
+    buf.hptr = 0
+    buf.dptr = 0
+    buf.byte_len = 0
+    match cuda_sym_req(self.lib, "cuMemFreeHost") {
+      Some(sym) => if sym.addr == 0 { CUDA_ERROR_INVALID_VALUE } else { cu_call1_rc(sym, h) }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+  }
+
+  /// Query exact cooperative-launch CTA capacity (`SM_count * maxActiveBlocksPerSM`) on `ordinal`.
+  pub fn max_cooperative_ctas(
+    self,
+    ordinal: i32,
+    func: CudaFunction,
+    block_threads: u32,
+    dyn_smem_bytes: u32,
+  ) -> Result<u32, i32> ! {Alloc, FFI} {
+    if ordinal < 0 or ordinal >= self.device_count or func.handle == 0 or block_threads == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    if self.vt.fn_device_get.addr == 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    var dev_slot: [u64; 1] = [0]
+    let dev_ptr = cu_u64_mut_ptr(&dev_slot[..])
+    let rc_dev = cu_call2_rc(self.vt.fn_device_get, dev_ptr, ordinal as u64)
+    if rc_dev != CUDA_SUCCESS {
+      return Err(rc_dev)
+    }
+    let dev_u64: u64 = cu_slot_i32(dev_slot) as% u32 as u64
+    var sm_slot: [u64; 1] = [0]
+    let sm_ptr = cu_u64_mut_ptr(&sm_slot[..])
+    let rc_sm = match cuda_sym_req(self.lib, "cuDeviceGetAttribute") {
+      Some(sym) => {
+        if sym.addr == 0 { CUDA_ERROR_INVALID_VALUE } else { cu_call3_rc(sym, sm_ptr, 16, dev_u64) }
+      }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+    if rc_sm != CUDA_SUCCESS {
+      return Err(rc_sm)
+    }
+    let sm_cnt_i = cu_slot_i32(sm_slot)
+    if sm_cnt_i <= 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    var occ_slot: [u64; 1] = [0]
+    let occ_ptr = cu_u64_mut_ptr(&occ_slot[..])
+    let rc_occ = match cuda_sym_req(self.lib, "cuOccupancyMaxActiveBlocksPerMultiprocessor") {
+      Some(sym) => {
+        if sym.addr == 0 {
+          CUDA_ERROR_INVALID_VALUE
+        } else {
+          sym.call4(occ_ptr, func.handle, block_threads as u64, dyn_smem_bytes as u64) & 0xffffffff as% i32
+        }
+      }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+    if rc_occ != CUDA_SUCCESS {
+      return Ok(sm_cnt_i as% u32)
+    }
+    let act_i = cu_slot_i32(occ_slot)
+    if act_i <= 0 {
+      return Err(CUDA_ERROR_INVALID_VALUE)
+    }
+    Ok((sm_cnt_i as% u32) *% (act_i as% u32))
+  }
+
+  /// Non-blocking stream completion/error poll (`cuStreamQuery`: `0 = SUCCESS`, `600 = NOT_READY`).
+  pub fn stream_query(self, stream_h: u64) -> i32 ! {Alloc, FFI} {
+    match cuda_sym_req(self.lib, "cuStreamQuery") {
+      Some(sym) => {
+        if sym.addr == 0 { CUDA_ERROR_INVALID_VALUE } else { cu_call1_rc(sym, stream_h) }
+      }
+      None => CUDA_ERROR_INVALID_VALUE
+    }
+  }
+
+  /// Synchronize the current CUDA context (`cuCtxSynchronize`).
+  pub fn sync(self) -> i32 ! FFI {
+    if self.vt.fn_ctx_synchronize.addr == 0 {
+      return CUDA_ERROR_INVALID_VALUE
+    }
+    cu_call0_rc(self.vt.fn_ctx_synchronize)
+  }
+
+  /// Close the underlying `libcuda.so.1` handle safely.
+  pub fn close(mut self) -> i32 ! FFI = self.lib.close
+}
+
+// 6. Zero-Alloc `dlopen`-Backed Host Wrappers & Linear `StreamTicket` API
+/// Copy a short ASCII string into a NUL-terminated stack buffer and open it with `c_dlopen`.
+fn cu_dlopen_path(path: str, flags: i32) -> u64 ! FFI {
+  let bs = path.as_bytes
+  if bs.is_empty or bs.len >= 64 {
+    return 0
+  }
+  var buf: [u8; 64] = [0; 64]
+  for i in 0..bs.len {
+    buf[i] = bs[i]
+  }
+  c_dlopen(dyn_bytes_ptr(buf), flags)
+}
+
+/// Probe `libcuda.so.1` (and macOS fallback) with `RTLD_LAZY | RTLD_GLOBAL` so
+/// subsequent `c_dlsym(RTLD_DEFAULT, ...)` lookups succeed without re-probing.
+fn cu_open_global_lib() -> u64 ! FFI {
+  let flags = rtld_combine(RTLD_LAZY, rtld_global())
+  let h0 = cu_dlopen_path("libcuda.so.1", flags)
+  if h0 != 0 {
+    return h0
+  }
+  let h1 = cu_dlopen_path("/usr/lib/aarch64-linux-gnu/libcuda.so.1", flags)
+  if h1 != 0 {
+    return h1
+  }
+  let h2 = cu_dlopen_path("/lib/aarch64-linux-gnu/libcuda.so.1", flags)
+  if h2 != 0 {
+    return h2
+  }
+  let h3 = cu_dlopen_path("/usr/lib/x86_64-linux-gnu/libcuda.so.1", flags)
+  if h3 != 0 {
+    return h3
+  }
+  let h4 = cu_dlopen_path("/lib/x86_64-linux-gnu/libcuda.so.1", flags)
+  if h4 != 0 {
+    return h4
+  }
+  let h5 = cu_dlopen_path("/usr/lib64/libcuda.so.1", flags)
+  if h5 != 0 {
+    return h5
+  }
+  let h6 = cu_dlopen_path("libcuda.dylib", flags)
+  if h6 != 0 {
+    return h6
+  }
+  cu_dlopen_path("/usr/local/cuda/lib/libcuda.dylib", flags)
+}
+
+/// Resolve a CUDA Driver API symbol dynamically via `dlsym`/`dlopen` (zero `DT_NEEDED`).
+fn cu_dyn_sym(name: str) -> u64 ! FFI {
+  let bs = name.as_bytes
+  if bs.is_empty or bs.len >= 64 {
+    return 0
+  }
+  var buf: [u8; 64] = [0; 64]
+  for i in 0..bs.len {
+    buf[i] = bs[i]
+  }
+  let rtld_def: u64 = if c_os_kind() == 1 { RTLD_DEFAULT_DARWIN } else { 0 }
+  let fp0 = c_dlsym(rtld_def, dyn_bytes_ptr(buf))
+  if fp0 != 0 {
+    return fp0
+  }
+  let h = cu_open_global_lib()
+  if h == 0 {
+    return 0
+  }
+  c_dlsym(h, dyn_bytes_ptr(buf))
+}
+
+fn cu_dyn1(name: str, a0: u64) -> i32 ! {FFI, Gpu} {
+  let fp = cu_dyn_sym(name)
+  if fp == 0 { CUDA_ERROR_NO_DEVICE } else { dyn_call1(fp, a0) & 0xffffffff as% i32 }
+}
+
+fn cu_dyn2(name: str, a0: u64, a1: u64) -> i32 ! {FFI, Gpu} {
+  let fp = cu_dyn_sym(name)
+  if fp == 0 { CUDA_ERROR_NO_DEVICE } else { dyn_call2(fp, a0, a1) & 0xffffffff as% i32 }
+}
+
+fn cu_dyn3(name: str, a0: u64, a1: u64, a2: u64) -> i32 ! {FFI, Gpu} {
+  let fp = cu_dyn_sym(name)
+  if fp == 0 {
+    CUDA_ERROR_NO_DEVICE
+  } else {
+    dyn_call3(fp, a0, a1, a2) & 0xffffffff as% i32
+  }
+}
+
+fn cu_dyn4(name: str, a0: u64, a1: u64, a2: u64, a3: u64) -> i32 ! {FFI, Gpu} {
+  let fp = cu_dyn_sym(name)
+  if fp == 0 {
+    CUDA_ERROR_NO_DEVICE
+  } else {
+    dyn_call4(fp, a0, a1, a2, a3) & 0xffffffff as% i32
+  }
+}
+
+/// Initialize the CUDA Driver API (`cuInit`) via dynamic loading.
+pub fn cu_init(flags: u32) -> i32 ! {FFI, Gpu} = cu_dyn1("cuInit", flags as u64)
+
+/// Query a CUDA device handle for `ordinal` (`cuDeviceGet`).
+pub fn cu_device_get(dev_out: u64, ordinal: i32) -> i32 ! {FFI, Gpu} {
+  cu_dyn2("cuDeviceGet", dev_out, ordinal as% u32 as u64)
+}
+
+/// Create a CUDA context (`cuCtxCreate_v2`).
+pub fn cu_ctx_create_v2(ctx_out: u64, flags: u32, dev: i32) -> i32 ! {FFI, Gpu} {
+  cu_dyn3("cuCtxCreate_v2", ctx_out, flags as u64, dev as% u32 as u64)
+}
+
+/// Load a PTX or cubin module image (`cuModuleLoadData`).
+pub fn cu_module_load_data(mod_out: u64, image: u64) -> i32 ! {FFI, Gpu} {
+  cu_dyn2("cuModuleLoadData", mod_out, image)
+}
+
+/// Resolve a kernel entry function handle from a loaded module (`cuModuleGetFunction`).
+pub fn cu_module_get_function(fn_out: u64, hmod: u64, name: u64) -> i32 ! {FFI, Gpu} {
+  cu_dyn3("cuModuleGetFunction", fn_out, hmod, name)
+}
+
+/// Set a function attribute (`cuFuncSetAttribute`).
+pub fn cu_func_set_attribute(func: u64, attrib: i32, value: i32) -> i32 ! {FFI, Gpu} {
+  cu_dyn3("cuFuncSetAttribute", func, attrib as% u32 as u64, value as% u32 as u64)
+}
+
+/// Allocate `bytesize` bytes of device global memory (`cuMemAlloc_v2`).
+pub fn cu_mem_alloc_v2(dptr_out: u64, bytesize: usize) -> i32 ! {FFI, Gpu} {
+  cu_dyn2("cuMemAlloc_v2", dptr_out, bytesize as u64)
+}
+
+/// Free a device allocation (`cuMemFree_v2`).
+pub fn cu_mem_free_v2(dptr: u64) -> i32 ! {FFI, Gpu} = cu_dyn1("cuMemFree_v2", dptr)
+
+/// Enqueue an asynchronous host-to-device copy (`cuMemcpyHtoDAsync_v2`).
+pub fn cu_memcpy_htod_async_v2(
+  dst_dev: u64,
+  src_host: u64,
+  byte_count: usize,
+  hstream: u64,
+) -> i32 ! {FFI, Gpu} {
+  cu_dyn4("cuMemcpyHtoDAsync_v2", dst_dev, src_host, byte_count as u64, hstream)
+}
+
+/// Enqueue an asynchronous device-to-host copy (`cuMemcpyDtoHAsync_v2`).
+pub fn cu_memcpy_dtoh_async_v2(
+  dst_host: u64,
+  src_dev: u64,
+  byte_count: usize,
+  hstream: u64,
+) -> i32 ! {FFI, Gpu} {
+  cu_dyn4("cuMemcpyDtoHAsync_v2", dst_host, src_dev, byte_count as u64, hstream)
+}
+
+/// Launch a 1D-block CUDA kernel (`cuLaunchKernel`).
+fn cu_launch_kernel(
+  func: u64,
+  grid_x: u32,
+  grid_y: u32,
+  grid_z: u32,
+  block_x: u32,
+  shared_mem_bytes: u32,
+  hstream: u64,
+  kernel_params: u64,
+) -> i32 ! {FFI, Gpu} {
+  let fp = cu_dyn_sym("cuLaunchKernel")
+  if fp == 0 {
+    return CUDA_ERROR_NO_DEVICE
+  }
+  let args: [u64; 11] = [
+    func,
+    grid_x as u64,
+    grid_y as u64,
+    grid_z as u64,
+    block_x as u64,
+    1,
+    1,
+    shared_mem_bytes as u64,
+    hstream,
+    kernel_params,
+    0,
+  ]
+  dyn_callv(fp, dyn_u64_ptr(args), 11) & 0xffffffff as% i32
+}
+
+/// Launch a CUDA kernel via extended `CUlaunchConfig` (`cuLaunchKernelEx`).
+pub fn cu_launch_kernel_ex(
+  config_ptr: u64,
+  func: u64,
+  kernel_params: u64,
+  extra: u64,
+) -> i32 ! {FFI, Gpu} = cu_dyn4("cuLaunchKernelEx", config_ptr, func, kernel_params, extra)
+
+/// Create a CUDA stream (`cuStreamCreate`).
+pub fn cu_stream_create(stream_out: u64, flags: u32) -> i32 ! {FFI, Gpu} {
+  cu_dyn2("cuStreamCreate", stream_out, flags as u64)
+}
+
+/// Synchronize a CUDA stream (`cuStreamSynchronize`).
+pub fn cu_stream_synchronize(hstream: u64) -> i32 ! {FFI, Gpu} {
+  cu_dyn1("cuStreamSynchronize", hstream)
+}
+
+/// Destroy a CUDA stream (`cuStreamDestroy_v2`).
+pub fn cu_stream_destroy_v2(hstream: u64) -> i32 ! {FFI, Gpu} {
+  cu_dyn1("cuStreamDestroy_v2", hstream)
+}
+
+/// Query the number of CUDA-capable devices (`cuDeviceGetCount`).
+pub fn cu_device_get_count(count_out: u64) -> i32 ! {FFI, Gpu} {
+  cu_dyn1("cuDeviceGetCount", count_out)
+}
+
+/// Make a CUDA context current (`cuCtxSetCurrent`).
+pub fn cu_ctx_set_current(ctx: u64) -> i32 ! {FFI, Gpu} = cu_dyn1("cuCtxSetCurrent", ctx)
+
+/// Destroy a CUDA context (`cuCtxDestroy_v2`).
+pub fn cu_ctx_destroy_v2(ctx: u64) -> i32 ! {FFI, Gpu} = cu_dyn1("cuCtxDestroy_v2", ctx)
+
+/// Query direct P2P access support between two devices (`cuDeviceCanAccessPeer`).
+pub fn cu_device_can_access_peer(can_out: u64, dev: i32, peer_dev: i32) -> i32 ! {FFI, Gpu} {
+  cu_dyn3("cuDeviceCanAccessPeer", can_out, dev as% u32 as u64, peer_dev as% u32 as u64)
+}
+
+/// Enable direct peer access from the current context to `peer_ctx` (`cuCtxEnablePeerAccess`).
+pub fn cu_ctx_enable_peer_access(peer_ctx: u64, flags: u32) -> i32 ! {FFI, Gpu} {
+  cu_dyn2("cuCtxEnablePeerAccess", peer_ctx, flags as u64)
+}
+
+/// Unload a CUDA module (`cuModuleUnload`).
+pub fn cu_module_unload(hmod: u64) -> i32 ! {FFI, Gpu} = cu_dyn1("cuModuleUnload", hmod)
+
+/// Create a CUDA event (`cuEventCreate`).
+pub fn cu_event_create(ev_out: u64, flags: u32) -> i32 ! {FFI, Gpu} {
+  cu_dyn2("cuEventCreate", ev_out, flags as u64)
+}
+
+/// Record a CUDA event on a stream (`cuEventRecord`).
+pub fn cu_event_record(ev: u64, hstream: u64) -> i32 ! {FFI, Gpu} {
+  cu_dyn2("cuEventRecord", ev, hstream)
+}
+
+/// Synchronize on a CUDA event (`cuEventSynchronize`).
+pub fn cu_event_synchronize(ev: u64) -> i32 ! {FFI, Gpu} = cu_dyn1("cuEventSynchronize", ev)
+
+/// Compute elapsed milliseconds between two recorded events (`cuEventElapsedTime`).
+pub fn cu_event_elapsed_time(ms_out: u64, ev_start: u64, ev_end: u64) -> i32 ! {FFI, Gpu} {
+  cu_dyn3("cuEventElapsedTime", ms_out, ev_start, ev_end)
+}
+
+/// Destroy a CUDA event (`cuEventDestroy_v2`).
+pub fn cu_event_destroy_v2(ev: u64) -> i32 ! {FFI, Gpu} = cu_dyn1("cuEventDestroy_v2", ev)
+
+/// Encode a Hopper/Blackwell 2D/ND TMA `CUtensorMap` (`cuTensorMapEncodeTiled`) into `tmap_out`.
+/// Returns `CUDA_ERROR_NOT_FOUND` (`500`) if the driver does not export the symbol.
+pub fn cu_tensor_map_encode_tiled(
+  tmap_out: u64,
+  tensor_dtype: u32,
+  tensor_rank: u32,
+  global_addr: u64,
+  global_dim_ptr: u64,
+  global_strides_ptr: u64,
+  box_dim_ptr: u64,
+  elem_strides_ptr: u64,
+  interleave: u32,
+  swizzle: u32,
+  l2_promo: u32,
+  oob_fill: u32,
+) -> i32 ! {FFI, Gpu} {
+  let fp = cu_dyn_sym("cuTensorMapEncodeTiled")
+  if fp == 0 {
+    return 500
+  }
+  let args: [u64; 12] = [
+    tmap_out,
+    tensor_dtype as u64,
+    tensor_rank as u64,
+    global_addr,
+    global_dim_ptr,
+    global_strides_ptr,
+    box_dim_ptr,
+    elem_strides_ptr,
+    interleave as u64,
+    swizzle as u64,
+    l2_promo as u64,
+    oob_fill as u64,
+  ]
+  dyn_callv(fp, dyn_u64_ptr(args), 12) & 0xffffffff as% i32
+}
+
+/// Safe device-memory buffer handle with statically tracked element count and stride.
+struct DevBuf {
+  ptr: u64
+  len: usize
+  elem_bytes: usize
+  device_id: i32
+} deriving(Eq)
+
+impl DevBuf {
+  /// Verified total allocation size in bytes (overflow-free for buffers up to `2^28` elems of
+  /// `<= 64` B).
+  fn byte_size(buf: DevBuf) -> usize
+    requires buf.len <= 268435456
+    requires buf.elem_bytes <= 64
+    ensures eq: result == buf.len * buf.elem_bytes
+    ensures bound: result <= 17179869184
+  {
+    proof {
+      mul_bound_nat(buf.len, buf.elem_bytes, 268435456, 64)
+    }
+    buf.len * buf.elem_bytes
+  }
+
+  /// Construct a `DevBuf` handle from an allocated CUDA device pointer.
+  pub fn from_raw(ptr: u64, len: usize, elem_bytes: usize, device_id: i32) -> DevBuf
+    requires len <= 268435456
+    requires 0 < elem_bytes and elem_bytes <= 64
+    ensures ptr_eq: result.ptr == ptr
+    ensures len_eq: result.len == len
+  { { ptr, len, elem_bytes, device_id } }
+
+  /// Release a device buffer via `cuMemFree_v2`.
+  fn free(self) -> i32 ! {FFI, Gpu} = cu_mem_free_v2(self.ptr)
+}
+
+/// CUDA stream handle wrapper.
+pub struct GpuStream {
+  handle: u64
+  device_id: i32
+} deriving(Eq)
+
+impl GpuStream {
+  /// Default CUDA stream (`0`) on device `device_id`.
+  fn default_on(device_id: i32) -> GpuStream
+    ensures h_zero: result.handle == 0
+  { { handle: 0, device_id } }
+}
+
+/// Linear obligation ticket proving an asynchronous host/device transfer or kernel
+/// launch is currently in flight on a CUDA stream.
+///
+/// Must be consumed by `GpuStream.sync` (or `StreamTicket.complete`) before
+/// reusing host or device buffers.
+pub linear struct StreamTicket {
+  stream_handle: u64
+  op_id: u64
+  byte_count: usize
+  dev_ptr: u64
+}
+
+impl GpuStream {
+  /// Enqueue an asynchronous host-to-device DMA transfer and return a linear `StreamTicket`.
+  fn htod_async(s: GpuStream, dst: DevBuf, host_ptr: u64, op_id: u64) -> StreamTicket ! {FFI, Gpu}
+    requires dst.len <= 268435456
+    requires dst.elem_bytes <= 64
+  {
+    let bytes = DevBuf.byte_size(dst)
+    let _rc = cu_memcpy_htod_async_v2(dst.ptr, host_ptr, bytes, s.handle)
+    StreamTicket.mk(s.handle, op_id, bytes, dst.ptr)
+  }
+
+  /// Enqueue an asynchronous device-to-host DMA transfer and return a linear `StreamTicket`.
+  fn dtoh_async(s: GpuStream, host_ptr: u64, src: DevBuf, op_id: u64) -> StreamTicket ! {FFI, Gpu}
+    requires src.len <= 268435456
+    requires src.elem_bytes <= 64
+  {
+    let bytes = DevBuf.byte_size(src)
+    let _rc = cu_memcpy_dtoh_async_v2(host_ptr, src.ptr, bytes, s.handle)
+    StreamTicket.mk(s.handle, op_id, bytes, src.ptr)
+  }
+
+  /// Launch a CUDA kernel asynchronously on stream `s` via `cuLaunchKernelEx`
+  /// and return a linear `StreamTicket`.
+  pub fn launch_ex_async(
+    self,
+    config_ptr: u64,
+    func: u64,
+    kernel_params: u64,
+    op_id: u64,
+  ) -> StreamTicket ! {FFI, Gpu} {
+    let _rc = cu_launch_kernel_ex(config_ptr, func, kernel_params, 0)
+    StreamTicket.mk(self.handle, op_id, 0, func)
+  }
+
+  /// Launch a CUDA kernel asynchronously on stream `s` and return a linear `StreamTicket`.
+  fn launch_async(
+    self,
+    func: u64,
+    cfg: LaunchConfig,
+    kernel_params: u64,
+    op_id: u64,
+  ) -> StreamTicket ! {FFI, Gpu} {
+    let _rc = cu_launch_kernel(
+      func,
+      cfg.grid.x,
+      cfg.grid.y,
+      cfg.grid.z,
+      cfg.block.x,
+      cfg.shared_bytes,
+      self.handle,
+      kernel_params,
+    )
+    StreamTicket.mk(self.handle, op_id, cfg.shared_bytes as usize, func)
+  }
+
+  /// Consume a linear `StreamTicket` by synchronizing its CUDA stream (`cuStreamSynchronize`).
+  pub fn sync(own ticket: StreamTicket) -> i32 ! {FFI, Gpu} {
+    let h: u64 = ticket.stream_handle
+    let StreamTicket.mk(_h, _op, _bytes, _ptr) = ticket
+    cu_stream_synchronize(h)
+  }
+}
+
+/// Multi-GPU device handle pairing a CUDA context pointer with its device ordinal (`0..16`).
+pub struct GpuDevice {
+  ctx: u64
+  ordinal: i32
+} deriving(Eq)
+
+impl GpuDevice {
+  /// Construct a verified multi-GPU device handle (`0 <= ordinal < 16`).
+  pub fn from_raw(ordinal: i32, ctx: u64) -> GpuDevice
+    requires 0 <= ordinal and ordinal < 16
+    ensures ord_eq: result.ordinal == ordinal
+    ensures ctx_eq: result.ctx == ctx
+  { { ctx, ordinal } }
+
+  /// Select the active GPU device context (`cuCtxSetCurrent`) for subsequent allocations and
+  /// launches.
+  fn set_device(self) -> i32 ! {FFI, Gpu} = cu_ctx_set_current(self.ctx)
+
+  /// Query direct NVLink / PCIe peer-to-peer memory access between two distinct GPU ordinals.
+  fn can_access_peer(can_out: u64, dev_id: i32, peer_id: i32) -> i32 ! {FFI, Gpu}
+    requires 0 <= dev_id and dev_id < 16
+    requires 0 <= peer_id and peer_id < 16
+    requires dev_id != peer_id
+  {
+    cu_device_can_access_peer(can_out, dev_id, peer_id)
+  }
+
+  /// Enable direct peer-to-peer memory access from the current GPU context to `peer`.
+  pub fn enable_peer_access(self) -> i32 ! {FFI, Gpu} = cu_ctx_enable_peer_access(self.ctx, 0)
+}
+
+/// Hardware CUDA event handle for sub-microsecond GPU-side kernel timing (`cuEventElapsedTime`).
+pub struct GpuEvent {
+  handle: u64
+  device_id: i32
+} deriving(Eq)
+
+impl GpuEvent {
+  /// Construct a `GpuEvent` handle from a `cuEventCreate` result.
+  pub fn from_raw(handle: u64, device_id: i32) -> GpuEvent
+    requires 0 <= device_id and device_id < 16
+    ensures handle_eq: result.handle == handle
+  { { handle, device_id } }
+
+  /// Record a hardware timestamp event into stream `s` (`cuEventRecord`).
+  pub fn record(self, s: GpuStream) -> i32 ! {FFI, Gpu} = cu_event_record(self.handle, s.handle)
+
+  /// Wait on the host until hardware event `ev` has been reached on the GPU (`cuEventSynchronize`).
+  pub fn sync(self) -> i32 ! {FFI, Gpu} = cu_event_synchronize(self.handle)
+
+  /// Compute elapsed hardware GPU time in milliseconds (`f32` written to `ms_out`) between `start`
+  /// and `stop`.
+  pub fn elapsed_ms(ms_out: u64, start: GpuEvent, stop: GpuEvent) -> i32 ! {FFI, Gpu} {
+    cu_event_elapsed_time(ms_out, start.handle, stop.handle)
+  }
+
+  /// Destroy a hardware CUDA event (`cuEventDestroy_v2`).
+  pub fn destroy(self) -> i32 ! {FFI, Gpu} = cu_event_destroy_v2(self.handle)
+}
+
+impl StreamTicket {
+  /// Pure-effect ticket issue helper (for static linearity tests without FFI).
+  pub fn issue(
+    stream_handle: u64,
+    op_id: u64,
+    byte_count: usize,
+    dev_ptr: u64,
+  ) -> StreamTicket ! Gpu {
+    Gpu.gpu_fence()
+    StreamTicket.mk(stream_handle, op_id, byte_count, dev_ptr)
+  }
+
+  /// Pure-effect ticket completion helper consuming a linear `StreamTicket`.
+  pub fn complete(own self) -> u64 ! Gpu {
+    let StreamTicket.mk(_h, op_id, _bytes, _ptr) = self
+    Gpu.gpu_fence()
+    op_id
+  }
+}
+
+test "std.gpu.driver slot decoding, host handles, and error guards" {
+  var slot: [u64; 1] = [0]
+  assert_eq(cu_slot_i32(slot), 0 as i32)
+  slot[0] = 0xffffffff
+  assert_eq(cu_slot_i32(slot), -1 as i32)
+  slot[0] = 42
+  assert_eq(cu_slot_i32(slot), 42 as i32)
+  assert_eq(CUDA_SUCCESS, 0 as i32)
+  assert_ne(CUDA_ERROR_INVALID_VALUE, CUDA_SUCCESS)
+  let buf = DevBuf.from_raw(0x1000, 1024, 4, 0)
+  assert_eq(DevBuf.byte_size(buf), 4096 as usize)
+  let stream = GpuStream.default_on(0)
+  assert_eq(stream.handle, 0 as u64)
+  let dev = GpuDevice.from_raw(3, 0x2000)
+  assert_eq(dev.ordinal, 3 as i32)
+  let ev = GpuEvent.from_raw(0x3000, 3)
+  assert_eq(ev.handle, 0x3000 as u64)
+  let cands = cuda_driver_candidates()
+  assert_eq(cands.len, 8 as usize)
+}

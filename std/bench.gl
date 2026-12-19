@@ -1,0 +1,3063 @@
+//! Native benchmarking, statistical comparison, telemetry, Big-O fitting, and profiling.
+//!
+//! - `Bencher` & `InputBench`: Divan-style benchmarking (`b.iter`, `b.bytes`, `b.items`,
+//!   `b.set_checksum`, `b.with_inputs(...).bench_values(...)`) keeping setup and drop
+//!   outside the timed window with `black_box` barriers and inline chronological sample
+//!   retention (`b.samples_vec()`).
+//! - Rich proved distribution statistics (`min <= p25 <= median <= p75 <= p99 <= max`,
+//!   `MAD`, `mean`, `stddev`, Tukey `1.5 * IQR` outlier counts, and chronological
+//!   half-split `drift_bps` for warmup/throttling detection).
+//! - Criterion-style A/B comparison (`compare_samples`) with deterministic SplitMix64
+//!   bootstrap 95% and 99% confidence intervals, tie-adjusted Mann-Whitney U two-sided
+//!   p-values, fixed-point geometric mean (`geomean_ratio_x10000`), and Linux CPU
+//!   affinity pinning (`parse_cpu_list_mask`, `bench_pin_cores`).
+//! - Thread-local allocator telemetry, Linux `getrusage` page faults, `perf_event_open`
+//!   hardware PMU counters, Theil-Sen + AICc Big-O model selection (`fit_complexity`),
+//!   CI contract gates (`check_bench_contract`), and per-function profile rows.
+//!
+//! ```godel
+//! import std.bench.{BigON, geomean_ratio_x10000, parse_cpu_list_mask}
+//! import std.bench.{ComplexityClass}
+//!
+//! test "bench doc smoke" {
+//!   assert_eq(ComplexityClass.parse("O(n)".as_bytes), Some(BigON))
+//!   assert_eq(geomean_ratio_x10000([]), 10000u64)
+//!   assert_eq(parse_cpu_list_mask("0-3,8".as_bytes), (0x10fu64, 0u64))
+//! }
+//! ```
+module std.bench
+import std.hint.{black_box}
+import std.int
+import std.io.{IO, dir_list, file_size_b, read_file_b}
+import std.seq
+import std.slice.*
+import std.sort
+import std.sync.{
+  clock_ns,
+  linux_syscall6,
+  raw_load_u64,
+  raw_store_u64,
+  slice_mut_ptr,
+  slice_ptr,
+  tcb_self,
+}
+import std.sys.{
+  ArchAarch64,
+  ArchUnsupported,
+  ArchX86_64,
+  SYS_AT_FDCWD,
+  SYS_EINTR,
+  SYS_MAP_ANONYMOUS,
+  SYS_MAP_PRIVATE,
+  SYS_O_APPEND,
+  SYS_O_CREAT,
+  SYS_O_WRONLY,
+  SYS_PROT_READ,
+  SYS_PROT_WRITE,
+  SYS_SIGCHLD,
+  Sys,
+  sys_close,
+  sys_execve,
+  sys_exit_group,
+  sys_fork_or_clone,
+  sys_getpid,
+  sys_mmap,
+  sys_openat,
+  sys_read,
+  sys_unlinkat,
+  sys_wait4,
+  sys_write,
+}
+import std.time.{Clock, now_ms}
+import std.vec.*
+
+// Unused scratch region inside every thread's 2048-byte TCB (`1792..1831`) for
+// optional Mach-IR exact `rt.alloc` / `rt.free` instrumentation counters.
+const BENCH_TLS_ALLOC_MAGIC: u64 = 1792
+const BENCH_TLS_ALLOC_CALLS: u64 = 1800
+const BENCH_TLS_ALLOC_BYTES: u64 = 1808
+const BENCH_TLS_FREE_CALLS: u64 = 1816
+const BENCH_TLS_FREE_BYTES: u64 = 1824
+const BENCH_TLS_SAMPLE_PAGE: u64 = 1832
+const BENCH_TLS_SAMPLE_MAGIC: u64 = 1840
+const BENCH_SAMPLE_MAGIC_VAL: u64 = 0x42454e4348534d50
+const BENCH_DARWIN_NSGETENVIRON: u64 = 2060
+const BENCH_ALLOC_MAGIC_VAL: u64 = 0x42454e4348414c4c
+const BENCH_TCB_CHUNK_CUR: u64 = 8
+const BENCH_RING_CAP: usize = 104
+const BENCH_INLINE_CAP: usize = 16
+const BOOTSTRAP_DELTA_BIAS: u64 = 1000000000
+
+// Sorting, quantiles, and robust statistics (`median ± MAD`, IQR, drift, mean/stddev).
+/// Predicate: `xs` is sorted in non-decreasing adjacent order (`xs[k] <= xs[k + 1]`).
+spec fn is_sorted_u64(xs: Slice<u64>) -> Prop {
+  forall (k: Nat) => k + 1 < xs.len ==> xs[k] <= xs[k + 1]
+}
+
+/// Pairwise monotonicity theorem: adjacent order implies `i <= j ==> xs[i] <= xs[j]`.
+theorem sorted_u64_le(xs: Slice<u64>, i: Nat, j: Nat)
+  requires sorted: is_sorted_u64(xs)
+  requires ord: i <= j and j < xs.len
+  ensures le: xs[i] <= xs[j]
+  decreases j - i
+{
+  reveal is_sorted_u64
+  if i < j {
+    sorted_u64_le(xs, i, j - 1)
+    assert hstep: xs[j - 1] <= xs[j]
+  }
+}
+
+theorem bench_extend_min(xs: Vec<u64>, lo: Nat, j: Nat, best: Nat)
+  requires bd: lo <= best and best <= j and j < xs.len
+  requires prev: forall (k: Nat) => lo <= k ==> k < j ==> xs[best] <= xs[k]
+  requires at_j: xs[best] <= xs[j]
+  ensures next: forall (k: Nat) => lo <= k ==> k < j + 1 ==> xs[best] <= xs[k]
+{ () }
+
+fn bench_find_min_idx(xs: Vec<u64>, lo: usize) -> usize
+  requires ok: lo < xs.len
+  ensures bd: lo <= result and result < xs.len
+  ensures is_min: forall (k: Nat) => (lo: Nat) <= k and k < xs.len ==> xs[result] <= xs[k]
+{
+  var best = lo
+  var j = lo + 1
+  while j < xs.len
+      invariant j_bd: lo < j and j <= xs.len
+      invariant b_bd: lo <= best and best < j
+      invariant b_min: forall (k: Nat) => (lo: Nat) <= k ==> k < (j: Nat) ==> xs[best] <= xs[k]
+      decreases xs.len - j {
+    let old_best = best
+    if xs[j] < xs[old_best] {
+      best = j
+      proof {
+        assert h_lt: xs[best] < xs[old_best]
+        assert h_all: forall (k: Nat) => (lo: Nat) <= k ==> k < (j: Nat) ==> xs[best] <= xs[k]
+      }
+    }
+    proof {
+      bench_extend_min(xs, (lo: Nat), (j: Nat), (best: Nat))
+    }
+    j = j + 1
+  }
+  best
+}
+
+fn bench_swap_min_u64(mut xs: Vec<u64>, i: usize, m: usize)
+  requires ok: i <= m and m < xs.len
+  requires is_min: forall (k: Nat) => (i: Nat) <= k and k < xs.len ==> xs[m] <= xs[k]
+  ensures len_eq: xs.len == old(xs).len
+  ensures at_i: xs[i] == old(xs)[m]
+  ensures at_m: xs[m] == old(xs)[i]
+  ensures frame: forall (k: Nat) =>
+    k < xs.len and k != (i: Nat) and k != (m: Nat) ==> xs[k] == old(xs)[k]
+  ensures tail_ge: forall (k: Nat) => (i: Nat) + 1 <= k and k < xs.len ==> xs[i] <= xs[k]
+{
+  let vi = xs[i]
+  let vm = xs[m]
+  xs[i] = vm
+  xs[m] = vi
+}
+
+theorem sorted_u64_step(xs: Slice<u64>, i: Nat)
+  requires bd: i + 1 < xs.len
+  requires prev: forall (k: Nat) => k < i ==> xs[k] <= xs[k + 1]
+  requires cur: xs[i] <= xs[i + 1]
+  ensures next: forall (k: Nat) => k < i + 1 ==> xs[k] <= xs[k + 1]
+{ () }
+
+fn check_sorted_u64(xs: Slice<u64>) -> bool
+  ensures ok_sorted: result ==> is_sorted_u64(xs)
+{
+  let n = xs.len
+  if n <= 1 {
+    proof {
+      reveal is_sorted_u64
+    }
+    return true
+  }
+  var i: usize = 0
+  while i + 1 < n
+      invariant i_bd: i < n
+      invariant adj: forall (k: Nat) => k < (i: Nat) ==> xs[k] <= xs[k + 1]
+      decreases n - 1 - i {
+    if xs[i] > xs[i + 1] {
+      return false
+    }
+    proof { sorted_u64_step(xs, (i: Nat)) }
+    i += 1
+  }
+  proof {
+    reveal is_sorted_u64
+  }
+  true
+}
+
+/// Verified fallback selection sort on `u64` buffers.
+fn selection_sort_u64(mut xs: Vec<u64>)
+  ensures len_eq: xs.len == old(xs).len
+  ensures sorted: is_sorted_u64(xs)
+{
+  let n = xs.len
+  if n <= 1 {
+    proof {
+      reveal is_sorted_u64
+    }
+    return ()
+  }
+  var i: usize = 0
+  while i < n
+      invariant i_bd: i <= n
+      invariant len_keep: xs.len == n
+      invariant adj: forall (k: Nat) => k + 1 < (i: Nat) ==> xs[k] <= xs[k + 1]
+      invariant tail_ge: i > 0 ==>
+        (forall (k: Nat) => (i: Nat) <= k and k < n ==> xs[i - 1] <= xs[k])
+      decreases n - i {
+    let m = bench_find_min_idx(xs, i)
+    proof {
+      assert hm_le_i: xs[m] <= xs[i]
+      if i > 0 {
+        assert hm_ge: xs[i - 1] <= xs[m]
+      }
+    }
+    bench_swap_min_u64(&xs, i, m)
+    i = i + 1
+  }
+  proof {
+    reveal is_sorted_u64
+  }
+}
+
+/// In-place `O(n log n)` heap sort (`std.sort`) on `u64` buffers with `O(n)` proved sortedness
+/// certificate.
+fn sort_u64(mut xs: Vec<u64>)
+  ensures len_eq: xs.len == old(xs).len
+  ensures sorted: is_sorted_u64(xs)
+{
+  xs.sort()
+  if not check_sorted_u64(xs) { selection_sort_u64(&xs) }
+}
+
+/// Exact integer midpoint without overflow: `a <= (a + b) / 2 <= b`.
+fn u64_mid(a: u64, b: u64) -> u64
+  requires ord: a <= b
+  ensures lo: a <= result
+  ensures hi: result <= b
+{ a + (b - a) / 2 }
+
+/// 25th-percentile order statistic of a non-empty sorted `u64` slice.
+fn p25_sorted(xs: Slice<u64>) -> u64
+  requires non_empty: xs.len > 0
+  requires sorted: is_sorted_u64(xs)
+  ensures lo: xs[0] <= result
+  ensures le_lo_mid: result <= xs[(xs.len - 1) / 2]
+{
+  let n = xs.len
+  let lo_mid = (n - 1) / 2
+  let idx0 = (n - 1) / 4
+  let idx = if idx0 > lo_mid { lo_mid } else { idx0 }
+  proof {
+    sorted_u64_le(xs, 0, idx)
+    sorted_u64_le(xs, idx, lo_mid)
+  }
+  xs[idx]
+}
+
+/// Median of a non-empty sorted `u64` slice.
+fn median_sorted(xs: Slice<u64>) -> u64
+  requires non_empty: xs.len > 0
+  requires sorted: is_sorted_u64(xs)
+  ensures lo: xs[0] <= result
+  ensures ge_lo_mid: xs[(xs.len - 1) / 2] <= result
+  ensures le_mid: result <= xs[xs.len / 2]
+  ensures hi: result <= xs[xs.len - 1]
+{
+  let n = xs.len
+  let mid = n / 2
+  let lo_mid = (n - 1) / 2
+  proof {
+    sorted_u64_le(xs, 0, lo_mid)
+    sorted_u64_le(xs, lo_mid, mid)
+    sorted_u64_le(xs, mid, n - 1)
+    if n % 2 == 0 {
+      assert h_even: lo_mid == mid - 1
+      sorted_u64_le(xs, mid - 1, mid)
+    } else {
+      assert h_odd: lo_mid == mid
+    }
+  }
+  if n % 2 == 1 { xs[mid] } else { u64_mid(xs[mid - 1], xs[mid]) }
+}
+
+fn p99_index(n: usize) -> usize
+  requires non_empty: n > 0
+  ensures ge_mid: n / 2 <= result
+  ensures lt_n: result < n
+{
+  let mid = n / 2
+  let nm1 = n - 1
+  let idx0 = if n == 1 {
+    0
+  } else if nm1 <= 186331153057672238usize {
+    nm1 * 99 / 100
+  } else {
+    nm1 / 100 * 99
+  }
+  if idx0 < mid { mid } else if idx0 >= n { n - 1 } else { idx0 }
+}
+
+fn p75_index(n: usize) -> usize
+  requires non_empty: n > 0
+  ensures ge_mid: n / 2 <= result
+  ensures le_p99: result <= p99_index(n)
+{
+  let mid = n / 2
+  let i99 = p99_index(n)
+  let nm1 = n - 1
+  let idx0 = if n == 1 {
+    0
+  } else if nm1 <= 245956587649460688usize {
+    nm1 * 75 / 100
+  } else {
+    nm1 / 100 * 75
+  }
+  if idx0 < mid { mid } else if idx0 > i99 { i99 } else { idx0 }
+}
+
+/// 75th-percentile order statistic of a non-empty sorted `u64` slice.
+fn p75_sorted(xs: Slice<u64>) -> u64
+  requires non_empty: xs.len > 0
+  requires sorted: is_sorted_u64(xs)
+  ensures ge_mid: xs[xs.len / 2] <= result
+  ensures le_p99: result <= xs[p99_index(xs.len)]
+{
+  let n = xs.len
+  let idx = p75_index(n)
+  let i99 = p99_index(n)
+  proof {
+    sorted_u64_le(xs, n / 2, idx)
+    sorted_u64_le(xs, idx, i99)
+  }
+  xs[idx]
+}
+
+/// 99th-percentile order statistic of a non-empty sorted `u64` slice.
+fn p99_sorted(xs: Slice<u64>) -> u64
+  requires non_empty: xs.len > 0
+  requires sorted: is_sorted_u64(xs)
+  ensures eq_idx: result == xs[p99_index(xs.len)]
+  ensures lo: xs[0] <= result
+  ensures ge_mid: result >= xs[xs.len / 2]
+  ensures hi: result <= xs[xs.len - 1]
+{
+  let n = xs.len
+  let idx = p99_index(n)
+  proof {
+    sorted_u64_le(xs, 0, idx)
+    sorted_u64_le(xs, n / 2, idx)
+    sorted_u64_le(xs, idx, n - 1)
+  }
+  xs[idx]
+}
+
+/// Median Absolute Deviation (`MAD = median(|x_i - med|)`) of a non-empty sorted `u64` slice.
+fn mad_sorted(xs: Slice<u64>, med: u64) -> u64 ! Alloc
+  requires non_empty: xs.len > 0
+  requires sorted: is_sorted_u64(xs)
+  requires med_in_range: xs[0] <= med and med <= xs[xs.len - 1]
+  ensures bounded: result <= xs[xs.len - 1] - xs[0]
+{
+  let span = xs[xs.len - 1] - xs[0]
+  var devs = xs.map(x => x.abs_diff(med)).to_vec()
+  if devs.is_empty {
+    return 0
+  }
+  sort_u64(&devs)
+  let raw = median_sorted(devs)
+  if raw <= span { raw } else { span }
+}
+
+/// Overflow-free arithmetic mean of a non-empty `u64` slice via exact quotient-remainder carry.
+fn mean_u64(xs: Slice<u64>) -> u64
+  requires non_empty: xs.len > 0
+{
+  let n_u = xs.len as u64
+  var q_sum: u64 = 0
+  var r_sum: u64 = 0
+  for x in xs
+      invariant r_bd: r_sum < n_u {
+    q_sum = q_sum +% x / n_u
+    let rem = x % n_u
+    if rem >= n_u - r_sum {
+      q_sum = q_sum +% 1
+      r_sum = rem - (n_u - r_sum)
+    } else {
+      r_sum = r_sum + rem
+    }
+  }
+  q_sum
+}
+
+/// Overflow-safe sample standard deviation (`isqrt(variance)`) around `mean_v`.
+fn stddev_u64(xs: Slice<u64>, mean_v: u64) -> u64 {
+  if xs.len <= 1 {
+    return 0
+  }
+  let n_u = xs.len as u64
+  var q_sum: u64 = 0
+  var r_sum: u64 = 0
+  for x in xs
+      invariant r_bd: r_sum < n_u {
+    let d = x.abs_diff(mean_v)
+    if d <= 4294967295u64 {
+      let sq = d * d
+      q_sum = q_sum +% sq / n_u
+      let rem = sq % n_u
+      if rem >= n_u - r_sum {
+        q_sum = q_sum +% 1
+        r_sum = rem - (n_u - r_sum)
+      } else {
+        r_sum = r_sum + rem
+      }
+    } else {
+      q_sum = q_sum +% d / n_u *% d
+    }
+  }
+  q_sum.isqrt()
+}
+
+/// Count Tukey `1.5 * IQR` low and high outliers (`< p25 - 3 * iqr / 2` and `> p75 + 3 * iqr / 2`).
+fn tukey_outliers_sorted(xs: Slice<u64>, p25: u64, p75: u64) -> (u32, u32)
+  requires ord: p25 <= p75
+{
+  let iqr = p75 - p25
+  let half_iqr = iqr / 2
+  let margin = if iqr <= 18446744073709551615u64 - half_iqr {
+    iqr + half_iqr
+  } else {
+    18446744073709551615u64
+  }
+  let has_lo_fence = p25 > margin
+  let lo_fence = if p25 > margin { p25 - margin } else { 0 }
+  let has_hi_fence = p75 <= 18446744073709551615u64 - margin
+  let hi_fence = if has_hi_fence { p75 + margin } else { 18446744073709551615u64 }
+  var low_c: u32 = 0
+  var high_c: u32 = 0
+  for x in xs {
+    if has_lo_fence and x < lo_fence and low_c < 4294967295u32 {
+      low_c += 1
+    }
+    if has_hi_fence and x > hi_fence and high_c < 4294967295u32 {
+      high_c += 1
+    }
+  }
+  (low_c, high_c)
+}
+
+fn signed_bps_from_mag(mag: u64, neg: bool) -> i64
+  ensures lo: -100000 <= result
+  ensures hi: result <= 100000
+{
+  let c: u64 = if mag > 100000u64 { 100000u64 } else { mag }
+  let v: i64 = c as i64
+  if neg { 0i64 - v } else { v }
+}
+
+/// Compute chronological first-half vs second-half median drift in basis points,
+/// clamped to `-100000..=100000`.
+fn chronological_drift_bps(raw_x10: Slice<u64>) -> i64 ! Alloc
+  ensures lo: -100000 <= result
+  ensures hi: result <= 100000
+{
+  let n = raw_x10.len
+  if n < 2 {
+    return 0
+  }
+  let half = n / 2
+  var first = raw_x10[0..half].map(x => x).to_vec()
+  var second = raw_x10[half..n].map(x => x).to_vec()
+  if first.is_empty or second.is_empty {
+    return 0
+  }
+  sort_u64(&first)
+  sort_u64(&second)
+  let med1 = median_sorted(first)
+  let med2 = median_sorted(second)
+  let den: u64 = if med1 == 0 { 1 } else { med1 }
+  if med2 >= med1 {
+    let diff = med2 - med1
+    let mag: u64 = if diff <= 1844674407370955u64 {
+      diff * 10000 / den
+    } else {
+      let q = den / 10000
+      if q == 0 { 100000 } else { diff / q }
+    }
+    signed_bps_from_mag(mag, false)
+  } else {
+    let diff = med1 - med2
+    let mag: u64 = if diff <= 1844674407370955u64 {
+      diff * 10000 / den
+    } else {
+      let q = den / 10000
+      if q == 0 { 10000 } else { diff / q }
+    }
+    signed_bps_from_mag(mag, true)
+  }
+}
+
+// Allocator, page-fault, and hardware PMU telemetry.
+/// Point-in-time snapshot of allocator counters and OS `getrusage` page faults.
+@[large_copy]
+pub struct AllocSnapshot {
+  exact: bool
+  allocs: u64
+  alloc_bytes: u64
+  frees: u64
+  free_bytes: u64
+  chunk_cur: u64
+  minflt: u64
+  majflt: u64
+  maxrss_kb: u64
+}
+
+/// Net allocator and page-fault activity across a measured window.
+pub struct AllocDelta {
+  exact: bool
+  allocs: u64
+  bytes: u64
+  frees: u64
+  free_bytes: u64
+  net_bytes: u64
+  minflt: u64
+  majflt: u64
+} deriving(Copy, Eq, Clone, Show)
+
+/// Well-formed allocator delta: net retained bytes never exceed gross allocated bytes.
+pub spec fn AllocDelta.wf(d: AllocDelta) -> Prop = d.net_bytes <= d.bytes
+
+/// Read `(minflt, majflt, maxrss_kb)` via architecture-gated Linux `getrusage(RUSAGE_SELF)`
+/// (`aarch64-linux` syscall 165, `x86_64-linux` syscall 98; safe `(0, 0, 0)` fallback on
+/// Darwin/other).
+fn bench_rusage() -> (u64, u64, u64) ! Alloc {
+  let arch = Sys.arch()
+  let nr: u64 = match arch {
+    ArchAarch64 => 165
+    ArchX86_64 => 98
+    ArchUnsupported => {
+      return (0, 0, 0)
+    }
+  }
+  var buf: Vec<u8> = Vec.filled(144, 0)
+  let ptr = slice_mut_ptr(&buf[..])
+  let rc = linux_syscall6(nr, 0, ptr, 0, 0, 0, 0)
+  if rc < 0 {
+    return (0, 0, 0)
+  }
+  let maxrss = raw_load_u64(ptr +% 32)
+  let minflt = raw_load_u64(ptr +% 64)
+  let majflt = raw_load_u64(ptr +% 72)
+  (minflt, majflt, maxrss)
+}
+
+/// Capture an allocator + page-fault snapshot at the START of a measured window:
+/// calls `bench_rusage()` BEFORE reading TCB counters so its scratch buffer is excluded.
+pub fn alloc_snapshot_start() -> AllocSnapshot ! Alloc {
+  let (minflt, majflt, maxrss_kb) = bench_rusage()
+  let tcb = tcb_self()
+  if tcb == 0 {
+    return {
+      exact: false,
+      allocs: 0,
+      alloc_bytes: 0,
+      frees: 0,
+      free_bytes: 0,
+      chunk_cur: 0,
+      minflt,
+      majflt,
+      maxrss_kb,
+    }
+  }
+  let magic = raw_load_u64(tcb +% BENCH_TLS_ALLOC_MAGIC)
+  let chunk_cur = raw_load_u64(tcb +% BENCH_TCB_CHUNK_CUR)
+  if magic == BENCH_ALLOC_MAGIC_VAL {
+    let allocs = raw_load_u64(tcb +% BENCH_TLS_ALLOC_CALLS)
+    let alloc_bytes = raw_load_u64(tcb +% BENCH_TLS_ALLOC_BYTES)
+    let frees = raw_load_u64(tcb +% BENCH_TLS_FREE_CALLS)
+    let free_bytes = raw_load_u64(tcb +% BENCH_TLS_FREE_BYTES)
+    { exact: true, allocs, alloc_bytes, frees, free_bytes, chunk_cur, minflt, majflt, maxrss_kb }
+  } else {
+    {
+      exact: false,
+      allocs: 0,
+      alloc_bytes: 0,
+      frees: 0,
+      free_bytes: 0,
+      chunk_cur,
+      minflt,
+      majflt,
+      maxrss_kb,
+    }
+  }
+}
+
+/// Capture an allocator + page-fault snapshot at the END of a measured window:
+/// reads TCB counters BEFORE calling `bench_rusage()` so its scratch buffer is excluded.
+pub fn alloc_snapshot_end() -> AllocSnapshot ! Alloc {
+  let tcb = tcb_self()
+  var exact = false
+  var allocs: u64 = 0
+  var alloc_bytes: u64 = 0
+  var frees: u64 = 0
+  var free_bytes: u64 = 0
+  var chunk_cur: u64 = 0
+  if tcb != 0 {
+    let magic = raw_load_u64(tcb +% BENCH_TLS_ALLOC_MAGIC)
+    chunk_cur = raw_load_u64(tcb +% BENCH_TCB_CHUNK_CUR)
+    if magic == BENCH_ALLOC_MAGIC_VAL {
+      exact = true
+      allocs = raw_load_u64(tcb +% BENCH_TLS_ALLOC_CALLS)
+      alloc_bytes = raw_load_u64(tcb +% BENCH_TLS_ALLOC_BYTES)
+      frees = raw_load_u64(tcb +% BENCH_TLS_FREE_CALLS)
+      free_bytes = raw_load_u64(tcb +% BENCH_TLS_FREE_BYTES)
+    }
+  }
+  let (minflt, majflt, maxrss_kb) = bench_rusage()
+  { exact, allocs, alloc_bytes, frees, free_bytes, chunk_cur, minflt, majflt, maxrss_kb }
+}
+
+/// Capture a point-in-time allocator and `getrusage` page-fault snapshot.
+@[allow(unused_pub)]
+pub fn alloc_snapshot() -> AllocSnapshot ! Alloc = alloc_snapshot_start()
+
+/// Compute a saturating, invariant-preserving allocator & page-fault delta.
+pub fn alloc_delta(before: AllocSnapshot, after: AllocSnapshot) -> AllocDelta
+  ensures wf: result.net_bytes <= result.bytes
+{
+  let minflt = if after.minflt >= before.minflt { after.minflt - before.minflt } else { 0 }
+  let majflt = if after.majflt >= before.majflt { after.majflt - before.majflt } else { 0 }
+  if before.exact and after.exact {
+    let allocs = if after.allocs >= before.allocs { after.allocs - before.allocs } else { 0 }
+    let bytes = if after.alloc_bytes >= before.alloc_bytes {
+      after.alloc_bytes - before.alloc_bytes
+    } else {
+      0
+    }
+    let frees = if after.frees >= before.frees { after.frees - before.frees } else { 0 }
+    let free_bytes = if after.free_bytes >= before.free_bytes {
+      after.free_bytes - before.free_bytes
+    } else {
+      0
+    }
+    let net_bytes = if bytes >= free_bytes { bytes - free_bytes } else { 0 }
+    { exact: true, allocs, bytes, frees, free_bytes, net_bytes, minflt, majflt }
+  } else {
+    let bump = if after.chunk_cur > before.chunk_cur and
+      after.chunk_cur - before.chunk_cur <= 67108864 {
+      after.chunk_cur - before.chunk_cur
+    } else {
+      0
+    }
+    let est_allocs: u64 = if bump > 0 { 1 } else { 0 }
+    {
+      exact: false,
+      allocs: est_allocs,
+      bytes: bump,
+      frees: 0,
+      free_bytes: 0,
+      net_bytes: bump,
+      minflt,
+      majflt,
+    }
+  }
+}
+
+/// Hardware PMU counter sample (`perf_event_open` with portable graceful fallback).
+pub struct PmuSample {
+  available: bool
+  cycles: u64
+  instructions: u64
+  branches: u64
+  branch_misses: u64
+  cache_misses: u64
+} deriving(Copy, Eq, Clone, Show)
+
+impl PmuSample {
+  /// Construct an empty `PmuSample`.
+  pub fn empty() -> PmuSample {
+    { available: false, cycles: 0, instructions: 0, branches: 0, branch_misses: 0, cache_misses: 0 }
+  }
+}
+
+/// Compute `IPC * 100` (instructions per cycle in hundredths).
+pub fn pmu_ipc_x100(insns: u64, cycles: u64) -> u64 {
+  if cycles == 0 {
+    0
+  } else if insns <= 184467440737095516 {
+    insns * 100 / cycles
+  } else {
+    insns / cycles *% 100
+  }
+}
+
+struct PmuGroup {
+  fd0: i64
+  fd1: i64
+  fd2: i64
+  fd3: i64
+  fd4: i64
+  mask: u64
+}
+
+fn pmu_open_one(cfg: u64) -> i64 ! Alloc {
+  let arch = Sys.arch()
+  let (nr_perf, nr_ioctl): (u64, u64) = match arch {
+    ArchAarch64 => (241, 29)
+    ArchX86_64 => (298, 16)
+    ArchUnsupported => {
+      return -1
+    }
+  }
+  var attr: Vec<u8> = Vec.filled(136, 0)
+  let p = slice_mut_ptr(&attr[..])
+  raw_store_u64(p, (136 as u64) << 32)
+  raw_store_u64(p +% 8, cfg)
+  raw_store_u64(p +% 40, 0x61)
+  let fd = linux_syscall6(nr_perf, p, 0, -1 as% u64, -1 as% u64, 0, 0)
+  if fd >= 0 {
+    let _ = linux_syscall6(nr_ioctl, fd as% u64, 0x2403, 0, 0, 0, 0)
+    let _ = linux_syscall6(nr_ioctl, fd as% u64, 0x2400, 0, 0, 0, 0)
+  }
+  fd
+}
+
+fn pmu_read_close_one(fd: i64) -> u64 ! Alloc {
+  if fd < 0 {
+    return 0
+  }
+  let arch = Sys.arch()
+  let nr_ioctl: u64 = match arch {
+    ArchAarch64 => 29
+    ArchX86_64 => 16
+    ArchUnsupported => {
+      return 0
+    }
+  }
+  let _ = linux_syscall6(nr_ioctl, fd as% u64, 0x2401, 0, 0, 0, 0)
+  var vbuf: Vec<u8> = Vec.filled(8, 0)
+  let vp = slice_mut_ptr(&vbuf[..])
+  let got = sys_read(fd as% u64, vp, 8)
+  let _ = sys_close(fd as% u64)
+  if got == 8 { raw_load_u64(vp) } else { 0 }
+}
+
+/// Open Linux hardware PMU counters (`cycles`, `insns`, `branches`, `branch-misses`,
+/// `cache-misses`).
+fn pmu_open() -> PmuGroup ! Alloc {
+  let fd0 = pmu_open_one(0)
+  let fd1 = pmu_open_one(1)
+  let fd2 = pmu_open_one(4)
+  let fd3 = pmu_open_one(5)
+  let fd4 = pmu_open_one(3)
+  var mask: u64 = 0
+  if fd0 >= 0 {
+    mask = mask | 1
+  }
+  if fd1 >= 0 {
+    mask = mask | 2
+  }
+  if fd2 >= 0 {
+    mask = mask | 4
+  }
+  if fd3 >= 0 {
+    mask = mask | 8
+  }
+  if fd4 >= 0 {
+    mask = mask | 16
+  }
+  { fd0, fd1, fd2, fd3, fd4, mask }
+}
+
+/// Stop, read, and close all hardware PMU counters opened by `pmu_open`.
+fn pmu_read_and_close(g: PmuGroup) -> PmuSample ! Alloc {
+  let cycles = pmu_read_close_one(g.fd0)
+  let instructions = pmu_read_close_one(g.fd1)
+  let branches = pmu_read_close_one(g.fd2)
+  let branch_misses = pmu_read_close_one(g.fd3)
+  let cache_misses = pmu_read_close_one(g.fd4)
+  { available: g.mask != 0, cycles, instructions, branches, branch_misses, cache_misses }
+}
+
+// `BenchStats`, `BenchConfig`, `InputBench`, and `Bencher`.
+/// Aggregated multi-sample benchmark statistics (in tenths of a nanosecond per op).
+@[large_copy]
+pub struct BenchStats {
+  samples: u64 = 0
+  iters_per_sample: u64 = 0
+  total_iters: u64 = 0
+  min_ns_x10: u64 = 0
+  p25_ns_x10: u64 = 0
+  median_ns_x10: u64 = 0
+  p75_ns_x10: u64 = 0
+  mad_ns_x10: u64 = 0
+  p99_ns_x10: u64 = 0
+  max_ns_x10: u64 = 0
+  mean_ns_x10: u64 = 0
+  stddev_ns_x10: u64 = 0
+  outliers_low: u32 = 0
+  outliers_high: u32 = 0
+  drift_bps: i64 = 0
+  has_checksum: bool = false
+  checksum: u64 = 0
+  ops_per_sec: u64 = 0
+  bytes_per_op: u64 = 0
+  items_per_op: u64 = 0
+  gib_per_sec_x100: u64 = 0
+  mitems_per_sec_x100: u64 = 0
+  allocs_per_op_x100: u64 = 0
+  alloc_bytes_per_op: u64 = 0
+  frees_per_op_x100: u64 = 0
+  net_bytes_per_op: u64 = 0
+  minflt_per_op_x100: u64 = 0
+  total_allocs: u64 = 0
+  total_alloc_bytes: u64 = 0
+  total_minflt: u64 = 0
+  sample_slot_ptr: u64 = 0
+  sample_slot_len: u32 = 0
+  pmu: PmuSample = {
+    available: false,
+    cycles: 0,
+    instructions: 0,
+    branches: 0,
+    branch_misses: 0,
+    cache_misses: 0,
+  }
+} deriving(Copy, Eq, Clone, Show)
+
+/// Core quantile order, MAD dispersion, and drift bounds guaranteed for every `BenchStats`.
+pub spec fn BenchStats.order_wf(s: BenchStats) -> Prop {
+  s.min_ns_x10 <= s.p25_ns_x10 and
+    s.p25_ns_x10 <= s.median_ns_x10 and
+      s.median_ns_x10 <= s.p75_ns_x10 and
+        s.p75_ns_x10 <= s.p99_ns_x10 and
+          s.p99_ns_x10 <= s.max_ns_x10 and
+            s.mad_ns_x10 <= s.max_ns_x10 - s.min_ns_x10 and
+              -100000 <= s.drift_bps and s.drift_bps <= 100000
+}
+
+impl BenchStats {
+  /// Construct an empty `BenchStats` satisfying all quantile and drift invariants.
+  pub fn empty() -> BenchStats
+    ensures wf: result.min_ns_x10 <= result.p25_ns_x10 and
+      result.p25_ns_x10 <= result.median_ns_x10 and
+        result.median_ns_x10 <= result.p75_ns_x10 and
+          result.p75_ns_x10 <= result.p99_ns_x10 and
+            result.p99_ns_x10 <= result.max_ns_x10 and
+              result.mad_ns_x10 <= result.max_ns_x10 - result.min_ns_x10 and
+                -100000 <= result.drift_bps and result.drift_bps <= 100000
+  {
+    {
+      samples: 0,
+      iters_per_sample: 0,
+      total_iters: 0,
+      min_ns_x10: 0,
+      p25_ns_x10: 0,
+      median_ns_x10: 0,
+      p75_ns_x10: 0,
+      mad_ns_x10: 0,
+      p99_ns_x10: 0,
+      max_ns_x10: 0,
+      mean_ns_x10: 0,
+      stddev_ns_x10: 0,
+      outliers_low: 0,
+      outliers_high: 0,
+      drift_bps: 0,
+      has_checksum: false,
+      checksum: 0,
+      ops_per_sec: 0,
+      bytes_per_op: 0,
+      items_per_op: 0,
+      gib_per_sec_x100: 0,
+      mitems_per_sec_x100: 0,
+      allocs_per_op_x100: 0,
+      alloc_bytes_per_op: 0,
+      frees_per_op_x100: 0,
+      net_bytes_per_op: 0,
+      minflt_per_op_x100: 0,
+      total_allocs: 0,
+      total_alloc_bytes: 0,
+      total_minflt: 0,
+      sample_slot_ptr: 0,
+      sample_slot_len: 0,
+      pmu: PmuSample.empty(),
+    }
+  }
+
+  /// Extract up to `104` chronological per-sample timings (in tenths of a nanosecond) associated
+  /// with this specific `BenchStats` measurement.
+  @[allow(unused_pub)]
+  pub fn samples_vec(self) -> Vec<u64> ! Alloc
+    ensures bd: result.len <= BENCH_RING_CAP
+  {
+    if self.samples == 0 or self.sample_slot_ptr == 0 or self.sample_slot_len == 0 {
+      return Vec.new()
+    }
+    read_sample_slot(self.sample_slot_ptr, self.sample_slot_len)
+  }
+}
+
+/// Monotonic nanosecond clock with `now_ms()` fallback.
+pub fn bench_now_ns() -> u64 ! Clock {
+  let ns = clock_ns()
+  if ns > 0 { ns } else { now_ms() *% 1000000 }
+}
+
+fn bench_ops_per_sec_from_x10(med_ns_x10: u64) -> u64 {
+  let d = if med_ns_x10 == 0 { 1 } else { med_ns_x10 }
+  10000000000 / d
+}
+
+/// Compute `GiB/s * 100` from `bytes_per_op` and `med_ns_x10` (tenths of ns/op).
+fn bench_gib_per_sec_x100(bytes_per_op: u64, med_ns_x10: u64) -> u64 {
+  if bytes_per_op == 0 {
+    return 0
+  }
+  let d = if med_ns_x10 == 0 { 1 } else { med_ns_x10 }
+  let num = if bytes_per_op <= 1000000000000 {
+    bytes_per_op *% 93132
+  } else {
+    bytes_per_op / 100 *% 9313200
+  }
+  let den = if d <= 184467440737095516 { d * 100 } else { d }
+  if den == 0 { 0 } else { num / den }
+}
+
+/// Compute `Mitems/s * 100` from `items_per_op` and `med_ns_x10` (tenths of ns/op).
+fn bench_mitems_per_sec_x100(items_per_op: u64, med_ns_x10: u64) -> u64 {
+  if items_per_op == 0 {
+    return 0
+  }
+  let d = if med_ns_x10 == 0 { 1 } else { med_ns_x10 }
+  let num = if items_per_op <= 18446744073709 {
+    items_per_op *% 1000000
+  } else {
+    items_per_op / d *% 1000000
+  }
+  if items_per_op <= 18446744073709 { num / d } else { num }
+}
+
+fn bench_scaled_per_op(total: u64, scale: u64, iters: u64) -> u64 {
+  if iters == 0 or total == 0 {
+    return 0
+  }
+  if total <= 184467440737095516 and scale <= 100 {
+    total * scale / iters
+  } else {
+    total / iters *% scale
+  }
+}
+
+fn bench_os_native() -> bool = Sys.arch() != ArchUnsupported or Sys.is_darwin()
+
+fn alloc_tcb_sample_slot(samples: Slice<u64>) -> (u64, u32) {
+  let cnt = if samples.len <= BENCH_RING_CAP { samples.len } else { BENCH_RING_CAP }
+  if cnt == 0usize {
+    return (0u64, 0u32)
+  }
+  let tcb = tcb_self()
+  if tcb == 0 or not bench_os_native() {
+    return (0u64, 0u32)
+  }
+  let slab_bytes: u64 = 65536u64
+  let need_bytes: u64 = (cnt as u64) *% 8u64
+  var page = if raw_load_u64(tcb +% BENCH_TLS_SAMPLE_MAGIC) == BENCH_SAMPLE_MAGIC_VAL {
+    raw_load_u64(tcb +% BENCH_TLS_SAMPLE_PAGE)
+  } else {
+    0u64
+  }
+  var used = if page != 0u64 { raw_load_u64(page) } else { slab_bytes }
+  if page == 0u64 or used < 8u64 or used > slab_bytes - need_bytes {
+    let mapped = sys_mmap(
+      0,
+      slab_bytes,
+      SYS_PROT_READ | SYS_PROT_WRITE,
+      SYS_MAP_PRIVATE | SYS_MAP_ANONYMOUS,
+      0xffffffffffffffff,
+      0,
+    )
+    if mapped <= 0 {
+      return (0u64, 0u32)
+    }
+    page = mapped as% u64
+    used = 8u64
+    raw_store_u64(tcb +% BENCH_TLS_SAMPLE_PAGE, page)
+    raw_store_u64(tcb +% BENCH_TLS_SAMPLE_MAGIC, BENCH_SAMPLE_MAGIC_VAL)
+  }
+  let slot_ptr = page +% used
+  raw_store_u64(page, used +% need_bytes)
+  for i in 0usize..cnt {
+    raw_store_u64(slot_ptr +% (i as u64) *% 8u64, samples[i])
+  }
+  (slot_ptr, cnt as u32)
+}
+
+fn read_sample_slot(slot_ptr: u64, slot_len: u32) -> Vec<u64> ! Alloc
+  ensures bd: result.len <= BENCH_RING_CAP
+{
+  if slot_ptr == 0u64 or slot_len == 0u32 or not bench_os_native() {
+    return Vec.new()
+  }
+  let raw_n = slot_len as usize
+  let cnt = if raw_n <= BENCH_RING_CAP { raw_n } else { BENCH_RING_CAP }
+  var out: Vec<u64> = Vec.with_capacity(cnt)
+  for i in 0usize..cnt
+      invariant olen: out.len == i {
+    out.push(raw_load_u64(slot_ptr +% (i as u64) *% 8u64))
+  }
+  out
+}
+
+/// Build a verified `BenchStats` record from owned chronological timing samples (`samples_x10`).
+fn stats_from_samples(
+  own samples_x10: Vec<u64>,
+  iters_per_sample: u64,
+  bytes_per_op: u64,
+  items_per_op: u64,
+  ad: AllocDelta,
+  pmu: PmuSample,
+) -> BenchStats ! Alloc
+  ensures wf: result.min_ns_x10 <= result.p25_ns_x10 and
+    result.p25_ns_x10 <= result.median_ns_x10 and
+      result.median_ns_x10 <= result.p75_ns_x10 and
+        result.p75_ns_x10 <= result.p99_ns_x10 and
+          result.p99_ns_x10 <= result.max_ns_x10 and
+            result.mad_ns_x10 <= result.max_ns_x10 - result.min_ns_x10 and
+              -100000 <= result.drift_bps and result.drift_bps <= 100000
+{
+  if samples_x10.is_empty {
+    return BenchStats.empty()
+  }
+  let (sample_slot_ptr, sample_slot_len) = alloc_tcb_sample_slot(samples_x10[..])
+  let drift = chronological_drift_bps(samples_x10[..])
+  var sorted = samples_x10
+  sort_u64(&sorted)
+  let n = sorted.len
+  let min_ns = sorted[0]
+  let max_ns = sorted[n - 1]
+  let p25_ns = p25_sorted(sorted)
+  let med_ns = median_sorted(sorted)
+  let p75_ns = p75_sorted(sorted)
+  let p99_ns = p99_sorted(sorted)
+  let mad_ns = mad_sorted(sorted, med_ns)
+  let mean_ns = mean_u64(sorted)
+  let stddev_ns = stddev_u64(sorted, mean_ns)
+  let (outliers_low, outliers_high) = tukey_outliers_sorted(sorted, p25_ns, p75_ns)
+  let total_iters = (n as u64) *% iters_per_sample
+  let denom_iters = if total_iters == 0 { 1 } else { total_iters }
+  {
+    samples: n as u64,
+    iters_per_sample,
+    total_iters,
+    min_ns_x10: min_ns,
+    p25_ns_x10: p25_ns,
+    median_ns_x10: med_ns,
+    p75_ns_x10: p75_ns,
+    mad_ns_x10: mad_ns,
+    p99_ns_x10: p99_ns,
+    max_ns_x10: max_ns,
+    mean_ns_x10: mean_ns,
+    stddev_ns_x10: stddev_ns,
+    outliers_low,
+    outliers_high,
+    drift_bps: drift,
+    has_checksum: false,
+    checksum: 0,
+    ops_per_sec: bench_ops_per_sec_from_x10(med_ns),
+    bytes_per_op,
+    items_per_op,
+    gib_per_sec_x100: bench_gib_per_sec_x100(bytes_per_op, med_ns),
+    mitems_per_sec_x100: bench_mitems_per_sec_x100(items_per_op, med_ns),
+    allocs_per_op_x100: bench_scaled_per_op(ad.allocs, 100, denom_iters),
+    alloc_bytes_per_op: ad.bytes / denom_iters,
+    frees_per_op_x100: bench_scaled_per_op(ad.frees, 100, denom_iters),
+    net_bytes_per_op: ad.net_bytes / denom_iters,
+    minflt_per_op_x100: bench_scaled_per_op(ad.minflt, 100, denom_iters),
+    total_allocs: ad.allocs,
+    total_alloc_bytes: ad.bytes,
+    total_minflt: ad.minflt,
+    sample_slot_ptr,
+    sample_slot_len,
+    pmu,
+  }
+}
+
+/// Compute a verified `BenchStats` record directly from a borrowed chronological slice
+/// of per-operation timing samples (in tenths of a nanosecond).
+@[allow(unused_pub)]
+pub fn stats_from_raw_samples(
+  samples_x10: Slice<u64>,
+  iters_per_sample: u64,
+  bytes_per_op: u64,
+  items_per_op: u64,
+  ad: AllocDelta,
+  pmu: PmuSample,
+) -> BenchStats ! Alloc
+  ensures wf: result.min_ns_x10 <= result.p25_ns_x10 and
+    result.p25_ns_x10 <= result.median_ns_x10 and
+      result.median_ns_x10 <= result.p75_ns_x10 and
+        result.p75_ns_x10 <= result.p99_ns_x10 and
+          result.p99_ns_x10 <= result.max_ns_x10 and
+            result.mad_ns_x10 <= result.max_ns_x10 - result.min_ns_x10 and
+              -100000 <= result.drift_bps and result.drift_bps <= 100000
+{
+  let owned_samples = samples_x10.map(x => x).to_vec()
+  stats_from_samples(owned_samples, iters_per_sample, bytes_per_op, items_per_op, ad, pmu)
+}
+
+fn stats_attach_checksum(st: BenchStats, has_checksum: bool, checksum: u64) -> BenchStats
+  requires wf_in: BenchStats.order_wf(st)
+  ensures wf_out: BenchStats.order_wf(result)
+{
+  proof {
+    reveal BenchStats.order_wf
+  }
+  { ...st, has_checksum, checksum }
+}
+
+fn bencher_pack_ring(samples: Slice<u64>) -> ([u64; 16], usize)
+  ensures bd: result.1 <= BENCH_INLINE_CAP
+{
+  var ring: [u64; 16] = [0u64; 16]
+  let cnt = if samples.len <= BENCH_INLINE_CAP { samples.len } else { BENCH_INLINE_CAP }
+  for i in 0..cnt {
+    ring[i] = samples[i]
+  }
+  (ring, cnt)
+}
+
+/// Configuration for a benchmark measurement run.
+@[allow(unused_pub)]
+pub struct BenchConfig {
+  warmup_ms: u64 = 20
+  budget_ms: u64 = 100
+  num_samples: u64 = 15
+} deriving(Copy, Eq, Clone, Show)
+
+impl BenchConfig {
+  /// Construct the standard benchmark configuration (`20 ms` warmup, `100 ms` budget, `15`
+  /// samples).
+  @[allow(unused_pub)]
+  pub fn default() -> BenchConfig = { warmup_ms: 20, budget_ms: 100, num_samples: 15 }
+}
+
+/// Ownership-honest input-generator builder (`b.with_inputs(() => setup()).bench_values(...)`).
+/// Generates fresh owned inputs BEFORE timing and drops returned values AFTER timing.
+@[allow(unused_pub)]
+pub struct InputBench<t, e: Row> {
+  cfg: BenchConfig
+  bytes_n: u64
+  items_n: u64
+  has_checksum: bool
+  checksum_val: u64
+  setup: () -> t ! e
+}
+
+fn run_input_bench_samples<t, r, e: Row>(
+  ib: InputBench<t, e>,
+  kernel: (own x: t) -> r ! e,
+) -> (BenchStats, Vec<u64>) ! {Alloc, Clock | e} {
+  let nsamples: usize = if ib.cfg.num_samples < 3 {
+    3
+  } else if ib.cfg.num_samples > 51 {
+    51
+  } else {
+    ib.cfg.num_samples as usize
+  }
+  let w0 = bench_now_ns()
+  let wm_ns: u64 = ib.cfg.warmup_ms *% 1000000
+  var wstep: u64 = 0
+  while bench_now_ns() -% w0 < wm_ns and wstep < 16
+      decreases 16 - wstep {
+    wstep = wstep + 1
+    let inp = ib.setup()
+    let _ = black_box(kernel(inp))
+  }
+  let bm_ns: u64 = ib.cfg.budget_ms *% 1000000
+  let target_sample_ns: u64 = if bm_ns / (nsamples as u64) < 250000 {
+    250000
+  } else {
+    bm_ns / (nsamples as u64)
+  }
+  let cal_inp = ib.setup()
+  let ct0 = bench_now_ns()
+  let cal_res = black_box(kernel(cal_inp))
+  let ct1 = bench_now_ns()
+  let _ = black_box(cal_res)
+  let one_ns: u64 = if ct1 > ct0 { ct1 - ct0 } else { 1 }
+  let raw_k: u64 = target_sample_ns / one_ns
+  let batch_k: usize = if raw_k == 0 { 1 } else if raw_k > 256 { 256 } else { raw_k as usize }
+  var samples: Vec<u64> = Vec.with_capacity(nsamples)
+  var tot_allocs: u64 = 0
+  var tot_bytes: u64 = 0
+  var tot_frees: u64 = 0
+  var tot_fbytes: u64 = 0
+  var tot_minflt: u64 = 0
+  var tot_majflt: u64 = 0
+  var any_exact = false
+  var pmu_avail = false
+  var pmu_cyc: u64 = 0
+  var pmu_ins: u64 = 0
+  var pmu_br: u64 = 0
+  var pmu_bm: u64 = 0
+  var pmu_cm: u64 = 0
+  for _ in 0..nsamples {
+    var inputs: Vec<t> = Vec.with_capacity(batch_k)
+    for _ in 0..batch_k { inputs.push(ib.setup()) }
+    var outputs: Vec<r> = Vec.with_capacity(batch_k)
+    let pmu_g = pmu_open()
+    let a0 = alloc_snapshot_start()
+    let t0 = bench_now_ns()
+    var k: usize = 0
+    while k < batch_k
+        decreases batch_k - k {
+      if let Some(x) = inputs.pop() { outputs.push(black_box(kernel(x))) }
+      k = k + 1
+    }
+    let t1 = bench_now_ns()
+    let a1 = alloc_snapshot_end()
+    let pm = pmu_read_and_close(pmu_g)
+    let _ = black_box(outputs.len)
+    let dt = if t1 > t0 { t1 - t0 } else { 1 }
+    let ips_u64 = batch_k as u64
+    let ns_x10 = if dt <= 1844674407370955161 { dt * 10 / ips_u64 } else { dt / ips_u64 *% 10 }
+    samples.push(ns_x10)
+    let d = alloc_delta(a0, a1)
+    if d.exact {
+      any_exact = true
+    }
+    tot_allocs = tot_allocs +% d.allocs
+    tot_bytes = tot_bytes +% d.bytes
+    tot_frees = tot_frees +% d.frees
+    tot_fbytes = tot_fbytes +% d.free_bytes
+    tot_minflt = tot_minflt +% d.minflt
+    tot_majflt = tot_majflt +% d.majflt
+    if pm.available {
+      pmu_avail = true
+      pmu_cyc = pmu_cyc +% pm.cycles
+      pmu_ins = pmu_ins +% pm.instructions
+      pmu_br = pmu_br +% pm.branches
+      pmu_bm = pmu_bm +% pm.branch_misses
+      pmu_cm = pmu_cm +% pm.cache_misses
+    }
+  }
+  let net_b = if tot_bytes >= tot_fbytes { tot_bytes - tot_fbytes } else { 0 }
+  let agg_ad: AllocDelta = {
+    exact: any_exact,
+    allocs: tot_allocs,
+    bytes: tot_bytes,
+    frees: tot_frees,
+    free_bytes: tot_fbytes,
+    net_bytes: net_b,
+    minflt: tot_minflt,
+    majflt: tot_majflt,
+  }
+  let agg_pmu: PmuSample = {
+    available: pmu_avail,
+    cycles: pmu_cyc,
+    instructions: pmu_ins,
+    branches: pmu_br,
+    branch_misses: pmu_bm,
+    cache_misses: pmu_cm,
+  }
+  let raw_copy = samples.map(x => x).to_vec()
+  let st0 = stats_from_samples(samples, batch_k as u64, ib.bytes_n, ib.items_n, agg_ad, agg_pmu)
+  proof {
+    reveal BenchStats.order_wf
+  }
+  let st = stats_attach_checksum(st0, ib.has_checksum, ib.checksum_val)
+  (st, raw_copy)
+}
+
+impl InputBench {
+  /// Time ONLY `kernel(x)` on fresh owned values produced by `ib.setup`, keeping both
+  /// `setup()` construction and return-value `drop` strictly outside the timed window.
+  @[allow(unused_pub)]
+  pub inline fn bench_values<t, r, e: Row>(
+    ib: InputBench<t, e>,
+    kernel: (own x: t) -> r ! e,
+  ) -> BenchStats ! {Alloc, Clock | e} {
+    let (st, _raw) = run_input_bench_samples(ib, kernel)
+    st
+  }
+}
+
+/// Divan-style native benchmark controller supporting `.bytes`, `.items`, `.set_checksum`,
+/// `.iter`, `.samples_vec`, and `.with_inputs(...).bench_values(...)`.
+@[allow(unused_pub)]
+@[large_copy]
+pub struct Bencher {
+  cfg: BenchConfig
+  bytes_n: u64
+  items_n: u64
+  has_checksum: bool
+  checksum_val: u64
+  sample_ring_x10: [u64; 16]
+  sample_count: usize
+  has_result: bool
+  last_stats: BenchStats
+}
+
+impl Bencher {
+  /// Construct a `Bencher` with clamped warmup (`>= 1 ms`), budget (`>= 5 ms`), and sample count
+  /// (`3..=101`).
+  @[allow(unused_pub)]
+  pub fn new(warmup_ms: u64, budget_ms: u64, num_samples: u64) -> Bencher {
+    let wm = if warmup_ms == 0 { 1 } else { warmup_ms }
+    let bm = if budget_ms < 5 { 5 } else { budget_ms }
+    let ns = if num_samples < 3 { 3 } else if num_samples > 101 { 101 } else { num_samples }
+    {
+      cfg: { warmup_ms: wm, budget_ms: bm, num_samples: ns },
+      bytes_n: 0,
+      items_n: 0,
+      has_checksum: false,
+      checksum_val: 0,
+      sample_ring_x10: [0u64; 16],
+      sample_count: 0,
+      has_result: false,
+      last_stats: BenchStats.empty(),
+    }
+  }
+
+  /// Construct a `Bencher` with standard defaults (`20 ms` warmup, `100 ms` budget, `15` samples).
+  @[allow(unused_pub)]
+  pub fn default() -> Bencher = Bencher.new(20, 100, 15)
+
+  /// Record bytes processed per iteration (enables `GiB/s` throughput reporting).
+  @[allow(unused_pub)]
+  pub fn bytes(mut self, n: u64) {
+    self.bytes_n = n
+  }
+
+  /// Record items processed per iteration (enables `Mitems/s` throughput reporting).
+  @[allow(unused_pub)]
+  pub fn items(mut self, n: u64) {
+    self.items_n = n
+  }
+
+  /// Attach a deterministic parity checksum to be recorded in produced `BenchStats`.
+  @[allow(unused_pub)]
+  pub fn set_checksum(mut self, c: u64) {
+    self.has_checksum = true
+    self.checksum_val = c
+    if self.has_result {
+      self.last_stats = { ...self.last_stats, has_checksum: true, checksum: c }
+    }
+  }
+
+  /// Builder-style byte counter (`b.with_bytes(n)`).
+  @[allow(unused_pub)]
+  pub fn with_bytes(self, n: u64) -> Bencher = { ...self, bytes_n: n }
+
+  /// Builder-style item counter (`b.with_items(n)`).
+  @[allow(unused_pub)]
+  pub fn with_items(self, n: u64) -> Bencher = { ...self, items_n: n }
+
+  /// Builder-style checksum setter (`b.with_checksum(c)`).
+  @[allow(unused_pub)]
+  pub fn with_checksum(self, c: u64) -> Bencher = { ...self, has_checksum: true, checksum_val: c }
+
+  /// Extract the retained chronological timing samples (in tenths of a nanosecond) as a `Vec<u64>`.
+  @[allow(unused_pub)]
+  pub fn samples_vec(self) -> Vec<u64> ! Alloc
+    ensures bd: result.len <= BENCH_RING_CAP
+  {
+    if self.has_result and self.last_stats.samples > 0 {
+      let slot_v = self.last_stats.samples_vec()
+      if not slot_v.is_empty {
+        return slot_v
+      }
+    }
+    let cnt = if self.sample_count <= BENCH_INLINE_CAP {
+      self.sample_count
+    } else {
+      BENCH_INLINE_CAP
+    }
+    var out: Vec<u64> = Vec.with_capacity(cnt)
+    for i in 0..cnt
+        invariant olen: out.len == i { out.push(self.sample_ring_x10[i]) }
+    out
+  }
+
+  /// Record a `BenchStats` result into `self` (useful after
+  /// `b.with_inputs(...).bench_values(...)`).
+  @[allow(unused_pub)]
+  pub fn record(mut self, st: BenchStats) {
+    let final_st = if self.has_checksum and not st.has_checksum {
+      { ...st, has_checksum: true, checksum: self.checksum_val }
+    } else {
+      st
+    }
+    self.last_stats = final_st
+    self.has_result = true
+  }
+
+  /// Benchmark a zero-argument kernel closure `f`, capturing robust quantile statistics,
+  /// chronological drift, inline raw samples, allocator/page-fault telemetry, and PMU counters.
+  @[allow(unused_pub)]
+  pub inline fn iter<r, e: Row>(mut b: Bencher, f: () -> r ! e) -> BenchStats ! {Alloc, Clock | e} {
+    let wm_ns: u64 = b.cfg.warmup_ms *% 1000000
+    let bm_ns: u64 = b.cfg.budget_ms *% 1000000
+    let nsamples: usize = if b.cfg.num_samples < 3 {
+      3
+    } else if b.cfg.num_samples > 101 {
+      101
+    } else {
+      b.cfg.num_samples as usize
+    }
+    let w0 = bench_now_ns()
+    var wchunk: u64 = 1
+    var wstep: u64 = 0
+    while bench_now_ns() -% w0 < wm_ns and wchunk < 2000000 and wstep < 24
+        decreases 24 - wstep {
+      wstep = wstep + 1
+      var wj: u64 = 0
+      while wj < wchunk
+          decreases wchunk - wj {
+        let _ = black_box(f())
+        wj = wj + 1
+      }
+      wchunk = wchunk *% 2
+    }
+    let target_sample_ns: u64 = if bm_ns / (nsamples as u64) < 500000 {
+      500000
+    } else {
+      bm_ns / (nsamples as u64)
+    }
+    var citers: u64 = 1
+    var cdt: u64 = 0
+    var cstep: u64 = 0
+    while cdt < 2000000 and citers < 2000000 and cstep < 24
+        decreases 24 - cstep {
+      cstep = cstep + 1
+      let ct0 = bench_now_ns()
+      var cj: u64 = 0
+      while cj < citers
+          decreases citers - cj {
+        let _ = black_box(f())
+        cj = cj + 1
+      }
+      let ct1 = bench_now_ns()
+      cdt = if ct1 > ct0 { ct1 - ct0 } else { 0 }
+      if cdt < 2000000 {
+        citers = citers *% 2
+      }
+    }
+    let raw_ips: u64 = if cdt > 0 { citers *% target_sample_ns / cdt } else { citers }
+    let ips: u64 = if raw_ips == 0 { 1 } else if raw_ips > 5000000 { 5000000 } else { raw_ips }
+    var samples: Vec<u64> = Vec.with_capacity(nsamples)
+    let pmu_g = pmu_open()
+    let a0 = alloc_snapshot_start()
+    for _ in 0..nsamples {
+      let t0 = bench_now_ns()
+      var k: u64 = 0
+      while k < ips
+          decreases ips - k {
+        let _ = black_box(f())
+        k = k + 1
+      }
+      let t1 = bench_now_ns()
+      let dt = if t1 > t0 { t1 - t0 } else { 1 }
+      let ns_x10 = if dt <= 1844674407370955161 { dt * 10 / ips } else { dt / ips *% 10 }
+      samples.push(ns_x10)
+    }
+    let a1 = alloc_snapshot_end()
+    let pmu = pmu_read_and_close(pmu_g)
+    let ad = alloc_delta(a0, a1)
+    let (ring, cnt) = bencher_pack_ring(samples[..])
+    let st0 = stats_from_samples(samples, ips, b.bytes_n, b.items_n, ad, pmu)
+    proof {
+      reveal BenchStats.order_wf
+    }
+    let st = stats_attach_checksum(st0, b.has_checksum, b.checksum_val)
+    b.sample_ring_x10 = ring
+    b.sample_count = cnt
+    b.last_stats = st
+    b.has_result = true
+    st
+  }
+
+  /// Create an `InputBench` that calls `setup` outside the timed window.
+  @[allow(unused_pub)]
+  pub inline fn with_inputs<t, e: Row>(self, setup: () -> t ! e) -> InputBench<t, e> {
+    {
+      cfg: self.cfg,
+      bytes_n: self.bytes_n,
+      items_n: self.items_n,
+      has_checksum: self.has_checksum,
+      checksum_val: self.checksum_val,
+      setup,
+    }
+  }
+
+  /// Convenience helper: runs `self.with_inputs(setup).bench_values(kernel)` and stores
+  /// both `BenchStats` and raw chronological samples into `self`.
+  @[allow(unused_pub)]
+  pub inline fn bench_values<t, r, e: Row>(
+    mut self,
+    setup: () -> t ! e,
+    kernel: (own x: t) -> r ! e,
+  ) -> BenchStats ! {Alloc, Clock | e} {
+    let ib = self.with_inputs(setup)
+    let (st, raw) = run_input_bench_samples(ib, kernel)
+    let (ring, cnt) = bencher_pack_ring(raw[..])
+    self.sample_ring_x10 = ring
+    self.sample_count = cnt
+    self.record(st)
+    self.last_stats
+  }
+}
+
+// Empirical Big-O complexity fitting (Theil-Sen median-slope + AICc) and contract gates.
+/// Asymptotic complexity class used by benchmark scaling checks.
+pub enum ComplexityClass {
+  BigO1
+  BigOLogN
+  BigON
+  BigONLogN
+  BigON2
+} deriving(Copy, Eq, Clone, Show)
+
+/// Mathematical rank specification for `ComplexityClass` (`0..=4`).
+pub spec fn complexity_rank_spec(c: ComplexityClass) -> Nat {
+  match c {
+    BigO1 => 0
+    BigOLogN => 1
+    BigON => 2
+    BigONLogN => 3
+    BigON2 => 4
+  }
+}
+
+/// Mathematical inverse rank specification for `ComplexityClass`.
+spec fn complexity_from_rank_spec(r: Nat) -> ComplexityClass {
+  if r == 0 {
+    BigO1
+  } else if r == 1 {
+    BigOLogN
+  } else if r == 2 {
+    BigON
+  } else if r == 3 {
+    BigONLogN
+  } else {
+    BigON2
+  }
+}
+
+fn bench_bytes_eq_str(a: Slice<u8>, b: str) -> bool = a.eq(b.as_bytes)
+
+impl ComplexityClass {
+  /// Return the Big-O notation label (such as `"O(n log n)"`) for `self`.
+  pub fn name(self) -> str {
+    match self {
+      BigO1 => "O(1)"
+      BigOLogN => "O(log n)"
+      BigON => "O(n)"
+      BigONLogN => "O(n log n)"
+      BigON2 => "O(n^2)"
+    }
+  }
+
+  /// Parse a Big-O complexity label (`"O(1)"`, `"O(log n)"`, `"O(n)"`, `"O(n log n)"`, `"O(n^2)"`).
+  pub fn parse(s: Slice<u8>) -> ComplexityClass? {
+    if bench_bytes_eq_str(s, "O(1)") {
+      Some(BigO1)
+    } else if bench_bytes_eq_str(s, "O(log n)") or bench_bytes_eq_str(s, "O(logn)") {
+      Some(BigOLogN)
+    } else if bench_bytes_eq_str(s, "O(n)") {
+      Some(BigON)
+    } else if bench_bytes_eq_str(s, "O(n log n)") or bench_bytes_eq_str(s, "O(nlogn)") {
+      Some(BigONLogN)
+    } else if bench_bytes_eq_str(s, "O(n^2)") or bench_bytes_eq_str(s, "O(n2)") {
+      Some(BigON2)
+    } else {
+      None
+    }
+  }
+
+  /// Complexity class integer rank (`0..=4`), ordering classes by asymptotic growth rate.
+  pub fn rank(c: ComplexityClass) -> u8
+    ensures eq_spec: (result: Nat) == complexity_rank_spec(c)
+  {
+    proof {
+      reveal complexity_rank_spec
+    }
+    match c {
+      BigO1 => 0
+      BigOLogN => 1
+      BigON => 2
+      BigONLogN => 3
+      BigON2 => 4
+    }
+  }
+
+  fn from_rank(r: u8) -> ComplexityClass
+    ensures eq_spec: result == complexity_from_rank_spec((r: Nat))
+  {
+    proof {
+      reveal complexity_from_rank_spec
+    }
+    if r == 0 {
+      BigO1
+    } else if r == 1 {
+      BigOLogN
+    } else if r == 2 {
+      BigON
+    } else if r == 3 {
+      BigONLogN
+    } else {
+      BigON2
+    }
+  }
+}
+
+/// Proved round-trip bijection between `ComplexityClass` and its canonical rank `0..=4`.
+theorem complexity_rank_roundtrip(c: ComplexityClass)
+  ensures rt: complexity_from_rank_spec(complexity_rank_spec(c)) == c
+{
+  reveal complexity_rank_spec
+  reveal complexity_from_rank_spec
+  match c {
+    BigO1 => ()
+    BigOLogN => ()
+    BigON => ()
+    BigONLogN => ()
+    BigON2 => ()
+  }
+}
+
+/// Declarative resource and asymptotic scaling contract for a benchmark.
+@[allow(unused_pub)]
+pub struct BenchContract {
+  has_max_allocs: bool = false
+  max_allocs: u64 = 0
+  has_max_bytes: bool = false
+  max_bytes: u64 = 0
+  has_max_page_faults: bool = false
+  max_page_faults: u64 = 0
+  has_complexity: bool = false
+  expected_complexity: ComplexityClass = BigO1
+} deriving(Copy, Eq, Clone, Show)
+
+impl BenchContract {
+  /// Construct an unconstrained `BenchContract`.
+  @[allow(unused_pub)]
+  pub fn none() -> BenchContract {
+    {
+      has_max_allocs: false,
+      max_allocs: 0,
+      has_max_bytes: false,
+      max_bytes: 0,
+      has_max_page_faults: false,
+      max_page_faults: 0,
+      has_complexity: false,
+      expected_complexity: BigO1,
+    }
+  }
+}
+
+/// Per-constraint verification outcome returned by `check_bench_contract`.
+@[allow(unused_pub)]
+pub struct ContractCheck {
+  ok: bool
+  allocs_ok: bool
+  bytes_ok: bool
+  faults_ok: bool
+  complexity_ok: bool
+} deriving(Copy, Eq, Clone, Show)
+
+/// Deterministic CI contract gate on allocation count, allocated bytes, page faults,
+/// and empirical asymptotic complexity.
+@[allow(unused_pub)]
+pub fn check_bench_contract(
+  st: BenchStats,
+  c: BenchContract,
+  fitted: ComplexityClass?,
+) -> ContractCheck
+  ensures sound: result.ok <==>
+    result.allocs_ok and result.bytes_ok and result.faults_ok and result.complexity_ok
+{
+  let allocs_ok = if not c.has_max_allocs {
+    true
+  } else if c.max_allocs == 0 {
+    st.total_allocs == 0
+  } else {
+    st.allocs_per_op_x100 <= c.max_allocs *% 100
+  }
+  let bytes_ok = if not c.has_max_bytes {
+    true
+  } else if c.max_bytes == 0 {
+    st.total_alloc_bytes == 0
+  } else {
+    st.alloc_bytes_per_op <= c.max_bytes
+  }
+  let faults_ok = if not c.has_max_page_faults {
+    true
+  } else if c.max_page_faults == 0 {
+    st.total_minflt == 0
+  } else {
+    st.minflt_per_op_x100 <= c.max_page_faults *% 100
+  }
+  let complexity_ok = if not c.has_complexity {
+    true
+  } else if let Some(actual) = fitted {
+    actual == c.expected_complexity
+  } else {
+    true
+  }
+  {
+    ok: allocs_ok and bytes_ok and faults_ok and complexity_ok,
+    allocs_ok,
+    bytes_ok,
+    faults_ok,
+    complexity_ok,
+  }
+}
+
+/// Fixed-point `floor(log2(n) * 256)` for `n >= 1` using leading-bit linear interpolation.
+fn bench_log2_x256(n0: u64) -> u64 {
+  if n0 <= 1 {
+    return 0
+  }
+  var n = n0
+  var k: u64 = 0
+  var step: usize = 0
+  while n >= 2 and step < 64
+      invariant k_bd: k <= step as u64 and step <= 64
+      decreases 64 - step {
+    n = n >> 1
+    k = k + 1
+    step = step + 1
+  }
+  let base: u64 = 1u64 << k
+  let rem: u64 = n0 -% base
+  let base_hi: u64 = base >> 8
+  let frac: u64 = if base == 0 {
+    0
+  } else if rem <= 72057594037927935u64 {
+    rem * 256 / base
+  } else if base_hi == 0 {
+    0
+  } else {
+    rem / base_hi
+  }
+  k *% 256 +% frac
+}
+
+/// Basis function `g_m(n)` scaled to positive `u64` for each asymptotic class.
+fn complexity_basis(cls: ComplexityClass, n0: u64) -> u64 {
+  let n = if n0 == 0 { 1 } else { n0 }
+  match cls {
+    BigO1 => 1024
+    BigOLogN => {
+      let l = bench_log2_x256(n)
+      if l == 0 { 1 } else { l }
+    }
+    BigON => n
+    BigONLogN => {
+      let l = bench_log2_x256(n)
+      let lg = if l < 16 { 16 } else { l }
+      let n_cap = if n > 67108864 { 67108864 } else { n }
+      n_cap *% lg / 16
+    }
+    BigON2 => {
+      let n_cap = if n > 4294967295 { 4294967295 } else { n }
+      n_cap *% n_cap
+    }
+  }
+}
+
+/// Empirical Big-O regression result selected by Theil-Sen median-slope + AICc.
+@[allow(unused_pub)]
+pub struct ComplexityFit {
+  best: ComplexityClass
+  slope_x1000: u64
+  r2_bps: u64
+} deriving(Copy, Eq, Clone, Show)
+
+fn bench_rel_sq_err(actual: u64, pred: u64) -> u64 {
+  let diff = actual.abs_diff(pred)
+  let den = if actual == 0 { 1 } else { actual }
+  let pct = if diff <= 1844674407370955u64 { diff * 10000 / den } else { 10000 }
+  let clamped = if pct > 10000 { 10000 } else { pct }
+  clamped *% clamped / 100
+}
+
+fn bench_fit_one_model(cls: ComplexityClass, ns: Slice<u64>, ys: Slice<u64>) -> (u64, u64) ! Alloc
+  requires same_len: ns.len == ys.len
+  requires enough: ns.len >= 2
+{
+  let m = ns.len
+  let xs = ns.map(n => complexity_basis(cls, n)).to_vec()
+  if xs.len != m {
+    return (100000000, 0)
+  }
+  if cls == BigO1 {
+    var ycopy = ys.map(y => y).to_vec()
+    if ycopy.is_empty {
+      return (0, 0)
+    }
+    sort_u64(&ycopy)
+    let med_y = median_sorted(ycopy)
+    let rel_err_sum = ys.fold(0u64, (acc, y) => acc +% bench_rel_sq_err(y, med_y))
+    return (rel_err_sum / (m as u64), 0)
+  }
+  var slopes: Vec<u64> = Vec.with_capacity(m *% (m - 1) / 2)
+  for i in 0..m {
+    for j in i + 1..m {
+      if xs[j] > xs[i] and ys[j] >= ys[i] {
+        let dy = ys[j] - ys[i]
+        let dx = xs[j] - xs[i]
+        let s = if dy <= 18014398509481983u64 { dy * 1024 / dx } else { dy / dx *% 1024 }
+        slopes.push(s)
+      } else if xs[i] > xs[j] and ys[i] >= ys[j] {
+        let dy = ys[i] - ys[j]
+        let dx = xs[i] - xs[j]
+        let s = if dy <= 18014398509481983u64 { dy * 1024 / dx } else { dy / dx *% 1024 }
+        slopes.push(s)
+      } else if xs[j] != xs[i] {
+        slopes.push(0)
+      }
+    }
+  }
+  if slopes.is_empty {
+    return (100000000, 0)
+  }
+  sort_u64(&slopes)
+  let slope = median_sorted(slopes)
+  var alphas = xs
+    .zip(ys)
+    .map((xi, yi) => {
+      let pred_lin = if slope <= 4294967295u64 and xi <= 4294967295u64 {
+        slope * xi / 1024
+      } else {
+        slope / 1024 *% xi
+      }
+      if yi >= pred_lin { yi -% pred_lin } else { 0 }
+    })
+    .to_vec()
+  if alphas.is_empty {
+    return (100000000, 0)
+  }
+  sort_u64(&alphas)
+  let alpha = median_sorted(alphas)
+  let rel_err_sum = xs
+    .zip(ys)
+    .fold(
+      0u64,
+      (acc, xi_yi) => {
+        let (xi, yi) = xi_yi
+        let pred_lin = if slope <= 4294967295u64 and xi <= 4294967295u64 {
+          slope * xi / 1024
+        } else {
+          slope / 1024 *% xi
+        }
+        acc +% bench_rel_sq_err(yi, alpha +% pred_lin)
+      },
+    )
+  let mse = rel_err_sum / (m as u64)
+  let aicc_pen: u64 = if m <= 3 { 80 } else { 40 + 120 / ((m - 2) as u64) }
+  (mse +% aicc_pen, slope *% 1000 / 1024)
+}
+
+/// Fit empirical asymptotic complexity across `(ns[i], ys[i])` using Theil-Sen
+/// median-slope regression and AICc model selection over `O(1)`, `O(log n)`, `O(n)`,
+/// `O(n log n)`, and `O(n^2)`.
+@[allow(unused_pub)]
+pub fn fit_complexity(ns: Slice<u64>, ys: Slice<u64>) -> ComplexityFit ! Alloc
+  ensures r2_bounded: result.r2_bps <= 10000
+{
+  let m = if ns.len <= ys.len { ns.len } else { ys.len }
+  if m < 2 {
+    return { best: BigO1, slope_x1000: 0, r2_bps: 10000 }
+  }
+  let ns_m = ns[0..m]
+  let ys_m = ys[0..m]
+  let classes: [ComplexityClass; 4] = [BigOLogN, BigON, BigONLogN, BigON2]
+  let (e0, s0) = bench_fit_one_model(BigO1, ns_m, ys_m)
+  var best_cls = BigO1
+  var best_err = e0
+  var best_slope = s0
+  for cls in classes {
+    let (err, slp) = bench_fit_one_model(cls, ns_m, ys_m)
+    if err < best_err {
+      best_cls = cls
+      best_err = err
+      best_slope = slp
+    }
+  }
+  let loss = if best_err >= 10000 { 10000 } else { best_err }
+  let r2_bps: u64 = 10000 - loss
+  { best: best_cls, slope_x1000: best_slope, r2_bps }
+}
+
+// Criterion-style A/B bootstrap comparison, Mann-Whitney U p-value, geomean, and CPU pinning.
+/// Statistical and parity verdict for an A/B benchmark comparison or CI gate.
+@[allow(unused_pub)]
+pub enum BenchVerdict {
+  BvImproved
+  BvNoChange
+  BvRegressed
+  BvChecksumMismatch
+  BvContractFailed
+} deriving(Copy, Eq, Clone, Show)
+
+impl BenchVerdict {
+  /// Return the canonical label for `self` (`"improved"`, `"no change"`, `"regressed"`,
+  /// `"checksum_mismatch"`, or `"contract_failed"`).
+  @[allow(unused_pub)]
+  pub fn label(self) -> str {
+    match self {
+      BvImproved => "improved"
+      BvNoChange => "no change"
+      BvRegressed => "regressed"
+      BvChecksumMismatch => "checksum_mismatch"
+      BvContractFailed => "contract_failed"
+    }
+  }
+}
+
+/// Criterion-style A/B comparison result with bootstrap 95% and 99% confidence intervals
+/// (in hundredths of a percent) and non-parametric Mann-Whitney U two-sided p-value.
+@[allow(unused_pub)]
+@[large_copy]
+pub struct ComparisonStats {
+  base_median_x10: u64
+  cand_median_x10: u64
+  delta_pct_x100: i64
+  ci95_lo_x100: i64
+  ci95_hi_x100: i64
+  ci99_lo_x100: i64
+  ci99_hi_x100: i64
+  p_value_bps: u64
+  verdict: BenchVerdict
+} deriving(Copy, Eq, Clone, Show)
+
+/// Structural ordering and probability bounds guaranteed for every `ComparisonStats`.
+pub spec fn ComparisonStats.wf(c: ComparisonStats) -> Prop {
+  c.ci99_lo_x100 <= c.ci95_lo_x100 and
+    c.ci95_lo_x100 <= c.ci95_hi_x100 and c.ci95_hi_x100 <= c.ci99_hi_x100 and c.p_value_bps <= 10000
+}
+
+/// Compute `(cand - base) * 10000 / max(1, base)` in hundredths of a percent,
+/// clamped to `[-10000, +1000000000]`.
+fn pct_delta_x100_bounded(base_med: u64, cand_med: u64) -> i64
+  ensures lo: -10000 <= result
+  ensures hi: result <= 1000000000
+{
+  let den: u64 = if base_med == 0 { 1 } else { base_med }
+  if cand_med >= base_med {
+    let diff = cand_med - base_med
+    let mag: u64 = if diff <= 1844674407370955u64 {
+      diff * 10000 / den
+    } else {
+      let q = den / 10000
+      if q == 0 { 1000000000u64 } else { diff / q }
+    }
+    if mag > 1000000000u64 { 1000000000u64 } else { mag } as i64
+  } else {
+    let diff = base_med - cand_med
+    let mag: u64 = if diff <= 1844674407370955u64 {
+      diff * 10000 / den
+    } else {
+      let q = den / 10000
+      if q == 0 { 10000u64 } else { diff / q }
+    }
+    -(if mag > 10000u64 { 10000u64 } else { mag } as i64)
+  }
+}
+
+fn lerp_bps_50(y0_raw: u64, y1: u64, rem: u64) -> u64
+  requires rem < 50
+  ensures bounded: result <= 10000
+{
+  let y0 = if y0_raw > 10000u64 { 10000u64 } else { y0_raw }
+  let raw = if y0 >= y1 {
+    let step = (y0 - y1) *% rem / 50
+    if step <= y0 { y0 - step } else { 0 }
+  } else {
+    y0
+  }
+  if raw > 10000u64 { 10000u64 } else { raw }
+}
+
+/// Two-sided standard normal survival `2 * Phi(-z) * 10000` for `z_x1000 = round(z * 1000)`.
+fn normal_two_sided_p_bps(z_x1000: u64) -> u64
+  ensures bounded: result <= 10000
+{
+  let tbl: [u16; 81] = [
+    10000, 9601, 9203, 8808, 8415, 8026, 7642, 7263, 6892, 6527, 6171, 5823, 5485, 5157, 4839, 4533,
+    4237, 3953, 3681, 3421, 3173, 2937, 2713, 2501, 2301, 2113, 1936, 1770, 1615, 1471, 1336, 1211,
+    1096, 989, 891, 801, 719, 643, 574, 512, 455, 404, 357, 316, 278, 244, 214, 188, 164, 143, 124,
+    108, 93, 80, 69, 60, 51, 44, 37, 32, 27, 23, 19, 16, 14, 12, 10, 8, 7, 6, 5, 4, 3, 3, 2, 2, 1,
+    1, 1, 1, 1,
+  ]
+  if z_x1000 >= 4000 {
+    return 1
+  }
+  let idx = (z_x1000 / 50) as usize
+  if idx >= 80 {
+    return 1
+  }
+  let rem = z_x1000 % 50
+  lerp_bps_50(tbl[idx] as u64, tbl[idx + 1] as u64, rem)
+}
+
+/// Tie-adjusted two-sided Mann-Whitney U p-value in basis points (`0..=10000`).
+fn mann_whitney_p_bps(base_x10: Slice<u64>, cand_x10: Slice<u64>) -> u64 ! Alloc
+  ensures bounded: result <= 10000
+{
+  let n1 = base_x10.len
+  let n2 = cand_x10.len
+  let n_tot = n1 +% n2
+  if n1 == 0 or n2 == 0 or n_tot < 2 or n1 > 1000000 or n2 > 1000000 {
+    return 10000
+  }
+  var u_x2: u64 = 0
+  for b in base_x10 {
+    for c in cand_x10 {
+      if b < c {
+        u_x2 += 2
+      } else if b == c {
+        u_x2 += 1
+      }
+    }
+  }
+  let n1_u = n1 as u64
+  let n2_u = n2 as u64
+  let mu_x2 = n1_u * n2_u
+  let diff_2u = u_x2.abs_diff(mu_x2)
+  if diff_2u == 0 {
+    return 10000
+  }
+  var combined: Vec<u64> = Vec.with_capacity(n1 + n2)
+  for b in base_x10 { combined.push(b) }
+  for c in cand_x10 { combined.push(c) }
+  sort_u64(&combined)
+  var tie_sum: u64 = 0
+  var pos: usize = 0
+  while pos < combined.len
+      decreases combined.len - pos {
+    let v = combined[pos]
+    var end_p = pos + 1
+    while end_p < combined.len and combined[end_p] == v
+        decreases combined.len - end_p {
+      end_p += 1
+    }
+    let t = (end_p - pos) as u64
+    if t > 1 {
+      tie_sum = tie_sum +% t *% (t *% t -% 1)
+    }
+    pos = end_p
+  }
+  let nt = combined.len as u64
+  if nt < 2 {
+    return 10000
+  }
+  let nn1 = nt *% (nt - 1)
+  let max_term = (nt +% 1) *% nn1
+  if tie_sum >= max_term or nn1 == 0 {
+    return 10000
+  }
+  let adj = max_term - tie_sum
+  let den = 3 *% nn1
+  if den == 0 {
+    return 10000
+  }
+  let prod = n1_u * n2_u
+  let var_x1024 = if prod <= 18014398509481u64 and adj <= 1000000000u64 {
+    1024 *% prod *% adj / den
+  } else {
+    prod *% (adj / den) *% 1024
+  }
+  let sigma_x32 = var_x1024.isqrt()
+  if sigma_x32 == 0 {
+    return 10000
+  }
+  let corr_diff = if nt >= 12 and diff_2u > 1 { diff_2u - 1 } else { diff_2u }
+  let z_x1000 = if corr_diff <= 576460752303423u64 {
+    corr_diff * 32000 / sigma_x32
+  } else {
+    corr_diff / sigma_x32 *% 32000
+  }
+  normal_two_sided_p_bps(z_x1000)
+}
+
+fn nth_from_counts(sorted_vals: Slice<u64>, counts: Slice<u32>, rank: usize) -> u64
+  requires non_empty: sorted_vals.len > 0
+  requires same_len: sorted_vals.len == counts.len
+{
+  var acc: usize = 0
+  for i in 0..counts.len {
+    acc = acc +% (counts[i] as usize)
+    if acc > rank {
+      return sorted_vals[i]
+    }
+  }
+  sorted_vals[sorted_vals.len - 1]
+}
+
+fn median_from_counts(sorted_vals: Slice<u64>, counts: Slice<u32>) -> u64
+  requires non_empty: sorted_vals.len > 0
+  requires same_len: sorted_vals.len == counts.len
+{
+  let n = sorted_vals.len
+  let mid = n / 2
+  if n % 2 == 1 {
+    nth_from_counts(sorted_vals, counts, mid)
+  } else {
+    let lo_v = nth_from_counts(sorted_vals, counts, mid - 1)
+    let hi_v = nth_from_counts(sorted_vals, counts, mid)
+    if lo_v <= hi_v { u64_mid(lo_v, hi_v) } else { lo_v }
+  }
+}
+
+spec fn unbias_delta_spec(raw: u64) -> Int {
+  (if raw > 2000000000u64 { 2000000000 } else { raw as Int }) - 1000000000
+}
+
+fn unbias_delta(raw: u64) -> i64
+  ensures val_eq: (result: Int) == unbias_delta_spec(raw)
+{
+  proof {
+    reveal unbias_delta_spec
+  }
+  let c: u64 = if raw > 2000000000u64 { 2000000000u64 } else { raw }
+  let ci: i64 = c as i64
+  ci - 1000000000i64
+}
+
+theorem unbias_delta_mono(a: u64, b: u64)
+  requires ord: a <= b
+  ensures le: unbias_delta_spec(a) <= unbias_delta_spec(b)
+{
+  reveal unbias_delta_spec
+}
+
+fn empty_comparison_stats() -> ComparisonStats
+  ensures wf: result.ci99_lo_x100 <= result.ci95_lo_x100 and
+    result.ci95_lo_x100 <= result.ci95_hi_x100 and
+      result.ci95_hi_x100 <= result.ci99_hi_x100 and result.p_value_bps <= 10000
+{
+  {
+    base_median_x10: 0,
+    cand_median_x10: 0,
+    delta_pct_x100: 0,
+    ci95_lo_x100: 0,
+    ci95_hi_x100: 0,
+    ci99_lo_x100: 0,
+    ci99_hi_x100: 0,
+    p_value_bps: 10000,
+    verdict: BvNoChange,
+  }
+}
+
+fn resample_sorted_median(sorted_vals: Slice<u64>, mut cnt: Vec<u32>, rng_in: u64) -> (u64, u64)
+  requires non_empty: sorted_vals.len > 0
+  requires same_len: cnt.len == sorted_vals.len
+  ensures len_eq: cnt.len == old(cnt).len
+{
+  let n = sorted_vals.len
+  let n_u = n as u64
+  var rng = rng_in
+  for i in 0..n
+      invariant c1: cnt.len == n {
+    cnt[i] = 0u32
+  }
+  for _ in 0..n
+      invariant c2: cnt.len == n {
+    rng = rng +% 0x9e3779b97f4a7c15u64
+    var z = rng
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9u64
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111ebu64
+    let rnd = z ^ (z >> 31)
+    let idx = (rnd % n_u) as usize
+    cnt[idx] = cnt[idx] +% 1u32
+  }
+  (median_from_counts(sorted_vals, cnt), rng)
+}
+
+/// Compare baseline and candidate sample slices using 1,000 deterministic SplitMix64
+/// bootstrap resamples of median percentage change and Mann-Whitney U two-sided testing.
+@[allow(unused_pub)]
+pub fn compare_samples(
+  base_x10: Slice<u64>,
+  cand_x10: Slice<u64>,
+  regress_pct_x100: i64,
+  improved_pct_x100: i64,
+  seed: u64,
+) -> ComparisonStats ! Alloc
+  ensures wf: result.ci99_lo_x100 <= result.ci95_lo_x100 and
+    result.ci95_lo_x100 <= result.ci95_hi_x100 and
+      result.ci95_hi_x100 <= result.ci99_hi_x100 and result.p_value_bps <= 10000
+{
+  if base_x10.is_empty or cand_x10.is_empty {
+    return empty_comparison_stats()
+  }
+  var b_sorted = base_x10.map(x => x).to_vec()
+  var c_sorted = cand_x10.map(x => x).to_vec()
+  if b_sorted.is_empty or c_sorted.is_empty {
+    return empty_comparison_stats()
+  }
+  sort_u64(&b_sorted)
+  sort_u64(&c_sorted)
+  let base_med = median_sorted(b_sorted)
+  let cand_med = median_sorted(c_sorted)
+  let delta = pct_delta_x100_bounded(base_med, cand_med)
+  let p_bps = mann_whitney_p_bps(base_x10, cand_x10)
+  let nb = b_sorted.len
+  let nc = c_sorted.len
+  var rng = seed ^ 0x9e3779b97f4a7c15u64
+  if rng == 0 {
+    rng = 0xbf58476d1ce4e5b9u64
+  }
+  var boot_biased: Vec<u64> = Vec.with_capacity(1000)
+  var b_cnt: Vec<u32> = Vec.filled(nb, 0u32)
+  var c_cnt: Vec<u32> = Vec.filled(nc, 0u32)
+  for r_idx in 0usize..1000usize
+      invariant blen: boot_biased.len == r_idx
+      invariant bclen: b_cnt.len == nb
+      invariant cclen: c_cnt.len == nc {
+    let (bm, r1) = resample_sorted_median(b_sorted, &b_cnt, rng)
+    let (cm, r2) = resample_sorted_median(c_sorted, &c_cnt, r1)
+    rng = r2
+    let d_r = pct_delta_x100_bounded(bm, cm)
+    let biased = (d_r + (BOOTSTRAP_DELTA_BIAS as i64)) as u64
+    boot_biased.push(biased)
+  }
+  sort_u64(&boot_biased)
+  proof {
+    sorted_u64_le(boot_biased, 5, 25)
+    sorted_u64_le(boot_biased, 25, 975)
+    sorted_u64_le(boot_biased, 975, 995)
+  }
+  let raw_99_lo = boot_biased[5]
+  let raw_95_lo = boot_biased[25]
+  let raw_95_hi = boot_biased[975]
+  let raw_99_hi = boot_biased[995]
+  let ci99_lo = unbias_delta(raw_99_lo)
+  let ci95_lo = unbias_delta(raw_95_lo)
+  let ci95_hi = unbias_delta(raw_95_hi)
+  let ci99_hi = unbias_delta(raw_99_hi)
+  proof {
+    unbias_delta_mono(raw_99_lo, raw_95_lo)
+    unbias_delta_mono(raw_95_lo, raw_95_hi)
+    unbias_delta_mono(raw_95_hi, raw_99_hi)
+  }
+  let verdict = if delta > regress_pct_x100 and ci95_lo > 0 {
+    BvRegressed
+  } else if delta < improved_pct_x100 and ci95_hi < 0 {
+    BvImproved
+  } else {
+    BvNoChange
+  }
+  {
+    base_median_x10: base_med,
+    cand_median_x10: cand_med,
+    delta_pct_x100: delta,
+    ci95_lo_x100: ci95_lo,
+    ci95_hi_x100: ci95_hi,
+    ci99_lo_x100: ci99_lo,
+    ci99_hi_x100: ci99_hi,
+    p_value_bps: p_bps,
+    verdict,
+  }
+}
+
+/// Fixed-point Q24 binary logarithm `round_down(log2(x) * 2^24)` for `x >= 1` via 24-step squaring.
+fn fixed_log2_q24(x0: u64) -> u64
+  ensures bd: result <= 1073741824
+{
+  if x0 <= 1 {
+    return 0
+  }
+  var n = x0
+  var k: u64 = 0
+  var step: usize = 0
+  while n >= 2 and step < 63
+      invariant k_bd: k == step as u64 and step <= 63
+      decreases 63 - step {
+    n = n >> 1
+    k = k + 1
+    step = step + 1
+  }
+  var m: u64 = if k <= 30 { x0 << (30 - k) } else { x0 >> (k - 30) }
+  if m < 1073741824u64 {
+    m = 1073741824u64
+  } else if m >= 2147483648u64 {
+    m = 2147483647u64
+  }
+  var frac: u64 = 0
+  for _ in 0..24
+      invariant m_bd: m < 2147483648u64
+      invariant f_bd: frac < 16777216u64 {
+    let f2 = (frac << 1) & 0xffffffu64
+    let m_sq = m * m
+    let sq = m_sq >> 30
+    if sq >= 2147483648u64 {
+      frac = (f2 | 1u64) & 0xffffffu64
+      let half = sq >> 1
+      m = if half >= 2147483648u64 { 2147483647u64 } else { half }
+    } else {
+      frac = f2
+      m = sq
+    }
+  }
+  let res = (k << 24) + frac
+  if res > 1073741824u64 { 1073741824u64 } else { res }
+}
+
+fn q30_mul(a: u64, b: u64) -> u64 {
+  let prod = a *% b
+  prod >> 30
+}
+
+/// Fixed-point Q24 base-2 exponential `round(10000 * 2^(y_q24 / 2^24))`.
+fn fixed_exp2_q24_x10000(y_q24: i64) -> u64 {
+  let min_y: i64 = -335544320i64
+  let max_y: i64 = 671088640i64
+  if y_q24 <= min_y {
+    return 0
+  }
+  let yc = if y_q24 >= max_y { max_y } else { y_q24 }
+  let shifted = (yc - min_y) as u64
+  let q_biased = shifted >> 24
+  let r = shifted & 0xffffffu64
+  let one: u64 = 1073741824u64
+  let ln2_q30: u64 = 744261118u64
+  let prod_r = r * ln2_q30
+  let u = prod_r >> 24
+  let t6 = one +% u / 6
+  let t5 = one +% q30_mul(t6, u) / 5
+  let t4 = one +% q30_mul(t5, u) / 4
+  let t3 = one +% q30_mul(t4, u) / 3
+  let t2 = one +% q30_mul(t3, u) / 2
+  let e_q30 = one +% q30_mul(t2, u)
+  let scaled = e_q30 *% 10000u64
+  if q_biased <= 50 {
+    let rshift = 50 - q_biased
+    if rshift == 0 {
+      scaled
+    } else if rshift >= 63 {
+      0
+    } else {
+      (scaled +% (1u64 << (rshift - 1))) >> rshift
+    }
+  } else {
+    let lshift = q_biased - 50
+    if lshift >= 20 { 10995116277760000u64 } else { scaled << lshift }
+  }
+}
+
+/// Compute the geometric mean of `cand / base` across `(base, cand)` pairs scaled by `10000`
+/// (`10000 == 1.0000x`, `< 10000` means candidate is faster), using pure proved Q24 `log2`/`exp2`.
+@[allow(unused_pub)]
+pub fn geomean_ratio_x10000(pairs_base_cand: Slice<(u64, u64)>) -> u64
+  ensures empty_unit: pairs_base_cand.len == 0 ==> result == 10000
+{
+  let n = pairs_base_cand.len
+  if n == 0 {
+    return 10000
+  }
+  var q_acc: i64 = 0
+  var r_acc: i64 = 0
+  let n_u = n as u64
+  for pair in pairs_base_cand {
+    let b = if pair.0 == 0 { 1 } else { pair.0 }
+    let c = if pair.1 == 0 { 1 } else { pair.1 }
+    let lb = fixed_log2_q24(b)
+    let lc = fixed_log2_q24(c)
+    if lc >= lb {
+      let d = lc - lb
+      q_acc = q_acc +% ((d / n_u) as i64)
+      r_acc = r_acc +% ((d % n_u) as i64)
+      if r_acc >= n_u as% i64 and n_u <= 4000000000u64 {
+        q_acc = q_acc +% 1
+        r_acc = r_acc -% (n_u as i64)
+      }
+    } else {
+      let d = lb - lc
+      q_acc = q_acc -% ((d / n_u) as i64)
+      r_acc = r_acc -% ((d % n_u) as i64)
+      if r_acc <= -(n_u as% i64) and n_u <= 4000000000u64 {
+        q_acc = q_acc -% 1
+        r_acc = r_acc +% (n_u as i64)
+      }
+    }
+  }
+  fixed_exp2_q24_x10000(q_acc)
+}
+
+fn cpu_is_ws(b: u8) -> bool = b == b' ' or b == b'\t' or b == b'\r' or b == b'\n'
+
+fn parse_cpu_num(tok: Slice<u8>) -> u64? {
+  if tok.is_empty {
+    return None
+  }
+  var acc: u64 = 0
+  for b in tok {
+    if b < b'0' or b > b'9' {
+      return None
+    }
+    let digit = (b - b'0') as u64
+    if acc > 1024 {
+      return None
+    }
+    acc = acc * 10 + digit
+  }
+  Some(acc)
+}
+
+fn trim_cpu_tok(s: Slice<u8>) -> Slice<u8> {
+  var a: usize = 0
+  while a < s.len and cpu_is_ws(s[a])
+      decreases s.len - a {
+    a += 1
+  }
+  var b = s.len
+  while b > a and cpu_is_ws(s[b - 1])
+      decreases b - a {
+    b -= 1
+  }
+  s[a..b]
+}
+
+fn cpu_mask_set_bit(lo: u64, hi: u64, cpu: u64) -> (u64, u64) {
+  if cpu < 64 {
+    (lo | (1u64 << cpu), hi)
+  } else if cpu < 128 {
+    (lo, hi | (1u64 << (cpu - 64)))
+  } else {
+    (lo, hi)
+  }
+}
+
+fn cpu_mask_set_range(lo0: u64, hi0: u64, c_lo: u64, c_hi: u64, step_val: u64) -> (u64, u64) {
+  if step_val == 0u64 or c_lo > c_hi or c_lo >= 128u64 {
+    return (lo0, hi0)
+  }
+  let lim: u64 = if c_hi >= 127u64 { 127u64 } else { c_hi }
+  var lo_64 = lo0
+  var hi_64 = hi0
+  var c = c_lo
+  while c <= lim
+      invariant c_bd: c_lo <= c and lim <= 127u64 and step_val >= 1u64
+      decreases lim + 1 - c {
+    let (nl, nh) = cpu_mask_set_bit(lo_64, hi_64, c)
+    lo_64 = nl
+    hi_64 = nh
+    let rem = lim - c
+    if rem < step_val {
+      return (lo_64, hi_64)
+    }
+    c = c + step_val
+  }
+  (lo_64, hi_64)
+}
+
+/// Parse a Linux CPU list string (such as `"0-3,8,64-71"`) into a 128-bit `(lo_64, hi_64)` mask.
+/// Returns `(0, 0)` on empty or malformed specifications.
+@[allow(unused_pub)]
+pub fn parse_cpu_list_mask(spec: Slice<u8>) -> (u64, u64) {
+  let trimmed = trim_cpu_tok(spec)
+  if trimmed.is_empty {
+    return (0, 0)
+  }
+  var lo_64: u64 = 0
+  var hi_64: u64 = 0
+  var start: usize = 0
+  while start <= trimmed.len
+      decreases trimmed.len + 1 - start {
+    var comma = start
+    while comma < trimmed.len and trimmed[comma] != b','
+        invariant c_bd: start <= comma and comma <= trimmed.len
+        decreases trimmed.len - comma {
+      comma += 1
+    }
+    let seg = trim_cpu_tok(trimmed[start..comma])
+    if seg.is_empty {
+      return (0, 0)
+    }
+    var dash: usize = seg.len
+    for k in 0..seg.len {
+      if seg[k] == b'-' and dash == seg.len {
+        dash = k
+      }
+    }
+    if dash < seg.len {
+      let Some(c_lo) = parse_cpu_num(trim_cpu_tok(seg[0..dash])) else {
+        return (0, 0)
+      }
+      let rhs_raw = trim_cpu_tok(seg[dash + 1..seg.len])
+      var colon: usize = rhs_raw.len
+      for k in 0..rhs_raw.len {
+        if rhs_raw[k] == b':' and colon == rhs_raw.len {
+          colon = k
+        }
+      }
+      let (hi_part, step_val) = if colon < rhs_raw.len {
+        let Some(st) = parse_cpu_num(trim_cpu_tok(rhs_raw[colon + 1..rhs_raw.len])) else {
+          return (0, 0)
+        }
+        if st == 0 {
+          return (0, 0)
+        }
+        (trim_cpu_tok(rhs_raw[0..colon]), st)
+      } else {
+        (rhs_raw, 1u64)
+      }
+      let Some(c_hi) = parse_cpu_num(hi_part) else {
+        return (0, 0)
+      }
+      if c_lo > c_hi or c_lo >= 128 or step_val == 0 {
+        return (0, 0)
+      }
+      let (nl, nh) = cpu_mask_set_range(lo_64, hi_64, c_lo, c_hi, step_val)
+      lo_64 = nl
+      hi_64 = nh
+    } else {
+      let Some(cpu) = parse_cpu_num(seg) else {
+        return (0, 0)
+      }
+      if cpu >= 128 {
+        return (0, 0)
+      }
+      let (nl, nh) = cpu_mask_set_bit(lo_64, hi_64, cpu)
+      lo_64 = nl
+      hi_64 = nh
+    }
+    start = comma + 1
+  }
+  (lo_64, hi_64)
+}
+
+/// Pin the calling thread/process to the Linux CPU set specified by `spec` (e.g. `"0-3,8,64-71"`)
+/// via `sched_setaffinity(0, 128, ptr)`. Returns `false` on invalid masks or unsupported OS
+/// targets.
+@[allow(unused_pub)]
+pub fn bench_pin_cores(spec: Slice<u8>) -> bool ! Alloc {
+  let (lo_64, hi_64) = parse_cpu_list_mask(spec)
+  if lo_64 == 0 and hi_64 == 0 {
+    return false
+  }
+  let nr: u64 = match Sys.arch() {
+    ArchAarch64 => 122
+    ArchX86_64 => 203
+    ArchUnsupported => {
+      return false
+    }
+  }
+  var cpuset: Vec<u8> = Vec.filled(128, 0)
+  let ptr = slice_mut_ptr(&cpuset[..])
+  raw_store_u64(ptr, lo_64)
+  raw_store_u64(ptr +% 8, hi_64)
+  let rc = linux_syscall6(nr, 0, 128, ptr, 0, 0, 0)
+  let _ = black_box(cpuset.len)
+  rc == 0
+}
+
+// Per-function inclusive and exclusive time attribution (`--profile`).
+/// Mathematical basis-points percentage specification (`0..=10000`).
+spec fn pct_bps_spec(part: Nat, total: Nat) -> Nat {
+  if total == 0 or part == 0 {
+    0
+  } else if part >= total {
+    10000
+  } else if part * 10000 / total > 10000 {
+    10000
+  } else {
+    part * 10000 / total
+  }
+}
+
+/// Bounded basis-points percentage (`0..=10000`, where `10000 == 100.00%`).
+fn bench_pct_bps(part: u64, total: u64) -> u64
+  ensures bounded: result <= 10000
+  ensures exact_spec: (part: Nat) <= 1844674407370955 ==>
+    (result: Nat) == pct_bps_spec((part: Nat), (total: Nat))
+{
+  let res: u64 = if total == 0 or part == 0 {
+    0
+  } else if part >= total {
+    10000
+  } else {
+    let r = if part <= 1844674407370955 {
+      part * 10000 / total
+    } else {
+      let q = total / 10000
+      if q == 0 { 10000 } else { part / q }
+    }
+    if r > 10000 { 10000 } else { r }
+  }
+  proof {
+    reveal pct_bps_spec
+  }
+  res
+}
+
+theorem nat_div_monotone(x: Nat, y: Nat, d: Nat)
+  requires ord: x <= y
+  requires pos: d > 0
+  ensures mono: x / d <= y / d
+{
+  let qx: Int = (x: Int) / (d: Int)
+  let qy: Int = (y: Int) / (d: Int)
+  Lia.fdiv_pos((x: Int), (d: Int))
+  Lia.fdiv_pos((y: Int), (d: Int))
+  if qx > qy {
+    assert hstep: qx >= qy + 1
+    assert hmul: qx * (d: Int) >= (qy + 1) * (d: Int)
+    assert hlt: (y: Int) < (qy + 1) * (d: Int)
+  }
+}
+
+theorem pct_bps_spec_bounded(x: Nat, total: Nat)
+  ensures bounded: pct_bps_spec(x, total) <= 10000
+{
+  reveal pct_bps_spec
+}
+
+theorem pct_bps_spec_zero(a: Nat, total: Nat)
+  requires z: total == 0 or a == 0
+  ensures eq0: pct_bps_spec(a, total) == 0
+{
+  reveal pct_bps_spec
+}
+
+theorem pct_bps_spec_ge_total(b: Nat, total: Nat)
+  requires ge: total > 0 and b >= total
+  ensures eq10k: pct_bps_spec(b, total) == 10000
+{
+  reveal pct_bps_spec
+}
+
+theorem pct_bps_spec_pos_lt(x: Nat, total: Nat)
+  requires mid: 0 < x and x < total
+  ensures val_eq: pct_bps_spec(x, total) ==
+    (if x * 10000 / total > 10000 { 10000 } else { x * 10000 / total })
+{
+  reveal pct_bps_spec
+}
+
+/// Proved monotonicity: `a <= b ==> pct_bps_spec(a, total) <= pct_bps_spec(b, total)`
+/// and boundedness `pct_bps_spec(b, total) <= 10000`.
+theorem bench_pct_bps_monotone(a: Nat, b: Nat, total: Nat)
+  requires ord: a <= b
+  ensures mono: pct_bps_spec(a, total) <= pct_bps_spec(b, total)
+  ensures bounded: pct_bps_spec(b, total) <= 10000
+{
+  pct_bps_spec_bounded(a, total)
+  pct_bps_spec_bounded(b, total)
+  if total == 0 or a == 0 {
+    pct_bps_spec_zero(a, total)
+  } else if b >= total {
+    pct_bps_spec_ge_total(b, total)
+  } else {
+    pct_bps_spec_pos_lt(a, total)
+    pct_bps_spec_pos_lt(b, total)
+    nat_div_monotone(a * 10000, b * 10000, total)
+  }
+}
+
+/// One ranked per-function inclusive (`total`) and exclusive (`self`) profile entry.
+pub struct FnProfileRow {
+  name: Vec<u8>
+  file: Vec<u8>
+  line: u32
+  calls: u64
+  total_ns: u64
+  self_ns: u64
+  total_bps: u64
+  self_bps: u64
+}
+
+/// Structural invariant guaranteed for every `FnProfileRow`:
+/// exclusive time never exceeds inclusive time, and both percentages lie in `[0..10000]` bps
+/// with `self_bps <= total_bps`.
+pub spec fn FnProfileRow.wf(r: FnProfileRow) -> Prop {
+  r.self_ns <= r.total_ns and
+    r.total_bps <= 10000 and r.self_bps <= 10000 and r.self_bps <= r.total_bps
+}
+
+/// Construct a verified `FnProfileRow`, clamping `self_ns <= total_ns` and `self_bps <= total_bps`.
+pub fn make_profile_row(
+  own name: Vec<u8>,
+  own file: Vec<u8>,
+  line: u32,
+  calls: u64,
+  total_ns: u64,
+  self_ns_raw: u64,
+  root_total_ns: u64,
+) -> FnProfileRow
+  ensures wf: result.self_ns <= result.total_ns and
+    result.total_bps <= 10000 and result.self_bps <= 10000 and result.self_bps <= result.total_bps
+{
+  let self_ns = if self_ns_raw <= total_ns { self_ns_raw } else { total_ns }
+  let total_bps = bench_pct_bps(total_ns, root_total_ns)
+  let self_bps0 = bench_pct_bps(self_ns, root_total_ns)
+  let self_bps = if self_bps0 <= total_bps { self_bps0 } else { total_bps }
+  { name, file, line, calls, total_ns, self_ns, total_bps, self_bps }
+}
+
+/// Return the current process ID via portable `std.sys.sys_getpid` (`aarch64` & `x86_64` Linux; `0`
+/// on fallback).
+pub fn bench_getpid() -> u64 {
+  let pid = sys_getpid()
+  if pid > 0 { pid as% u64 } else { 0 }
+}
+
+/// Remove a file path portably via `std.sys.sys_unlinkat` (`aarch64`/`x86_64` Linux & `darwin`;
+/// no-op under interpreter fallback).
+pub fn bench_unlink_path(path: Slice<u8>) ! Alloc {
+  if not bench_os_native() {
+    return ()
+  }
+  var c: Vec<u8> = Vec.with_capacity(path.len + 1)
+  for elem in path {
+    if elem != 0 { c.push(elem) }
+  }
+  c.push(0)
+  let _ = sys_unlinkat(SYS_AT_FDCWD, slice_ptr(c), 0)
+  let _ = black_box(c.len)
+}
+
+/// Spawn executable `bin_path` with inherited stdio and return its POSIX exit code
+/// portably across `aarch64-linux`, `x86_64-linux`, and `aarch64-apple-darwin` via `std.sys`.
+pub fn bench_spawn_and_wait_path(bin_path: Slice<u8>) -> i32 ! Alloc {
+  if not bench_os_native() {
+    return -1
+  }
+  let is_darwin = Sys.is_darwin()
+  var cbin: Vec<u8> = Vec.with_capacity(bin_path.len + 1)
+  for elem in bin_path {
+    if elem != 0 { cbin.push(elem) }
+  }
+  cbin.push(0)
+  var argv_buf: Vec<u8> = Vec.filled(16, 0)
+  let argv_p = slice_mut_ptr(&argv_buf[..])
+  raw_store_u64(argv_p, slice_ptr(cbin))
+  raw_store_u64(argv_p +% 8, 0)
+  var envp_buf: Vec<u8> = Vec.filled(8, 0)
+  let envp_p = slice_mut_ptr(&envp_buf[..])
+  raw_store_u64(envp_p, 0)
+  let child_envp = if is_darwin {
+    let pp = linux_syscall6(BENCH_DARWIN_NSGETENVIRON, 0, 0, 0, 0, 0, 0)
+    if pp > 0 {
+      let ep = raw_load_u64(pp as% u64)
+      if ep != 0 { ep } else { envp_p }
+    } else {
+      envp_p
+    }
+  } else {
+    envp_p
+  }
+  var status_buf: Vec<u8> = Vec.filled(8, 0)
+  let status_p = slice_mut_ptr(&status_buf[..])
+  let bin_p = slice_ptr(cbin)
+  let pid = sys_fork_or_clone(SYS_SIGCHLD, 0, 0, 0, 0)
+  if pid < 0 {
+    return -1
+  }
+  if pid == 0 {
+    let _ = sys_execve(bin_p, argv_p, child_envp)
+    let _ = sys_exit_group(127)
+    return 127
+  }
+  var wr: i64 = -4
+  var spins: usize = 0
+  while wr == -4 and spins < 1000000
+      decreases 1000000 - spins {
+    wr = sys_wait4(pid as% u64, status_p, 0, 0)
+    spins = spins + 1
+  }
+  let st = raw_load_u64(status_p) & 0xffffffff
+  let _ = black_box((cbin, argv_buf, envp_buf, status_buf))
+  if (st & 0x7f) == 0 { (st >> 8) & 0xff as% i32 } else { 128 + (st & 0x7f as% i32) }
+}
+
+/// Write one chunk starting at `off`, retrying `EINTR` and advancing `off` or returning `total`
+/// on hard write failure.
+fn bench_write_chunk(fd: u64, base_p: u64, off: usize, total: usize) -> usize
+  requires off < total
+  ensures result > off and result <= total
+{
+  let rem = total - off
+  let step: usize = if rem > 1048576 { 1048576 } else { rem }
+  var rc: i64 = SYS_EINTR
+  var tries: usize = 0
+  while rc == SYS_EINTR and tries < 16
+      decreases 16 - tries {
+    rc = sys_write(fd, base_p +% (off as u64), step as u64)
+    tries += 1
+  }
+  if rc > 0 and rc <= step as i64 { off + (rc as usize) } else { total }
+}
+
+/// Append `data` bytes to `path` reliably via a short-write loop on `aarch64-linux` and
+/// `x86_64-linux`, with portable runtime fallback on `darwin`/other targets.
+@[allow(unused_pub)]
+pub fn bench_append_file(path: str, data: Slice<u8>) ! {IO, Alloc} {
+  let pb = path.as_bytes
+  if pb.is_empty {
+    return ()
+  }
+  if bench_os_native() {
+    var cpath: Vec<u8> = Vec.with_capacity(pb.len + 1)
+    for elem in pb {
+      if elem != 0 { cpath.push(elem) }
+    }
+    cpath.push(0)
+    let flags = SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND
+    let fd = sys_openat(SYS_AT_FDCWD, slice_ptr(cpath), flags, 420)
+    let _ = black_box(cpath.len)
+    if fd >= 0 {
+      if not data.is_empty {
+        let base_p = slice_ptr(data)
+        var off: usize = 0
+        while off < data.len
+            invariant off <= data.len
+            decreases data.len - off {
+          off = bench_write_chunk(fd as% u64, base_p, off, data.len)
+        }
+        let _ = black_box(data.len)
+      }
+      let _ = sys_close(fd as% u64)
+      return ()
+    }
+  }
+  let cur_sz = file_size_b(pb)
+  let cap_prev = if cur_sz > 0 { cur_sz as usize } else { 0 }
+  var combined: Vec<u8> = Vec.with_capacity(cap_prev +% data.len)
+  if cap_prev > 0 {
+    var prev: Vec<u8> = Vec.filled(cap_prev, 0)
+    let got = read_file_b(pb, &prev[..])
+    if got > 0 {
+      let nprev = if got < prev.len { got } else { prev.len }
+      combined.extend_from_slice(prev[0..nprev])
+    }
+  }
+  combined.extend_from_slice(data)
+  var tagged: Vec<u8> = Vec.with_capacity(pb.len + 2)
+  tagged.push(0)
+  tagged.push(b'W')
+  tagged.extend_from_slice(pb)
+  if combined.is_empty {
+    var dummy: Vec<u8> = Vec.filled(1, 0)
+    let _ = dir_list(tagged, &dummy[0..0])
+  } else {
+    let _ = dir_list(tagged, &combined[..])
+  }
+}
+
+test "std.bench ComplexityClass parse and fit_complexity 5-class vectors" {
+  assert_eq(ComplexityClass.parse("O(1)".as_bytes), Some(BigO1))
+  assert_eq(ComplexityClass.parse("O(log n)".as_bytes), Some(BigOLogN))
+  assert_eq(ComplexityClass.parse("O(n)".as_bytes), Some(BigON))
+  assert_eq(ComplexityClass.parse("O(n log n)".as_bytes), Some(BigONLogN))
+  assert_eq(ComplexityClass.parse("O(n^2)".as_bytes), Some(BigON2))
+  assert_eq(ComplexityClass.parse("O(n!)".as_bytes), None)
+  let ns: [u64; 5] = [16, 64, 256, 1024, 4096]
+  let y1: [u64; 5] = [500, 505, 498, 502, 501]
+  let ylog: [u64; 5] = [400, 600, 800, 1000, 1200]
+  let yn: [u64; 5] = [160, 640, 2560, 10240, 40960]
+  let ynlog: [u64; 5] = [640, 3840, 20480, 102400, 491520]
+  let yn2: [u64; 5] = [256, 4096, 65536, 1048576, 16777216]
+  assert_eq(fit_complexity(ns, y1).best, BigO1)
+  assert_eq(fit_complexity(ns, ylog).best, BigOLogN)
+  assert_eq(fit_complexity(ns, yn).best, BigON)
+  assert_eq(fit_complexity(ns, ynlog).best, BigONLogN)
+  assert_eq(fit_complexity(ns, yn2).best, BigON2)
+  assert_eq(fit_complexity([16u64], [100u64]).best, BigO1)
+}
+
+test "std.bench stats_from_raw_samples quantiles, drift, outliers, and contracts" {
+  let zero_ad: AllocDelta = {
+    exact: true,
+    allocs: 0,
+    bytes: 0,
+    frees: 0,
+    free_bytes: 0,
+    net_bytes: 0,
+    minflt: 0,
+    majflt: 0,
+  }
+  let raw: [u64; 9] = [100, 100, 100, 100, 200, 200, 200, 200, 900]
+  let st = stats_from_raw_samples(raw, 10, 1024, 32, zero_ad, PmuSample.empty())
+  assert_eq(st.samples, 9u64)
+  assert_eq(st.min_ns_x10, 100u64)
+  assert_eq(st.p25_ns_x10, 100u64)
+  assert_eq(st.median_ns_x10, 200u64)
+  assert_eq(st.p75_ns_x10, 200u64)
+  assert_eq(st.max_ns_x10, 900u64)
+  assert_eq(st.outliers_low, 0u32)
+  assert_eq(st.outliers_high, 1u32)
+  assert_eq(st.drift_bps, 10000i64)
+  assert_eq(st.mean_ns_x10, 233u64)
+  assert_ne(st.stddev_ns_x10, 0u64)
+  let c_ok = check_bench_contract(
+    st,
+    {
+      ...BenchContract.none(),
+      has_max_allocs: true,
+      max_allocs: 0,
+      has_complexity: true,
+      expected_complexity: BigON,
+    },
+    Some(BigON),
+  )
+  assert_eq(c_ok.ok, true)
+  assert_eq(c_ok.allocs_ok, true)
+  assert_eq(c_ok.complexity_ok, true)
+  let c_bad = check_bench_contract(
+    st,
+    { ...BenchContract.none(), has_complexity: true, expected_complexity: BigON },
+    Some(BigON2),
+  )
+  assert_eq(c_bad.ok, false)
+  assert_eq(c_bad.complexity_ok, false)
+}
+
+test "std.bench Bencher retention, checksums, builders, and profile rows" {
+  let cfg_d = BenchConfig.default()
+  assert_eq(cfg_d.warmup_ms, 20u64)
+  assert_eq(cfg_d.budget_ms, 100u64)
+  assert_eq(cfg_d.num_samples, 15u64)
+  let b0 = Bencher.new(0, 1, 5)
+  assert_eq(b0.cfg.warmup_ms, 1u64)
+  assert_eq(b0.cfg.budget_ms, 5u64)
+  assert_eq(b0.samples_vec().len, 0usize)
+  var b = Bencher.default().with_bytes(512).with_items(64).with_checksum(0xdeadbeefcafeu64)
+  assert_eq(b.bytes_n, 512u64)
+  assert_eq(b.items_n, 64u64)
+  assert_eq(b.has_checksum, true)
+  assert_eq(b.checksum_val, 0xdeadbeefcafeu64)
+  let raw_samples: [u64; 5] = [120, 118, 121, 119, 122]
+  let (ring, cnt) = bencher_pack_ring(raw_samples)
+  b.sample_ring_x10 = ring
+  b.sample_count = cnt
+  let zero_ad: AllocDelta = {
+    exact: true,
+    allocs: 0,
+    bytes: 0,
+    frees: 0,
+    free_bytes: 0,
+    net_bytes: 0,
+    minflt: 0,
+    majflt: 0,
+  }
+  let st0 = stats_from_raw_samples(
+    raw_samples,
+    100,
+    b.bytes_n,
+    b.items_n,
+    zero_ad,
+    PmuSample.empty(),
+  )
+  b.record(st0)
+  assert_eq(b.has_result, true)
+  assert_eq(b.last_stats.has_checksum, true)
+  assert_eq(b.last_stats.checksum, 0xdeadbeefcafeu64)
+  b.set_checksum(77u64)
+  assert_eq(b.last_stats.checksum, 77u64)
+  let sv = b.samples_vec()
+  assert_eq(sv.len, 5usize)
+  assert_eq(sv[0], 120u64)
+  assert_eq(sv[4], 122u64)
+  let ib = b.with_inputs(() => 42u64)
+  assert_eq(ib.bytes_n, 512u64)
+  assert_eq(ib.checksum_val, 77u64)
+  let snap = alloc_snapshot()
+  let d = alloc_delta(snap, snap)
+  assert_eq(d.net_bytes, 0u64)
+  assert_eq(pmu_ipc_x100(250, 100), 250u64)
+  assert_eq(pmu_ipc_x100(250, 0), 0u64)
+  let row = make_profile_row(Vec.new(), Vec.new(), 42, 10, 5000, 9000, 10000)
+  assert_eq(row.self_ns, 5000u64)
+  assert_eq(row.total_bps, 5000u64)
+  assert_eq(row.self_bps, 5000u64)
+}
+
+test "std.bench compare_samples regressed and BenchVerdict" {
+  assert_eq(BvImproved.label(), "improved")
+  assert_eq(BvNoChange.label(), "no change")
+  assert_eq(BvRegressed.label(), "regressed")
+  assert_eq(BvChecksumMismatch.label(), "checksum_mismatch")
+  assert_eq(BvContractFailed.label(), "contract_failed")
+  let base: [u64; 9] = [1000, 1002, 998, 1001, 999, 1000, 1003, 997, 1000]
+  let slow: [u64; 9] = [1150, 1155, 1148, 1152, 1149, 1151, 1154, 1147, 1150]
+  let cmp_reg = compare_samples(base, slow, 100, -100, 20261204u64)
+  assert_eq(cmp_reg.verdict, BvRegressed)
+  assert_eq(cmp_reg.delta_pct_x100, 1500i64)
+  assert_eq(cmp_reg.ci99_lo_x100 <= cmp_reg.ci95_lo_x100, true)
+  assert_eq(cmp_reg.ci95_lo_x100 > 0i64, true)
+  assert_eq(cmp_reg.p_value_bps < 500u64, true)
+}
+
+test "std.bench compare_samples improved and no_change" {
+  let base: [u64; 9] = [1000, 1002, 998, 1001, 999, 1000, 1003, 997, 1000]
+  let fast: [u64; 9] = [850, 852, 848, 851, 849, 850, 853, 847, 850]
+  let cmp_imp = compare_samples(base, fast, 100, -100, 20261204u64)
+  assert_eq(cmp_imp.verdict, BvImproved)
+  assert_eq(cmp_imp.delta_pct_x100, -1500i64)
+  assert_eq(cmp_imp.ci95_hi_x100 < 0i64, true)
+  assert_eq(cmp_imp.p_value_bps < 500u64, true)
+  let cmp_same = compare_samples(base, base, 100, -100, 20261204u64)
+  assert_eq(cmp_same.verdict, BvNoChange)
+  assert_eq(cmp_same.p_value_bps, 10000u64)
+}
+
+test "std.bench geomean_ratio_x10000 and CPU affinity mask parser" {
+  assert_eq(geomean_ratio_x10000([]), 10000u64)
+  assert_eq(geomean_ratio_x10000([(100u64, 100u64)]), 10000u64)
+  assert_eq(geomean_ratio_x10000([(100u64, 50u64), (100u64, 200u64)]), 10000u64)
+  assert_eq(geomean_ratio_x10000([(100u64, 200u64), (100u64, 800u64)]), 40000u64)
+  assert_eq(parse_cpu_list_mask("0-3,8,64-71".as_bytes), (0x10fu64, 0xffu64))
+  assert_eq(parse_cpu_list_mask("0-7:2".as_bytes), (0x55u64, 0u64))
+  assert_eq(parse_cpu_list_mask("".as_bytes), (0u64, 0u64))
+  assert_eq(parse_cpu_list_mask("bad".as_bytes), (0u64, 0u64))
+  assert_eq(bench_pin_cores("".as_bytes), false)
+}
+
+test "std.bench bench_append_file 128 KiB two-call short-write loop" {
+  bench_append_file("", "ignored".as_bytes)
+  let slots: [str; 16] = [
+    "/tmp/godel_bench_w1_append_0.bin", "/tmp/godel_bench_w1_append_1.bin",
+    "/tmp/godel_bench_w1_append_2.bin", "/tmp/godel_bench_w1_append_3.bin",
+    "/tmp/godel_bench_w1_append_4.bin", "/tmp/godel_bench_w1_append_5.bin",
+    "/tmp/godel_bench_w1_append_6.bin", "/tmp/godel_bench_w1_append_7.bin",
+    "/tmp/godel_bench_w1_append_8.bin", "/tmp/godel_bench_w1_append_9.bin",
+    "/tmp/godel_bench_w1_append_a.bin", "/tmp/godel_bench_w1_append_b.bin",
+    "/tmp/godel_bench_w1_append_c.bin", "/tmp/godel_bench_w1_append_d.bin",
+    "/tmp/godel_bench_w1_append_e.bin", "/tmp/godel_bench_w1_append_f.bin",
+  ]
+  let tmp_path = slots[(bench_getpid() as usize) & 15usize]
+  if bench_os_native() {
+    bench_unlink_path(tmp_path.as_bytes)
+    defer bench_unlink_path(tmp_path.as_bytes)
+    let chunk1: Vec<u8> = Vec.filled(131072, 0x41u8)
+    let chunk2: Vec<u8> = Vec.filled(131072, 0x42u8)
+    bench_append_file(tmp_path, chunk1[..])
+    bench_append_file(tmp_path, chunk2[..])
+    let sz = file_size_b(tmp_path.as_bytes)
+    assert_eq(sz, 262144i64)
+    var read_back: Vec<u8> = Vec.filled(262144, 0u8)
+    let got = read_file_b(tmp_path.as_bytes, &read_back[..])
+    assert_eq(got, 262144usize)
+    assert_eq(read_back[0], 0x41u8)
+    assert_eq(read_back[131071], 0x41u8)
+    assert_eq(read_back[131072], 0x42u8)
+    assert_eq(read_back[262143], 0x42u8)
+  } else {
+    let small: Vec<u8> = Vec.filled(64, 0x41u8)
+    bench_append_file(tmp_path, small[..])
+    assert_eq(file_size_b(tmp_path.as_bytes), -1i64)
+  }
+}

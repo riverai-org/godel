@@ -1,0 +1,1504 @@
+//! Columnar storage codecs, validity bitmaps, and dictionary columns (`storage.columnar`).
+//!
+//! - `ValidityBitmap`: Arrow-compatible LSB-first null bitmap with 4x-unrolled
+//!   hardware NEON popcount (`valid_count`, `null_count`) and SIMD bitwise
+//!   `and_bitmap` / `or_bitmap`. Trailing bits past `len` are always zero.
+//! - Tight LSB-first bit-packing (`pack_u32_bits` / `unpack_u32_bits` for
+//!   widths `0..=32`, and `pack_u64_bits` / `unpack_u64_bits` for `0..=64`).
+//! - Parquet-style hybrid RLE / bit-packed codec (`rle_bp_encode` /
+//!   `rle_bp_decode`) for repeated and dense `u32` streams.
+//! - Parquet-style `DELTA_BINARY_PACKED` codec (`delta_bp_encode` /
+//!   `delta_bp_decode`) for `i64` sequences using frame-of-reference min-deltas
+//!   and 32-element miniblocks.
+//! - `DictColumn`: flat dictionary-encoded byte-string column supporting O(N)
+//!   integer-code filter pushdown (`filter_eq`) and hash-free `GROUP BY`
+//!   aggregations (`group_by_count`, `group_by_sum_i64`).
+//!
+//! ```godel
+//! import storage.columnar.{delta_bp_encode}
+//!
+//! let vals: [i64; 4] = [100, 102, 105, 109]
+//! let enc = delta_bp_encode(vals)
+//! assert_ok(enc)
+//! ```
+module storage.columnar
+import std.bits
+import std.simd.{Simd}
+import std.slice.*
+import std.vec.*
+
+/// Errors returned by columnar bitmap, codec, and dictionary operations.
+pub enum ColumnarErr {
+  InvalidBitWidth
+  LengthMismatch
+  TruncatedInput
+  InvalidVarint
+  InvalidFormat
+  InvalidDictCode
+} deriving(Eq, Show)
+
+/// Number of deltas per `DELTA_BINARY_PACKED` block.
+inline const DELTA_BLOCK_SIZE: usize = 128
+
+/// Number of miniblocks per `DELTA_BINARY_PACKED` block.
+inline const DELTA_MINIBLOCKS: usize = 4
+
+/// Number of values per `DELTA_BINARY_PACKED` miniblock.
+inline const DELTA_MINIBLOCK_LEN: usize = 32
+
+/// Upper bound on element count accepted by columnar bitmaps and codecs.
+inline const MAX_COLUMN_ELEMS: usize = 67108864
+
+/// Arrow-style validity bitmap (`bit i == 1` means row `i` is valid / non-null).
+/// Trailing bits beyond `len` in the last byte are always kept `0`.
+pub struct ValidityBitmap {
+  bytes: Vec<u8>
+  len: usize
+} deriving(Eq, Show)
+
+/// Number of bytes required to hold `len` bits.
+inline fn bm_byte_count(len: usize) -> usize
+  ensures zero_ok: len == 0 ==> result == 0
+  ensures cov: len > 0 ==> (len - 1) / 8 < result
+{
+  if len == 0 { 0 } else { (len - 1) / 8 + 1 }
+}
+
+/// Mask keeping only the valid low bits of the final byte for a bitmap of length `len`.
+inline fn bm_tail_byte_mask(len: usize) -> u8 {
+  let rem = len % 8
+  if rem == 0 { 0xff } else { ((1: u8) << (rem as% u8)) -% 1 }
+}
+
+/// Exact 8-bit population count (`0..=8`).
+inline fn col_popcnt_u8(x: u8) -> u64 {
+  let a = (x & 0x55) +% ((x >> 1) & 0x55)
+  let b = (a & 0x33) +% ((a >> 2) & 0x33)
+  (b & 0x0f) +% ((b >> 4) & 0x0f) as u64
+}
+
+/// Hardware NEON 4x-unrolled `Simd.cnt_u8x16` + `Simd.udot_u32x4` byte-slice popcount
+/// (64 bytes per inner step, 1920 bytes per `udot` flush).
+fn col_popcnt_bytes_simd(src: Slice<u8>) -> u64 {
+  let n = src.len
+  let ones: Simd<16, u8> = Simd.splat(1)
+  var total0: Simd<4, u32> = Simd.splat(0)
+  var total1: Simd<4, u32> = Simd.splat(0)
+  var i: usize = 0
+  while i + 64 <= n
+      invariant hi: i <= n
+      decreases n - i {
+    var b0: Simd<16, u8> = Simd.splat(0)
+    var b1: Simd<16, u8> = Simd.splat(0)
+    var b2: Simd<16, u8> = Simd.splat(0)
+    var b3: Simd<16, u8> = Simd.splat(0)
+    let i0 = i
+    var inner: usize = 0
+    while inner < 30 and i + 64 <= n
+        invariant hin: i <= n and inner <= 30 and i == i0 + inner * 64
+        decreases 30 - inner {
+      let v0 = Simd.load_u8x16(src, i)
+      let v1 = Simd.load_u8x16(src, i + 16)
+      let v2 = Simd.load_u8x16(src, i + 32)
+      let v3 = Simd.load_u8x16(src, i + 48)
+      b0 = b0 +% Simd.cnt_u8x16(v0)
+      b1 = b1 +% Simd.cnt_u8x16(v1)
+      b2 = b2 +% Simd.cnt_u8x16(v2)
+      b3 = b3 +% Simd.cnt_u8x16(v3)
+      i += 64
+      inner += 1
+    }
+    total0 = Simd.udot_u32x4(total0, b0, ones)
+    total1 = Simd.udot_u32x4(total1, b1, ones)
+    total0 = Simd.udot_u32x4(total0, b2, ones)
+    total1 = Simd.udot_u32x4(total1, b3, ones)
+    if inner == 0 {
+      i = n
+    }
+  }
+  while i + 16 <= n
+      invariant hi1: i <= n
+      decreases n - i {
+    let v = Simd.load_u8x16(src, i)
+    total0 = Simd.udot_u32x4(total0, Simd.cnt_u8x16(v), ones)
+    i += 16
+  }
+  var acc: u64 = Simd.hsum_u32x4(total0) as u64 +% (Simd.hsum_u32x4(total1) as u64)
+  while i < n
+      invariant hi2: i <= n
+      decreases n - i {
+    acc = acc +% col_popcnt_u8(src[i])
+    i += 1
+  }
+  acc
+}
+
+impl ValidityBitmap {
+  /// Construct a `ValidityBitmap` of length `len` where every slot is valid (`true`).
+  pub fn all_valid(len: usize) -> ValidityBitmap ! Alloc
+    requires bounded: len <= MAX_COLUMN_ELEMS
+    ensures len_ok: result.len == len
+    ensures bytes_ok: result.bytes.len == bm_byte_count(len)
+  {
+    let nb = bm_byte_count(len)
+    var bytes: Vec<u8> = Vec.filled(nb, 0xff)
+    if nb > 0 {
+      bytes[nb - 1] = bm_tail_byte_mask(len)
+    }
+    { bytes, len }
+  }
+
+  /// Construct a `ValidityBitmap` of length `len` where every slot is null (`false`).
+  pub fn all_null(len: usize) -> ValidityBitmap ! Alloc
+    requires bounded: len <= MAX_COLUMN_ELEMS
+    ensures len_ok: result.len == len
+    ensures bytes_ok: result.bytes.len == bm_byte_count(len)
+  {
+    let nb = bm_byte_count(len)
+    let bytes: Vec<u8> = Vec.filled(nb, 0)
+    { bytes, len }
+  }
+
+  /// Construct a `ValidityBitmap` from a slice of booleans (`true` = valid, `false` = null).
+  pub fn from_bools(bs: Slice<bool>) -> ValidityBitmap ! Alloc
+    requires bounded: bs.len <= MAX_COLUMN_ELEMS
+    ensures len_ok: result.len == bs.len
+    ensures bytes_ok: result.bytes.len == bm_byte_count(bs.len)
+  {
+    var bm = ValidityBitmap.all_null(bs.len)
+    for i in 0..bs.len
+        invariant hi: bm.len == bs.len and bm.bytes.len == bm_byte_count(bs.len) {
+      if bs[i] {
+        let bi = i / 8
+        let bit: u8 = (1: u8) << (i % 8 as% u8)
+        if bi < bm.bytes.len {
+          bm.bytes[bi] = bm.bytes[bi] | bit
+        }
+      }
+    }
+    bm
+  }
+
+  /// Test whether row `idx` is valid (`true`) or null / out-of-bounds (`false`).
+  pub fn is_valid(self, idx: usize) -> bool {
+    if idx >= self.len {
+      return false
+    }
+    let bi = idx / 8
+    if bi >= self.bytes.len {
+      return false
+    }
+    let bit: u8 = idx % 8 as% u8
+    ((self.bytes[bi] >> bit) & 1) != 0
+  }
+
+  /// Set validity bit at `idx` (no-op if `idx >= self.len`).
+  pub fn set_valid(mut self, idx: usize, valid: bool)
+    ensures keep_len: self.len == old(self).len
+  {
+    if idx >= self.len {
+      return ()
+    }
+    let bi = idx / 8
+    if bi >= self.bytes.len {
+      return ()
+    }
+    let bit: u8 = (1: u8) << (idx % 8 as% u8)
+    if valid {
+      self.bytes[bi] = self.bytes[bi] | bit
+    } else {
+      self.bytes[bi] = self.bytes[bi] & (bit ^ 0xff)
+    }
+  }
+
+  /// Count valid (set) bits in `self` using hardware `Simd.cnt_u8x16` +
+  /// `Simd.udot_u32x4` (clamped to `self.len`).
+  pub fn valid_count(self) -> usize
+    ensures le_len: result <= self.len
+  {
+    let nb = self.bytes.len
+    if nb == 0 or self.len == 0 {
+      return 0
+    }
+    let full_n = if self.len % 8 == 0 { nb } else { nb - 1 }
+    var acc: u64 = col_popcnt_bytes_simd(self.bytes[0..full_n])
+    if full_n < nb {
+      let last_b = self.bytes[full_n] & bm_tail_byte_mask(self.len)
+      acc = acc +% col_popcnt_u8(last_b)
+    }
+    let cnt = acc as usize
+    if cnt <= self.len { cnt } else { self.len }
+  }
+
+  /// Count null (unset) bits in `self` via hardware SIMD `popcnt`.
+  pub fn null_count(self) -> usize
+    ensures le_len: result <= self.len
+  { self.len - self.valid_count() }
+
+  /// Bitwise AND of two equal-length `ValidityBitmap`s (64-byte unrolled SIMD fast path).
+  pub fn and_bitmap(
+    a: ValidityBitmap,
+    b: ValidityBitmap,
+  ) -> Result<ValidityBitmap, ColumnarErr> ! Alloc
+    ensures ok_len: match result {
+      Ok(r) => r.len == a.len
+      Err(_) => true
+    }
+  {
+    if a.len != b.len or a.bytes.len != b.bytes.len {
+      return Err(LengthMismatch)
+    }
+    let nb = a.bytes.len
+    var bytes: Vec<u8> = Vec.filled(nb, 0)
+    var i: usize = 0
+    while i + 64 <= nb
+        invariant hi64: i <= nb and bytes.len == nb
+        decreases nb - i {
+      Simd.store_u8x16(Simd.load_u8x16(a.bytes, i) & Simd.load_u8x16(b.bytes, i), &bytes[..], i)
+      Simd.store_u8x16(
+        Simd.load_u8x16(a.bytes, i + 16) & Simd.load_u8x16(b.bytes, i + 16),
+        &bytes[..],
+        i + 16,
+      )
+      Simd.store_u8x16(
+        Simd.load_u8x16(a.bytes, i + 32) & Simd.load_u8x16(b.bytes, i + 32),
+        &bytes[..],
+        i + 32,
+      )
+      Simd.store_u8x16(
+        Simd.load_u8x16(a.bytes, i + 48) & Simd.load_u8x16(b.bytes, i + 48),
+        &bytes[..],
+        i + 48,
+      )
+      i += 64
+    }
+    while i + 16 <= nb
+        invariant hi: i <= nb and bytes.len == nb
+        decreases nb - i {
+      let va = Simd.load_u8x16(a.bytes, i)
+      let vb = Simd.load_u8x16(b.bytes, i)
+      Simd.store_u8x16(va & vb, &bytes[..], i)
+      i += 16
+    }
+    while i < nb
+        invariant hi2: i <= nb and bytes.len == nb
+        decreases nb - i {
+      bytes[i] = a.bytes[i] & b.bytes[i]
+      i += 1
+    }
+    if nb > 0 {
+      bytes[nb - 1] = bytes[nb - 1] & bm_tail_byte_mask(a.len)
+    }
+    Ok({ bytes, len: a.len })
+  }
+
+  /// Bitwise OR of two equal-length `ValidityBitmap`s (64-byte unrolled SIMD fast path).
+  pub fn or_bitmap(
+    a: ValidityBitmap,
+    b: ValidityBitmap,
+  ) -> Result<ValidityBitmap, ColumnarErr> ! Alloc
+    ensures ok_len: match result {
+      Ok(r) => r.len == a.len
+      Err(_) => true
+    }
+  {
+    if a.len != b.len or a.bytes.len != b.bytes.len {
+      return Err(LengthMismatch)
+    }
+    let nb = a.bytes.len
+    var bytes: Vec<u8> = Vec.filled(nb, 0)
+    var i: usize = 0
+    while i + 64 <= nb
+        invariant hi64: i <= nb and bytes.len == nb
+        decreases nb - i {
+      Simd.store_u8x16(Simd.load_u8x16(a.bytes, i) | Simd.load_u8x16(b.bytes, i), &bytes[..], i)
+      Simd.store_u8x16(
+        Simd.load_u8x16(a.bytes, i + 16) | Simd.load_u8x16(b.bytes, i + 16),
+        &bytes[..],
+        i + 16,
+      )
+      Simd.store_u8x16(
+        Simd.load_u8x16(a.bytes, i + 32) | Simd.load_u8x16(b.bytes, i + 32),
+        &bytes[..],
+        i + 32,
+      )
+      Simd.store_u8x16(
+        Simd.load_u8x16(a.bytes, i + 48) | Simd.load_u8x16(b.bytes, i + 48),
+        &bytes[..],
+        i + 48,
+      )
+      i += 64
+    }
+    while i + 16 <= nb
+        invariant hi: i <= nb and bytes.len == nb
+        decreases nb - i {
+      let va = Simd.load_u8x16(a.bytes, i)
+      let vb = Simd.load_u8x16(b.bytes, i)
+      Simd.store_u8x16(va | vb, &bytes[..], i)
+      i += 16
+    }
+    while i < nb
+        invariant hi2: i <= nb and bytes.len == nb
+        decreases nb - i {
+      bytes[i] = a.bytes[i] | b.bytes[i]
+      i += 1
+    }
+    if nb > 0 {
+      bytes[nb - 1] = bytes[nb - 1] & bm_tail_byte_mask(a.len)
+    }
+    Ok({ bytes, len: a.len })
+  }
+}
+
+/// Bit mask for `bw` low bits of a `u32` (`bw in 0..=32`).
+inline fn mask_u32(bw: u8) -> u32 {
+  if bw == 0 { 0 } else if bw >= 32 { 0xffffffff } else { ((1: u32) << (bw as% u32)) -% 1 }
+}
+
+theorem mul_le_right(a: Nat, b: Nat, c: Nat)
+  requires b <= c
+  ensures a * b <= a * c
+  decreases a
+{
+  if a == 0 { () } else { mul_le_right(a - 1, b, c) }
+}
+
+/// Exact number of packed bytes for `count` values of width `bw` bits (`ceil(count * bw / 8)`).
+fn packed_byte_len(count: usize, bw: u8) -> usize
+  requires bounded: count <= MAX_COLUMN_ELEMS and bw <= 64
+  ensures le_max: result <= MAX_COLUMN_ELEMS * 8
+{
+  let bw_u: usize = bw as usize
+  let total_bits: usize = count * bw_u
+  proof { mul_le_right(count as Nat, bw_u as Nat, 64) }
+  if total_bits > 0 { (total_bits - 1) / 8 + 1 } else { 0 }
+}
+
+/// Minimum bit width (`0..=64`) needed to represent `v: u64`.
+fn u64_bit_width(v: u64) -> u8
+  ensures le64: result <= 64
+{
+  var x = v
+  var b: u8 = 0
+  while x > 0 and b < 64
+      invariant hb: b <= 64
+      decreases 64 - (b as usize) {
+    x = x >> 1
+    b += 1
+  }
+  b
+}
+
+/// Pack `vals` tightly LSB-first at `bit_width` bits per element (`0..=32`).
+pub fn pack_u32_bits(vals: Slice<u32>, bit_width: u8) -> Result<Vec<u8>, ColumnarErr> ! Alloc {
+  if bit_width > 32 or vals.len > MAX_COLUMN_ELEMS {
+    return Err(InvalidBitWidth)
+  }
+  let out_bytes = packed_byte_len(vals.len, bit_width)
+  var out: Vec<u8> = Vec.with_capacity(out_bytes)
+  if bit_width == 0 or vals.is_empty {
+    return Ok(out)
+  }
+  let mask = mask_u32(bit_width)
+  let bw_u64: u64 = bit_width as u64
+  var acc: u64 = 0
+  var nbits: u64 = 0
+  for i in 0..vals.len
+      invariant hi: nbits < 8 {
+    let v: u64 = vals[i] & mask as u64
+    acc = acc | (v << nbits)
+    nbits += bw_u64
+    while nbits >= 8
+        invariant hn: nbits <= 40
+        decreases nbits {
+      out.push(acc & 0xff as% u8)
+      acc = acc >> 8
+      nbits -= 8
+    }
+  }
+  if nbits > 0 { out.push(acc & 0xff as% u8) }
+  Ok(out)
+}
+
+/// Unpack `count` LSB-first `u32` values packed at `bit_width` bits per element (`0..=32`).
+pub fn unpack_u32_bits(
+  src: Slice<u8>,
+  count: usize,
+  bit_width: u8,
+) -> Result<Vec<u32>, ColumnarErr> ! Alloc
+  ensures ok_len: match result {
+    Ok(v) => v.len == count
+    Err(_) => true
+  }
+{
+  if bit_width > 32 or count > MAX_COLUMN_ELEMS {
+    return Err(InvalidBitWidth)
+  }
+  let need = packed_byte_len(count, bit_width)
+  if src.len < need {
+    return Err(TruncatedInput)
+  }
+  if bit_width == 0 {
+    return Ok(Vec.filled(count, 0))
+  }
+  var out: Vec<u32> = Vec.with_capacity(count)
+  let mask: u64 = mask_u32(bit_width) as u64
+  let bw_u64: u64 = bit_width as u64
+  var acc: u64 = 0
+  var nbits: u64 = 0
+  var pos: usize = 0
+  for i in 0..count
+      invariant hi: out.len == i and pos <= src.len and nbits < 8 {
+    while nbits < bw_u64 and pos < src.len
+        invariant hp: pos <= src.len and nbits < bw_u64 + 8
+        decreases src.len - pos {
+      acc = acc | ((src[pos] as u64) << nbits)
+      nbits += 8
+      pos += 1
+    }
+    if nbits < bw_u64 {
+      return Err(TruncatedInput)
+    }
+    out.push(acc & mask as% u32)
+    acc = acc >> bw_u64
+    nbits -= bw_u64
+  }
+  Ok(out)
+}
+
+/// Pack `vals` tightly LSB-first at `bit_width` bits per `u64` (`0..=64`).
+pub fn pack_u64_bits(vals: Slice<u64>, bit_width: u8) -> Result<Vec<u8>, ColumnarErr> ! Alloc {
+  if bit_width > 64 or vals.len > MAX_COLUMN_ELEMS {
+    return Err(InvalidBitWidth)
+  }
+  let out_bytes = packed_byte_len(vals.len, bit_width)
+  var out: Vec<u8> = Vec.with_capacity(out_bytes)
+  if bit_width == 0 or vals.is_empty {
+    return Ok(out)
+  }
+  let lo_bw: u8 = if bit_width > 32 { 32 } else { bit_width }
+  let hi_bw: u8 = if bit_width > 32 { bit_width - 32 } else { 0 }
+  let lo_mask: u64 = mask_u32(lo_bw) as u64
+  let hi_mask: u64 = mask_u32(hi_bw) as u64
+  let lo_u64: u64 = lo_bw as u64
+  let hi_u64: u64 = hi_bw as u64
+  var acc: u64 = 0
+  var nbits: u64 = 0
+  for i in 0..vals.len
+      invariant hi: nbits < 8 {
+    let x = vals[i]
+    acc = acc | ((x & lo_mask) << nbits)
+    nbits += lo_u64
+    while nbits >= 8
+        invariant hn: nbits <= 40
+        decreases nbits {
+      out.push(acc & 0xff as% u8)
+      acc = acc >> 8
+      nbits -= 8
+    }
+    if hi_bw > 0 {
+      acc = acc | (((x >> 32) & hi_mask) << nbits)
+      nbits += hi_u64
+      while nbits >= 8
+          invariant hn2: nbits <= 40
+          decreases nbits {
+        out.push(acc & 0xff as% u8)
+        acc = acc >> 8
+        nbits -= 8
+      }
+    }
+  }
+  if nbits > 0 { out.push(acc & 0xff as% u8) }
+  Ok(out)
+}
+
+/// Unpack `count` LSB-first `u64` values packed at `bit_width` bits per element (`0..=64`).
+pub fn unpack_u64_bits(
+  src: Slice<u8>,
+  count: usize,
+  bit_width: u8,
+) -> Result<Vec<u64>, ColumnarErr> ! Alloc
+  ensures ok_len: match result {
+    Ok(v) => v.len == count
+    Err(_) => true
+  }
+{
+  if bit_width > 64 or count > MAX_COLUMN_ELEMS {
+    return Err(InvalidBitWidth)
+  }
+  let need = packed_byte_len(count, bit_width)
+  if src.len < need {
+    return Err(TruncatedInput)
+  }
+  if bit_width == 0 {
+    return Ok(Vec.filled(count, 0))
+  }
+  var out: Vec<u64> = Vec.with_capacity(count)
+  let lo_bw: u8 = if bit_width > 32 { 32 } else { bit_width }
+  let hi_bw: u8 = if bit_width > 32 { bit_width - 32 } else { 0 }
+  let lo_mask: u64 = mask_u32(lo_bw) as u64
+  let hi_mask: u64 = mask_u32(hi_bw) as u64
+  let lo_u64: u64 = lo_bw as u64
+  let hi_u64: u64 = hi_bw as u64
+  var acc: u64 = 0
+  var nbits: u64 = 0
+  var pos: usize = 0
+  for i in 0..count
+      invariant hi: out.len == i and pos <= src.len and nbits < 8 {
+    while nbits < lo_u64 and pos < src.len
+        invariant hp: pos <= src.len and nbits < lo_u64 + 8
+        decreases src.len - pos {
+      acc = acc | ((src[pos] as u64) << nbits)
+      nbits += 8
+      pos += 1
+    }
+    if nbits < lo_u64 {
+      return Err(TruncatedInput)
+    }
+    let lo_v = acc & lo_mask
+    acc = acc >> lo_u64
+    nbits -= lo_u64
+    var hi_v: u64 = 0
+    if hi_bw > 0 {
+      while nbits < hi_u64 and pos < src.len
+          invariant hp2: pos <= src.len and nbits < hi_u64 + 8
+          decreases src.len - pos {
+        acc = acc | ((src[pos] as u64) << nbits)
+        nbits += 8
+        pos += 1
+      }
+      if nbits < hi_u64 {
+        return Err(TruncatedInput)
+      }
+      hi_v = acc & hi_mask
+      acc = acc >> hi_u64
+      nbits -= hi_u64
+    }
+    out.push(lo_v | (hi_v << 32))
+  }
+  Ok(out)
+}
+
+/// Append an unsigned LEB128 varint to `out`.
+fn col_write_uvarint(mut out: Vec<u8>, v: u64) ! Alloc {
+  var x = v
+  for _step in 0..10 {
+    let low: u8 = x & 0x7f as% u8
+    x = x >> 7
+    if x == 0 {
+      out.push(low)
+      return ()
+    }
+    out.push(low | 0x80)
+  }
+}
+
+/// Decode an unsigned LEB128 varint from `src[off..]`, returning `(value, next_off)`.
+fn col_read_uvarint(src: Slice<u8>, off: usize) -> Result<(u64, usize), ColumnarErr>
+  requires fits: off <= src.len
+  ensures prog: match result {
+    Ok((v, nxt)) => 0 <= v and off < nxt and nxt <= src.len
+    Err(_) => true
+  }
+{
+  var pos = off
+  var acc: u64 = 0
+  var shift: u64 = 0
+  for step in 0..10
+      invariant hs: off <= pos and pos <= src.len and shift <= 63 {
+    if pos >= src.len {
+      return Err(TruncatedInput)
+    }
+    let b = src[pos]
+    pos += 1
+    if step == 9 and b > 1 {
+      return Err(InvalidVarint)
+    }
+    acc = acc | ((b & 0x7f as u64) << shift)
+    if (b & 0x80) == 0 {
+      return Ok((acc, pos))
+    }
+    shift = if shift + 7 <= 63 { shift + 7 } else { 63 }
+  }
+  Err(InvalidVarint)
+}
+
+/// ZigZag-encode signed `i64` into unsigned `u64`.
+inline fn zigzag_encode_i64(v: i64) -> u64 {
+  let u: u64 = v as% u64
+  if v < 0 { (u << 1) ^ 0xffffffffffffffff } else { u << 1 }
+}
+
+/// ZigZag-decode unsigned `u64` back into signed `i64`.
+inline fn zigzag_decode_i64(u: u64) -> i64 {
+  let half = u >> 1
+  let sign: u64 = 0 -% (u & 1)
+  half ^ sign as% i64
+}
+
+/// Number of LE bytes needed to store one RLE value of width `bw` (`0..=4`).
+inline fn rle_byte_width(bw: u8) -> usize
+  requires le32: bw <= 32
+  ensures le4: result <= 4
+{
+  if bw == 0 { 0 } else { (bw as usize - 1) / 8 + 1 }
+}
+
+/// Count consecutive elements equal to `vals[start]` starting at `start`.
+fn rle_run_len(vals: Slice<u32>, start: usize) -> usize
+  requires inb: start < vals.len
+  ensures prog: result >= 1 and start + result <= vals.len
+{
+  let v = vals[start]
+  var i = start + 1
+  while i < vals.len
+      invariant hi: start + 1 <= i and i <= vals.len
+      decreases vals.len - i {
+    if vals[i] != v {
+      return i - start
+    }
+    i += 1
+  }
+  vals.len - start
+}
+
+/// Encode `vals` using Parquet-style Hybrid RLE / Bit-Packed encoding at `bit_width` (`0..=32`).
+/// Runs of `>= 8` identical values emit RLE headers `(len << 1)`; irregular sequences emit
+/// 8-value bit-packed groups with header `(num_groups << 1) | 1`.
+pub fn rle_bp_encode(vals: Slice<u32>, bit_width: u8) -> Result<Vec<u8>, ColumnarErr> ! Alloc {
+  if bit_width > 32 or vals.len > MAX_COLUMN_ELEMS {
+    return Err(InvalidBitWidth)
+  }
+  var out: Vec<u8> = Vec.new()
+  let n = vals.len
+  if n == 0 {
+    return Ok(out)
+  }
+  let mask = mask_u32(bit_width)
+  let byte_w = rle_byte_width(bit_width)
+  var pos: usize = 0
+  while pos < n
+      invariant hp: pos <= n
+      decreases n - pos {
+    let run = rle_run_len(vals, pos)
+    if run >= 8 {
+      let hdr: u64 = (run as u64) << 1
+      col_write_uvarint(&out, hdr)
+      let v = vals[pos] & mask
+      for b in 0..byte_w {
+        let sh: u32 = b * 8 as% u32
+        out.push((v >> sh) & 0xff as% u8)
+      }
+      pos += run
+    } else {
+      let start_pos = pos
+      var batch: Vec<u32> = Vec.with_capacity(64)
+      var groups: usize = 0
+      while pos < n and groups < 64
+          invariant hg: start_pos <= pos and
+            pos <= n and groups <= 64 and (groups > 0 ==> start_pos < pos)
+          decreases 64 - groups {
+        if groups > 0 and rle_run_len(vals, pos) >= 8 {
+          break
+        }
+        let grp_start = pos
+        for k in 0..8
+            invariant hk: grp_start <= pos and pos <= n and (k > 0 ==> grp_start < pos) {
+          if pos < n {
+            batch.push(vals[pos] & mask)
+            pos += 1
+          } else {
+            batch.push(0)
+          }
+        }
+        groups += 1
+      }
+      if pos <= start_pos {
+        return Err(InvalidFormat)
+      }
+      let hdr: u64 = ((groups as u64) << 1) | 1
+      col_write_uvarint(&out, hdr)
+      let packed = pack_u32_bits(batch, bit_width)?
+      out.extend_from_slice(packed)
+    }
+  }
+  Ok(out)
+}
+
+/// Decode one RLE run into `out`, returning the new byte offset in `src`.
+fn rle_bp_decode_rle_run(
+  src: Slice<u8>,
+  pos: usize,
+  run_u64: u64,
+  count: usize,
+  byte_w: usize,
+  mask: u32,
+  mut out: Vec<u32>,
+) -> Result<usize, ColumnarErr> ! Alloc
+  requires valid: pos <= src.len and out.len < count and count <= MAX_COLUMN_ELEMS and byte_w <= 4
+  ensures prog: match result {
+    Ok(nxt) => pos <= nxt and nxt <= src.len and old(out).len < out.len and out.len <= count
+    Err(_) => true
+  }
+{
+  if run_u64 == 0 or run_u64 > MAX_COLUMN_ELEMS as u64 {
+    return Err(InvalidFormat)
+  }
+  let run = run_u64 as usize
+  if pos + byte_w > src.len {
+    return Err(TruncatedInput)
+  }
+  var v: u32 = 0
+  for b in 0..byte_w
+      invariant hb: pos + byte_w <= src.len {
+    let sh: u32 = b * 8 as% u32
+    v = v | ((src[pos + b] as u32) << sh)
+  }
+  let val = v & mask
+  let rem = count - out.len
+  let take = if run <= rem { run } else { rem }
+  let base_len = out.len
+  for k in 0..take
+      invariant hk: out.len == base_len + k and out.len <= count { out.push(val) }
+  Ok(pos + byte_w)
+}
+
+/// Decode one bit-packed run into `out`, returning the new byte offset in `src`.
+fn rle_bp_decode_bp_run(
+  src: Slice<u8>,
+  pos: usize,
+  groups_u64: u64,
+  count: usize,
+  bit_width: u8,
+  mut out: Vec<u32>,
+) -> Result<usize, ColumnarErr> ! Alloc
+  requires valid: pos <= src.len and
+    out.len < count and count <= MAX_COLUMN_ELEMS and bit_width <= 32
+  ensures prog: match result {
+    Ok(nxt) => pos <= nxt and nxt <= src.len and old(out).len < out.len and out.len <= count
+    Err(_) => true
+  }
+{
+  if groups_u64 == 0 or groups_u64 > MAX_COLUMN_ELEMS / 8 as u64 {
+    return Err(InvalidFormat)
+  }
+  let groups = groups_u64 as usize
+  let nvals = groups * 8
+  let need_bytes = packed_byte_len(nvals, bit_width)
+  if need_bytes > src.len - pos {
+    return Err(TruncatedInput)
+  }
+  let unpacked = unpack_u32_bits(src[pos..pos + need_bytes], nvals, bit_width)?
+  let rem = count - out.len
+  let take = if nvals <= rem { nvals } else { rem }
+  let base_len = out.len
+  for k in 0..take
+      invariant hk: out.len == base_len + k and out.len <= count { out.push(unpacked[k]) }
+  Ok(pos + need_bytes)
+}
+
+/// Decode `count` values from a Parquet-style Hybrid RLE / Bit-Packed stream.
+pub fn rle_bp_decode(
+  src: Slice<u8>,
+  count: usize,
+  bit_width: u8,
+) -> Result<Vec<u32>, ColumnarErr> ! Alloc
+  ensures ok_len: match result {
+    Ok(v) => v.len == count
+    Err(_) => true
+  }
+{
+  if bit_width > 32 or count > MAX_COLUMN_ELEMS {
+    return Err(InvalidBitWidth)
+  }
+  var out: Vec<u32> = Vec.with_capacity(count)
+  if count == 0 {
+    return Ok(out)
+  }
+  let byte_w = rle_byte_width(bit_width)
+  let mask = mask_u32(bit_width)
+  var pos: usize = 0
+  while out.len < count
+      invariant ho: out.len <= count and pos <= src.len
+      decreases count - out.len {
+    let (hdr, nxt) = col_read_uvarint(src, pos)?
+    let prev_len = out.len
+    let next_pos = if (hdr & 1) == 0 {
+      rle_bp_decode_rle_run(src, nxt, hdr >> 1, count, byte_w, mask, &out)?
+    } else {
+      rle_bp_decode_bp_run(src, nxt, hdr >> 1, count, bit_width, &out)?
+    }
+    if out.len <= prev_len or out.len > count {
+      return Err(InvalidFormat)
+    }
+    pos = next_pos
+  }
+  Ok(out)
+}
+
+/// Encode one block of up to `DELTA_BLOCK_SIZE` (128) `i64` deltas into `out`.
+fn delta_bp_encode_block(
+  mut out: Vec<u8>,
+  vals: Slice<i64>,
+  start: usize,
+  block_n: usize,
+) -> Result<(), ColumnarErr> ! Alloc
+  requires valid: start >= 1 and
+    block_n >= 1 and block_n <= DELTA_BLOCK_SIZE and start + block_n <= vals.len
+{
+  var deltas: [i64; 128] = [0; 128]
+  var min_delta: i64 = vals[start] -% vals[start - 1]
+  deltas[0] = min_delta
+  for i in 1..block_n {
+    let d: i64 = vals[start + i] -% vals[start + i - 1]
+    deltas[i] = d
+    if d < min_delta {
+      min_delta = d
+    }
+  }
+  col_write_uvarint(&out, zigzag_encode_i64(min_delta))
+  let min_u: u64 = min_delta as% u64
+  var offs: [u64; 128] = [0; 128]
+  for j in 0..block_n {
+    offs[j] = deltas[j] as% u64 -% min_u
+  }
+  var bws: [u8; 4] = [0; 4]
+  for mb in 0..DELTA_MINIBLOCKS {
+    let base = mb * DELTA_MINIBLOCK_LEN
+    var max_v: u64 = 0
+    for k in 0..DELTA_MINIBLOCK_LEN {
+      let idx = base + k
+      if idx < block_n and offs[idx] > max_v {
+        max_v = offs[idx]
+      }
+    }
+    bws[mb] = u64_bit_width(max_v)
+    out.push(bws[mb])
+  }
+  for mb2 in 0..DELTA_MINIBLOCKS {
+    let base = mb2 * DELTA_MINIBLOCK_LEN
+    if base < block_n {
+      let packed = pack_u64_bits(offs[base..base + DELTA_MINIBLOCK_LEN], bws[mb2])?
+      out.extend_from_slice(packed)
+    }
+  }
+  Ok()
+}
+
+/// Parquet-style `DELTA_BINARY_PACKED` encoder over `Slice<i64>`.
+pub fn delta_bp_encode(vals: Slice<i64>) -> Result<Vec<u8>, ColumnarErr> ! Alloc {
+  if vals.len > MAX_COLUMN_ELEMS {
+    return Err(InvalidFormat)
+  }
+  var out: Vec<u8> = Vec.new()
+  col_write_uvarint(&out, DELTA_BLOCK_SIZE as u64)
+  col_write_uvarint(&out, DELTA_MINIBLOCKS as u64)
+  col_write_uvarint(&out, vals.len as u64)
+  if vals.is_empty {
+    return Ok(out)
+  }
+  col_write_uvarint(&out, zigzag_encode_i64(vals[0]))
+  var pos: usize = 1
+  while pos < vals.len
+      invariant hp: 1 <= pos and pos <= vals.len
+      decreases vals.len - pos {
+    let rem = vals.len - pos
+    let take = if rem <= DELTA_BLOCK_SIZE { rem } else { DELTA_BLOCK_SIZE }
+    delta_bp_encode_block(&out, vals, pos, take)?
+    pos += take
+  }
+  Ok(out)
+}
+
+/// Decode one `DELTA_BINARY_PACKED` block from `src[start_pos..]`, appending to `out`.
+fn delta_bp_decode_block(
+  src: Slice<u8>,
+  start_pos: usize,
+  total: usize,
+  cur_in: i64,
+  mut out: Vec<i64>,
+) -> Result<(usize, i64), ColumnarErr> ! Alloc
+  requires valid: start_pos <= src.len and out.len < total and total <= MAX_COLUMN_ELEMS
+  ensures prog: match result {
+    Ok((nxt, _)) => {
+      start_pos <= nxt and nxt <= src.len and old(out).len < out.len and out.len <= total
+    }
+    Err(_) => true
+  }
+{
+  let (min_zz, pn) = col_read_uvarint(src, start_pos)?
+  var pos = pn
+  let min_delta = zigzag_decode_i64(min_zz)
+  if pos + DELTA_MINIBLOCKS > src.len {
+    return Err(TruncatedInput)
+  }
+  var bws: [u8; 4] = [0; 4]
+  for b in 0..DELTA_MINIBLOCKS
+      invariant hb: pos + DELTA_MINIBLOCKS <= src.len {
+    let w = src[pos + b]
+    if w > 64 {
+      return Err(InvalidBitWidth)
+    }
+    bws[b] = w
+  }
+  pos += DELTA_MINIBLOCKS
+  var cur = cur_in
+  let start_len = out.len
+  var mb: usize = 0
+  while mb < DELTA_MINIBLOCKS and out.len < total
+      invariant hmb: mb <= DELTA_MINIBLOCKS and
+        start_len <= out.len and
+          out.len <= total and
+            start_pos <= pos and pos <= src.len and (mb > 0 ==> start_len < out.len)
+      decreases DELTA_MINIBLOCKS - mb {
+    let w = bws[mb]
+    if w > 64 {
+      return Err(InvalidBitWidth)
+    }
+    let need = packed_byte_len(DELTA_MINIBLOCK_LEN, w)
+    if need > src.len - pos {
+      return Err(TruncatedInput)
+    }
+    let offs = unpack_u64_bits(src[pos..pos + need], DELTA_MINIBLOCK_LEN, w)?
+    pos += need
+    let rem = total - out.len
+    let take = if DELTA_MINIBLOCK_LEN <= rem { DELTA_MINIBLOCK_LEN } else { rem }
+    let base_len = out.len
+    for k in 0..take
+        invariant hk: out.len == base_len + k and out.len <= total {
+      cur = cur +% min_delta +% (offs[k] as% i64)
+      out.push(cur)
+    }
+    mb += 1
+  }
+  if out.len <= start_len {
+    return Err(InvalidFormat)
+  }
+  Ok((pos, cur))
+}
+
+/// Parquet-style `DELTA_BINARY_PACKED` decoder returning the exact reconstructed `Vec<i64>`.
+pub fn delta_bp_decode(src: Slice<u8>) -> Result<Vec<i64>, ColumnarErr> ! Alloc {
+  let (blk_u64, p1) = col_read_uvarint(src, 0)?
+  let (mb_u64, p2) = col_read_uvarint(src, p1)?
+  let (cnt_u64, p3) = col_read_uvarint(src, p2)?
+  if blk_u64 != DELTA_BLOCK_SIZE as u64 or
+    mb_u64 != DELTA_MINIBLOCKS as u64 or cnt_u64 > MAX_COLUMN_ELEMS as u64 {
+    return Err(InvalidFormat)
+  }
+  let total = cnt_u64 as usize
+  var out: Vec<i64> = Vec.with_capacity(total)
+  if total == 0 {
+    return Ok(out)
+  }
+  let (first_zz, p4) = col_read_uvarint(src, p3)?
+  var cur: i64 = zigzag_decode_i64(first_zz)
+  out.push(cur)
+  var pos = p4
+  proof {
+    assert hinit: out.len == 1 and out.len <= total and pos <= src.len
+  }
+  while out.len < total
+      invariant ho: out.len <= total and pos <= src.len and 0 <= pos
+      decreases total - out.len {
+    let prev_len = out.len
+    let (next_pos, next_cur) = delta_bp_decode_block(src, pos, total, cur, &out)?
+    if out.len <= prev_len or out.len > total {
+      return Err(InvalidFormat)
+    }
+    pos = next_pos
+    cur = next_cur
+  }
+  Ok(out)
+}
+
+/// Flat Arrow-style dictionary-encoded byte-string column.
+/// Dictionary entry `c` occupies `dict_data[dict_offsets[c] .. dict_offsets[c + 1]]`.
+/// Every code satisfies `(codes[i] as usize) < dict_len` when `dict_len > 0`.
+pub struct DictColumn {
+  dict_data: Vec<u8>
+  dict_offsets: Vec<usize>
+  codes: Vec<u32>
+  validity: ValidityBitmap
+} deriving(Eq, Show)
+
+/// Number of distinct entries in a `DictColumn`'s dictionary.
+inline fn dict_len(col: DictColumn) -> usize {
+  if not col.dict_offsets.is_empty { col.dict_offsets.len - 1 } else { 0 }
+}
+
+/// Verify the core dictionary code invariant: every code in `codes` is `< dlen`.
+fn dict_verify_codes(codes: Slice<u32>, dlen: usize) -> bool
+  ensures valid: result ==> (forall (i: usize) => i < codes.len ==> codes[i] as usize < dlen)
+{
+  for i in 0..codes.len
+      invariant hok: forall (j: usize) => j < i ==> codes[j] as usize < dlen {
+    if codes[i] as usize >= dlen {
+      return false
+    }
+  }
+  true
+}
+
+/// Look up `target` in the flat dictionary arrays `(dict_data, dict_offsets)`.
+fn dict_find_in_arrays(
+  dict_data: Slice<u8>,
+  dict_offsets: Slice<usize>,
+  target: Slice<u8>,
+) -> u32? {
+  if dict_offsets.len < 2 {
+    return None
+  }
+  let dlen = dict_offsets.len - 1
+  for c in 0..dlen {
+    let s = dict_offsets[c]
+    let e = dict_offsets[c + 1]
+    if s <= e and e <= dict_data.len and dict_data[s..e].eq(target) {
+      return Some(c as% u32)
+    }
+  }
+  None
+}
+
+/// Intern one row into the flat dictionary arrays and append its code.
+fn dict_intern_row(
+  item: Slice<u8>,
+  valid: bool,
+  mut dict_data: Vec<u8>,
+  mut dict_offsets: Vec<usize>,
+  mut codes: Vec<u32>,
+) ! Alloc
+  requires nonempty: dict_offsets.len >= 1
+  ensures grew: codes.len == old(codes).len + 1 and dict_offsets.len >= 1
+{
+  if not valid {
+    codes.push(0)
+    return ()
+  }
+  match dict_find_in_arrays(dict_data, dict_offsets, item) {
+    Some(code) => codes.push(code)
+    None => {
+      let new_code = dict_offsets.len - 1 as% u32
+      dict_data.extend_from_slice(item)
+      dict_offsets.push(dict_data.len)
+      codes.push(new_code)
+    }
+  }
+}
+
+/// Build a `DictColumn` from row string slices (`Slice<str>`) and validity flags.
+/// Enforces `codes[i] < dict_len` for all rows when `dict_len > 0`.
+pub fn dict_build_from_strs(
+  items: Slice<str>,
+  valid_flags: Slice<bool>,
+) -> Result<DictColumn, ColumnarErr> ! Alloc {
+  if items.len != valid_flags.len or items.len > MAX_COLUMN_ELEMS {
+    return Err(LengthMismatch)
+  }
+  let n = items.len
+  var dict_data: Vec<u8> = Vec.new()
+  var dict_offsets: Vec<usize> = Vec.with_capacity(16)
+  dict_offsets.push(0)
+  var codes: Vec<u32> = Vec.with_capacity(n)
+  for i in 0..n
+      invariant hi: codes.len == i and dict_offsets.len >= 1 {
+    dict_intern_row(items[i].as_bytes, valid_flags[i], &dict_data, &dict_offsets, &codes)
+  }
+  let bm = ValidityBitmap.from_bools(valid_flags)
+  Ok({ dict_data, dict_offsets, codes, validity: bm })
+}
+
+impl DictColumn {
+  /// Look up `target` in `self`'s dictionary, returning its integer code if present.
+  pub fn lookup_code(self, target: Slice<u8>) -> u32? {
+    dict_find_in_arrays(self.dict_data, self.dict_offsets, target)
+  }
+
+  /// Look up UTF-8 string `target` in `self`'s dictionary, returning its integer code if present.
+  pub fn lookup_str(self, target: str) -> u32? = self.lookup_code(target.as_bytes)
+
+  /// Filter pushdown over a UTF-8 string `target`.
+  pub fn filter_eq_str(self, target: str) -> Result<ValidityBitmap, ColumnarErr> ! Alloc
+    ensures ok_len: match result {
+      Ok(bm) => bm.len == self.codes.len
+      Err(_) => true
+    }
+  { self.filter_eq(target.as_bytes) }
+
+  /// Filter pushdown: return a `ValidityBitmap` marking every valid row whose value equals
+  /// `target`. Compares integer dictionary codes 8 rows per output byte and masks directly
+  /// against `self.validity.bytes` (zero per-row byte comparisons).
+  pub fn filter_eq(self, target: Slice<u8>) -> Result<ValidityBitmap, ColumnarErr> ! Alloc
+    ensures ok_len: match result {
+      Ok(bm) => bm.len == self.codes.len
+      Err(_) => true
+    }
+  {
+    let n = self.codes.len
+    if n > MAX_COLUMN_ELEMS {
+      return Err(LengthMismatch)
+    }
+    var out = ValidityBitmap.all_null(n)
+    let Some(code) = self.lookup_code(target) else {
+      return Ok(out)
+    }
+    let nb = out.bytes.len
+    if self.validity.len == n and self.validity.bytes.len == nb {
+      let full_bytes = n / 8
+      for bi in 0..full_bytes
+          invariant hlen: out.len == n and out.bytes.len == nb {
+        let base = bi * 8
+        let m0: u8 = if self.codes[base] == code { 0x01 } else { 0 }
+        let m1: u8 = if self.codes[base + 1] == code { 0x02 } else { 0 }
+        let m2: u8 = if self.codes[base + 2] == code { 0x04 } else { 0 }
+        let m3: u8 = if self.codes[base + 3] == code { 0x08 } else { 0 }
+        let m4: u8 = if self.codes[base + 4] == code { 0x10 } else { 0 }
+        let m5: u8 = if self.codes[base + 5] == code { 0x20 } else { 0 }
+        let m6: u8 = if self.codes[base + 6] == code { 0x40 } else { 0 }
+        let m7: u8 = if self.codes[base + 7] == code { 0x80 } else { 0 }
+        if bi < out.bytes.len {
+          out.bytes[bi] = (m0 | m1 | m2 | m3 | m4 | m5 | m6 | m7) & self.validity.bytes[bi]
+        }
+      }
+      let rem_start = full_bytes * 8
+      for i in rem_start..n
+          invariant hr: out.len == n {
+        if self.validity.is_valid(i) and self.codes[i] == code { out.set_valid(i, true) }
+      }
+    } else {
+      for i in 0..n
+          invariant hi: out.len == n {
+        if self.validity.is_valid(i) and self.codes[i] == code { out.set_valid(i, true) }
+      }
+    }
+    Ok(out)
+  }
+
+  /// Dictionary-encoded `GROUP BY` row count: returns `counts[code]` for each `code < dict_len`.
+  /// Runs in O(N) without hashing; returns `Err(InvalidDictCode)` if any code is out of bounds.
+  pub fn group_by_count(self) -> Result<Vec<u64>, ColumnarErr> ! Alloc
+    ensures ok_len: match result {
+      Ok(c) => c.len == dict_len(self)
+      Err(_) => true
+    }
+  {
+    let dlen = dict_len(self)
+    if dlen > MAX_COLUMN_ELEMS {
+      return Err(InvalidDictCode)
+    }
+    var counts: Vec<u64> = Vec.filled(dlen, 0)
+    if dlen == 0 or self.codes.len == 0 {
+      return Ok(counts)
+    }
+    if not dict_verify_codes(self.codes, dlen) {
+      return Err(InvalidDictCode)
+    }
+    for i in 0..self.codes.len
+        invariant hi: counts.len == dlen {
+      if self.validity.is_valid(i) {
+        let c = self.codes[i] as usize
+        if c < dlen {
+          counts[c] = counts[c] +% 1
+        }
+      }
+    }
+    Ok(counts)
+  }
+
+  /// Dictionary-encoded `GROUP BY` sum of `i64` metrics: returns `sums[code]` for each
+  /// `code < dict_len`.
+  pub fn group_by_sum_i64(self, metrics: Slice<i64>) -> Result<Vec<i64>, ColumnarErr> ! Alloc
+    ensures ok_len: match result {
+      Ok(s) => s.len == dict_len(self)
+      Err(_) => true
+    }
+  {
+    if metrics.len != self.codes.len {
+      return Err(LengthMismatch)
+    }
+    let dlen = dict_len(self)
+    if dlen > MAX_COLUMN_ELEMS {
+      return Err(InvalidDictCode)
+    }
+    var sums: Vec<i64> = Vec.filled(dlen, 0)
+    if dlen == 0 or self.codes.len == 0 {
+      return Ok(sums)
+    }
+    if not dict_verify_codes(self.codes, dlen) {
+      return Err(InvalidDictCode)
+    }
+    for i in 0..self.codes.len
+        invariant hi: sums.len == dlen {
+      if self.validity.is_valid(i) {
+        let c = self.codes[i] as usize
+        if c < dlen {
+          sums[c] = sums[c] +% metrics[i]
+        }
+      }
+    }
+    Ok(sums)
+  }
+}
+
+test "ValidityBitmap creation, mutation, SIMD popcount, and 64-byte AND/OR" {
+  let empty = ValidityBitmap.all_valid(0)
+  assert_eq(empty.valid_count(), 0)
+  assert_eq(empty.null_count(), 0)
+  assert not empty.is_valid(0)
+  var a = ValidityBitmap.all_valid(70)
+  assert_eq(a.valid_count(), 70)
+  assert_eq(a.null_count(), 0)
+  assert a.is_valid(69)
+  assert not a.is_valid(70)
+  a.set_valid(0, false)
+  a.set_valid(33, false)
+  a.set_valid(69, false)
+  assert_eq(a.valid_count(), 67)
+  assert_eq(a.null_count(), 3)
+  var bs: Vec<bool> = Vec.with_capacity(70)
+  for i in 0..70 { bs.push(i % 2 == 0) }
+  let b = ValidityBitmap.from_bools(bs)
+  assert_eq(b.valid_count(), 35)
+  match ValidityBitmap.and_bitmap(a, b) {
+    Ok(ab) => assert_eq(ab.valid_count(), 34)
+    Err(_) => assert(false)
+  }
+  match ValidityBitmap.or_bitmap(a, b) {
+    Ok(ob) => assert_eq(ob.valid_count(), 68)
+    Err(_) => assert(false)
+  }
+  var big1: Vec<bool> = Vec.with_capacity(2000)
+  var big2: Vec<bool> = Vec.with_capacity(2000)
+  var exp1: usize = 0
+  var exp_and: usize = 0
+  var exp_or: usize = 0
+  for i in 0..2000 {
+    let v1 = i % 3 != 0
+    let v2 = i % 5 != 0
+    big1.push(v1)
+    big2.push(v2)
+    if v1 {
+      exp1 += 1
+    }
+    if v1 and v2 {
+      exp_and += 1
+    }
+    if v1 or v2 {
+      exp_or += 1
+    }
+  }
+  let bm1 = ValidityBitmap.from_bools(big1)
+  let bm2 = ValidityBitmap.from_bools(big2)
+  assert_eq(bm1.valid_count(), exp1)
+  assert_eq(bm1.null_count(), 2000 - exp1)
+  match ValidityBitmap.and_bitmap(bm1, bm2) {
+    Ok(r) => assert_eq(r.valid_count(), exp_and)
+    Err(_) => assert(false)
+  }
+  match ValidityBitmap.or_bitmap(bm1, bm2) {
+    Ok(r) => assert_eq(r.valid_count(), exp_or)
+    Err(_) => assert(false)
+  }
+  let short_bm = ValidityBitmap.all_null(10)
+  assert_eq(ValidityBitmap.and_bitmap(a, short_bm), Err(LengthMismatch))
+  assert_eq(ValidityBitmap.or_bitmap(a, short_bm), Err(LengthMismatch))
+}
+
+test "bit-packing u32 and u64 across widths 0..=64 and error paths" {
+  let u32_widths: [u8; 7] = [0, 1, 5, 8, 13, 24, 32]
+  for wi in 0..u32_widths.len {
+    let bw = u32_widths[wi]
+    let mask = mask_u32(bw)
+    var vals: Vec<u32> = Vec.with_capacity(19)
+    for i in 0..19 {
+      vals.push(((i as u32) *% 0x9e3779b1 +% 17) & mask)
+    }
+    match pack_u32_bits(vals, bw) {
+      Ok(packed) => {
+        match unpack_u32_bits(packed, vals.len, bw) {
+          Ok(unpacked) => {
+            for i in 0..vals.len { assert_eq(unpacked[i], vals[i]) }
+          }
+          Err(_) => assert(false)
+        }
+      }
+      Err(_) => assert(false)
+    }
+  }
+  let empty32: Vec<u32> = Vec.new()
+  assert_ok(pack_u32_bits(empty32, 0))
+  let sample32: [u32; 3] = [1, 2, 3]
+  assert_eq(pack_u32_bits(sample32, 33), Err(InvalidBitWidth))
+  let tiny: [u8; 1] = [0]
+  assert_eq(unpack_u32_bits(tiny, 7, 5), Err(TruncatedInput))
+  let u64_widths: [u8; 5] = [0, 1, 32, 37, 64]
+  for wi in 0..u64_widths.len {
+    let bw = u64_widths[wi]
+    let vals64: [u64; 4] = if bw == 0 {
+      [0, 0, 0, 0]
+    } else if bw == 1 {
+      [0, 1, 1, 0]
+    } else if bw == 32 {
+      [0, 1, 0xdeadbeef, 0xffffffff]
+    } else if bw == 37 {
+      [0, 1, 0x1_abcd_ef01, 0x1f_ffff_ffff]
+    } else {
+      [0, 1, 0x0123_4567_89ab_cdef, 0xffff_ffff_ffff_ffff]
+    }
+    match pack_u64_bits(vals64, bw) {
+      Ok(packed) => {
+        match unpack_u64_bits(packed, vals64.len, bw) {
+          Ok(unpacked) => {
+            for i in 0..vals64.len { assert_eq(unpacked[i], vals64[i]) }
+          }
+          Err(_) => assert(false)
+        }
+      }
+      Err(_) => assert(false)
+    }
+  }
+  let sample64: [u64; 2] = [1, 2]
+  assert_eq(pack_u64_bits(sample64, 65), Err(InvalidBitWidth))
+}
+
+test "hybrid RLE/bit-packed and DELTA_BINARY_PACKED round-trips" {
+  var rle_in: Vec<u32> = Vec.new()
+  for _ in 0..12 { rle_in.push(7) }
+  rle_in.push(1)
+  rle_in.push(2)
+  rle_in.push(3)
+  rle_in.push(4)
+  for _ in 0..10 { rle_in.push(15) }
+  match rle_bp_encode(rle_in, 4) {
+    Ok(enc) => {
+      match rle_bp_decode(enc, rle_in.len, 4) {
+        Ok(dec) => {
+          assert_eq(dec.len, rle_in.len)
+          for i in 0..rle_in.len { assert_eq(dec[i], rle_in[i]) }
+        }
+        Err(_) => assert(false)
+      }
+    }
+    Err(_) => assert(false)
+  }
+  assert_eq(rle_bp_encode(rle_in, 33), Err(InvalidBitWidth))
+  var delta_in: Vec<i64> = Vec.with_capacity(270)
+  for i in 0..270 {
+    let sign: i64 = if i % 3 == 0 { -1 } else { 1 }
+    delta_in.push(1000 + sign * (i as i64) * 7)
+  }
+  match delta_bp_encode(delta_in) {
+    Ok(enc) => {
+      match delta_bp_decode(enc) {
+        Ok(dec) => {
+          assert_eq(dec.len, delta_in.len)
+          for i in 0..delta_in.len { assert_eq(dec[i], delta_in[i]) }
+        }
+        Err(_) => assert(false)
+      }
+    }
+    Err(_) => assert(false)
+  }
+  let single64: [i64; 1] = [-42]
+  match delta_bp_encode(single64) {
+    Ok(enc) => {
+      match delta_bp_decode(enc) {
+        Ok(dec) => {
+          assert_eq(dec.len, 1)
+          assert_eq(dec[0], -42)
+        }
+        Err(_) => assert(false)
+      }
+    }
+    Err(_) => assert(false)
+  }
+  let empty64: Vec<i64> = Vec.new()
+  match delta_bp_encode(empty64) {
+    Ok(enc) => {
+      match delta_bp_decode(enc) {
+        Ok(dec) => assert_eq(dec.len, 0)
+        Err(_) => assert(false)
+      }
+    }
+    Err(_) => assert(false)
+  }
+  let bad: [u8; 2] = [1, 2]
+  assert_err(delta_bp_decode(bad))
+}
+
+test "DictColumn build, lookup, byte-packed filter_eq, and GROUP BY aggregations" {
+  let rows: [str; 5] = ["us", "eu", "us", "us", "ap"]
+  let valid: [bool; 5] = [true, true, false, true, true]
+  let col = match dict_build_from_strs(rows, valid) {
+    Ok(c) => c
+    Err(_) => {
+      assert false
+      {
+        dict_data: Vec.new(),
+        dict_offsets: Vec.new(),
+        codes: Vec.new(),
+        validity: ValidityBitmap.all_null(0),
+      }
+    }
+  }
+  assert_eq(dict_len(col), 3)
+  assert_eq(col.lookup_str("us"), Some(0))
+  assert_eq(col.lookup_str("eu"), Some(1))
+  assert_eq(col.lookup_str("ap"), Some(2))
+  assert_none(col.lookup_str("jp"))
+  match col.filter_eq_str("us") {
+    Ok(bm) => {
+      assert_eq(bm.valid_count(), 2)
+      assert bm.is_valid(0)
+      assert not bm.is_valid(2)
+      assert bm.is_valid(3)
+    }
+    Err(_) => assert(false)
+  }
+  var rows75: Vec<str> = Vec.with_capacity(75)
+  var valid75: Vec<bool> = Vec.with_capacity(75)
+  var exp_us: usize = 0
+  for i in 0..75 {
+    let tag = if i % 3 == 0 { "us" } else if i % 3 == 1 { "eu" } else { "ap" }
+    let ok = i % 5 != 0
+    rows75.push(tag)
+    valid75.push(ok)
+    if i % 3 == 0 and ok {
+      exp_us += 1
+    }
+  }
+  match dict_build_from_strs(rows75, valid75) {
+    Ok(c75) => {
+      match c75.filter_eq_str("us") {
+        Ok(bm75) => {
+          assert_eq(bm75.valid_count(), exp_us)
+          for i in 0..75 {
+            assert_eq(bm75.is_valid(i), i % 3 == 0 and i % 5 != 0)
+          }
+        }
+        Err(_) => assert(false)
+      }
+    }
+    Err(_) => assert(false)
+  }
+  match col.group_by_count() {
+    Ok(cnts) => {
+      assert_eq(cnts.len, 3)
+      assert_eq(cnts[0], 2)
+      assert_eq(cnts[1], 1)
+      assert_eq(cnts[2], 1)
+    }
+    Err(_) => assert(false)
+  }
+  let metrics: [i64; 5] = [10, 20, 999, 30, 5]
+  match col.group_by_sum_i64(metrics) {
+    Ok(sums) => {
+      assert_eq(sums[0], 40)
+      assert_eq(sums[1], 20)
+      assert_eq(sums[2], 5)
+    }
+    Err(_) => assert(false)
+  }
+  let bad_metrics: [i64; 2] = [1, 2]
+  assert_eq(col.group_by_sum_i64(bad_metrics), Err(LengthMismatch))
+}

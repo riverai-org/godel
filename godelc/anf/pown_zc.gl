@@ -1,0 +1,1120 @@
+//! `@[zero_clone]` live-`.clone` and mutation-forced large-copy enforcement for Core ANF.
+//!
+//! Runs after dead-clone erasure (`godelc.anf.pown_dce`) on functions annotated with
+//! `@[zero_clone]`:
+//! 1. Rejects any surviving live `.clone` of an owned local (`cost.zero-clone`),
+//!    diagnosing loop-carried, borrowed-parameter, and later-use live clones with notes.
+//! 2. Unless `@[large_copy]` is set, rejects mutation-forced implicit copies of non-owned
+//!    aggregates exceeding `LARGE_COPY_THRESHOLD_BYTES` (`cost.large-copy`).
+module godelc.anf.pown_zc
+import std.classes
+import std.format.{format}
+import std.indexmap.{IndexMap}
+import std.seq
+import std.slice.*
+import std.text
+import std.vec.*
+import godelc.anf.anf.{
+  AConst,
+  ALocal,
+  AeAssign,
+  AeCall,
+  AeDrop,
+  AeFixup,
+  AeIf,
+  AeJoin,
+  AeJump,
+  AeLet,
+  AeMatch,
+  AeRec,
+  AeSet,
+  AeTook,
+  AeTrap,
+  AeVal,
+  AkCell,
+  AkVal,
+  AnfExpr,
+  AnfFn,
+  AnfProgram,
+  Arg,
+  Atom,
+  FN_FLAG_CLONE,
+  FN_FLAG_ZERO_CLONE,
+  GMut,
+  GOwn,
+  GVal,
+  KInt,
+  LocalDecl,
+  LocalId,
+  Param,
+  PjField,
+  PjIndex,
+  PjNamed,
+  PjRange,
+  Place,
+  Pos,
+  Proj,
+  RArray,
+  RCall,
+  RCtor,
+  RExt,
+  RMove,
+  RPrim,
+  RRead,
+  RRepeat,
+  RStatic,
+  RStruct,
+  RTuple,
+  RUse,
+  Rvalue,
+  anf_fn_is_clone,
+  lid,
+}
+import godelc.anf.pown_dce.{DCE_MUTATED, DCE_OWNED, DCE_READ_PARAM, DceInfo, dce_push_uniq}
+import godelc.anf.pown_state.{OP_OWNED, append_own_help, is_agg_ty, trackable_projs, where_}
+import godelc.anf.ptypes.{
+  LARGE_COPY_THRESHOLD_BYTES,
+  anf_ty_is_large_copy_optin,
+  anf_ty_size_bytes,
+  is_owned,
+}
+import godelc.front.ty.{TBox, TInt, Ty, ty_text}
+
+/// Resolved alias place referencing `info.alias_place` without cloning projections.
+struct ResolvedPlace {
+  root: LocalId
+  chain: Vec<usize>
+}
+
+struct ZcFlowFrame {
+  is_loop: bool = false
+  reached: bool = false
+  written: bool = false
+  wpos: Pos? = None
+} deriving(Copy, Eq, Clone)
+
+fn zc_fmt_bytes(n: u64) -> Vec<u8> ! Alloc {
+  let digits = format(f"{n}")
+  var out: Vec<u8> = Vec.with_capacity(digits.len + 6usize)
+  for i in 0usize..digits.len {
+    let rem = digits.len - i
+    if i > 0 and rem % 3 == 0 { out.push(b',') }
+    out.push(digits[i])
+  }
+  out.extend_from_slice(" B".as_bytes())
+  out
+}
+
+/// Compare two projections at the same depth: `1` = definitely apart, `2` = may alias, `0` = equal.
+fn zc_proj_apart_step(pa: Proj, pb: Proj) -> u8 {
+  match (pa, pb) {
+    (PjNamed(x), PjNamed(y)) => if x.eq(y) { 0u8 } else { 1u8 }
+    (PjField(x), PjField(y)) => if x == y { 0u8 } else { 1u8 }
+    (PjIndex(AConst(KInt(x), _)), PjIndex(AConst(KInt(y), _))) => if x == y { 0u8 } else { 1u8 }
+    _ => 2u8
+  }
+}
+
+/// True iff places `a` and `b` are provably disjoint.
+fn zc_apart(a: Place, b: Place) -> bool
+  ensures diff_true: a.root != b.root ==> result
+{
+  if a.root != b.root {
+    return true
+  }
+  let n = if a.projs.len < b.projs.len { a.projs.len } else { b.projs.len }
+  for i in 0usize..n {
+    let step = zc_proj_apart_step(a.projs[i], b.projs[i])
+    if step == 1u8 {
+      return true
+    }
+    if step == 2u8 {
+      return false
+    }
+  }
+  false
+}
+
+/// True iff `a` is provably disjoint from `(rp.root, info.alias_place[rp.chain] ++ tail)`.
+fn zc_apart_resolved(info: DceInfo, a: Place, rp: ResolvedPlace, tail: Slice<Proj>) -> bool {
+  if a.root != rp.root {
+    return true
+  }
+  var ai = 0usize
+  for ci in rp.chain {
+    if ci < info.alias_place.len {
+      if let Some(ap) = info.alias_place[ci] {
+        for j in 0usize..ap.projs.len {
+          if ai >= a.projs.len {
+            return false
+          }
+          let step = zc_proj_apart_step(a.projs[ai], ap.projs[j])
+          if step == 1u8 {
+            return true
+          }
+          if step == 2u8 {
+            return false
+          }
+          ai = ai +% 1usize
+        }
+      }
+    }
+  }
+  for elem in tail {
+    if ai >= a.projs.len {
+      return false
+    }
+    let step = zc_proj_apart_step(a.projs[ai], elem)
+    if step == 1u8 {
+      return true
+    }
+    if step == 2u8 {
+      return false
+    }
+    ai = ai +% 1usize
+  }
+  false
+}
+
+/// Specification model of disjoint-root place separation.
+pub spec fn spec_places_apart(a: Place, b: Place) -> Prop = a.root != b.root
+
+/// Functional law: disjoint-root separation is symmetric (`zc_apart` enforces `diff_true`).
+pub theorem zc_apart_distinct_roots(a: Place, b: Place)
+  requires hdiff: a.root != b.root
+  ensures apart_ab: spec_places_apart(a, b)
+  ensures apart_ba: spec_places_apart(b, a)
+{
+  reveal spec_places_apart
+}
+
+fn zc_arg_writes_resolved(info: DceInfo, a: Arg, rp: ResolvedPlace, tail: Slice<Proj>) -> bool {
+  match a {
+    GMut(pl) => not zc_apart_resolved(info, pl, rp, tail)
+    GOwn(ALocal(x)) => x == rp.root
+    _ => false
+  }
+}
+
+fn zc_args_write_resolved(
+  info: DceInfo,
+  xs: Vec<Arg>,
+  rp: ResolvedPlace,
+  tail: Slice<Proj>,
+) -> bool = xs.any(a => zc_arg_writes_resolved(info, a, rp, tail))
+
+fn zc_head_write_pos(
+  info: DceInfo,
+  e: AnfExpr,
+  rp: ResolvedPlace,
+  tail: Slice<Proj>,
+) -> (bool, Pos?) {
+  match e {
+    AeAssign(r, _, pos, _) => (r == rp.root, pos)
+    AeSet(pl, _, pos, _) => (not zc_apart_resolved(info, pl, rp, tail), pos)
+    AeDrop(pl, _) => (not zc_apart_resolved(info, pl, rp, tail), None)
+    AeLet(_, _, rv, pos, _) => {
+      let w = match rv {
+        RMove(pl) => not zc_apart_resolved(info, pl, rp, tail)
+        RPrim(_, xs) | RCall(_, xs) | RExt(_, xs) => zc_args_write_resolved(info, xs, rp, tail)
+        _ => false
+      }
+      (w, pos)
+    }
+    AeCall(_, _, xs, pos, _) => (zc_args_write_resolved(info, xs, rp, tail), pos)
+    _ => (false, None)
+  }
+}
+
+fn zc_atom_in(a: Atom, set: Vec<LocalId>) -> bool {
+  if let ALocal(l) = a { set.contains(l) } else { false }
+}
+
+fn zc_proj_in(pj: Proj, set: Vec<LocalId>) -> bool {
+  match pj {
+    PjIndex(a) => zc_atom_in(a, set)
+    PjRange(a, b) => zc_atom_in(a, set) or zc_atom_in(b, set)
+    _ => false
+  }
+}
+
+fn zc_place_in(pl: Place, set: Vec<LocalId>) -> bool {
+  set.contains(pl.root) or pl.projs.any(pj => zc_proj_in(pj, set))
+}
+
+fn zc_arg_in(a: Arg, set: Vec<LocalId>) -> bool {
+  match a {
+    GVal(x) | GOwn(x) => zc_atom_in(x, set)
+    GMut(pl) => zc_place_in(pl, set)
+  }
+}
+
+fn zc_args_in(xs: Vec<Arg>, set: Vec<LocalId>) -> bool = xs.any(a => zc_arg_in(a, set))
+
+fn zc_rv_in(rv: Rvalue, set: Vec<LocalId>) -> bool {
+  match rv {
+    RUse(a) | RRepeat(a, _) => zc_atom_in(a, set)
+    RRead(pl) | RMove(pl) => zc_place_in(pl, set)
+    RPrim(_, xs) | RCall(_, xs) | RExt(_, xs) => zc_args_in(xs, set)
+    RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => xs.any(a => zc_atom_in(a, set))
+    RStatic(_) => false
+  }
+}
+
+fn zc_head_mentions(e: AnfExpr, set: Vec<LocalId>) -> bool {
+  match e {
+    AeLet(_, _, rv, _, _) => zc_rv_in(rv, set)
+    AeCall(_, _, xs, _, _) => zc_args_in(xs, set)
+    AeAssign(r, a, _, _) => set.contains(r) or zc_atom_in(a, set)
+    AeSet(pl, a, _, _) => zc_place_in(pl, set) or zc_atom_in(a, set)
+    AeDrop(pl, _) => zc_place_in(pl, set)
+    AeIf(c, _, _, _) | AeMatch(c, _, _, _) | AeVal(c, _) => zc_atom_in(c, set)
+    AeRec(_, _, inits, _, _) => inits.any(a => zc_atom_in(a, set))
+    AeJump(_, xs, fall, _) => not fall and xs.any(a => zc_atom_in(a, set))
+    _ => false
+  }
+}
+
+fn zc_head_pos(e: AnfExpr) -> Pos? {
+  match e {
+    AeLet(_, _, _, pos, _) | AeCall(_, _, _, pos, _) | AeAssign(_, _, pos, _) |
+    AeSet(_, _, pos, _) | AeIf(_, pos, _, _) | AeMatch(_, pos, _, _) | AeRec(_, _, _, pos, _) |
+    AeJump(_, _, _, pos) | AeVal(_, pos) => pos
+    _ => None
+  }
+}
+
+fn zc_first_use_pos(e: AnfExpr, set: Vec<LocalId>) -> Pos? {
+  if zc_head_mentions(e, set) {
+    if let Some(q) = zc_head_pos(e) {
+      return Some(q)
+    }
+  }
+  match e {
+    AeLet(_, _, _, _, b) | AeCall(_, _, _, _, b) | AeAssign(_, _, _, b) | AeSet(_, _, _, b) |
+    AeDrop(_, b) | AeTook(_, _, b) | AeFixup(_, b) | AeRec(_, _, _, _, b) => {
+      zc_first_use_pos(b, set)
+    }
+    AeIf(_, _, a, b) => {
+      if let Some(q) = zc_first_use_pos(a, set) { Some(q) } else { zc_first_use_pos(b, set) }
+    }
+    AeMatch(_, _, arms, d) => {
+      for k in 0usize..arms.len {
+        if let Some(q) = zc_first_use_pos(arms[k].anf_body, set) {
+          return Some(q)
+        }
+      }
+      if let Some(ds) = d { zc_first_use_pos(ds, set) } else { None }
+    }
+    AeJoin(_, _, _, jb, b) => {
+      if let Some(q) = zc_first_use_pos(b, set) { Some(q) } else { zc_first_use_pos(jb, set) }
+    }
+    _ => None
+  }
+}
+
+fn zc_find_mut_forced(
+  info: DceInfo,
+  e: AnfExpr,
+  set: Vec<LocalId>,
+  rp: ResolvedPlace,
+  tail: Slice<Proj>,
+  mut frames: Vec<ZcFlowFrame>,
+  written: bool,
+  wpos: Pos?,
+) -> (bool, Pos?) ! Alloc {
+  if written and zc_head_mentions(e, set) {
+    return (true, wpos)
+  }
+  match e {
+    AeIf(_, _, a, b) => {
+      let (ba, pa) = zc_find_mut_forced(info, a, set, rp, tail, &frames, written, wpos)
+      if ba {
+        (true, pa)
+      } else {
+        zc_find_mut_forced(info, b, set, rp, tail, &frames, written, wpos)
+      }
+    }
+    AeMatch(_, _, arms, d) => {
+      for k in 0usize..arms.len {
+        let (bk, pk) =
+          zc_find_mut_forced(info, arms[k].anf_body, set, rp, tail, &frames, written, wpos)
+        if bk {
+          return (true, pk)
+        }
+      }
+      if let Some(ds) = d {
+        zc_find_mut_forced(info, ds, set, rp, tail, &frames, written, wpos)
+      } else {
+        (false, None)
+      }
+    }
+    AeJoin(_, _, _, jb, b) => {
+      frames.push(ZcFlowFrame { .. })
+      let (bb, pb) = zc_find_mut_forced(info, b, set, rp, tail, &frames, written, wpos)
+      let fr = frames.pop() ?: ZcFlowFrame { .. }
+      if bb {
+        (true, pb)
+      } else if not fr.reached {
+        (false, None)
+      } else {
+        zc_find_mut_forced(info, jb, set, rp, tail, &frames, fr.written, fr.wpos)
+      }
+    }
+    AeRec(_, _, _, _, body) => {
+      frames.push(ZcFlowFrame { is_loop: true, .. })
+      let (b1, p1) = zc_find_mut_forced(info, body, set, rp, tail, &frames, written, wpos)
+      let fr1 = frames.pop() ?: ZcFlowFrame { is_loop: true, .. }
+      if b1 {
+        (true, p1)
+      } else if fr1.reached and fr1.written and not written {
+        frames.push(ZcFlowFrame { is_loop: true, .. })
+        let res = zc_find_mut_forced(info, body, set, rp, tail, &frames, true, fr1.wpos)
+        let _ = frames.pop()
+        res
+      } else {
+        (false, None)
+      }
+    }
+    AeJump(j, _, _, _) => {
+      if j < frames.len {
+        let fi = frames.len - 1 - j
+        frames[fi].reached = true
+        if written and not frames[fi].written {
+          frames[fi].written = true
+          frames[fi].wpos = wpos
+        }
+      }
+      (false, None)
+    }
+    AeCall(_, _, _, _, body) => {
+      let (w_here, wp_here) = zc_head_write_pos(info, e, rp, tail)
+      if w_here and zc_head_mentions(e, set) {
+        return (true, wp_here)
+      }
+      let wp2 = if written { wpos } else if w_here { wp_here } else { None }
+      zc_find_mut_forced(info, body, set, rp, tail, &frames, written or w_here, wp2)
+    }
+    AeLet(_, _, rv, _, body) => {
+      let (w_here, wp_here) = zc_head_write_pos(info, e, rp, tail)
+      let is_call_rv = match rv {
+        RCall(_, _) | RPrim(_, _) | RExt(_, _) => true
+        _ => false
+      }
+      if is_call_rv and w_here and zc_head_mentions(e, set) {
+        return (true, wp_here)
+      }
+      let wp2 = if written { wpos } else if w_here { wp_here } else { None }
+      zc_find_mut_forced(info, body, set, rp, tail, &frames, written or w_here, wp2)
+    }
+    AeAssign(_, _, _, body) | AeSet(_, _, _, body) | AeDrop(_, body) => {
+      let (w_here, wp_here) = zc_head_write_pos(info, e, rp, tail)
+      let wp2 = if written { wpos } else if w_here { wp_here } else { None }
+      zc_find_mut_forced(info, body, set, rp, tail, &frames, written or w_here, wp2)
+    }
+    AeTook(_, _, body) | AeFixup(_, body) => {
+      zc_find_mut_forced(info, body, set, rp, tail, &frames, written, wpos)
+    }
+    _ => (false, None)
+  }
+}
+
+fn zc_collect_derived(info: DceInfo, root: LocalId) -> Vec<LocalId> ! Alloc {
+  var set: Vec<LocalId> = Vec.new().push(root)
+  let ri = root.raw as usize
+  if ri < info.borrowed_by.len {
+    for l in info.borrowed_by[ri] { dce_push_uniq(&set, l) }
+  }
+  set
+}
+
+fn zc_collect_derived_excluding(
+  info: DceInfo,
+  root: LocalId,
+  excl: Vec<LocalId>,
+) -> Vec<LocalId> ! Alloc {
+  var set: Vec<LocalId> = Vec.new()
+  if not excl.contains(root) { set.push(root) }
+  let ri = root.raw as usize
+  if ri < info.borrowed_by.len {
+    for cur in info.borrowed_by[ri] {
+      if not excl.contains(cur) { dce_push_uniq(&set, cur) }
+    }
+  }
+  set
+}
+
+fn zc_resolve_alias_place(info: DceInfo, root0: LocalId) -> ResolvedPlace ! Alloc {
+  var cur_root = root0
+  var chain: Vec<usize> = Vec.new()
+  var steps: usize = info.n +% 1usize
+  var seen: Vec<LocalId> = Vec.new().push(cur_root)
+  while steps > 0
+      decreases steps {
+    steps = steps - 1
+    if info.has_flag(cur_root, DCE_MUTATED) {
+      chain.reverse()
+      return ResolvedPlace { root: cur_root, chain }
+    }
+    let ci = cur_root.raw as usize
+    if ci >= info.alias_place.len {
+      chain.reverse()
+      return ResolvedPlace { root: cur_root, chain }
+    }
+    let Some(ap) = info.alias_place[ci] else {
+      chain.reverse()
+      return ResolvedPlace { root: cur_root, chain }
+    }
+    if seen.contains(ap.root) {
+      chain.reverse()
+      return ResolvedPlace { root: cur_root, chain }
+    }
+    seen.push(ap.root)
+    if ap.projs.len > 0usize { chain.push(ci) }
+    cur_root = ap.root
+  }
+  chain.reverse()
+  ResolvedPlace { root: cur_root, chain }
+}
+
+fn zc_fn_display(f: AnfFn) -> Vec<u8> ! Alloc {
+  let disp = f.display
+  var end_i = disp.len
+  for i in 0usize..disp.len {
+    if end_i == disp.len and
+      (disp[i] == b'@' or disp[i] == b'|' or disp[i] == b'[' or disp[i] == b' ') {
+      end_i = i
+    }
+  }
+  var start: usize = 0
+  for i in 0..disp.len {
+    if i < end_i and disp[i] == b':' {
+      start = i + 1
+    }
+  }
+  if start < end_i and end_i <= disp.len {
+    Vec.from_slice(disp[start..end_i])
+  } else {
+    Vec.from_slice(f.name)
+  }
+}
+
+fn zc_local_name(f: AnfFn, l: LocalId) -> Vec<u8> ! Alloc {
+  let li = l.raw as usize
+  if li < f.locals.len { Vec.from_slice(f.locals[li].name) } else { b"_".to_vec() }
+}
+
+fn zc_push_err(
+  p: AnfProgram,
+  f: AnfFn,
+  mut errs: Vec<Vec<u8>>,
+  pos: Pos?,
+  code: str,
+  msg: Vec<u8>,
+  help: str,
+) ! Alloc {
+  let q = pos ?: f.pos
+  let head = format(f"{where_(p, q)}: error[{code}]: {msg}")
+  let e = append_own_help(head, help.as_bytes())
+  if not errs.any(x => x.eq(e)) { errs.push(e) }
+}
+
+fn zc_push_note(p: AnfProgram, mut errs: Vec<Vec<u8>>, q: Pos, msg: Vec<u8>) ! Alloc {
+  let e = format(f"{where_(p, q)}: note: {msg}")
+  if errs.is_empty or not errs[errs.len - 1].eq(e) { errs.push(e) }
+}
+
+fn zc_check_cell_self_mut(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  snap: LocalId,
+  src_root0: LocalId,
+  p_use: Pos?,
+  rest: AnfExpr,
+  mut errs: Vec<Vec<u8>>,
+) ! Alloc {
+  if snap.raw as usize >= f.locals.len or info.has_flag(snap, DCE_OWNED) {
+    return
+  }
+  let ty = f.locals[snap.raw as usize].ty
+  if not is_agg_ty(ty) or anf_ty_is_large_copy_optin(p, ty) {
+    return
+  }
+  let sz = anf_ty_size_bytes(p, ty)
+  if sz <= LARGE_COPY_THRESHOLD_BYTES {
+    return
+  }
+  let src_root = zc_resolve_alias_place(info, src_root0).root
+  let snap_derived = zc_collect_derived(info, snap)
+  let src_live = zc_collect_derived_excluding(info, src_root, snap_derived)
+  var frames: Vec<ZcFlowFrame> = Vec.new()
+  let snap_rp = ResolvedPlace { root: snap, chain: Vec.new() }
+  let empty_projs: Vec<Proj> = Vec.new()
+  let (hit_self, mp_self) =
+    zc_find_mut_forced(info, rest, src_live, snap_rp, empty_projs, &frames, false, None)
+  if hit_self {
+    let sz_str = zc_fmt_bytes(sz)
+    let ty_str = ty_text(Vec.new(), ty)
+    let snap_nm = zc_local_name(f, snap)
+    let src_nm = zc_local_name(f, src_root)
+    let fnm = zc_fn_display(f)
+    zc_push_err(
+      p,
+      f,
+      &errs,
+      p_use,
+      "cost.large-copy",
+      format(
+        f"implicit copy of {sz_str} `{ty_str}` (`{snap_nm}`) in `@[zero_clone]` function `{fnm}` forced by mutation while `{src_nm}` is still live (exceeds 64 B cache-line limit)",
+      ),
+      "borrow/read before mutating, use 'std.trail', or opt in with '@[large_copy]'",
+    )
+    if let Some(mp) = mp_self {
+      zc_push_note(
+        p,
+        &errs,
+        mp,
+        format(f"`{snap_nm}` is mutated here while `{src_nm}` is still live"),
+      )
+    }
+  }
+}
+
+fn zc_emit_live_clone(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  g: usize,
+  xs: Vec<Arg>,
+  call_pos: Pos?,
+  fallback_pos: Pos?,
+  cont: AnfExpr,
+  loops: Vec<Pos?>,
+  mut errs: Vec<Vec<u8>>,
+) ! Alloc {
+  if not anf_fn_is_clone(p, g) or xs.len != 1 {
+    return
+  }
+  let GVal(ALocal(arg_l)) = xs[0] else {
+    return
+  }
+  if not info.has_flag(arg_l, DCE_OWNED) {
+    return
+  }
+  let pos = zc_best_clone_pos_fwd(f, call_pos, cont, fallback_pos)
+  let ai = arg_l.raw as usize
+  let root = if ai < info.alias_root.len { info.alias_root[ai] ?: arg_l } else { arg_l }
+  let nm = zc_local_name(f, root)
+  let fnm = zc_fn_display(f)
+  let help = "pass by read-borrow (Slice<T> / MRead), hoist scratch buffers outside loops, or transfer ownership via 'own'"
+  if not loops.is_empty {
+    zc_push_err(
+      p,
+      f,
+      &errs,
+      pos,
+      "cost.zero-clone",
+      format(
+        f"live `.clone` of `{nm}` inside a loop in `@[zero_clone]` function `{fnm}` cannot be erased to a move",
+      ),
+      help,
+    )
+    if let Some(lp) = loops[loops.len - 1] {
+      zc_push_note(p, &errs, lp, format(f"`{nm}` must stay live across iterations of this loop"))
+    }
+  } else if info.has_flag(root, DCE_READ_PARAM) {
+    zc_push_err(
+      p,
+      f,
+      &errs,
+      pos,
+      "cost.zero-clone",
+      format(
+        f"`.clone` of borrowed parameter `{nm}` in `@[zero_clone]` function `{fnm}` requires an O(N) heap copy",
+      ),
+      help,
+    )
+  } else {
+    zc_push_err(
+      p,
+      f,
+      &errs,
+      pos,
+      "cost.zero-clone",
+      format(
+        f"live `.clone` of `{nm}` in `@[zero_clone]` function `{fnm}` cannot be erased to a move because `{nm}` is still live afterward",
+      ),
+      help,
+    )
+    let set = zc_collect_derived(info, root)
+    if let Some(up) = zc_first_use_pos(cont, set) {
+      zc_push_note(p, &errs, up, format(f"`{nm}` is still used here"))
+    }
+  }
+}
+
+fn zc_check_large_copy_ty(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  snap: LocalId,
+  ty: Ty,
+  src: Place,
+  let_pos: Pos?,
+  rest: AnfExpr,
+  mut errs: Vec<Vec<u8>>,
+) ! Alloc {
+  let rp = zc_resolve_alias_place(info, src.root)
+  if is_owned(p, ty) or not is_agg_ty(ty) or not trackable_projs(src.projs) {
+    return
+  }
+  if anf_ty_is_large_copy_optin(p, ty) {
+    return
+  }
+  let sz = anf_ty_size_bytes(p, ty)
+  if sz <= LARGE_COPY_THRESHOLD_BYTES {
+    return
+  }
+  let derived = zc_collect_derived(info, snap)
+  var frames: Vec<ZcFlowFrame> = Vec.new()
+  let (hit, mut_pos) = zc_find_mut_forced(info, rest, derived, rp, src.projs, &frames, false, None)
+  if hit {
+    let sz_str = zc_fmt_bytes(sz)
+    let ty_str = ty_text(Vec.new(), ty)
+    let snap_nm = zc_local_name(f, snap)
+    let src_nm = zc_local_name(f, rp.root)
+    let fnm = zc_fn_display(f)
+    zc_push_err(
+      p,
+      f,
+      &errs,
+      let_pos,
+      "cost.large-copy",
+      format(
+        f"implicit copy of {sz_str} `{ty_str}` (`{snap_nm}`) in `@[zero_clone]` function `{fnm}` forced by later mutation of `{src_nm}` (exceeds 64 B cache-line limit)",
+      ),
+      "borrow/read before mutating, use 'std.trail', or opt in with '@[large_copy]'",
+    )
+    if let Some(mp) = mut_pos {
+      zc_push_note(
+        p,
+        &errs,
+        mp,
+        format(f"`{src_nm}` is mutated here while `{snap_nm}` is still live"),
+      )
+    }
+  }
+}
+
+fn zc_check_large_copy_bind(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  snap: LocalId,
+  src: Place,
+  let_pos: Pos?,
+  rest: AnfExpr,
+  mut errs: Vec<Vec<u8>>,
+) ! Alloc {
+  let si = snap.raw as usize
+  if si >= f.locals.len or info.has_flag(snap, DCE_OWNED) {
+    return
+  }
+  zc_check_large_copy_ty(p, f, info, snap, f.locals[si].ty, src, let_pos, rest, &errs)
+}
+
+fn zc_update_user_pos(f: AnfFn, cur: Pos?, next: Pos?) -> Pos? {
+  if let Some(q) = next {
+    if q.file == f.pos.file { Some(q) } else { cur }
+  } else {
+    cur
+  }
+}
+
+fn zc_best_clone_pos(f: AnfFn, call_pos: Pos?, fallback_pos: Pos?) -> Pos? {
+  if let Some(cp) = call_pos {
+    if cp.file == f.pos.file {
+      return Some(cp)
+    }
+  }
+  zc_update_user_pos(f, None, fallback_pos)
+}
+
+fn zc_first_user_pos(f: AnfFn, e: AnfExpr) -> Pos? {
+  let p_here: Pos? = match e {
+    AeLet(_, _, _, pos, _) | AeCall(_, _, _, pos, _) | AeAssign(_, _, pos, _) |
+    AeSet(_, _, pos, _) | AeTook(_, pos, _) | AeIf(_, pos, _, _) | AeMatch(_, pos, _, _) |
+    AeJoin(_, _, pos, _, _) | AeRec(_, _, _, pos, _) | AeJump(_, _, _, pos) | AeVal(_, pos) |
+    AeTrap(_, pos) => pos
+    _ => None
+  }
+  if let Some(q) = p_here {
+    if q.file == f.pos.file {
+      return Some(q)
+    }
+  }
+  match e {
+    AeLet(_, _, _, _, body) | AeCall(_, _, _, _, body) | AeAssign(_, _, _, body) |
+    AeSet(_, _, _, body) | AeDrop(_, body) | AeTook(_, _, body) | AeFixup(_, body) => {
+      zc_first_user_pos(f, body)
+    }
+    _ => None
+  }
+}
+
+fn zc_best_clone_pos_fwd(f: AnfFn, call_pos: Pos?, cont: AnfExpr, fallback_pos: Pos?) -> Pos? {
+  if let Some(cp) = call_pos {
+    if cp.file == f.pos.file {
+      return Some(cp)
+    }
+  }
+  if let Some(fp) = zc_first_user_pos(f, cont) {
+    Some(fp)
+  } else {
+    zc_best_clone_pos(f, call_pos, fallback_pos)
+  }
+}
+
+fn zc_walk_read_move(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  allow_lc: bool,
+  t: LocalId,
+  src: Place,
+  pos: Pos?,
+  upos: Pos?,
+  body: AnfExpr,
+  mut loops: Vec<Pos?>,
+  mut errs: Vec<Vec<u8>>,
+) -> bool ! Alloc
+  decreases (body.size, 1)
+{
+  if let AeCall(_, g, xs, pos1, cont) = body {
+    if anf_fn_is_clone(p, g) and xs.len == 1 {
+      if let GVal(ALocal(u)) = xs[0] {
+        if u == t {
+          let upos1 = zc_update_user_pos(f, upos, pos1)
+          zc_emit_live_clone(p, f, info, g, xs, pos1, upos1, cont, loops, &errs)
+          let _ = zc_walk_expr(p, f, info, allow_lc, cont, upos1, &loops, &errs)
+          return true
+        }
+      }
+    }
+  }
+  if allow_lc {
+    return false
+  }
+  match body {
+    AeLet(snap, AkVal, RUse(ALocal(u)), pos2, rest) => {
+      if u == t {
+        let upos2 = zc_update_user_pos(f, upos, pos2)
+        zc_check_large_copy_bind(
+          p,
+          f,
+          info,
+          snap,
+          src,
+          zc_best_clone_pos(f, pos, upos2),
+          rest,
+          &errs,
+        )
+        let _ = zc_walk_expr(p, f, info, allow_lc, rest, upos2, &loops, &errs)
+        return true
+      }
+    }
+    AeLet(snap, AkCell, RUse(ALocal(u)), pos2, rest) => {
+      if u == t {
+        let upos2 = zc_update_user_pos(f, upos, pos2)
+        let p_use = zc_best_clone_pos(f, pos, upos2)
+        zc_check_large_copy_bind(p, f, info, snap, src, p_use, rest, &errs)
+        zc_check_cell_self_mut(p, f, info, snap, src.root, p_use, rest, &errs)
+        let _ = zc_walk_expr(p, f, info, allow_lc, rest, upos2, &loops, &errs)
+        return true
+      }
+    }
+    AeAssign(snap, ALocal(u), pos2, rest) => {
+      if u == t {
+        let upos2 = zc_update_user_pos(f, upos, pos2)
+        let p_use = zc_best_clone_pos(f, pos2, upos2)
+        zc_check_large_copy_bind(p, f, info, snap, src, p_use, rest, &errs)
+        zc_check_cell_self_mut(p, f, info, snap, src.root, p_use, rest, &errs)
+        let _ = zc_walk_expr(p, f, info, allow_lc, rest, upos2, &loops, &errs)
+        return true
+      }
+    }
+    AeSet(dst_pl, ALocal(u), pos2, rest) => {
+      if u == t and t.raw as usize < f.locals.len {
+        let upos2 = zc_update_user_pos(f, upos, pos2)
+        zc_check_large_copy_ty(
+          p,
+          f,
+          info,
+          dst_pl.root,
+          f.locals[t.raw as usize].ty,
+          src,
+          zc_best_clone_pos(f, pos2, upos2),
+          rest,
+          &errs,
+        )
+        let _ = zc_walk_expr(p, f, info, allow_lc, rest, upos2, &loops, &errs)
+        return true
+      }
+    }
+    _ => ()
+  }
+  zc_check_large_copy_bind(p, f, info, t, src, zc_best_clone_pos(f, pos, upos), body, &errs)
+  false
+}
+
+fn zc_walk_let_val(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  allow_lc: bool,
+  t: LocalId,
+  rv: Rvalue,
+  pos: Pos?,
+  upos: Pos?,
+  body: AnfExpr,
+  mut loops: Vec<Pos?>,
+  mut errs: Vec<Vec<u8>>,
+) ! Alloc
+  decreases (body.size, 2)
+{
+  match rv {
+    RCall(g, xs) => zc_emit_live_clone(p, f, info, g, xs, pos, upos, body, loops, &errs)
+    RRead(src) | RMove(src) => {
+      if zc_walk_read_move(p, f, info, allow_lc, t, src, pos, upos, body, &loops, &errs) {
+        return
+      }
+    }
+    RUse(ALocal(v)) => {
+      if not allow_lc {
+        zc_check_large_copy_bind(
+          p,
+          f,
+          info,
+          t,
+          Place { root: v, projs: Vec.new() },
+          zc_best_clone_pos(f, pos, upos),
+          body,
+          &errs,
+        )
+      }
+    }
+    _ => ()
+  }
+  let _ = zc_walk_expr(p, f, info, allow_lc, body, upos, &loops, &errs)
+}
+
+fn zc_walk_expr(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  allow_lc: bool,
+  e: AnfExpr,
+  last_upos: Pos?,
+  mut loops: Vec<Pos?>,
+  mut errs: Vec<Vec<u8>>,
+) ! Alloc
+  decreases (e.size, 0)
+{
+  match e {
+    AeCall(_, g, xs, pos, body) => {
+      let upos = zc_update_user_pos(f, last_upos, pos)
+      zc_emit_live_clone(p, f, info, g, xs, pos, upos, body, loops, &errs)
+      let _ = zc_walk_expr(p, f, info, allow_lc, body, upos, &loops, &errs)
+    }
+    AeLet(t, AkVal, rv, pos, body) => {
+      let upos = zc_update_user_pos(f, last_upos, pos)
+      let _ = zc_walk_let_val(p, f, info, allow_lc, t, rv, pos, upos, body, &loops, &errs)
+    }
+    AeLet(snap, AkCell, RUse(ALocal(v)), pos, body) => {
+      let upos = zc_update_user_pos(f, last_upos, pos)
+      if not allow_lc {
+        let p_use = zc_best_clone_pos(f, pos, upos)
+        zc_check_large_copy_bind(
+          p,
+          f,
+          info,
+          snap,
+          Place { root: v, projs: Vec.new() },
+          p_use,
+          body,
+          &errs,
+        )
+        zc_check_cell_self_mut(p, f, info, snap, v, p_use, body, &errs)
+      }
+      let _ = zc_walk_expr(p, f, info, allow_lc, body, upos, &loops, &errs)
+    }
+    AeAssign(snap, ALocal(v), pos, body) => {
+      let upos = zc_update_user_pos(f, last_upos, pos)
+      if not allow_lc {
+        let p_use = zc_best_clone_pos(f, pos, upos)
+        zc_check_large_copy_bind(
+          p,
+          f,
+          info,
+          snap,
+          Place { root: v, projs: Vec.new() },
+          p_use,
+          body,
+          &errs,
+        )
+        zc_check_cell_self_mut(p, f, info, snap, v, p_use, body, &errs)
+      }
+      let _ = zc_walk_expr(p, f, info, allow_lc, body, upos, &loops, &errs)
+    }
+    AeSet(dst_pl, ALocal(v), pos, body) => {
+      let upos = zc_update_user_pos(f, last_upos, pos)
+      if not allow_lc and v.raw as usize < f.locals.len {
+        let p_use = zc_best_clone_pos(f, pos, upos)
+        zc_check_large_copy_ty(
+          p,
+          f,
+          info,
+          dst_pl.root,
+          f.locals[v.raw as usize].ty,
+          Place { root: v, projs: Vec.new() },
+          p_use,
+          body,
+          &errs,
+        )
+      }
+      let _ = zc_walk_expr(p, f, info, allow_lc, body, upos, &loops, &errs)
+    }
+    AeLet(_, _, _, pos, body) | AeAssign(_, _, pos, body) | AeSet(_, _, pos, body) |
+    AeTook(_, pos, body) => {
+      let _ = zc_walk_expr(
+        p,
+        f,
+        info,
+        allow_lc,
+        body,
+        zc_update_user_pos(f, last_upos, pos),
+        &loops,
+        &errs,
+      )
+    }
+    AeDrop(_, body) | AeFixup(_, body) => {
+      let _ = zc_walk_expr(p, f, info, allow_lc, body, last_upos, &loops, &errs)
+    }
+    AeIf(_, pos, a, b) => {
+      let upos = zc_update_user_pos(f, last_upos, pos)
+      let _ = zc_walk_expr(p, f, info, allow_lc, a, upos, &loops, &errs)
+      let _ = zc_walk_expr(p, f, info, allow_lc, b, upos, &loops, &errs)
+    }
+    AeMatch(_, pos, arms, d) => {
+      let upos = zc_update_user_pos(f, last_upos, pos)
+      for k in 0usize..arms.len {
+        let _ = zc_walk_expr(p, f, info, allow_lc, arms[k].anf_body, upos, &loops, &errs)
+      }
+      if let Some(ds) = d {
+        let _ = zc_walk_expr(p, f, info, allow_lc, ds, upos, &loops, &errs)
+      }
+    }
+    AeJoin(_, _, pos, jb, b) => {
+      let upos = zc_update_user_pos(f, last_upos, pos)
+      let _ = zc_walk_expr(p, f, info, allow_lc, b, upos, &loops, &errs)
+      let _ = zc_walk_expr(p, f, info, allow_lc, jb, upos, &loops, &errs)
+    }
+    AeRec(_, _, _, pos, b) => {
+      let upos = zc_update_user_pos(f, last_upos, pos)
+      loops.push(zc_best_clone_pos(f, pos, upos))
+      let _ = zc_walk_expr(p, f, info, allow_lc, b, upos, &loops, &errs)
+      let _ = loops.pop()
+    }
+    _ => ()
+  }
+}
+
+/// Check `@[zero_clone]` live-`.clone` and large-copy constraints on function `f`.
+pub fn pown_check_zero_clone(
+  p: AnfProgram,
+  f: AnfFn,
+  owned_flags: Slice<u8>,
+  allow_lc: bool,
+) -> Vec<Vec<u8>> ! Alloc {
+  let info = DceInfo.build(p, f, owned_flags, true)
+  var loops: Vec<Pos?> = Vec.new()
+  var errs: Vec<Vec<u8>> = Vec.new()
+  zc_walk_expr(p, f, info, allow_lc, f.body, None, &loops, &errs)
+  errs
+}
+
+test "zc_apart distinguishes roots, fields, and constant indices" {
+  let p0 = Place { root: lid(0u32), projs: Vec.new() }
+  let p1 = Place { root: lid(1u32), projs: Vec.new() }
+  assert_eq(zc_apart(p0, p1), true)
+  assert_eq(zc_apart(p0, p0), false)
+  let pf0 = Place { root: lid(0u32), projs: Vec.new().push(PjField(0usize)) }
+  let pf1 = Place { root: lid(0u32), projs: Vec.new().push(PjField(1usize)) }
+  assert_eq(zc_apart(pf0, pf1), true)
+  assert_eq(zc_apart(pf0, pf0), false)
+  let pi0 = Place {
+    root: lid(0u32),
+    projs: Vec.new().push(PjIndex(AConst(KInt(b"0".to_vec()), TInt(4u8)))),
+  }
+  let pi1 = Place {
+    root: lid(0u32),
+    projs: Vec.new().push(PjIndex(AConst(KInt(b"1".to_vec()), TInt(4u8)))),
+  }
+  let pidyn = Place { root: lid(0u32), projs: Vec.new().push(PjIndex(ALocal(lid(2u32)))) }
+  assert_eq(zc_apart(pi0, pi1), true)
+  assert_eq(zc_apart(pi0, pidyn), false)
+}
+
+test "zc_fmt_bytes formats byte sizes with thousands separators" {
+  assert_eq(zc_fmt_bytes(64u64).eq("64 B".as_bytes()), true)
+  assert_eq(zc_fmt_bytes(1024u64).eq("1,024 B".as_bytes()), true)
+  assert_eq(zc_fmt_bytes(1048576u64).eq("1,048,576 B".as_bytes()), true)
+}
+
+test "pown_check_zero_clone flags borrowed-parameter and live clones" {
+  let box_ty = TBox(TInt(4u8))
+  var flags: Vec<u8> = Vec.new()
+  flags.push(FN_FLAG_CLONE)
+  flags.push(FN_FLAG_ZERO_CLONE)
+  let prog = AnfProgram {
+    main: 1usize,
+    files: Vec.new().push(b"t.gl".to_vec()),
+    adts: Vec.new(),
+    adt_keys: IndexMap.new(),
+    check_ids: Vec.new(),
+    consts: Vec.new(),
+    statics: Vec.new(),
+    aborts: Vec.new(),
+    tail_calls: Vec.new(),
+    fns: Vec.new(),
+    copy_params: Vec.new(),
+    fn_flags: flags,
+  }
+  var locs: Vec<LocalDecl> = Vec.new()
+  locs.push(LocalDecl { name: b"x".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"y".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  let pos0 = Pos { file: 0u32, line: 10u32, col: 3u32, start: 0u32, end: 0u32, ids: 0u32 }
+  let body = AeCall(
+    lid(1u32),
+    0usize,
+    Vec.new().push(GVal(ALocal(lid(0u32)))),
+    Some(pos0),
+    AeVal(ALocal(lid(1u32)), Some(pos0)),
+  )
+  let f = AnfFn {
+    g: 1usize,
+    name: b"hot".to_vec(),
+    display: b"mod:hot@1".to_vec(),
+    params: Vec.new().push(Param { l: lid(0u32), mode: 0u8 }),
+    ret: box_ty,
+    locals: locs,
+    pos: pos0,
+    consts: Vec.new(),
+    body,
+  }
+  let errs = pown_check_zero_clone(prog, f, Vec.filled(2usize, OP_OWNED), false)
+  assert_eq(errs.len, 1usize)
+  assert_eq(errs[0].contains_bytes("cost.zero-clone".as_bytes()), true)
+  assert_eq(errs[0].contains_bytes("borrowed parameter".as_bytes()), true)
+}

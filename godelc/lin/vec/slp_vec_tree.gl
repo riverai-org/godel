@@ -1,0 +1,5026 @@
+//! Bottom-up Tree-SLP vectorizer: isomorphic & alternate-opcode DAG builder,
+//! cost model, CSE vector emitter, multi-seed store-bundle discovery,
+//! homogeneous aggregate constructor seeds, and horizontal reduction roots.
+//!
+//! Discovers three seed classes per basic block:
+//! 1. Contiguous 2x 64-bit or 4x 32-bit `TySlice` `SStore` bundles (including
+//!    out-of-order and interleaved multi-row bundles sharing internal defs).
+//! 2. Horizontal associative reduction roots (`+%`, `^`, `|`, `&`, exact 2-lane
+//!    `f64` `+`, and balanced 4-lane `f32` `+`).
+//! 3. Homogeneous `RStruct` / `RArray` / `RTuple` constructor fields when deep
+//!    vector trees amortize pack/extract overhead under the cost model.
+module godelc.lin.vec.slp_vec_tree
+import std.idx.{Id, IndexVec}
+import std.seq
+import std.slice.*
+import std.vec.*
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.linir.{
+  ALit,
+  AVar,
+  LitFloat,
+  LitInt,
+  OAtom,
+  OpSimdStore,
+  PField,
+  PIndex,
+  RArray,
+  RCall,
+  RExt,
+  RLit,
+  RMove,
+  RPrim,
+  RRead,
+  RStruct,
+  RTuple,
+  SDrop,
+  SFor,
+  SJoin,
+  SLet,
+  SStore,
+  SVar,
+  TCase,
+  TContinue,
+  TJump,
+  TLoop,
+  TRet,
+  TTrap,
+  TYield,
+  TyVec,
+}
+import godelc.lin.ir.util as U
+import godelc.lin.vec.slp_vec_core as C
+import godelc.lin.vec.slp_vec_core.{SaInt, SaVar}
+
+/// One node in a bottom-up SLP vector DAG.
+pub enum SlpNodeKind {
+  SnSplat(a: C.SlpAtom)
+  SnLoad(sl: L.VarId, idx: C.SlpAtom)
+  SnLoadWidenU8I32(sl: L.VarId, idx: C.SlpAtom)
+  SnBin(op: L.PrimOp, l: usize, r: usize)
+  SnAltBin(base_op: L.PrimOp, sub_mask: u8, l: usize, r: usize)
+  SnShift(op: L.PrimOp, c: usize, sh: C.SlpAtom)
+  SnUn(op: L.PrimOp, c: usize)
+  SnPack(lanes: Vec<C.SlpAtom>)
+} deriving(Clone)
+
+/// Recorded scalar load consumed by an `SnLoad` node (for per-index dependence checks).
+struct SlpLoadRec {
+  si: usize
+  sl: L.VarId
+  idx: C.SlpIdx
+} deriving(Copy, Eq, Clone)
+
+/// Bottom-up SLP DAG with cost, memory-epoch, and consumed-load accounting.
+pub struct SlpTree {
+  nodes: Vec<SlpNodeKind>
+  used_stmts: Vec<usize>
+  load_recs: Vec<SlpLoadRec>
+  n_loads: u32 = 0u32
+  n_arith: u32 = 0u32
+  n_alt: u32 = 0u32
+  n_packs: u32 = 0u32
+  n_const_packs: u32 = 0u32
+  scalar_cost: u32 = 0u32
+  vec_cost: u32 = 0u32
+  max_load_ep: u32 = 0u32
+} deriving(Clone)
+
+impl SlpTree {
+  /// Create an empty `SlpTree`.
+  pub fn new() -> SlpTree ! Alloc {
+    SlpTree { nodes: Vec.new(), used_stmts: Vec.new(), load_recs: Vec.new(), .. }
+  }
+
+  /// True iff `self` contains a 16-byte widening `u8 -> i32` SIMD load (`SnLoadWidenU8I32`).
+  fn has_widen_u8_load(self) -> bool = self.nodes.any(n => n is SnLoadWidenU8I32(_, _))
+
+  /// Record a unique consumed statement index.
+  fn add_used(mut self, si: usize) ! Alloc {
+    if not self.used_stmts.any(x => x == si) { self.used_stmts.push(si) }
+  }
+
+  /// Record all statement indices in `sis` as consumed.
+  fn add_used_all(mut self, sis: Vec<usize>) ! Alloc {
+    for si in sis { self.add_used(si) }
+  }
+
+  /// Snapshot tree sizes for transactional rollback when a sub-tree fails.
+  fn checkpoint(self) -> SlpTreeSnap {
+    SlpTreeSnap {
+      n_nodes: self.nodes.len,
+      n_used: self.used_stmts.len,
+      n_lrecs: self.load_recs.len,
+      n_loads: self.n_loads,
+      n_arith: self.n_arith,
+      n_alt: self.n_alt,
+      n_packs: self.n_packs,
+      n_const_packs: self.n_const_packs,
+      scalar_cost: self.scalar_cost,
+      vec_cost: self.vec_cost,
+      max_load_ep: self.max_load_ep,
+    }
+  }
+
+  /// Roll back speculative node additions to `snap`.
+  fn rollback(mut self, snap: SlpTreeSnap) {
+    while self.nodes.len > snap.n_nodes
+        decreases self.nodes.len {
+      let _ = self.nodes.pop()
+    }
+    while self.used_stmts.len > snap.n_used
+        decreases self.used_stmts.len {
+      let _ = self.used_stmts.pop()
+    }
+    while self.load_recs.len > snap.n_lrecs
+        decreases self.load_recs.len {
+      let _ = self.load_recs.pop()
+    }
+    self.n_loads = snap.n_loads
+    self.n_arith = snap.n_arith
+    self.n_alt = snap.n_alt
+    self.n_packs = snap.n_packs
+    self.n_const_packs = snap.n_const_packs
+    self.scalar_cost = snap.scalar_cost
+    self.vec_cost = snap.vec_cost
+    self.max_load_ep = snap.max_load_ep
+  }
+
+  /// Baseline profitability gate for loop-accumulator and pure store-root trees.
+  fn is_profitable(self) -> bool {
+    if self.n_loads >= 1u32 and self.n_packs == 0u32 {
+      return true
+    }
+    if self.n_arith >= 2u32 and self.n_packs <= 1u32 {
+      return self.vec_cost < self.scalar_cost or self.scalar_cost == 0u32
+    }
+    false
+  }
+
+  /// Cost-model profitability gate for `n_roots` contiguous `OpSimdStore` roots.
+  /// Accounts for runtime bounds-guard, non-contiguous pack, and branch overhead.
+  fn is_profitable_store(self, width: u32, n_roots: u32, is_float: bool, checked: bool) -> bool {
+    if n_roots == 0u32 {
+      return false
+    }
+    let chk_sc_bonus = if checked and width >= 4u32 {
+      (n_roots +% self.n_loads) *% 4u32
+    } else {
+      0u32
+    }
+    let sc = self.scalar_cost +% 2u32 *% width *% n_roots +% chk_sc_bonus
+    let guard_c = if checked { (n_roots +% self.n_loads) *% 3u32 +% 4u32 } else { 0u32 }
+    let vc = self.vec_cost +% 2u32 *% n_roots +% guard_c
+    if self.n_packs == 0u32 and
+      (self.n_loads >= 1u32 or self.n_const_packs >= 1u32 or self.n_arith >= 1u32) {
+      return vc < sc
+    }
+    if self.n_loads == 0u32 and self.n_alt > 0u32 and self.n_arith <= self.n_alt +% 2u32 {
+      if is_float and
+        not checked and
+          self.n_alt == n_roots and
+            self.n_arith >= 3u32 *% n_roots and self.n_packs <= 2u32 and vc <= sc {
+        return true
+      }
+      return false
+    }
+    if is_float and self.n_alt >= 2u32 and n_roots >= 2u32 and self.n_packs <= 2u32 and vc <= sc {
+      return true
+    }
+    let min_arith: u32 = if self.n_packs > 0u32 and not is_float {
+      3u32
+    } else if (self.n_loads >= 1u32 or width >= 4u32) and self.n_packs <= 1u32 {
+      1u32
+    } else if self.n_packs > 0u32 {
+      3u32
+    } else {
+      2u32
+    }
+    self.n_arith >= min_arith and vc +% 2u32 <= sc
+  }
+
+  /// Cost-model profitability gate for `n_roots` extracted aggregate constructor roots.
+  fn is_profitable_extract(self, width: u32, n_roots: u32) -> bool {
+    if n_roots == 0u32 or self.n_arith < 3u32 *% n_roots and self.n_loads == 0u32 {
+      return false
+    }
+    let ext_cost = (2u32 *% width +% 2u32) *% n_roots
+    self.vec_cost +% ext_cost +% 4u32 <= self.scalar_cost
+  }
+
+  /// Cost-model profitability gate for a horizontal reduction across `k_vecs` vectors.
+  fn is_profitable_reduce(self, width: u32, k_vecs: u32, use_hsum: bool) -> bool {
+    if k_vecs == 0u32 or self.n_loads == 0u32 and self.n_arith < 4u32 {
+      return false
+    }
+    if self.n_packs > 0u32 and self.n_loads == 0u32 and self.n_arith < 4u32 {
+      return false
+    }
+    let n_terms = k_vecs *% width
+    let sc = self.scalar_cost +% 2u32 *% (if n_terms > 0u32 { n_terms -% 1u32 } else { 0u32 })
+    let fold_c = if k_vecs > 1u32 { 2u32 *% (k_vecs -% 1u32) } else { 0u32 }
+    let horiz_c = if use_hsum { 6u32 } else { 3u32 *% width +% 4u32 }
+    self.vec_cost +% fold_c +% horiz_c +% 2u32 <= sc
+  }
+}
+
+struct SlpTreeSnap {
+  n_nodes: usize
+  n_used: usize
+  n_lrecs: usize
+  n_loads: u32
+  n_arith: u32
+  n_alt: u32
+  n_packs: u32
+  n_const_packs: u32
+  scalar_cost: u32
+  vec_cost: u32
+  max_load_ep: u32
+} deriving(Copy, Eq, Clone)
+
+fn all_same_atom(lanes: Vec<C.SlpAtom>) -> bool {
+  if lanes.is_empty {
+    return false
+  }
+  lanes[1..].all(a => a == lanes[0])
+}
+
+fn all_const_atoms(lanes: Vec<C.SlpAtom>) -> bool = lanes.all(a => a.is_const())
+
+fn resolve_copy_atom(a: C.SlpAtom, stmts: Vec<L.Stmt>, defs: C.SlpBlockDefs) -> C.SlpAtom {
+  var cur = a
+  var max_si: usize = stmts.len
+  while max_si > 0
+      invariant max_si <= stmts.len
+      decreases max_si {
+    let SaVar(v) = cur else {
+      return cur
+    }
+    let vi = U.lin_var_idx(v)
+    if vi >= defs.has_def.len or vi >= defs.def_si.len or defs.has_def[vi] == 0u8 {
+      return cur
+    }
+    let si = defs.def_si[vi]
+    if si >= max_si {
+      return cur
+    }
+    max_si = si
+    match stmts[si] {
+      SLet(_, RRead(pl), _) | SLet(_, RMove(pl), _) | SVar(_, RRead(pl), _) |
+      SVar(_, RMove(pl), _) if pl.projs.len == 0 => {
+        let ri = U.lin_var_idx(pl.root)
+        if ri < defs.fn_muts.len and defs.fn_muts[ri] == 0u8 {
+          cur = .SaVar(pl.root)
+        } else {
+          return cur
+        }
+      }
+      SLet(_, RLit(l), _) | SVar(_, RLit(l), _) => {
+        return C.SlpAtom.from_lit(l) ?: cur
+      }
+      _ => {
+        return cur
+      }
+    }
+  }
+  cur
+}
+
+fn get_lane_def(a: C.SlpAtom, stmts: Vec<L.Stmt>, defs: C.SlpBlockDefs) -> usize? {
+  let SaVar(v) = a else {
+    return None
+  }
+  let vi = U.lin_var_idx(v)
+  if vi < defs.has_def.len and vi < defs.def_si.len and defs.has_def[vi] != 0u8 {
+    let si = defs.def_si[vi]
+    if si < stmts.len { Some(si) } else { None }
+  } else {
+    None
+  }
+}
+
+fn bin_op_cost(op: L.PrimOp) -> u32 {
+  if op == .OpDiv { 6u32 } else { 2u32 }
+}
+
+fn un_op_cost(op: L.PrimOp) -> u32 {
+  if op == .OpSqrt { 6u32 } else { 2u32 }
+}
+
+fn tree_buf_elem_lane(vars: IndexVec<L.VarTag, L.VarDecl>, sr: L.VarId) -> C.SlpLaneTy? {
+  if let Some(lt) = C.slp_slice_elem_lane(vars, sr) {
+    return Some(lt)
+  }
+  let sri = U.lin_var_idx(sr)
+  if sri >= vars.elems.len {
+    return None
+  }
+  match vars.elems[sri].ty {
+    TyVec(et) => C.SlpLaneTy.from_ty(et)
+    _ => None
+  }
+}
+
+fn try_match_load_bundle(
+  lanes: Vec<C.SlpAtom>,
+  stmts: Vec<L.Stmt>,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  dst_sl_opt: L.VarId?,
+  allow_same_dst: bool,
+  min_ep: u32,
+  max_ep: u32,
+  ignore_ep: bool,
+  defs: C.SlpBlockDefs,
+) -> (L.VarId, C.SlpAtom, Vec<SlpLoadRec>, u32)? ! Alloc {
+  if lanes.len < 2 {
+    return None
+  }
+  var recs: Vec<SlpLoadRec> = Vec.with_capacity(lanes.len)
+  var src_sl: L.VarId = Id.of(0)
+  var idx0_atom: C.SlpAtom = .SaUnit
+  var idx0_key: C.SlpIdx = C.SlpIdx.const_of(0i64)
+  var max_ep_seen: u32 = 0u32
+  var ep0: u32 = 0u32
+  for k in 0..lanes.len {
+    let Some(si) = get_lane_def(lanes[k], stmts, defs) else {
+      return None
+    }
+    let SaVar(v) = lanes[k] else {
+      return None
+    }
+    let di = U.lin_var_idx(v)
+    if si >= stmts.len or di >= defs.def_ep.len {
+      return None
+    }
+    let ep = defs.def_ep[di]
+    if not ignore_ep and (ep < min_ep or ep > max_ep) {
+      return None
+    }
+    let pl = match stmts[si] {
+      SLet(_, RRead(p), _) | SVar(_, RRead(p), _) => p.clone()
+      _ => {
+        return None
+      }
+    }
+    if pl.projs.len != 1 {
+      return None
+    }
+    let PIndex(ia, _) = pl.projs[0] else {
+      return None
+    }
+    let Some(idx_a) = C.SlpAtom.from_atom(ia) else {
+      return None
+    }
+    let Some(ik) = C.SlpIdx.of_slp_atom(idx_a, defs.idx_known, defs.idx_tab) else {
+      return None
+    }
+    if k == 0 {
+      src_sl = pl.root
+      idx0_atom = idx_a
+      idx0_key = ik
+      ep0 = ep
+      let Some(et) = tree_buf_elem_lane(vars, src_sl) else {
+        return None
+      }
+      if et.width() as usize != lanes.len {
+        return None
+      }
+      if let Some(dst_sl) = dst_sl_opt {
+        if src_sl == dst_sl and not allow_same_dst {
+          return None
+        }
+        if src_sl != dst_sl and
+          not ignore_ep and not C.slp_slices_disjoint(dst_sl, src_sl, param_mode) {
+          return None
+        }
+      }
+    } else if pl.root != src_sl or
+      not ignore_ep and ep != ep0 or not idx0_key.is_next(ik, k as i64) {
+      return None
+    }
+    if ep > max_ep_seen {
+      max_ep_seen = ep
+    }
+    recs.push(SlpLoadRec { si, sl: src_sl, idx: ik })
+  }
+  Some((src_sl, idx0_atom, recs, max_ep_seen))
+}
+
+fn try_match_widen_u8_load_bundle(
+  lanes: Vec<C.SlpAtom>,
+  lane_ty: C.SlpLaneTy,
+  stmts: Vec<L.Stmt>,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  dst_sl_opt: L.VarId?,
+  allow_same_dst: bool,
+  min_ep: u32,
+  max_ep: u32,
+  ignore_ep: bool,
+  defs: C.SlpBlockDefs,
+) -> (L.VarId, C.SlpAtom, Vec<SlpLoadRec>, Vec<usize>, u32)? ! Alloc {
+  if lane_ty != .LtI32 and lane_ty != .LtU32 or lanes.len != 4 {
+    return None
+  }
+  var recs: Vec<SlpLoadRec> = Vec.with_capacity(4)
+  var conv_sis: Vec<usize> = Vec.with_capacity(4)
+  var src_sl: L.VarId = Id.of(0)
+  var idx0_atom: C.SlpAtom = .SaUnit
+  var idx0_key: C.SlpIdx = C.SlpIdx.const_of(0i64)
+  var max_ep_seen: u32 = 0u32
+  var ep0: u32 = 0u32
+  for k in 0..4 {
+    let Some(csi) = get_lane_def(lanes[k], stmts, defs) else {
+      return None
+    }
+    if csi >= stmts.len {
+      return None
+    }
+    let SLet(_, RPrim(cop, cxs), _) = stmts[csi] else {
+      return None
+    }
+    if cop != .OpConv and cop != .OpTrunc or cxs.len != 1 {
+      return None
+    }
+    let OAtom(AVar(bv)) = cxs[0] else {
+      return None
+    }
+    let bvi = U.lin_var_idx(bv)
+    if bvi >= vars.elems.len or vars.elems[bvi].ty != L.Ty.TyInt(.TU8) {
+      return None
+    }
+    let Some(lsi) = get_lane_def(.SaVar(bv), stmts, defs) else {
+      return None
+    }
+    if lsi >= csi or lsi >= stmts.len or bvi >= defs.def_ep.len {
+      return None
+    }
+    let ep = defs.def_ep[bvi]
+    if not ignore_ep and (ep < min_ep or ep > max_ep) {
+      return None
+    }
+    let SLet(_, RRead(pl), _) = stmts[lsi] else {
+      return None
+    }
+    if pl.projs.len != 1 {
+      return None
+    }
+    let PIndex(ia, _) = pl.projs[0] else {
+      return None
+    }
+    let Some(idx_a) = C.SlpAtom.from_atom(ia) else {
+      return None
+    }
+    let Some(ik) = C.SlpIdx.of_slp_atom(idx_a, defs.idx_known, defs.idx_tab) else {
+      return None
+    }
+    if k == 0 {
+      src_sl = pl.root
+      idx0_atom = idx_a
+      idx0_key = ik
+      ep0 = ep
+      let sri = U.lin_var_idx(src_sl)
+      if sri >= vars.elems.len or vars.elems[sri].ty != L.Ty.TySlice(L.Ty.TyInt(.TU8)) {
+        return None
+      }
+      if let Some(dst_sl) = dst_sl_opt {
+        if src_sl == dst_sl and not allow_same_dst {
+          return None
+        }
+        if src_sl != dst_sl and
+          not ignore_ep and not C.slp_slices_disjoint(dst_sl, src_sl, param_mode) {
+          return None
+        }
+      }
+    } else if pl.root != src_sl or
+      not ignore_ep and ep != ep0 or not idx0_key.is_next(ik, k as i64) {
+      return None
+    }
+    if ep > max_ep_seen {
+      max_ep_seen = ep
+    }
+    recs.push(SlpLoadRec { si: lsi, sl: src_sl, idx: ik })
+    conv_sis.push(csi)
+  }
+  Some((src_sl, idx0_atom, recs, conv_sis, max_ep_seen))
+}
+
+/// Match a constant 32-bit unsigned rotation idiom `(x << R) | (x >> (32 - R))`
+/// (or `^` with operands in either order) at statement `si`.
+fn match_u32_rot_idiom(
+  si: usize,
+  stmts: Vec<L.Stmt>,
+  defs: C.SlpBlockDefs,
+) -> (C.SlpAtom, u64, usize, usize)? {
+  if si >= stmts.len {
+    return None
+  }
+  let (op, a0, a1) = match stmts[si] {
+    SLet(_, RPrim(o, xs), _) | SVar(_, RPrim(o, xs), _) if xs.len == 2 => {
+      match (xs[0], xs[1]) {
+        (OAtom(x0), OAtom(x1)) => {
+          let (Some(sa0), Some(sa1)) = (C.SlpAtom.from_atom(x0), C.SlpAtom.from_atom(x1)) else {
+            return None
+          }
+          (o, sa0, sa1)
+        }
+        _ => {
+          return None
+        }
+      }
+    }
+    _ => {
+      return None
+    }
+  }
+  if op != .OpOr and op != .OpXor {
+    return None
+  }
+  let Some(s0) = get_lane_def(a0, stmts, defs) else {
+    return None
+  }
+  let Some(s1) = get_lane_def(a1, stmts, defs) else {
+    return None
+  }
+  if s0 >= si or s1 >= si or s0 >= stmts.len or s1 >= stmts.len {
+    return None
+  }
+  let SLet(_, RPrim(op0, p0), _) = stmts[s0] else {
+    return None
+  }
+  let SLet(_, RPrim(op1, p1), _) = stmts[s1] else {
+    return None
+  }
+  if p0.len != 2 or p1.len != 2 {
+    return None
+  }
+  let (OAtom(b0), OAtom(c0), OAtom(b1), OAtom(c1)) = (p0[0], p0[1], p1[0], p1[1]) else {
+    return None
+  }
+  let (Some(sb0), Some(sc0), Some(sb1), Some(sc1)) = (
+    C.SlpAtom.from_atom(b0),
+    C.SlpAtom.from_atom(c0),
+    C.SlpAtom.from_atom(b1),
+    C.SlpAtom.from_atom(c1),
+  ) else {
+    return None
+  }
+  if resolve_copy_atom(sb0, stmts, defs) != resolve_copy_atom(sb1, stmts, defs) {
+    return None
+  }
+  let (Some(k0), Some(k1)) = (sc0.shift_const(), sc1.shift_const()) else {
+    return None
+  }
+  if op0 == .OpShl and op1 == .OpShr and k0 > 0u64 and k0 < 32u64 and k0 +% k1 == 32u64 {
+    return Some((sb0, k0, s0, s1))
+  }
+  if op0 == .OpShr and op1 == .OpShl and k1 > 0u64 and k1 < 32u64 and k0 +% k1 == 32u64 {
+    return Some((sb0, k1, s0, s1))
+  }
+  None
+}
+
+fn try_match_rot_idiom_bundle(
+  lanes: Vec<C.SlpAtom>,
+  lane_ty: C.SlpLaneTy,
+  stmts: Vec<L.Stmt>,
+  defs: C.SlpBlockDefs,
+) -> (C.SlpAtom, Vec<C.SlpAtom>, Vec<usize>)? ! Alloc {
+  if lane_ty != .LtU32 or lanes.len != 4 {
+    return None
+  }
+  var args: Vec<C.SlpAtom> = Vec.with_capacity(4)
+  var sis: Vec<usize> = Vec.with_capacity(12)
+  var rot0: u64 = 0u64
+  for k in 0..4 {
+    let Some(si) = get_lane_def(lanes[k], stmts, defs) else {
+      return None
+    }
+    let Some((src, r, s0, s1)) = match_u32_rot_idiom(si, stmts, defs) else {
+      return None
+    }
+    if k == 0 {
+      rot0 = r
+    } else if r != rot0 {
+      return None
+    }
+    args.push(src)
+    sis.push(si)
+    sis.push(s0)
+    sis.push(s1)
+  }
+  Some((SaInt(.TU32, false, rot0), args, sis))
+}
+
+fn try_match_shift_bundle(
+  lanes: Vec<C.SlpAtom>,
+  lane_ty: C.SlpLaneTy,
+  stmts: Vec<L.Stmt>,
+  defs: C.SlpBlockDefs,
+) -> (L.PrimOp, Vec<C.SlpAtom>, C.SlpAtom, Vec<usize>)? ! Alloc {
+  if lanes.len < 2 {
+    return None
+  }
+  var sis: Vec<usize> = Vec.with_capacity(lanes.len)
+  var srcs: Vec<C.SlpAtom> = Vec.with_capacity(lanes.len)
+  var op0: L.PrimOp = .OpShl
+  var sh0: C.SlpAtom = .SaUnit
+  for k in 0..lanes.len {
+    let Some(si) = get_lane_def(lanes[k], stmts, defs) else {
+      return None
+    }
+    if si >= stmts.len {
+      return None
+    }
+    let SLet(_, RPrim(op, xs), _) = stmts[si] else {
+      return None
+    }
+    if xs.len != 2 {
+      return None
+    }
+    let (OAtom(x0), OAtom(x1)) = (xs[0], xs[1]) else {
+      return None
+    }
+    let (Some(a0), Some(a1_raw)) = (C.SlpAtom.from_atom(x0), C.SlpAtom.from_atom(x1)) else {
+      return None
+    }
+    let a1 = resolve_copy_atom(a1_raw, stmts, defs)
+    if k == 0 {
+      if not lane_ty.shift_atom_ok(op, a1) {
+        return None
+      }
+      op0 = op
+      sh0 = a1
+    } else if op != op0 or a1 != sh0 {
+      return None
+    }
+    sis.push(si)
+    srcs.push(a0)
+  }
+  Some((op0, srcs, sh0, sis))
+}
+
+fn reorder_comm_operands(
+  op: L.PrimOp,
+  mut lhs: Vec<C.SlpAtom>,
+  mut rhs: Vec<C.SlpAtom>,
+  stmts: Vec<L.Stmt>,
+  defs: C.SlpBlockDefs,
+)
+  requires lhs.len == rhs.len
+  ensures len_eq: lhs.len == old(lhs).len and rhs.len == old(rhs).len
+{
+  if not C.slp_prim_is_comm(op) or lhs.len < 2 {
+    return ()
+  }
+  let l0 = resolve_copy_atom(lhs[0], stmts, defs)
+  let r0 = resolve_copy_atom(rhs[0], stmts, defs)
+  let n = lhs.len
+  for k in 1..n
+      invariant lhs.len == n and rhs.len == n {
+    let lk = resolve_copy_atom(lhs[k], stmts, defs)
+    let rk = resolve_copy_atom(rhs[k], stmts, defs)
+    if lk != l0 and rk == l0 or rk != r0 and lk == r0 {
+      let tmp = lhs[k]
+      lhs[k] = rhs[k]
+      rhs[k] = tmp
+    }
+  }
+}
+
+fn try_match_bin_bundle(
+  lanes: Vec<C.SlpAtom>,
+  lane_ty: C.SlpLaneTy,
+  stmts: Vec<L.Stmt>,
+  defs: C.SlpBlockDefs,
+) -> (L.PrimOp, Vec<C.SlpAtom>, Vec<C.SlpAtom>, Vec<usize>)? ! Alloc {
+  if lanes.len < 2 {
+    return None
+  }
+  var sis: Vec<usize> = Vec.with_capacity(lanes.len)
+  var lhs: Vec<C.SlpAtom> = Vec.with_capacity(lanes.len)
+  var rhs: Vec<C.SlpAtom> = Vec.with_capacity(lanes.len)
+  var op0: L.PrimOp = .OpAdd
+  for k in 0..lanes.len {
+    let Some(si) = get_lane_def(lanes[k], stmts, defs) else {
+      return None
+    }
+    if si >= stmts.len {
+      return None
+    }
+    let SLet(_, RPrim(op, xs), _) = stmts[si] else {
+      return None
+    }
+    if xs.len != 2 {
+      return None
+    }
+    let (OAtom(x0), OAtom(x1)) = (xs[0], xs[1]) else {
+      return None
+    }
+    let (Some(a0), Some(a1)) = (C.SlpAtom.from_atom(x0), C.SlpAtom.from_atom(x1)) else {
+      return None
+    }
+    if k == 0 {
+      if not lane_ty.bin_ok(op) {
+        return None
+      }
+      op0 = op
+    } else if op != op0 {
+      return None
+    }
+    sis.push(si)
+    lhs.push(a0)
+    rhs.push(a1)
+  }
+  if lhs.len == rhs.len {
+    reorder_comm_operands(op0, &lhs, &rhs, stmts, defs)
+  }
+  Some((op0, lhs, rhs, sis))
+}
+
+/// Match an alternate-opcode `add`/`sub` butterfly bundle across `lanes`.
+fn try_match_alt_bin_bundle(
+  lanes: Vec<C.SlpAtom>,
+  lane_ty: C.SlpLaneTy,
+  stmts: Vec<L.Stmt>,
+  defs: C.SlpBlockDefs,
+) -> (L.PrimOp, u8, Vec<C.SlpAtom>, Vec<C.SlpAtom>, Vec<usize>)? ! Alloc {
+  if lanes.len < 2 or lanes.len > 4 {
+    return None
+  }
+  var sis: Vec<usize> = Vec.with_capacity(lanes.len)
+  var lhs: Vec<C.SlpAtom> = Vec.with_capacity(lanes.len)
+  var rhs: Vec<C.SlpAtom> = Vec.with_capacity(lanes.len)
+  var op0: L.PrimOp = .OpAdd
+  var sub_mask: u8 = 0u8
+  var saw_diff = false
+  for k in 0..lanes.len {
+    let Some(si) = get_lane_def(lanes[k], stmts, defs) else {
+      return None
+    }
+    if si >= stmts.len {
+      return None
+    }
+    let SLet(_, RPrim(op, xs), _) = stmts[si] else {
+      return None
+    }
+    if xs.len != 2 {
+      return None
+    }
+    let (OAtom(x0), OAtom(x1)) = (xs[0], xs[1]) else {
+      return None
+    }
+    let (Some(a0), Some(a1)) = (C.SlpAtom.from_atom(x0), C.SlpAtom.from_atom(x1)) else {
+      return None
+    }
+    if k == 0 {
+      if not lane_ty.alt_bin_ok(
+        op,
+        if lane_ty.is_sub_op(op) { lane_ty.alt_base_op() } else { op },
+      ) {
+        let other = if lane_ty.is_float() { L.PrimOp.OpSub } else { L.PrimOp.OpSubWrap }
+        if not lane_ty.alt_bin_ok(op, other) {
+          return None
+        }
+      }
+      op0 = op
+    } else if op != op0 {
+      if not lane_ty.alt_bin_ok(op0, op) {
+        return None
+      }
+      saw_diff = true
+    }
+    if lane_ty.is_sub_op(op) {
+      sub_mask = sub_mask | (1u8 << (k as u8))
+    }
+    sis.push(si)
+    lhs.push(a0)
+    rhs.push(a1)
+  }
+  if not saw_diff {
+    return None
+  }
+  Some((lane_ty.alt_base_op(), sub_mask, lhs, rhs, sis))
+}
+
+fn try_match_un_bundle(
+  lanes: Vec<C.SlpAtom>,
+  lane_ty: C.SlpLaneTy,
+  stmts: Vec<L.Stmt>,
+  defs: C.SlpBlockDefs,
+) -> (L.PrimOp, Vec<C.SlpAtom>, Vec<usize>)? ! Alloc {
+  if lanes.len < 2 {
+    return None
+  }
+  var sis: Vec<usize> = Vec.with_capacity(lanes.len)
+  var args: Vec<C.SlpAtom> = Vec.with_capacity(lanes.len)
+  var op0: L.PrimOp = .OpNeg
+  for k in 0..lanes.len {
+    let Some(si) = get_lane_def(lanes[k], stmts, defs) else {
+      return None
+    }
+    if si >= stmts.len {
+      return None
+    }
+    let SLet(_, RPrim(op, xs), _) = stmts[si] else {
+      return None
+    }
+    if xs.len != 1 {
+      return None
+    }
+    let OAtom(x0) = xs[0] else {
+      return None
+    }
+    let Some(a0) = C.SlpAtom.from_atom(x0) else {
+      return None
+    }
+    if k == 0 {
+      if not lane_ty.un_ok(op) {
+        return None
+      }
+      op0 = op
+    } else if op != op0 {
+      return None
+    }
+    sis.push(si)
+    args.push(a0)
+  }
+  Some((op0, args, sis))
+}
+
+struct SlpLaneKey {
+  n: u8
+  a0: C.SlpAtom
+  a1: C.SlpAtom
+  a2: C.SlpAtom
+  a3: C.SlpAtom
+} deriving(Copy, Eq)
+
+struct SlpTreeMemo {
+  key: SlpLaneKey
+  res: usize?
+} deriving(Copy, Eq)
+
+fn make_lane_key(lanes: Vec<C.SlpAtom>) -> SlpLaneKey? {
+  let z = C.SlpAtom.SaVar(Id.of(0usize))
+  if lanes.len == 2 {
+    Some({ n: 2u8, a0: lanes[0], a1: lanes[1], a2: z, a3: z })
+  } else if lanes.len == 4 {
+    Some({ n: 4u8, a0: lanes[0], a1: lanes[1], a2: lanes[2], a3: lanes[3] })
+  } else {
+    None
+  }
+}
+
+fn bundle_max_si(sis: Vec<usize>, max_si: usize) -> usize?
+  ensures bound: match result {
+    Some(m) => m < max_si
+    None => true
+  }
+{
+  if sis.len == 0 or max_si == 0 {
+    return None
+  }
+  var best: usize = 0
+  for si in sis
+      invariant best < max_si {
+    if si >= max_si {
+      return None
+    }
+    if si > best {
+      best = si
+    }
+  }
+  Some(best)
+}
+
+struct SlpBuildCfg {
+  lane_ty: C.SlpLaneTy
+  dst_sl_opt: L.VarId?
+  allow_same_dst: bool
+  min_ep: u32
+  max_ep: u32
+  ignore_ep: bool
+  allow_pack: bool
+  allow_alt: bool
+  max_packs: u32
+} deriving(Copy, Clone)
+
+fn memo_lookup(memo: Vec<SlpTreeMemo>, key_opt: SlpLaneKey?) -> (bool, usize?) {
+  if let Some(key) = key_opt {
+    for e in memo {
+      if e.key == key {
+        return (true, e.res)
+      }
+    }
+  }
+  (false, None)
+}
+
+fn memo_store(mut memo: Vec<SlpTreeMemo>, key_opt: SlpLaneKey?, res: usize?) ! Alloc {
+  if let Some(key) = key_opt { memo.push({ key, res }) }
+}
+
+/// Roll back speculative DAG nodes and corresponding memo entries to `(snap, saved_memo)`.
+fn rollback_tree_and_memo(
+  mut tree: SlpTree,
+  snap: SlpTreeSnap,
+  mut memo: Vec<SlpTreeMemo>,
+  saved_memo: usize,
+) {
+  tree.rollback(snap)
+  while memo.len > saved_memo
+      decreases memo.len {
+    let _ = memo.pop()
+  }
+}
+
+fn try_pack_leaf(
+  own lanes: Vec<C.SlpAtom>,
+  cfg: SlpBuildCfg,
+  key_opt: SlpLaneKey?,
+  mut tree: SlpTree,
+  mut memo: Vec<SlpTreeMemo>,
+) -> usize? ! Alloc {
+  let is_c = all_const_atoms(lanes)
+  if is_c and (cfg.allow_pack or cfg.allow_alt) {
+    let nid = tree.nodes.len
+    tree.nodes.push(.SnPack(lanes))
+    tree.n_const_packs = tree.n_const_packs +% 1u32
+    tree.vec_cost = tree.vec_cost +% 2u32
+    memo_store(&memo, key_opt, Some(nid))
+    return Some(nid)
+  }
+  if cfg.allow_pack and tree.n_packs < cfg.max_packs {
+    let w = cfg.lane_ty.width()
+    let nid = tree.nodes.len
+    tree.nodes.push(.SnPack(lanes))
+    tree.n_packs = tree.n_packs +% 1u32
+    tree.vec_cost = tree.vec_cost +% 2u32 *% w +% 2u32
+    memo_store(&memo, key_opt, Some(nid))
+    return Some(nid)
+  }
+  memo_store(&memo, key_opt, None)
+  None
+}
+
+fn record_load_node(
+  src_sl: L.VarId,
+  idx0_a: C.SlpAtom,
+  recs: Vec<SlpLoadRec>,
+  ep: u32,
+  w: u32,
+  key_opt: SlpLaneKey?,
+  mut tree: SlpTree,
+  mut memo: Vec<SlpTreeMemo>,
+) -> usize ! Alloc {
+  for r in recs {
+    tree.add_used(r.si)
+    tree.load_recs.push(r)
+  }
+  tree.n_loads = tree.n_loads +% 1u32
+  tree.scalar_cost = tree.scalar_cost +% 2u32 *% w
+  tree.vec_cost = tree.vec_cost +% 2u32
+  if ep > tree.max_load_ep {
+    tree.max_load_ep = ep
+  }
+  let nid = tree.nodes.len
+  tree.nodes.push(.SnLoad(src_sl, idx0_a))
+  memo_store(&memo, key_opt, Some(nid))
+  nid
+}
+
+fn push_arith_node(
+  sis: Vec<usize>,
+  sc_add: u32,
+  vc_add: u32,
+  is_alt: bool,
+  own kind: SlpNodeKind,
+  key_opt: SlpLaneKey?,
+  mut tree: SlpTree,
+  mut memo: Vec<SlpTreeMemo>,
+) -> usize ! Alloc {
+  tree.add_used_all(sis)
+  tree.n_arith = tree.n_arith +% 1u32
+  if is_alt {
+    tree.n_alt = tree.n_alt +% 1u32
+  }
+  tree.scalar_cost = tree.scalar_cost +% sc_add
+  tree.vec_cost = tree.vec_cost +% vc_add
+  let nid = tree.nodes.len
+  tree.nodes.push(kind)
+  memo_store(&memo, key_opt, Some(nid))
+  nid
+}
+
+fn try_build_rot_or_shift_node(
+  lanes: Vec<C.SlpAtom>,
+  cfg: SlpBuildCfg,
+  stmts: Vec<L.Stmt>,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+  mut tree: SlpTree,
+  max_si: usize,
+  nd: u32,
+  key_opt: SlpLaneKey?,
+  mut memo: Vec<SlpTreeMemo>,
+) -> usize? ! Alloc
+  decreases max_si
+{
+  let w = cfg.lane_ty.width()
+  if let Some((rot_a, srcs, sis)) = try_match_rot_idiom_bundle(lanes, cfg.lane_ty, stmts, defs) {
+    if let Some(nm) = bundle_max_si(sis, max_si) {
+      let snap = tree.checkpoint()
+      let saved_memo = memo.len
+      if let Some(cid) = slp_build_tree_rec(
+        srcs,
+        cfg,
+        stmts,
+        vars,
+        param_mode,
+        defs,
+        &tree,
+        nm,
+        nd,
+        &memo,
+      ) {
+        return Some(
+          push_arith_node(
+            sis,
+            4u32 *% w,
+            3u32,
+            false,
+            .SnShift(.OpRol, cid, rot_a),
+            key_opt,
+            &tree,
+            &memo,
+          ),
+        )
+      }
+      rollback_tree_and_memo(&tree, snap, &memo, saved_memo)
+    }
+  }
+  if let Some((op, srcs, sh, sis)) = try_match_shift_bundle(lanes, cfg.lane_ty, stmts, defs) {
+    if let Some(nm) = bundle_max_si(sis, max_si) {
+      let snap = tree.checkpoint()
+      let saved_memo = memo.len
+      if let Some(cid) = slp_build_tree_rec(
+        srcs,
+        cfg,
+        stmts,
+        vars,
+        param_mode,
+        defs,
+        &tree,
+        nm,
+        nd,
+        &memo,
+      ) {
+        let vc = if op == .OpRol or op == .OpRor { 3u32 } else { 2u32 }
+        return Some(
+          push_arith_node(sis, 2u32 *% w, vc, false, .SnShift(op, cid, sh), key_opt, &tree, &memo),
+        )
+      }
+      rollback_tree_and_memo(&tree, snap, &memo, saved_memo)
+    }
+  }
+  None
+}
+
+fn try_build_alt_or_un_node(
+  lanes: Vec<C.SlpAtom>,
+  cfg: SlpBuildCfg,
+  stmts: Vec<L.Stmt>,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+  mut tree: SlpTree,
+  max_si: usize,
+  nd: u32,
+  key_opt: SlpLaneKey?,
+  mut memo: Vec<SlpTreeMemo>,
+) -> usize? ! Alloc
+  decreases max_si
+{
+  let w = cfg.lane_ty.width()
+  if cfg.allow_alt {
+    if let Some((bop, smask, lhs, rhs, sis)) = try_match_alt_bin_bundle(
+      lanes,
+      cfg.lane_ty,
+      stmts,
+      defs,
+    ) {
+      if let Some(nm) = bundle_max_si(sis, max_si) {
+        let snap = tree.checkpoint()
+        let saved_memo = memo.len
+        if let Some(lid) = slp_build_tree_rec(
+          lhs,
+          cfg,
+          stmts,
+          vars,
+          param_mode,
+          defs,
+          &tree,
+          nm,
+          nd,
+          &memo,
+        ) {
+          if let Some(rid) = slp_build_tree_rec(
+            rhs,
+            cfg,
+            stmts,
+            vars,
+            param_mode,
+            defs,
+            &tree,
+            nm,
+            nd,
+            &memo,
+          ) {
+            let alt_vc: u32 = if cfg.lane_ty.is_float() and
+              bop == .OpAdd and alt_mul_pack_side(tree.nodes, rid) != 0u8 {
+              2u32
+            } else {
+              2u32 *% w +% 5u32
+            }
+            return Some(
+              push_arith_node(
+                sis,
+                2u32 *% w,
+                alt_vc,
+                true,
+                .SnAltBin(bop, smask, lid, rid),
+                key_opt,
+                &tree,
+                &memo,
+              ),
+            )
+          }
+        }
+        rollback_tree_and_memo(&tree, snap, &memo, saved_memo)
+      }
+    }
+  }
+  if let Some((op, args, sis)) = try_match_un_bundle(lanes, cfg.lane_ty, stmts, defs) {
+    if let Some(nm) = bundle_max_si(sis, max_si) {
+      let snap = tree.checkpoint()
+      let saved_memo = memo.len
+      if let Some(cid) = slp_build_tree_rec(
+        args,
+        cfg,
+        stmts,
+        vars,
+        param_mode,
+        defs,
+        &tree,
+        nm,
+        nd,
+        &memo,
+      ) {
+        let oc = un_op_cost(op)
+        return Some(push_arith_node(sis, oc *% w, oc, false, .SnUn(op, cid), key_opt, &tree, &memo))
+      }
+      rollback_tree_and_memo(&tree, snap, &memo, saved_memo)
+    }
+  }
+  None
+}
+
+fn try_build_bin_or_un_node(
+  lanes: Vec<C.SlpAtom>,
+  cfg: SlpBuildCfg,
+  stmts: Vec<L.Stmt>,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+  mut tree: SlpTree,
+  max_si: usize,
+  nd: u32,
+  key_opt: SlpLaneKey?,
+  mut memo: Vec<SlpTreeMemo>,
+) -> usize? ! Alloc
+  decreases max_si
+{
+  let w = cfg.lane_ty.width()
+  if let Some((op, lhs, rhs, sis)) = try_match_bin_bundle(lanes, cfg.lane_ty, stmts, defs) {
+    if let Some(nm) = bundle_max_si(sis, max_si) {
+      let snap = tree.checkpoint()
+      let saved_memo = memo.len
+      if let Some(lid) = slp_build_tree_rec(
+        lhs,
+        cfg,
+        stmts,
+        vars,
+        param_mode,
+        defs,
+        &tree,
+        nm,
+        nd,
+        &memo,
+      ) {
+        if let Some(rid) = slp_build_tree_rec(
+          rhs,
+          cfg,
+          stmts,
+          vars,
+          param_mode,
+          defs,
+          &tree,
+          nm,
+          nd,
+          &memo,
+        ) {
+          let oc = bin_op_cost(op)
+          return Some(
+            push_arith_node(sis, oc *% w, oc, false, .SnBin(op, lid, rid), key_opt, &tree, &memo),
+          )
+        }
+      }
+      rollback_tree_and_memo(&tree, snap, &memo, saved_memo)
+    }
+  }
+  try_build_alt_or_un_node(
+    lanes,
+    cfg,
+    stmts,
+    vars,
+    param_mode,
+    defs,
+    &tree,
+    max_si,
+    nd,
+    key_opt,
+    &memo,
+  )
+}
+
+fn slp_build_tree_rec(
+  lanes0: Vec<C.SlpAtom>,
+  cfg: SlpBuildCfg,
+  stmts: Vec<L.Stmt>,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+  mut tree: SlpTree,
+  max_si: usize,
+  depth: u32,
+  mut memo: Vec<SlpTreeMemo>,
+) -> usize? ! Alloc
+  decreases max_si
+{
+  let lanes: Vec<C.SlpAtom> = lanes0.map(a => resolve_copy_atom(a, stmts, defs)).to_vec()
+  if all_same_atom(lanes) and lanes.len > 0 {
+    let nid = tree.nodes.len
+    tree.nodes.push(.SnSplat(lanes[0]))
+    tree.vec_cost = tree.vec_cost +% 1u32
+    return Some(nid)
+  }
+  let key_opt = make_lane_key(lanes)
+  let (hit, cached) = memo_lookup(memo, key_opt)
+  if hit {
+    return cached
+  }
+  let w = cfg.lane_ty.width()
+  if let Some((src_sl, idx0_a, recs, ep)) = try_match_load_bundle(
+    lanes,
+    stmts,
+    vars,
+    param_mode,
+    cfg.dst_sl_opt,
+    cfg.allow_same_dst,
+    cfg.min_ep,
+    cfg.max_ep,
+    cfg.ignore_ep,
+    defs,
+  ) {
+    return Some(record_load_node(src_sl, idx0_a, recs, ep, w, key_opt, &tree, &memo))
+  }
+  if let Some((src_sl, idx0_a, recs, conv_sis, ep)) = try_match_widen_u8_load_bundle(
+    lanes,
+    cfg.lane_ty,
+    stmts,
+    vars,
+    param_mode,
+    cfg.dst_sl_opt,
+    cfg.allow_same_dst,
+    cfg.min_ep,
+    cfg.max_ep,
+    cfg.ignore_ep,
+    defs,
+  ) {
+    tree.n_loads = tree.n_loads +% 1u32
+    tree.scalar_cost = tree.scalar_cost +% 12u32
+    tree.vec_cost = tree.vec_cost +% 3u32
+    if ep > tree.max_load_ep {
+      tree.max_load_ep = ep
+    }
+    for r in recs {
+      tree.add_used(r.si)
+      tree.load_recs.push(r)
+    }
+    tree.add_used_all(conv_sis)
+    let nid = tree.nodes.len
+    tree.nodes.push(.SnLoadWidenU8I32(src_sl, idx0_a))
+    memo_store(&memo, key_opt, Some(nid))
+    return Some(nid)
+  }
+  if depth >= 12u32 {
+    return try_pack_leaf(lanes, cfg, key_opt, &tree, &memo)
+  }
+  let nd = depth +% 1u32
+  if let Some(nid) = try_build_rot_or_shift_node(
+    lanes,
+    cfg,
+    stmts,
+    vars,
+    param_mode,
+    defs,
+    &tree,
+    max_si,
+    nd,
+    key_opt,
+    &memo,
+  ) {
+    return Some(nid)
+  }
+  if let Some(nid) = try_build_bin_or_un_node(
+    lanes,
+    cfg,
+    stmts,
+    vars,
+    param_mode,
+    defs,
+    &tree,
+    max_si,
+    nd,
+    key_opt,
+    &memo,
+  ) {
+    return Some(nid)
+  }
+  try_pack_leaf(lanes, cfg, key_opt, &tree, &memo)
+}
+
+/// Recursively build an isomorphic/alternate-op SLP DAG upward from `lanes0`.
+pub fn slp_build_tree(
+  lanes0: Vec<C.SlpAtom>,
+  lane_ty: C.SlpLaneTy,
+  stmts: Vec<L.Stmt>,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  dst_sl_opt: L.VarId?,
+  allow_same_dst: bool,
+  min_ep: u32,
+  max_ep: u32,
+  defs: C.SlpBlockDefs,
+  mut tree: SlpTree,
+  allow_pack: bool,
+) -> usize? ! Alloc {
+  var memo: Vec<SlpTreeMemo> = Vec.with_capacity(16usize)
+  let cfg = SlpBuildCfg {
+    lane_ty,
+    dst_sl_opt,
+    allow_same_dst,
+    min_ep,
+    max_ep,
+    ignore_ep: false,
+    allow_pack,
+    allow_alt: true,
+    max_packs: 1u32,
+  }
+  slp_build_tree_rec(lanes0, cfg, stmts, vars, param_mode, defs, &tree, stmts.len, 0u32, &memo)
+}
+
+fn alt_mul_pack_side(nodes: Vec<SlpNodeKind>, ri: usize) -> u8 {
+  if ri >= nodes.len {
+    return 0u8
+  }
+  let SnBin(.OpMul, ml, mr) = nodes[ri] else {
+    return 0u8
+  }
+  if mr < nodes.len and nodes[mr] is SnPack(_) {
+    2u8
+  } else if ml < nodes.len and nodes[ml] is SnPack(_) {
+    1u8
+  } else {
+    0u8
+  }
+}
+
+fn emit_widen_u8_load_mask(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut out: Vec<L.Stmt>,
+) -> L.VarId ! Alloc {
+  let lo_a = L.Atom.ALit(L.Lit.LitInt(.TU64, L.Z.of(0xffffff01ffffff00u64)))
+  let hi_a = L.Atom.ALit(L.Lit.LitInt(.TU64, L.Z.of(0xffffff03ffffff02u64)))
+  let av = U.lin_fresh_var(&vars, L.Ty.TyArray(L.Ty.TyInt(.TU64), 2u64))
+  out.push(L.Stmt.SLet(Some(av), L.Rhs.RArray([lo_a, hi_a]), None))
+  let v64 = C.slp_emit_un_let(
+    &vars,
+    &out,
+    L.Ty.TySimd(2u32, L.Ty.TyInt(.TU64)),
+    .OpSimdFromArray,
+    L.Atom.AVar(av),
+    None,
+  )
+  C.slp_emit_un_let(
+    &vars,
+    &out,
+    L.Ty.TySimd(16u32, L.Ty.TyInt(.TU8)),
+    .OpBitcast,
+    L.Atom.AVar(v64),
+    None,
+  )
+}
+
+/// Emit `OpSimdLoad(u8x16)` + `OpSimdLookup(tbl)` + `OpBitcast` to widen 4 contiguous `u8`s to
+/// `i32x4`/`u32x4` using a pre-built lookup mask `mask_v`.
+pub fn slp_emit_widen_u8_load_with_mask(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  lane_ty: C.SlpLaneTy,
+  sl: L.VarId,
+  idx_a: C.SlpAtom,
+  mask_v: L.VarId,
+  mut out: Vec<L.Stmt>,
+) -> L.VarId ! Alloc {
+  let u8x16 = L.Ty.TySimd(16u32, L.Ty.TyInt(.TU8))
+  let raw_v =
+    C.slp_emit_bin_let(&vars, &out, u8x16.clone(), .OpSimdLoad, .AVar(sl), idx_a.to_atom(), None)
+  let shuf_v =
+    C.slp_emit_bin_let(&vars, &out, u8x16, .OpSimdLookup, .AVar(raw_v), .AVar(mask_v), None)
+  C.slp_emit_un_let(&vars, &out, lane_ty.vec_ty(), .OpBitcast, .AVar(shuf_v), None)
+}
+
+/// Emit the loop-invariant 16-byte `u8 -> i32x4` zero-extension lookup mask once per loop.
+pub fn slp_emit_widen_u8_mask(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut out: Vec<L.Stmt>,
+) -> L.VarId ! Alloc = emit_widen_u8_load_mask(&vars, &out)
+
+fn emit_pack_node(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  lane_ty: C.SlpLaneTy,
+  xs: Vec<C.SlpAtom>,
+  mut out: Vec<L.Stmt>,
+) -> L.VarId ! Alloc {
+  let atoms: Vec<L.Atom> = xs.map(x => x.to_atom()).to_vec()
+  let av = U.lin_fresh_var(&vars, lane_ty.arr_ty())
+  out.push(L.Stmt.SLet(Some(av), L.Rhs.RArray(atoms), None))
+  C.slp_emit_un_let(&vars, &out, lane_ty.vec_ty(), .OpSimdFromArray, L.Atom.AVar(av), None)
+}
+
+fn emit_alt_bin_node(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  lane_ty: C.SlpLaneTy,
+  base_op: L.PrimOp,
+  sub_mask: u8,
+  lv: L.VarId,
+  rv: L.VarId,
+  mut out: Vec<L.Stmt>,
+) -> L.VarId ! Alloc {
+  let w = lane_ty.width() as usize
+  var signs: Vec<L.Atom> = Vec.with_capacity(w)
+  for k in 0..w {
+    let is_neg = ((sub_mask >> (k as u8)) & 1u8) != 0u8
+    signs.push(L.Atom.ALit(lane_ty.sign_lit(is_neg)))
+  }
+  let av = U.lin_fresh_var(&vars, lane_ty.arr_ty())
+  out.push(L.Stmt.SLet(Some(av), L.Rhs.RArray(signs), None))
+  let sv = C.slp_emit_un_let(&vars, &out, lane_ty.vec_ty(), .OpSimdFromArray, L.Atom.AVar(av), None)
+  let mul_op: L.PrimOp = if lane_ty.is_float() { .OpMul } else { .OpMulWrap }
+  let signed_r = C.slp_emit_bin_let(
+    &vars,
+    &out,
+    lane_ty.vec_ty(),
+    mul_op,
+    L.Atom.AVar(rv),
+    L.Atom.AVar(sv),
+    None,
+  )
+  C.slp_emit_bin_let(
+    &vars,
+    &out,
+    lane_ty.vec_ty(),
+    base_op,
+    L.Atom.AVar(lv),
+    L.Atom.AVar(signed_r),
+    None,
+  )
+}
+
+fn emit_tree_node(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  node: SlpNodeKind,
+  lane_ty: C.SlpLaneTy,
+  nvars: Vec<L.VarId>,
+  mut out: Vec<L.Stmt>,
+) -> L.VarId ! Alloc {
+  match node {
+    SnSplat(a) => {
+      C.slp_emit_un_let(&vars, &out, lane_ty.vec_ty(), .OpSimdSplat, a.to_atom(), None)
+    }
+    SnLoad(sl, idx_a) => {
+      C.slp_emit_bin_let(
+        &vars,
+        &out,
+        lane_ty.vec_ty(),
+        .OpSimdLoad,
+        L.Atom.AVar(sl),
+        idx_a.to_atom(),
+        None,
+      )
+    }
+    SnLoadWidenU8I32(sl, idx_a) => {
+      let m = emit_widen_u8_load_mask(&vars, &out)
+      slp_emit_widen_u8_load_with_mask(&vars, lane_ty, sl, idx_a, m, &out)
+    }
+    SnBin(op, li, ri) => {
+      let nv0 = U.lin_fresh_var(&vars, lane_ty.vec_ty())
+      let lv = if li < nvars.len { nvars[li] } else { nv0 }
+      let rv = if ri < nvars.len { nvars[ri] } else { nv0 }
+      out.push(L.Stmt.SLet(Some(nv0), U.lin_mk_bin(op, L.Atom.AVar(lv), L.Atom.AVar(rv)), None))
+      nv0
+    }
+    SnAltBin(bop, smask, li, ri) => {
+      let lv = if li < nvars.len { nvars[li] } else { U.lin_fresh_var(&vars, lane_ty.vec_ty()) }
+      let rv = if ri < nvars.len { nvars[ri] } else { lv }
+      emit_alt_bin_node(&vars, lane_ty, bop, smask, lv, rv, &out)
+    }
+    SnShift(op, ci, sh) => {
+      let nv0 = U.lin_fresh_var(&vars, lane_ty.vec_ty())
+      let cv = if ci < nvars.len { nvars[ci] } else { nv0 }
+      out.push(L.Stmt.SLet(Some(nv0), U.lin_mk_bin(op, L.Atom.AVar(cv), sh.to_atom()), None))
+      nv0
+    }
+    SnUn(op, ci) => {
+      let nv0 = U.lin_fresh_var(&vars, lane_ty.vec_ty())
+      let cv = if ci < nvars.len { nvars[ci] } else { nv0 }
+      out.push(L.Stmt.SLet(Some(nv0), U.mk_un(op, L.Atom.AVar(cv)), None))
+      nv0
+    }
+    SnPack(xs) => emit_pack_node(&vars, lane_ty, xs, &out)
+  }
+}
+
+struct NegPackCacheEntry {
+  pack_nid: usize
+  sub_mask: u8
+  vec_v: L.VarId
+} deriving(Copy, Eq, Clone)
+
+fn emit_neg_pack_cached(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  lane_ty: C.SlpLaneTy,
+  pack_nid: usize,
+  pxs: Vec<C.SlpAtom>,
+  smask: u8,
+  mut cache: Vec<NegPackCacheEntry>,
+  mut out: Vec<L.Stmt>,
+) -> L.VarId ! Alloc {
+  for e in cache {
+    if e.pack_nid == pack_nid and e.sub_mask == smask {
+      return e.vec_v
+    }
+  }
+  var atoms: Vec<L.Atom> = Vec.with_capacity(pxs.len)
+  for k in 0..pxs.len {
+    if ((smask >> (k as u8)) & 1u8) != 0u8 {
+      let nv = C.slp_emit_un_let(&vars, &out, lane_ty.to_ty(), .OpNeg, pxs[k].to_atom(), None)
+      atoms.push(.AVar(nv))
+    } else {
+      atoms.push(pxs[k].to_atom())
+    }
+  }
+  let av = U.lin_fresh_var(&vars, lane_ty.arr_ty())
+  out.push(L.Stmt.SLet(Some(av), L.Rhs.RArray(atoms), None))
+  let vv = C.slp_emit_un_let(&vars, &out, lane_ty.vec_ty(), .OpSimdFromArray, L.Atom.AVar(av), None)
+  cache.push({ pack_nid, sub_mask: smask, vec_v: vv })
+  vv
+}
+
+/// Emit SIMD IR instructions for every node in `tree` and return the per-node `VarId` table.
+fn slp_emit_tree_all(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  tree: SlpTree,
+  lane_ty: C.SlpLaneTy,
+  mut out: Vec<L.Stmt>,
+) -> Vec<L.VarId> ! Alloc {
+  var nvars: Vec<L.VarId> = Vec.with_capacity(tree.nodes.len)
+  var neg_cache: Vec<NegPackCacheEntry> = Vec.new()
+  for node in tree.nodes {
+    var emitted_opt: L.VarId? = None
+    if lane_ty.is_float() {
+      if let SnAltBin(.OpAdd, smask, li, ri) = node {
+        let side = alt_mul_pack_side(tree.nodes, ri)
+        if side != 0u8 and li < nvars.len and ri < tree.nodes.len {
+          if let SnBin(.OpMul, ml, mr) = tree.nodes[ri] {
+            let (other_i, pack_i) = if side == 2u8 { (ml, mr) } else { (mr, ml) }
+            if other_i < nvars.len and pack_i < tree.nodes.len {
+              if let SnPack(pxs) = tree.nodes[pack_i] {
+                let npv = emit_neg_pack_cached(&vars, lane_ty, pack_i, pxs, smask, &neg_cache, &out)
+                let pv = C.slp_emit_bin_let(
+                  &vars,
+                  &out,
+                  lane_ty.vec_ty(),
+                  .OpMul,
+                  .AVar(nvars[other_i]),
+                  .AVar(npv),
+                  None,
+                )
+                emitted_opt = Some(
+                  C.slp_emit_bin_let(
+                    &vars,
+                    &out,
+                    lane_ty.vec_ty(),
+                    .OpAdd,
+                    .AVar(nvars[li]),
+                    .AVar(pv),
+                    None,
+                  ),
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+    let nv = if let Some(ev) = emitted_opt {
+      ev
+    } else {
+      emit_tree_node(&vars, node, lane_ty, nvars, &out)
+    }
+    nvars.push(nv)
+  }
+  nvars
+}
+
+/// Emit SIMD IR for `tree`, reusing any already-emitted `SnLoad` or `SnSplat` from the CSE tables.
+pub fn slp_emit_tree_cse(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  tree: SlpTree,
+  root_nid: usize,
+  lane_ty: C.SlpLaneTy,
+  mut ld_sls: Vec<L.VarId>,
+  mut ld_idxs: Vec<C.SlpAtom>,
+  mut ld_vs: Vec<L.VarId>,
+  mut sp_as: Vec<C.SlpAtom>,
+  mut sp_vs: Vec<L.VarId>,
+  mut out: Vec<L.Stmt>,
+) -> L.VarId ! Alloc
+  requires ld_sls.len == ld_idxs.len and ld_sls.len == ld_vs.len and sp_as.len == sp_vs.len
+  ensures ld_eq: ld_sls.len == ld_idxs.len and ld_sls.len == ld_vs.len
+  ensures sp_eq: sp_as.len == sp_vs.len
+{
+  var nvars: Vec<L.VarId> = Vec.with_capacity(tree.nodes.len)
+  for node in tree.nodes
+      invariant ld_sls.len == ld_idxs.len and ld_sls.len == ld_vs.len and sp_as.len == sp_vs.len {
+    match node {
+      SnSplat(a) => {
+        var hit: L.VarId? = None
+        for k in 0..sp_as.len {
+          if sp_as[k] == a {
+            hit = Some(sp_vs[k])
+          }
+        }
+        if let Some(hv) = hit {
+          nvars.push(hv)
+        } else {
+          let nv = C.slp_emit_un_let(&vars, &out, lane_ty.vec_ty(), .OpSimdSplat, a.to_atom(), None)
+          sp_as.push(a)
+          sp_vs.push(nv)
+          nvars.push(nv)
+        }
+      }
+      SnLoad(sl, idx_a) => {
+        var hit: L.VarId? = None
+        for k in 0..ld_sls.len {
+          if ld_sls[k] == sl and ld_idxs[k] == idx_a {
+            hit = Some(ld_vs[k])
+          }
+        }
+        if let Some(hv) = hit {
+          nvars.push(hv)
+        } else {
+          let nv = C.slp_emit_bin_let(
+            &vars,
+            &out,
+            lane_ty.vec_ty(),
+            .OpSimdLoad,
+            L.Atom.AVar(sl),
+            idx_a.to_atom(),
+            None,
+          )
+          ld_sls.push(sl)
+          ld_idxs.push(idx_a)
+          ld_vs.push(nv)
+          nvars.push(nv)
+        }
+      }
+      SnLoadWidenU8I32(sl, idx_a) => {
+        var hit: L.VarId? = None
+        for k in 0..ld_sls.len {
+          if ld_sls[k] == sl and ld_idxs[k] == idx_a {
+            hit = Some(ld_vs[k])
+          }
+        }
+        if let Some(hv) = hit {
+          nvars.push(hv)
+        } else {
+          let m = emit_widen_u8_load_mask(&vars, &out)
+          let nv = slp_emit_widen_u8_load_with_mask(&vars, lane_ty, sl, idx_a, m, &out)
+          ld_sls.push(sl)
+          ld_idxs.push(idx_a)
+          ld_vs.push(nv)
+          nvars.push(nv)
+        }
+      }
+      other => nvars.push(emit_tree_node(&vars, other, lane_ty, nvars, &out))
+    }
+  }
+  if root_nid < nvars.len { nvars[root_nid] } else { U.lin_fresh_var(&vars, lane_ty.vec_ty()) }
+}
+
+/// Emit runtime checked-mode bounds guards for store targets and all `SnLoad`s in `tree`,
+/// plus any runtime slice-disjointness alias guards in `alias_pairs`.
+fn slp_emit_guards(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  tree: SlpTree,
+  seeds: Vec<SlpStoreSeed>,
+  width: u32,
+  checked: bool,
+  alias_pairs: Vec<U.LinAliasPair>,
+  mut out: Vec<L.Stmt>,
+) -> L.VarId ! Alloc {
+  let ok0 = U.lin_fresh_var(&vars, L.Ty.TyBool)
+  out.push(L.Stmt.SLet(Some(ok0), L.Rhs.RLit(L.Lit.LitBool(true)), None))
+  var cur_ok = ok0
+  if checked {
+    for sd in seeds {
+      cur_ok = C.slp_emit_slice_bound_ok(&vars, sd.dst_sl, sd.idx0_atom, width, cur_ok, &out)
+    }
+  }
+  for node in tree.nodes {
+    match node {
+      SnLoad(sl, idx_a) if checked => {
+        cur_ok = C.slp_emit_slice_bound_ok(&vars, sl, idx_a, width, cur_ok, &out)
+      }
+      SnLoadWidenU8I32(sl, idx_a) => {
+        cur_ok = C.slp_emit_slice_bound_ok(&vars, sl, idx_a, 16u32, cur_ok, &out)
+      }
+      _ => ()
+    }
+  }
+  cur_ok = C.slp_conjoin_alias_guards(&vars, alias_pairs, &out, cur_ok)
+  cur_ok
+}
+
+struct SlpStoreRec {
+  si: usize
+  dst_sl: L.VarId
+  lane_ty: C.SlpLaneTy
+  idx_atom: C.SlpAtom
+  idx_key: C.SlpIdx
+  val_atom: C.SlpAtom
+} deriving(Copy, Eq, Clone)
+
+struct SlpStoreSeed {
+  dst_sl: L.VarId
+  lane_ty: C.SlpLaneTy
+  width: u32
+  idx0_atom: C.SlpAtom
+  idx0_key: C.SlpIdx
+  store_sis: Vec<usize>
+  val_atoms: Vec<C.SlpAtom>
+  min_si: usize
+  max_si: usize
+} deriving(Clone)
+
+fn match_slice_store(st: L.Stmt) -> (L.VarId, C.SlpAtom, C.SlpAtom)? {
+  let SStore(pl, val_a, _) = st else {
+    return None
+  }
+  if pl.projs.len != 1 {
+    return None
+  }
+  let PIndex(ia, _) = pl.projs[0] else {
+    return None
+  }
+  let (Some(sia), Some(sva)) = (C.SlpAtom.from_atom(ia), C.SlpAtom.from_atom(val_a)) else {
+    return None
+  }
+  Some((pl.root, sia, sva))
+}
+
+fn tree_bump_def_cnt(mut cnt: Vec<u32>, v: L.VarId)
+  ensures len_eq: cnt.len == old(cnt).len
+{
+  let vi = U.lin_var_idx(v)
+  if vi < cnt.len and cnt[vi] < 2u32 {
+    cnt[vi] = cnt[vi] + 1u32
+  }
+}
+
+fn tree_analyze_block_defs(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  fn_muts: Vec<u8>,
+  seed_known: Vec<u8>,
+  seed_tab: Vec<C.SlpIdx>,
+  stmts: Vec<L.Stmt>,
+) -> C.SlpBlockDefs ! Alloc {
+  let nv = vars.elems.len
+  var eff_muts: Vec<u8> = Vec.filled(nv, 0u8)
+  for i in 0..nv
+      invariant eff_muts.len == nv {
+    if i < fn_muts.len and fn_muts[i] != 0u8 {
+      eff_muts[i] = 1u8
+    }
+  }
+  var def_cnt: Vec<u32> = Vec.filled(nv, 0u32)
+  let stmts_blk: L.Block = { stmts: stmts.clone(), term: TRet(ALit(.LitUnit)) }
+  stmts_blk.walk_blocks(b => {
+    b
+      .stmts
+      .for_each(st => {
+        match st {
+          SLet(Some(d), rhs, _) => {
+            tree_bump_def_cnt(&def_cnt, d)
+            U.lin_mark_rhs_muts(rhs, &eff_muts)
+          }
+          SLet(None, rhs, _) => U.lin_mark_rhs_muts(rhs, &eff_muts)
+          SVar(d, rhs, _) => {
+            tree_bump_def_cnt(&def_cnt, d)
+            U.lin_mark_rhs_muts(rhs, &eff_muts)
+          }
+          SStore(pl, _, _) => U.lin_set_u8_checked(&eff_muts, U.lin_var_idx(pl.root), 1u8)
+          SJoin(_, ps, _) => ps.for_each(p => tree_bump_def_cnt(&def_cnt, p.v))
+          SFor(iv, _, _, _, args, _) => {
+            tree_bump_def_cnt(&def_cnt, iv)
+            U.lin_set_u8_checked(&eff_muts, U.lin_var_idx(iv), 1u8)
+            args.for_each(a => {
+              tree_bump_def_cnt(&def_cnt, a.param.v)
+              tree_bump_def_cnt(&def_cnt, a.out)
+              U.lin_set_u8_checked(&eff_muts, U.lin_var_idx(a.param.v), 1u8)
+              U.lin_set_u8_checked(&eff_muts, U.lin_var_idx(a.out), 1u8)
+            })
+          }
+          SDrop(_) => ()
+        }
+      })
+    match b.term {
+      TLoop(_, ps, _, _) => ps.for_each(p => tree_bump_def_cnt(&def_cnt, p.v))
+      TCase(_, arms, _) => {
+        arms.for_each(arm => {
+          if let .PatCtor(_, binders) = arm.pat {
+            binders.for_each(bv => tree_bump_def_cnt(&def_cnt, bv))
+          }
+        })
+      }
+      _ => ()
+    }
+  })
+  for i in 0..nv
+      invariant eff_muts.len == nv {
+    if i < def_cnt.len and def_cnt[i] > 1u32 {
+      eff_muts[i] = 1u8
+    }
+  }
+  C.slp_analyze_block_defs(vars, eff_muts, seed_known, seed_tab, None, stmts)
+}
+
+fn slp_rhs_is_pure_no_mem(rhs: L.Rhs) -> bool {
+  match rhs {
+    RLit(_) => true
+    RRead(pl) => pl.projs.is_empty
+    RPrim(op, xs) => {
+      not C.slp_prim_writes_mem(op, xs) and
+        not C.slp_prim_reads_mem(op) and not xs.any(x => x is .OMut(_))
+    }
+    RTuple(_) | RArray(_) | RStruct(_, _) | .RCtor(_, _, _) | .RRepeat(_, _) => true
+    _ => false
+  }
+}
+
+fn slp_blk_is_pure_no_mem(blk: L.Block) -> bool {
+  var ok = true
+  blk.walk_blocks(b => {
+    b
+      .stmts
+      .for_each(st => {
+        match st {
+          SLet(_, rhs, _) => {
+            if not slp_rhs_is_pure_no_mem(rhs) {
+              ok = false
+            }
+          }
+          SJoin(_, _, _) => ()
+          _ => {
+            ok = false
+          }
+        }
+      })
+    match b.term {
+      TRet(_) | TJump(_, _) | TYield(_) | TCase(_, _, _) => ()
+      _ => {
+        ok = false
+      }
+    }
+  })
+  ok
+}
+
+fn stmt_is_barrier(st: L.Stmt, muts: Slice<u8>) -> bool {
+  match st {
+    SFor(_, _, _, _, _, _) | SDrop(_) => true
+    SJoin(_, _, jb) => not slp_blk_is_pure_no_mem(jb)
+    SLet(_, RCall(_, _), _) | SLet(_, RExt(_, _), _) => true
+    SLet(_, RPrim(op, xs), _) => C.slp_prim_writes_mem(op, xs)
+    SVar(dv, rhs, _) => {
+      let di = U.lin_var_idx(dv)
+      if di >= muts.len or muts[di] != 0u8 {
+        return true
+      }
+      match rhs {
+        RCall(_, _) | RExt(_, _) => true
+        RPrim(op, xs) => C.slp_prim_writes_mem(op, xs)
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+struct SlpStoreRecItem {
+  rec_idx: usize
+  rec: SlpStoreRec
+} deriving(Copy, Eq, Clone)
+
+fn sort_store_group_by_off(mut group: Vec<SlpStoreRecItem>)
+  ensures len_eq: group.len == old(group).len
+{
+  let n = group.len
+  for a in 0..n
+      invariant group.len == n {
+    for b in a + 1..n
+        invariant group.len == n {
+      if group[b].rec.idx_key.off < group[a].rec.idx_key.off {
+        let tmp = group[a]
+        group[a] = group[b]
+        group[b] = tmp
+      }
+    }
+  }
+}
+
+fn extract_contig_seed_from_group(
+  group: Vec<SlpStoreRecItem>,
+  w: usize,
+  mut used_rec: Vec<u8>,
+) -> SlpStoreSeed? ! Alloc
+  ensures len_eq: used_rec.len == old(used_rec).len
+{
+  if w < 2 or group.len < w {
+    return None
+  }
+  let n = group.len
+  let lim = n - w + 1
+  for s in 0..lim
+      invariant used_rec.len == old(used_rec).len {
+    let base_ik = group[s].rec.idx_key
+    var ok = true
+    for k in 1..w {
+      if s + k >= n or not base_ik.is_next(group[s + k].rec.idx_key, k as i64) {
+        ok = false
+      }
+    }
+    if ok {
+      var store_sis: Vec<usize> = Vec.with_capacity(w)
+      var val_atoms: Vec<C.SlpAtom> = Vec.with_capacity(w)
+      let first_r = group[s].rec
+      var min_si = first_r.si
+      var max_si = first_r.si
+      for k in 0..w
+          invariant used_rec.len == old(used_rec).len {
+        if s + k < n {
+          let item = group[s + k]
+          if item.rec_idx < used_rec.len {
+            used_rec[item.rec_idx] = 1u8
+          }
+          store_sis.push(item.rec.si)
+          val_atoms.push(item.rec.val_atom)
+          if item.rec.si < min_si {
+            min_si = item.rec.si
+          }
+          if item.rec.si > max_si {
+            max_si = item.rec.si
+          }
+        }
+      }
+      return Some(SlpStoreSeed {
+        dst_sl: first_r.dst_sl,
+        lane_ty: first_r.lane_ty,
+        width: first_r.lane_ty.width(),
+        idx0_atom: first_r.idx_atom,
+        idx0_key: first_r.idx_key,
+        store_sis,
+        val_atoms,
+        min_si,
+        max_si,
+      })
+    }
+  }
+  None
+}
+
+/// Discover all contiguous `W`-lane slice store bundles inside the barrier-free
+/// window `[win_lo..win_hi)`, sorting out-of-order or interleaved stores into
+/// canonical lane order `base + 0..W`.
+fn collect_window_store_seeds(
+  stmts: Vec<L.Stmt>,
+  win_lo: usize,
+  win_hi: usize,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+) -> Vec<SlpStoreSeed> ! Alloc
+  requires win_lo <= win_hi and win_hi <= stmts.len
+{
+  var recs: Vec<SlpStoreRec> = Vec.new()
+  for si in win_lo..win_hi {
+    if let Some((dst_sl, ia, va)) = match_slice_store(stmts[si]) {
+      if let (Some(lt), Some(ik)) = (
+        tree_buf_elem_lane(vars, dst_sl),
+        C.SlpIdx.of_slp_atom(ia, defs.idx_known, defs.idx_tab),
+      ) {
+        recs.push(SlpStoreRec { si, dst_sl, lane_ty: lt, idx_atom: ia, idx_key: ik, val_atom: va })
+      }
+    }
+  }
+  var used_rec: Vec<u8> = Vec.filled(recs.len, 0u8)
+  var seeds: Vec<SlpStoreSeed> = Vec.new()
+  for i in 0..recs.len
+      invariant used_rec.len == recs.len {
+    if used_rec[i] != 0u8 {
+      continue
+    }
+    let r0 = recs[i]
+    let w = r0.lane_ty.width() as usize
+    let max_d: i64 = if w == 4 { 3i64 } else { 1i64 }
+    var group: Vec<SlpStoreRecItem> = Vec.new()
+    group.push(SlpStoreRecItem { rec_idx: i, rec: r0 })
+    var stop = false
+    for j in i + 1..recs.len {
+      if not stop and used_rec[j] == 0u8 {
+        let rj = recs[j]
+        if rj.dst_sl == r0.dst_sl {
+          if let Some(d) = r0.idx_key.diff(rj.idx_key) {
+            if d >= 0i64 - max_d and d <= max_d {
+              if group.any(it => it.rec.idx_key.off == rj.idx_key.off) {
+                stop = true
+              } else {
+                group.push(SlpStoreRecItem { rec_idx: j, rec: rj })
+              }
+            }
+          } else {
+            stop = true
+          }
+        }
+      }
+    }
+    if group.len >= w {
+      sort_store_group_by_off(&group)
+      if let Some(sd) = extract_contig_seed_from_group(group, w, &used_rec) { seeds.push(sd) }
+    }
+  }
+  seeds
+}
+
+fn atom_defined_before(a: C.SlpAtom, limit_si: usize, defs: C.SlpBlockDefs) -> bool {
+  let SaVar(v) = a else {
+    return true
+  }
+  let vi = U.lin_var_idx(v)
+  if vi < defs.has_def.len and vi < defs.def_si.len and defs.has_def[vi] != 0u8 {
+    defs.def_si[vi] < limit_si
+  } else {
+    true
+  }
+}
+
+fn tree_inputs_ready(tree: SlpTree, limit_si: usize, defs: C.SlpBlockDefs) -> bool {
+  for node in tree.nodes {
+    match node {
+      SnSplat(a) => {
+        if not atom_defined_before(a, limit_si, defs) {
+          return false
+        }
+      }
+      SnLoad(_, ia) | SnLoadWidenU8I32(_, ia) => {
+        if not atom_defined_before(ia, limit_si, defs) {
+          return false
+        }
+      }
+      SnShift(_, _, sh) => {
+        if not atom_defined_before(sh, limit_si, defs) {
+          return false
+        }
+      }
+      SnPack(xs) => {
+        if not xs.all(x => atom_defined_before(x, limit_si, defs)) {
+          return false
+        }
+      }
+      _ => ()
+    }
+  }
+  true
+}
+
+fn bump_stmt_uses(st: L.Stmt, mut uses: Vec<u32>)
+  ensures len_eq: uses.len == old(uses).len
+{
+  let nv = uses.len
+  match st {
+    SLet(_, r, _) | SVar(_, r, _) => U.bump_rhs_use(r, &uses)
+    SStore(pl, a, _) => {
+      U.bump_place_use(pl, &uses)
+      U.bump_atom_use(a, &uses)
+    }
+    SDrop(pl) => U.bump_place_use(pl, &uses)
+    SJoin(_, _, jb) => U.count_uses_block(jb, &uses)
+    SFor(_, lo, hi, step, args, fb) => {
+      U.bump_atom_use(lo, &uses)
+      U.bump_atom_use(hi, &uses)
+      U.bump_atom_use(step, &uses)
+      for arg in args
+          invariant uses.len == nv { U.bump_atom_use(arg.init, &uses) }
+      U.count_uses_block(fb, &uses)
+    }
+  }
+}
+
+fn bump_term_uses(t: L.Term, mut uses: Vec<u32>)
+  ensures len_eq: uses.len == old(uses).len
+{
+  let nv = uses.len
+  match t {
+    TRet(a) => U.bump_atom_use(a, &uses)
+    TJump(_, as_) | TContinue(_, as_) | TYield(as_) => {
+      for a in as_
+          invariant uses.len == nv { U.bump_atom_use(a, &uses) }
+    }
+    TCase(s, arms, def_) => {
+      U.bump_atom_use(s, &uses)
+      for arm in arms
+          invariant uses.len == nv { U.count_uses_block(arm.body, &uses) }
+      if let Some(db) = def_ { U.count_uses_block(db, &uses) }
+    }
+    TLoop(_, _, is, lb) => {
+      for a in is
+          invariant uses.len == nv { U.bump_atom_use(a, &uses) }
+      U.count_uses_block(lb, &uses)
+    }
+    TTrap(_, _) => ()
+  }
+}
+
+/// Return `true` iff `idx` may alias any lane of `seed.idx0_key + 0..width`.
+fn idx_may_alias_seed(idx: C.SlpIdx, seed: SlpStoreSeed) -> bool {
+  let w = seed.width as i64
+  if let Some(d) = seed.idx0_key.diff(idx) { d >= 0i64 and d < w } else { true }
+}
+
+/// Return `true` iff two store seeds write to provably disjoint locations.
+fn seeds_disjoint_stores(a: SlpStoreSeed, b: SlpStoreSeed, param_mode: Vec<u8>) -> bool {
+  if a.dst_sl != b.dst_sl {
+    return C.slp_slices_disjoint(a.dst_sl, b.dst_sl, param_mode)
+  }
+  let Some(d) = a.idx0_key.diff(b.idx0_key) else {
+    return false
+  }
+  let wa = a.width as i64
+  let wb = b.width as i64
+  d >= wa or d <= 0i64 - wb
+}
+
+/// Verify that non-group statements inside `min_span..=emit_pos` do not alias or
+/// violate checked-mode trap ordering when hoisted before the SIMD block.
+fn check_intervening_stmts(
+  stmts: Vec<L.Stmt>,
+  in_group: Vec<u8>,
+  seeds: Vec<SlpStoreSeed>,
+  load_recs: Vec<SlpLoadRec>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+  min_span: usize,
+  emit_pos: usize,
+  min_store_si: usize,
+  checked: bool,
+) -> bool
+  requires emit_pos < stmts.len and min_span <= emit_pos and in_group.len == stmts.len
+{
+  for j in min_span..emit_pos + 1 {
+    if in_group[j] != 0u8 {
+      continue
+    }
+    let st = stmts[j]
+    if stmt_is_barrier(st, defs.fn_muts[..]) or
+      checked and j > min_span and C.slp_stmt_may_trap(st) {
+      return false
+    }
+    match st {
+      SStore(pl, _, _) => {
+        if pl.projs.len != 1 {
+          return false
+        }
+        let PIndex(ia, _) = pl.projs[0] else {
+          return false
+        }
+        let Some(ik) = C.SlpIdx.of_atom(ia, defs.idx_known, defs.idx_tab) else {
+          return false
+        }
+        for sd in seeds {
+          if pl.root == sd.dst_sl {
+            if idx_may_alias_seed(ik, sd) {
+              return false
+            }
+          } else if not C.slp_slices_disjoint(sd.dst_sl, pl.root, param_mode) {
+            return false
+          }
+        }
+        for lr in load_recs {
+          if pl.root == lr.sl {
+            if lr.idx.may_alias_with(ik) {
+              return false
+            }
+          } else if not C.slp_slices_disjoint(pl.root, lr.sl, param_mode) {
+            return false
+          }
+        }
+      }
+      SLet(_, RRead(pl), _) | SLet(_, RMove(pl), _) | SVar(_, RRead(pl), _) |
+      SVar(_, RMove(pl), _) if pl.projs.len > 0 and j > min_store_si => {
+        if pl.projs.len != 1 {
+          return false
+        }
+        if pl.projs[0] is PField(_) {
+          let is_read = st is SLet(_, RRead(_), _) or st is SVar(_, RRead(_), _)
+          let ri = U.lin_var_idx(pl.root)
+          let root_ro = ri < param_mode.len and param_mode[ri] == 1u8 or
+            ri < defs.fn_muts.len and defs.fn_muts[ri] == 0u8
+          if not is_read or not root_ro or seeds.any(sd => sd.dst_sl == pl.root) {
+            return false
+          }
+          continue
+        }
+        let PIndex(ia, _) = pl.projs[0] else {
+          return false
+        }
+        let Some(ik) = C.SlpIdx.of_atom(ia, defs.idx_known, defs.idx_tab) else {
+          return false
+        }
+        for sd in seeds {
+          if sd.min_si < j {
+            if pl.root == sd.dst_sl {
+              if idx_may_alias_seed(ik, sd) {
+                return false
+              }
+            } else if not C.slp_slices_disjoint(sd.dst_sl, pl.root, param_mode) {
+              return false
+            }
+          }
+        }
+      }
+      SLet(_, RPrim(op, xs), _) | SVar(_, RPrim(op, xs), _) if C.slp_prim_reads_mem(op) and
+        j > min_store_si => {
+        if xs.is_empty {
+          return false
+        }
+        let OAtom(AVar(rsl)) = xs[0] else {
+          return false
+        }
+        for sd in seeds {
+          if sd.min_si < j and not C.slp_slices_disjoint(sd.dst_sl, rsl, param_mode) {
+            return false
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  true
+}
+
+/// Verify that hoisting all `load_recs` before all stores in `seeds` is sound,
+/// recording any required runtime slice-disjointness checks in `alias_pairs`.
+fn check_load_after_store_deps(
+  seeds: Vec<SlpStoreSeed>,
+  load_recs: Vec<SlpLoadRec>,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  mut alias_pairs: Vec<U.LinAliasPair>,
+) -> bool ! Alloc {
+  for lr in load_recs {
+    for sd in seeds {
+      for k in 0..sd.store_sis.len {
+        if sd.store_sis[k] < lr.si {
+          if lr.sl == sd.dst_sl {
+            let lane_ik = C.SlpIdx {
+              n_bases: sd.idx0_key.n_bases,
+              b1: sd.idx0_key.b1,
+              b2: sd.idx0_key.b2,
+              off: sd.idx0_key.off + (k as i64),
+            }
+            if lr.idx.may_alias_with(lane_ik) {
+              return false
+            }
+          } else if not U.push_alias_pair(
+            vars,
+            param_mode,
+            Vec.new(),
+            sd.dst_sl,
+            lr.sl,
+            &alias_pairs,
+          ) {
+            return false
+          }
+        }
+      }
+    }
+  }
+  true
+}
+
+/// Verify memory dependences, aliasing, checked-mode trap ordering, and dead-def
+/// liveness for a group of store seeds sharing `tree`.
+fn check_store_group_safety(
+  blk: L.Block,
+  seeds: Vec<SlpStoreSeed>,
+  tree: SlpTree,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+  checked: bool,
+) -> (usize, usize, Vec<U.LinAliasPair>)? ! Alloc
+  ensures valid: match result {
+    Some((ms, ep, _)) => ep < blk.stmts.len and ms <= ep
+    None => true
+  }
+{
+  let n_st = blk.stmts.len
+  if seeds.is_empty or n_st == 0 {
+    return None
+  }
+  var min_span = seeds[0].min_si
+  var emit_pos = seeds[0].max_si
+  var min_store_si = seeds[0].min_si
+  for sd in seeds {
+    if sd.min_si < min_span {
+      min_span = sd.min_si
+    }
+    if sd.min_si < min_store_si {
+      min_store_si = sd.min_si
+    }
+    if sd.max_si > emit_pos {
+      emit_pos = sd.max_si
+    }
+  }
+  for usi in tree.used_stmts {
+    if usi < min_span {
+      min_span = usi
+    }
+    if usi > emit_pos {
+      return None
+    }
+  }
+  if emit_pos >= n_st or min_span > emit_pos {
+    return None
+  }
+  if not seeds.all(sd => atom_defined_before(sd.idx0_atom, emit_pos + 1, defs)) or
+    not tree_inputs_ready(tree, emit_pos + 1, defs) {
+    return None
+  }
+  for a in 0..seeds.len {
+    for b in a + 1..seeds.len {
+      if not seeds_disjoint_stores(seeds[a], seeds[b], param_mode) {
+        return None
+      }
+    }
+  }
+  var alias_pairs: Vec<U.LinAliasPair> = Vec.new()
+  if not check_load_after_store_deps(seeds, tree.load_recs, vars, param_mode, &alias_pairs) {
+    return None
+  }
+  var in_group: Vec<u8> = Vec.filled(n_st, 0u8)
+  for usi in tree.used_stmts
+      invariant in_group.len == n_st {
+    if usi < n_st {
+      in_group[usi] = 1u8
+    }
+  }
+  for sd in seeds
+      invariant in_group.len == n_st {
+    for ssi in sd.store_sis
+        invariant in_group.len == n_st {
+      if ssi < n_st {
+        in_group[ssi] = 1u8
+      }
+    }
+  }
+  if not check_intervening_stmts(
+    blk.stmts,
+    in_group,
+    seeds,
+    tree.load_recs,
+    param_mode,
+    defs,
+    min_span,
+    emit_pos,
+    min_store_si,
+    checked,
+  ) {
+    return None
+  }
+  let nv = vars.elems.len
+  var rem_uses: Vec<u32> = Vec.filled(nv, 0u32)
+  for j in 0..n_st
+      invariant rem_uses.len == nv {
+    if in_group[j] == 0u8 { bump_stmt_uses(blk.stmts[j], &rem_uses) }
+  }
+  bump_term_uses(blk.term, &rem_uses)
+  for usi in tree.used_stmts {
+    if usi < n_st {
+      match blk.stmts[usi] {
+        SLet(Some(dv), _, _) | SVar(dv, _, _) => {
+          let di = U.lin_var_idx(dv)
+          if di < rem_uses.len and rem_uses[di] != 0u32 {
+            return None
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  Some((min_span, emit_pos, alias_pairs))
+}
+
+fn emit_simd_store_stmt(dst_sl: L.VarId, idx0: C.SlpAtom, root_v: L.VarId) -> L.Stmt ! Alloc {
+  var st_ops: Vec<L.Operand> = Vec.with_capacity(3usize)
+  st_ops.push(L.Operand.OMut({ root: dst_sl, projs: Vec.new() }))
+  st_ops.push(L.Operand.OAtom(idx0.to_atom()))
+  st_ops.push(L.Operand.OAtom(L.Atom.AVar(root_v)))
+  L.Stmt.SLet(None, L.Rhs.RPrim(.OpSimdStore, st_ops), None)
+}
+
+struct SlpFoundStoreGroup {
+  seeds: Vec<SlpStoreSeed>
+  root_nids: Vec<usize>
+  tree: SlpTree
+  lane_ty: C.SlpLaneTy
+  width: u32
+  min_span: usize
+  emit_pos: usize
+  alias_pairs: Vec<U.LinAliasPair>
+}
+
+fn seed_dom_read_proved(stmts: Vec<L.Stmt>, sd: SlpStoreSeed, defs: C.SlpBlockDefs) -> bool {
+  let lim = sd.min_si
+  let w = sd.width as usize
+  for k in 0..w {
+    var seen_k = false
+    for j in 0..lim {
+      if j < stmts.len {
+        if let SLet(_, RRead(pl), _) = stmts[j] {
+          if pl.root == sd.dst_sl and pl.projs.len == 1 {
+            if let PIndex(ia, _) = pl.projs[0] {
+              if let Some(ik) = C.SlpIdx.of_atom(ia, defs.idx_known, defs.idx_tab) {
+                if sd.idx0_key.is_next(ik, k as i64) {
+                  seen_k = true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if not seen_k {
+      return false
+    }
+  }
+  true
+}
+
+fn store_group_bounds_proved(
+  stmts: Vec<L.Stmt>,
+  seeds: Vec<SlpStoreSeed>,
+  tree: SlpTree,
+  defs: C.SlpBlockDefs,
+) -> bool {
+  if tree.has_widen_u8_load() {
+    return false
+  }
+  for sd in seeds {
+    var all_elided = true
+    for ssi in sd.store_sis {
+      if ssi >= stmts.len {
+        all_elided = false
+      } else if let SStore(pl, _, _) = stmts[ssi] {
+        if pl.projs.len != 1 or not pl.projs[0] is PIndex(_, true) {
+          all_elided = false
+        }
+      } else {
+        all_elided = false
+      }
+    }
+    if not all_elided and not seed_dom_read_proved(stmts, sd, defs) {
+      return false
+    }
+  }
+  for lr in tree.load_recs {
+    if lr.si >= stmts.len {
+      return false
+    }
+    let SLet(_, RRead(pl), _) = stmts[lr.si] else {
+      return false
+    }
+    if pl.projs.len != 1 {
+      return false
+    }
+    let PIndex(_, true) = pl.projs[0] else {
+      return false
+    }
+  }
+  true
+}
+
+fn finish_store_group_cand(
+  blk: L.Block,
+  own grp_seeds: Vec<SlpStoreSeed>,
+  own grp_roots: Vec<usize>,
+  own tree: SlpTree,
+  lane_ty: C.SlpLaneTy,
+  width: u32,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+  checked: bool,
+) -> SlpFoundStoreGroup? ! Alloc {
+  let need_chk = tree.has_widen_u8_load() or
+    checked and not store_group_bounds_proved(blk.stmts, grp_seeds, tree, defs)
+  if not tree.is_profitable_store(width, grp_seeds.len as u32, lane_ty.is_float(), need_chk) {
+    return None
+  }
+  if let Some((ms, ep, ap)) = check_store_group_safety(
+    blk,
+    grp_seeds,
+    tree,
+    vars,
+    param_mode,
+    defs,
+    checked,
+  ) {
+    if ep < blk.stmts.len and ms <= ep {
+      return Some(SlpFoundStoreGroup {
+        seeds: grp_seeds,
+        root_nids: grp_roots,
+        tree,
+        lane_ty,
+        width,
+        min_span: ms,
+        emit_pos: ep,
+        alias_pairs: ap,
+      })
+    }
+  }
+  None
+}
+
+/// Build a single or multi-seed shared-DAG store group inside `[win_lo..win_hi)`.
+fn build_seed_tree_with_pack_fallback(
+  val_atoms: Vec<C.SlpAtom>,
+  mut cfg: SlpBuildCfg,
+  stmts: Vec<L.Stmt>,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+  mut tree: SlpTree,
+  mut memo: Vec<SlpTreeMemo>,
+) -> usize? ! Alloc {
+  if let Some(r0) = slp_build_tree_rec(
+    val_atoms.clone(),
+    cfg,
+    stmts.clone(),
+    vars,
+    param_mode,
+    defs,
+    &tree,
+    stmts.len,
+    0u32,
+    &memo,
+  ) {
+    return Some(r0)
+  }
+  cfg.allow_pack = true
+  tree = SlpTree.new()
+  memo = Vec.with_capacity(32usize)
+  slp_build_tree_rec(val_atoms, cfg, stmts, vars, param_mode, defs, &tree, stmts.len, 0u32, &memo)
+}
+
+fn try_find_store_group_in_window(
+  blk: L.Block,
+  win_lo: usize,
+  win_hi: usize,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+  checked: bool,
+) -> SlpFoundStoreGroup? ! Alloc
+  requires win_lo <= win_hi and win_hi <= blk.stmts.len
+{
+  let cands = collect_window_store_seeds(blk.stmts, win_lo, win_hi, vars, param_mode, defs)
+  if cands.is_empty {
+    return None
+  }
+  for start_i in 0..cands.len {
+    let s0 = cands[start_i].clone()
+    let lane_ty = s0.lane_ty
+    let width = s0.width
+    var cfg = SlpBuildCfg {
+      lane_ty,
+      dst_sl_opt: Some(s0.dst_sl),
+      allow_same_dst: true,
+      min_ep: 0u32,
+      max_ep: 0xffffffffu32,
+      ignore_ep: true,
+      allow_pack: false,
+      allow_alt: true,
+      max_packs: 2u32,
+    }
+    var tree = SlpTree.new()
+    var memo: Vec<SlpTreeMemo> = Vec.with_capacity(32usize)
+    let Some(r0) = build_seed_tree_with_pack_fallback(
+      s0.val_atoms,
+      &cfg,
+      blk.stmts,
+      vars,
+      param_mode,
+      defs,
+      &tree,
+      &memo,
+    ) else {
+      continue
+    }
+    var grp_seeds: Vec<SlpStoreSeed> = Vec.new().push(s0)
+    var grp_roots: Vec<usize> = Vec.new().push(r0)
+    if let Some(found) = finish_store_group_cand(
+      blk,
+      grp_seeds.clone(),
+      grp_roots.clone(),
+      tree.clone(),
+      lane_ty,
+      width,
+      vars,
+      param_mode,
+      defs,
+      checked,
+    ) {
+      return Some(found)
+    }
+    for j in start_i + 1..cands.len {
+      if cands[j].lane_ty == lane_ty and
+        grp_seeds.all(gs => seeds_disjoint_stores(gs, cands[j], param_mode)) {
+        let snap = tree.checkpoint()
+        let memo_len = memo.len
+        var cfg_j = cfg
+        cfg_j.dst_sl_opt = Some(cands[j].dst_sl)
+        if let Some(rj) = slp_build_tree_rec(
+          cands[j].val_atoms,
+          cfg_j,
+          blk.stmts,
+          vars,
+          param_mode,
+          defs,
+          &tree,
+          blk.stmts.len,
+          0u32,
+          &memo,
+        ) {
+          grp_seeds.push(cands[j].clone())
+          grp_roots.push(rj)
+        } else {
+          rollback_tree_and_memo(&tree, snap, &memo, memo_len)
+        }
+      }
+    }
+    if grp_seeds.len > 1 {
+      if let Some(found) = finish_store_group_cand(
+        blk,
+        grp_seeds,
+        grp_roots,
+        tree,
+        lane_ty,
+        width,
+        vars,
+        param_mode,
+        defs,
+        checked,
+      ) {
+        return Some(found)
+      }
+    }
+  }
+  None
+}
+
+fn find_profitable_store_group(
+  blk: L.Block,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+  checked: bool,
+) -> SlpFoundStoreGroup? ! Alloc {
+  let n_st = blk.stmts.len
+  if n_st < 4 {
+    return None
+  }
+  var win_lo: usize = 0
+  var si: usize = 0
+  while si < n_st
+      invariant win_lo <= si and si <= n_st
+      decreases n_st - si {
+    if stmt_is_barrier(blk.stmts[si], defs.fn_muts[..]) {
+      if si - win_lo >= 4 {
+        if let Some(found) = try_find_store_group_in_window(
+          blk,
+          win_lo,
+          si,
+          vars,
+          param_mode,
+          defs,
+          checked,
+        ) {
+          return Some(found)
+        }
+      }
+      win_lo = si + 1
+    }
+    si = si + 1
+  }
+  if n_st - win_lo >= 4 {
+    return try_find_store_group_in_window(blk, win_lo, n_st, vars, param_mode, defs, checked)
+  }
+  None
+}
+
+@[allow(loop_clone)]
+fn rewrite_block_with_store_group(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  checked: bool,
+  defs: C.SlpBlockDefs,
+  blk: L.Block,
+  grp: SlpFoundStoreGroup,
+) -> L.Block ! Alloc
+  requires grp.emit_pos < blk.stmts.len and grp.min_span <= grp.emit_pos
+{
+  let n_st = blk.stmts.len
+  let emit_pos = grp.emit_pos
+  let min_span = grp.min_span
+  var in_group: Vec<u8> = Vec.filled(n_st, 0u8)
+  for usi in grp.tree.used_stmts
+      invariant in_group.len == n_st {
+    if usi < n_st {
+      in_group[usi] = 1u8
+    }
+  }
+  for sd in grp.seeds
+      invariant in_group.len == n_st {
+    for ssi in sd.store_sis
+        invariant in_group.len == n_st {
+      if ssi < n_st {
+        in_group[ssi] = 1u8
+      }
+    }
+  }
+  var pre_stmts: Vec<L.Stmt> = Vec.with_capacity(emit_pos + 1)
+  for j in 0..min_span {
+    if j < n_st { pre_stmts.push(blk.stmts[j].clone()) }
+  }
+  for j in min_span..emit_pos + 1 {
+    if j < n_st and in_group[j] == 0u8 { pre_stmts.push(blk.stmts[j].clone()) }
+  }
+  let has_widen_u8 = grp.tree.has_widen_u8_load()
+  let need_chk = checked and not store_group_bounds_proved(blk.stmts, grp.seeds, grp.tree, defs)
+  let need_guard = need_chk or has_widen_u8 or not grp.alias_pairs.is_empty
+  if not need_guard {
+    let nvars = slp_emit_tree_all(&vars, grp.tree, grp.lane_ty, &pre_stmts)
+    for k in 0..grp.seeds.len {
+      if k < grp.root_nids.len {
+        let rid = grp.root_nids[k]
+        if rid < nvars.len {
+          pre_stmts.push(
+            emit_simd_store_stmt(grp.seeds[k].dst_sl, grp.seeds[k].idx0_atom, nvars[rid]),
+          )
+        }
+      }
+    }
+    for j in emit_pos + 1..n_st { pre_stmts.push(blk.stmts[j].clone()) }
+    return { stmts: pre_stmts, term: blk.term.clone() }
+  }
+  let ok_v = slp_emit_guards(
+    &vars,
+    grp.tree,
+    grp.seeds,
+    grp.width,
+    checked,
+    grp.alias_pairs,
+    &pre_stmts,
+  )
+  let after_lbl = U.lin_fresh_label(&labels)
+  var after_stmts: Vec<L.Stmt> =
+    Vec.with_capacity(if n_st > emit_pos { n_st - emit_pos } else { 0 })
+  for j in emit_pos + 1..n_st { after_stmts.push(blk.stmts[j].clone()) }
+  pre_stmts.push(L.Stmt.SJoin(after_lbl, Vec.new(), { stmts: after_stmts, term: blk.term.clone() }))
+  var fast_stmts: Vec<L.Stmt> = Vec.with_capacity(grp.tree.nodes.len + grp.seeds.len + 2)
+  let nvars = slp_emit_tree_all(&vars, grp.tree, grp.lane_ty, &fast_stmts)
+  for k in 0..grp.seeds.len {
+    if k < grp.root_nids.len {
+      let rid = grp.root_nids[k]
+      if rid < nvars.len {
+        fast_stmts.push(
+          emit_simd_store_stmt(grp.seeds[k].dst_sl, grp.seeds[k].idx0_atom, nvars[rid]),
+        )
+      }
+    }
+  }
+  var slow_stmts: Vec<L.Stmt> = Vec.with_capacity(grp.tree.used_stmts.len + grp.seeds.len * 4)
+  for j in min_span..emit_pos + 1 {
+    if j < n_st and in_group[j] != 0u8 { slow_stmts.push(blk.stmts[j].clone()) }
+  }
+  let new_term = U.lin_mk_bool_case(
+    ok_v,
+    { stmts: fast_stmts, term: L.Term.TJump(after_lbl, Vec.new()) },
+    { stmts: slow_stmts, term: L.Term.TJump(after_lbl, Vec.new()) },
+  )
+  { stmts: pre_stmts, term: new_term }
+}
+
+/// Horizontal reduction root (`+%`, `^`, `|`, `&`, exact FP `+`).
+struct SlpRedSeed {
+  root_si: usize
+  dst_v: L.VarId
+  op: L.PrimOp
+  lane_ty: C.SlpLaneTy
+  use_hsum: bool
+  leaves: Vec<C.SlpAtom>
+  red_sis: Vec<usize>
+  tree: SlpTree
+  root_nids: Vec<usize>
+  min_span: usize
+}
+
+fn red_op_eligible(lane_ty: C.SlpLaneTy, op: L.PrimOp) -> (bool, bool) {
+  if lane_ty.is_float() {
+    return (op == .OpAdd, true)
+  }
+  if op == .OpAddWrap {
+    return (true, true)
+  }
+  if op == .OpXor or op == .OpOr or op == .OpAnd {
+    return (true, false)
+  }
+  (false, false)
+}
+
+/// Flatten an integer associative reduction tree rooted at `a` into leaves + internal stmt indices.
+fn flatten_int_red_rec(
+  a: C.SlpAtom,
+  op: L.PrimOp,
+  stmts: Vec<L.Stmt>,
+  defs: C.SlpBlockDefs,
+  max_si: usize,
+  mut leaves: Vec<C.SlpAtom>,
+  mut red_sis: Vec<usize>,
+) ! Alloc
+  decreases max_si
+{
+  if leaves.len >= 16 {
+    leaves.push(a)
+    return ()
+  }
+  if let Some(si) = get_lane_def(a, stmts, defs) {
+    if si < max_si and si < stmts.len {
+      if let SLet(_, RPrim(sop, xs), _) = stmts[si] {
+        if sop == op and xs.len == 2 {
+          if let (OAtom(x0), OAtom(x1)) = (xs[0], xs[1]) {
+            if let (Some(a0), Some(a1)) = (C.SlpAtom.from_atom(x0), C.SlpAtom.from_atom(x1)) {
+              red_sis.push(si)
+              flatten_int_red_rec(a0, op, stmts, defs, si, &leaves, &red_sis)
+              flatten_int_red_rec(a1, op, stmts, defs, si, &leaves, &red_sis)
+              return ()
+            }
+          }
+        }
+      }
+    }
+  }
+  leaves.push(a)
+}
+
+/// Match an exact-order floating-point horizontal reduction matching `OpSimdHsumWrap`:
+/// - `f64`: 2-lane `e0 + e1`
+/// - `f32`: balanced 4-lane `(e0 + e1) + (e2 + e3)`.
+fn match_fp_exact_red(
+  si: usize,
+  lane_ty: C.SlpLaneTy,
+  stmts: Vec<L.Stmt>,
+  defs: C.SlpBlockDefs,
+) -> (Vec<C.SlpAtom>, Vec<usize>)? ! Alloc {
+  if si >= stmts.len {
+    return None
+  }
+  let (op, a0, a1) = match stmts[si] {
+    SLet(_, RPrim(o, xs), _) | SVar(_, RPrim(o, xs), _) if xs.len == 2 => {
+      match (xs[0], xs[1]) {
+        (OAtom(x0), OAtom(x1)) => {
+          let (Some(sa0), Some(sa1)) = (C.SlpAtom.from_atom(x0), C.SlpAtom.from_atom(x1)) else {
+            return None
+          }
+          (o, sa0, sa1)
+        }
+        _ => {
+          return None
+        }
+      }
+    }
+    _ => {
+      return None
+    }
+  }
+  if op != .OpAdd {
+    return None
+  }
+  if lane_ty == .LtF64 {
+    let leaves = Vec.new().push(a0).push(a1)
+    let rsis = Vec.new().push(si)
+    return Some((leaves, rsis))
+  }
+  if lane_ty == .LtF32 {
+    let Some(s0) = get_lane_def(a0, stmts, defs) else {
+      return None
+    }
+    let Some(s1) = get_lane_def(a1, stmts, defs) else {
+      return None
+    }
+    if s0 >= si or s1 >= si or s0 == s1 or s0 >= stmts.len or s1 >= stmts.len {
+      return None
+    }
+    let SLet(_, RPrim(.OpAdd, p0), _) = stmts[s0] else {
+      return None
+    }
+    let SLet(_, RPrim(.OpAdd, p1), _) = stmts[s1] else {
+      return None
+    }
+    if p0.len != 2 or p1.len != 2 {
+      return None
+    }
+    let (OAtom(b0), OAtom(b1), OAtom(b2), OAtom(b3)) = (p0[0], p0[1], p1[0], p1[1]) else {
+      return None
+    }
+    let (Some(l0), Some(l1), Some(l2), Some(l3)) = (
+      C.SlpAtom.from_atom(b0),
+      C.SlpAtom.from_atom(b1),
+      C.SlpAtom.from_atom(b2),
+      C.SlpAtom.from_atom(b3),
+    ) else {
+      return None
+    }
+    let leaves = Vec.new().push(l0).push(l1).push(l2).push(l3)
+    let rsis = Vec.new().push(si).push(s0).push(s1)
+    return Some((leaves, rsis))
+  }
+  None
+}
+
+/// Verify no barriers/writes intervene and all consumed defs (except `root_si`) are dead.
+fn check_nonstore_tree_safety(
+  blk: L.Block,
+  root_si: usize,
+  extra_sis: Vec<usize>,
+  tree: SlpTree,
+  nv: usize,
+  defs: C.SlpBlockDefs,
+  checked: bool,
+) -> usize? ! Alloc
+  ensures valid: match result {
+    Some(ms) => root_si < blk.stmts.len and ms <= root_si
+    None => true
+  }
+{
+  let n_st = blk.stmts.len
+  if root_si >= n_st {
+    return None
+  }
+  var min_span = root_si
+  for usi in tree.used_stmts {
+    if usi < min_span {
+      min_span = usi
+    }
+    if usi >= root_si {
+      return None
+    }
+  }
+  for esi in extra_sis {
+    if esi < min_span {
+      min_span = esi
+    }
+    if esi > root_si {
+      return None
+    }
+  }
+  if min_span > root_si or not tree_inputs_ready(tree, root_si, defs) {
+    return None
+  }
+  var in_set: Vec<u8> = Vec.filled(n_st, 0u8)
+  in_set[root_si] = 1u8
+  for usi in tree.used_stmts
+      invariant in_set.len == n_st {
+    if usi < n_st {
+      in_set[usi] = 1u8
+    }
+  }
+  for esi in extra_sis
+      invariant in_set.len == n_st {
+    if esi < n_st {
+      in_set[esi] = 1u8
+    }
+  }
+  for j in min_span..root_si {
+    if in_set[j] == 0u8 {
+      let st = blk.stmts[j]
+      if stmt_is_barrier(st, defs.fn_muts[..]) or st is SStore(_, _, _) {
+        return None
+      }
+      if checked and j > min_span and C.slp_stmt_may_trap(st) {
+        return None
+      }
+    }
+  }
+  var rem_uses: Vec<u32> = Vec.filled(nv, 0u32)
+  for j in 0..n_st
+      invariant rem_uses.len == nv {
+    if in_set[j] == 0u8 { bump_stmt_uses(blk.stmts[j], &rem_uses) }
+  }
+  bump_term_uses(blk.term, &rem_uses)
+  for j in min_span..root_si {
+    if in_set[j] != 0u8 {
+      match blk.stmts[j] {
+        SLet(Some(dv), _, _) | SVar(dv, _, _) => {
+          let di = U.lin_var_idx(dv)
+          if di < rem_uses.len and rem_uses[di] != 0u32 {
+            return None
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  Some(min_span)
+}
+
+fn find_profitable_reduction(
+  blk: L.Block,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+  checked: bool,
+) -> SlpRedSeed? ! Alloc {
+  let n_st = blk.stmts.len
+  if n_st < 4 {
+    return None
+  }
+  let nv = vars.elems.len
+  for si in 0..n_st {
+    let SLet(Some(dst_v), RPrim(op, xs), _) = blk.stmts[si] else {
+      continue
+    }
+    if xs.len != 2 {
+      continue
+    }
+    let di = U.lin_var_idx(dst_v)
+    let Some(lane_ty) = if di < vars.elems.len {
+      C.SlpLaneTy.from_ty(vars.elems[di].ty)
+    } else {
+      None
+    } else {
+      continue
+    }
+    let (elig, use_hsum) = red_op_eligible(lane_ty, op)
+    if not elig {
+      continue
+    }
+    var leaves: Vec<C.SlpAtom> = Vec.new()
+    var red_sis: Vec<usize> = Vec.new()
+    if lane_ty.is_float() {
+      let Some((fl, fr)) = match_fp_exact_red(si, lane_ty, blk.stmts, defs) else {
+        continue
+      }
+      leaves = fl
+      red_sis = fr
+    } else {
+      flatten_int_red_rec(.SaVar(dst_v), op, blk.stmts, defs, si + 1, &leaves, &red_sis)
+    }
+    let w = lane_ty.width() as usize
+    if w != 2 and w != 4 or leaves.len < w {
+      continue
+    }
+    let rem_w = if w == 4 { leaves.len % 4 } else { leaves.len % 2 }
+    if rem_w != 0 {
+      continue
+    }
+    let k_vecs = if w == 4 { leaves.len / 4 } else { leaves.len / 2 }
+    if k_vecs == 0 or k_vecs > 4 {
+      continue
+    }
+    let ep_at_root = if di < defs.def_ep.len { defs.def_ep[di] } else { 0u32 }
+    let cfg = SlpBuildCfg {
+      lane_ty,
+      dst_sl_opt: None,
+      allow_same_dst: true,
+      min_ep: 0u32,
+      max_ep: ep_at_root,
+      ignore_ep: false,
+      allow_pack: false,
+      allow_alt: true,
+      max_packs: 0u32,
+    }
+    var tree = SlpTree.new()
+    var memo: Vec<SlpTreeMemo> = Vec.with_capacity(16usize)
+    var root_nids: Vec<usize> = Vec.with_capacity(k_vecs)
+    var all_ok = true
+    for kv in 0..k_vecs {
+      if all_ok {
+        var chunk: Vec<C.SlpAtom> = Vec.with_capacity(w)
+        let base = kv *% w
+        for lane in 0..w {
+          let idx = base +% lane
+          if idx < leaves.len { chunk.push(leaves[idx]) }
+        }
+        if chunk.len != w {
+          all_ok = false
+        } else if let Some(rn) = slp_build_tree_rec(
+          chunk,
+          cfg,
+          blk.stmts,
+          vars,
+          param_mode,
+          defs,
+          &tree,
+          si,
+          0u32,
+          &memo,
+        ) {
+          root_nids.push(rn)
+        } else {
+          all_ok = false
+        }
+      }
+    }
+    if not all_ok or not tree.is_profitable_reduce(lane_ty.width(), k_vecs as u32, use_hsum) {
+      continue
+    }
+    if let Some(ms) = check_nonstore_tree_safety(blk, si, red_sis, tree, nv, defs, checked) {
+      if si < n_st and ms <= si {
+        return Some(SlpRedSeed {
+          root_si: si,
+          dst_v,
+          op,
+          lane_ty,
+          use_hsum,
+          leaves,
+          red_sis,
+          tree,
+          root_nids,
+          min_span: ms,
+        })
+      }
+    }
+  }
+  None
+}
+
+fn emit_red_combine(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  seed: SlpRedSeed,
+  dst_v: L.VarId,
+  mut out: Vec<L.Stmt>,
+) ! Alloc {
+  let nvars = slp_emit_tree_all(&vars, seed.tree, seed.lane_ty, &out)
+  if seed.root_nids.is_empty {
+    return ()
+  }
+  var acc_v = if seed.root_nids[0] < nvars.len {
+    nvars[seed.root_nids[0]]
+  } else {
+    U.lin_fresh_var(&vars, seed.lane_ty.vec_ty())
+  }
+  for k in 1..seed.root_nids.len {
+    let rid = seed.root_nids[k]
+    if rid < nvars.len {
+      acc_v = C.slp_emit_bin_let(
+        &vars,
+        &out,
+        seed.lane_ty.vec_ty(),
+        seed.op,
+        L.Atom.AVar(acc_v),
+        L.Atom.AVar(nvars[rid]),
+        None,
+      )
+    }
+  }
+  if seed.use_hsum {
+    out.push(L.Stmt.SLet(Some(dst_v), U.mk_un(.OpSimdHsumWrap, L.Atom.AVar(acc_v)), None))
+    return ()
+  }
+  let w = seed.lane_ty.width() as u64
+  var cur = C.slp_emit_bin_let(
+    &vars,
+    &out,
+    seed.lane_ty.to_ty(),
+    .OpSimdExtract,
+    L.Atom.AVar(acc_v),
+    C.slp_usize_lit_atom(0u64),
+    None,
+  )
+  for lane in 1u64..w {
+    let ek = C.slp_emit_bin_let(
+      &vars,
+      &out,
+      seed.lane_ty.to_ty(),
+      .OpSimdExtract,
+      L.Atom.AVar(acc_v),
+      C.slp_usize_lit_atom(lane),
+      None,
+    )
+    if lane + 1u64 == w {
+      out.push(
+        L.Stmt.SLet(Some(dst_v), U.lin_mk_bin(seed.op, L.Atom.AVar(cur), L.Atom.AVar(ek)), None),
+      )
+    } else {
+      cur = C.slp_emit_bin_let(
+        &vars,
+        &out,
+        seed.lane_ty.to_ty(),
+        seed.op,
+        L.Atom.AVar(cur),
+        L.Atom.AVar(ek),
+        None,
+      )
+    }
+  }
+}
+
+@[allow(loop_clone)]
+fn rewrite_block_with_reduction(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  checked: bool,
+  blk: L.Block,
+  seed: SlpRedSeed,
+) -> L.Block ! Alloc
+  requires seed.root_si < blk.stmts.len and seed.min_span <= seed.root_si
+{
+  let n_st = blk.stmts.len
+  let emit_pos = seed.root_si
+  let min_span = seed.min_span
+  var in_set: Vec<u8> = Vec.filled(n_st, 0u8)
+  in_set[emit_pos] = 1u8
+  for usi in seed.tree.used_stmts
+      invariant in_set.len == n_st {
+    if usi < n_st {
+      in_set[usi] = 1u8
+    }
+  }
+  for rsi in seed.red_sis
+      invariant in_set.len == n_st {
+    if rsi < n_st {
+      in_set[rsi] = 1u8
+    }
+  }
+  var pre_stmts: Vec<L.Stmt> = Vec.with_capacity(emit_pos + 1)
+  for j in 0..min_span {
+    if j < n_st { pre_stmts.push(blk.stmts[j].clone()) }
+  }
+  for j in min_span..emit_pos + 1 {
+    if j < n_st and in_set[j] == 0u8 { pre_stmts.push(blk.stmts[j].clone()) }
+  }
+  let has_widen_u8 = seed.tree.has_widen_u8_load()
+  if not has_widen_u8 and (not checked or seed.tree.n_loads == 0u32) {
+    emit_red_combine(&vars, seed, seed.dst_v, &pre_stmts)
+    for j in emit_pos + 1..n_st { pre_stmts.push(blk.stmts[j].clone()) }
+    return { stmts: pre_stmts, term: blk.term.clone() }
+  }
+  let ok_v = slp_emit_guards(
+    &vars,
+    seed.tree,
+    Vec.new(),
+    seed.lane_ty.width(),
+    checked,
+    Vec.new(),
+    &pre_stmts,
+  )
+  let after_lbl = U.lin_fresh_label(&labels)
+  var after_stmts: Vec<L.Stmt> =
+    Vec.with_capacity(if n_st > emit_pos { n_st - emit_pos } else { 0 })
+  for j in emit_pos + 1..n_st { after_stmts.push(blk.stmts[j].clone()) }
+  let j_param: Vec<L.JoinParam> = Vec.new().push(L.JoinParam { v: seed.dst_v, read: false })
+  pre_stmts.push(L.Stmt.SJoin(after_lbl, j_param, { stmts: after_stmts, term: blk.term.clone() }))
+  let fast_dst = U.lin_fresh_var(&vars, seed.lane_ty.to_ty())
+  var fast_stmts: Vec<L.Stmt> = Vec.with_capacity(seed.tree.nodes.len + 6)
+  emit_red_combine(&vars, seed, fast_dst, &fast_stmts)
+  var slow_stmts: Vec<L.Stmt> = Vec.with_capacity(seed.tree.used_stmts.len + seed.red_sis.len + 1)
+  for j in min_span..emit_pos + 1 {
+    if j < n_st and in_set[j] != 0u8 { slow_stmts.push(blk.stmts[j].clone()) }
+  }
+  let new_term = U.lin_mk_bool_case(
+    ok_v,
+    { stmts: fast_stmts, term: L.Term.TJump(after_lbl, Vec.new().push(L.Atom.AVar(fast_dst))) },
+    { stmts: slow_stmts, term: L.Term.TJump(after_lbl, Vec.new().push(L.Atom.AVar(seed.dst_v))) },
+  )
+  { stmts: pre_stmts, term: new_term }
+}
+
+/// Homogeneous `RStruct` / `RArray` / `RTuple` constructor seed.
+struct SlpAggSeed {
+  agg_si: usize
+  lane_ty: C.SlpLaneTy
+  width: u32
+  field_starts: Vec<usize>
+  root_nids: Vec<usize>
+  tree: SlpTree
+  min_span: usize
+}
+
+fn agg_rhs_elems_clone(r: L.Rhs) -> Vec<L.Atom>? ! Alloc {
+  match r {
+    RStruct(_, xs) | RArray(xs) | RTuple(xs) => Some(xs.map(a => a.clone()).to_vec())
+    _ => None
+  }
+}
+
+fn atom_lane_ty(a: L.Atom, vars: IndexVec<L.VarTag, L.VarDecl>) -> C.SlpLaneTy? {
+  match a {
+    AVar(v) => {
+      let vi = U.lin_var_idx(v)
+      if vi < vars.elems.len { C.SlpLaneTy.from_ty(vars.elems[vi].ty) } else { None }
+    }
+    ALit(LitFloat(ft, _)) => C.SlpLaneTy.from_ty(L.Ty.TyFloat(ft))
+    ALit(LitInt(it, _)) => C.SlpLaneTy.from_ty(L.Ty.TyInt(it))
+    _ => None
+  }
+}
+
+fn collect_agg_lane_chunks(
+  xs: Vec<L.Atom>,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+) -> (C.SlpLaneTy, Vec<usize>, Vec<Vec<C.SlpAtom>>)? ! Alloc {
+  var lane_ty_opt: C.SlpLaneTy? = None
+  var fi: usize = 0
+  var starts: Vec<usize> = Vec.new()
+  var chunks: Vec<Vec<C.SlpAtom>> = Vec.new()
+  while fi < xs.len
+      decreases xs.len - fi {
+    if let Some(lt) = atom_lane_ty(xs[fi], vars) {
+      let w = lt.width() as usize
+      let match_lt = match lane_ty_opt {
+        Some(prev) => prev == lt
+        None => true
+      }
+      if match_lt and fi + w <= xs.len {
+        var ok = true
+        var ch: Vec<C.SlpAtom> = Vec.with_capacity(w)
+        for k in 0..w {
+          if atom_lane_ty(xs[fi + k], vars) != Some(lt) {
+            ok = false
+          }
+          if let Some(sa) = C.SlpAtom.from_atom(xs[fi + k]) {
+            ch.push(sa)
+          } else {
+            ok = false
+          }
+        }
+        if ok and ch.len == w {
+          lane_ty_opt = Some(lt)
+          starts.push(fi)
+          chunks.push(ch)
+          fi = fi + w
+          continue
+        }
+      }
+    }
+    fi = fi + 1
+  }
+  let Some(lane_ty) = lane_ty_opt else {
+    return None
+  }
+  if chunks.is_empty { None } else { Some((lane_ty, starts, chunks)) }
+}
+
+fn find_profitable_agg_seed(
+  blk: L.Block,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  defs: C.SlpBlockDefs,
+  checked: bool,
+) -> SlpAggSeed? ! Alloc {
+  let n_st = blk.stmts.len
+  if n_st < 6 {
+    return None
+  }
+  let nv = vars.elems.len
+  for si in 0..n_st {
+    let SLet(Some(_), rhs, _) = blk.stmts[si] else {
+      continue
+    }
+    let Some(xs) = agg_rhs_elems_clone(rhs) else {
+      continue
+    }
+    if xs.len < 2 or xs.len > 16 {
+      continue
+    }
+    let Some((lane_ty, starts, chunks)) = collect_agg_lane_chunks(xs, vars) else {
+      continue
+    }
+    let cfg = SlpBuildCfg {
+      lane_ty,
+      dst_sl_opt: None,
+      allow_same_dst: true,
+      min_ep: 0u32,
+      max_ep: 0xffffffffu32,
+      ignore_ep: false,
+      allow_pack: true,
+      allow_alt: true,
+      max_packs: 4u32,
+    }
+    var tree = SlpTree.new()
+    var memo: Vec<SlpTreeMemo> = Vec.with_capacity(32usize)
+    var root_nids: Vec<usize> = Vec.new()
+    var kept_starts: Vec<usize> = Vec.new()
+    for ci in 0..chunks.len {
+      let snap = tree.checkpoint()
+      let memo_len = memo.len
+      if let Some(rn) = slp_build_tree_rec(
+        chunks[ci],
+        cfg,
+        blk.stmts,
+        vars,
+        param_mode,
+        defs,
+        &tree,
+        si,
+        0u32,
+        &memo,
+      ) {
+        root_nids.push(rn)
+        if ci < starts.len { kept_starts.push(starts[ci]) }
+      } else {
+        rollback_tree_and_memo(&tree, snap, &memo, memo_len)
+      }
+    }
+    if root_nids.is_empty or
+      tree.n_loads > 0u32 and checked or
+        tree.has_widen_u8_load() or
+          not tree.is_profitable_extract(lane_ty.width(), root_nids.len as u32) {
+      continue
+    }
+    if let Some(ms) = check_nonstore_tree_safety(blk, si, Vec.new(), tree, nv, defs, checked) {
+      if si < n_st and ms <= si {
+        return Some(SlpAggSeed {
+          agg_si: si,
+          lane_ty,
+          width: lane_ty.width(),
+          field_starts: kept_starts,
+          root_nids,
+          tree,
+          min_span: ms,
+        })
+      }
+    }
+  }
+  None
+}
+
+@[allow(loop_clone)]
+fn rewrite_block_with_agg_seed(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  own blk: L.Block,
+  seed: SlpAggSeed,
+) -> L.Block ! Alloc
+  requires seed.agg_si < blk.stmts.len and seed.min_span <= seed.agg_si
+{
+  let n_st = blk.stmts.len
+  let agg_si = seed.agg_si
+  let min_span = seed.min_span
+  var in_set: Vec<u8> = Vec.filled(n_st, 0u8)
+  for usi in seed.tree.used_stmts
+      invariant in_set.len == n_st {
+    if usi < n_st {
+      in_set[usi] = 1u8
+    }
+  }
+  var out: Vec<L.Stmt> = Vec.with_capacity(n_st + seed.tree.nodes.len + 8)
+  for j in 0..min_span {
+    if j < n_st { out.push(blk.stmts[j].clone()) }
+  }
+  for j in min_span..agg_si {
+    if j < n_st and in_set[j] == 0u8 { out.push(blk.stmts[j].clone()) }
+  }
+  let nvars = slp_emit_tree_all(&vars, seed.tree, seed.lane_ty, &out)
+  let SLet(dst_opt, rhs0, pos) = blk.stmts[agg_si] else {
+    return blk
+  }
+  let Some(xs0) = agg_rhs_elems_clone(rhs0) else {
+    return blk
+  }
+  var new_xs = xs0
+  let w = seed.width as usize
+  for ci in 0..seed.root_nids.len {
+    if ci < seed.field_starts.len {
+      let rid = seed.root_nids[ci]
+      let f0 = seed.field_starts[ci]
+      if rid < nvars.len {
+        let vv = nvars[rid]
+        for k in 0..w {
+          let ev = C.slp_emit_bin_let(
+            &vars,
+            &out,
+            seed.lane_ty.to_ty(),
+            .OpSimdExtract,
+            L.Atom.AVar(vv),
+            C.slp_usize_lit_atom(k as u64),
+            pos,
+          )
+          if f0 < new_xs.len and k < new_xs.len - f0 {
+            new_xs[f0 + k] = L.Atom.AVar(ev)
+          }
+        }
+      }
+    }
+  }
+  let new_rhs: L.Rhs = match rhs0 {
+    RStruct(tid, _) => .RStruct(tid, new_xs)
+    RArray(_) => .RArray(new_xs)
+    RTuple(_) => .RTuple(new_xs)
+    other => other.clone()
+  }
+  out.push(L.Stmt.SLet(dst_opt, new_rhs, pos))
+  for j in agg_si + 1..n_st { out.push(blk.stmts[j].clone()) }
+  { stmts: out, term: blk.term.clone() }
+}
+
+fn try_vec_block_once(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  param_mode: Vec<u8>,
+  fn_muts: Vec<u8>,
+  seed_known: Vec<u8>,
+  seed_tab: Vec<C.SlpIdx>,
+  checked: bool,
+  own blk: L.Block,
+) -> (L.Block, bool) ! Alloc {
+  if blk.stmts.len < 4 {
+    return (blk, false)
+  }
+  let defs = tree_analyze_block_defs(vars, fn_muts, seed_known, seed_tab, blk.stmts)
+  if let Some(grp) = find_profitable_store_group(blk, vars, param_mode, defs, checked) {
+    if grp.emit_pos < blk.stmts.len and grp.min_span <= grp.emit_pos {
+      return (rewrite_block_with_store_group(&vars, &labels, checked, defs, blk, grp), true)
+    }
+  }
+  if let Some(rseed) = find_profitable_reduction(blk, vars, param_mode, defs, checked) {
+    if rseed.root_si < blk.stmts.len and rseed.min_span <= rseed.root_si {
+      return (rewrite_block_with_reduction(&vars, &labels, checked, blk, rseed), true)
+    }
+  }
+  if let Some(aseed) = find_profitable_agg_seed(blk, vars, param_mode, defs, checked) {
+    if aseed.agg_si < blk.stmts.len and aseed.min_span <= aseed.agg_si {
+      return (rewrite_block_with_agg_seed(&vars, blk, aseed), true)
+    }
+  }
+  (blk, false)
+}
+
+@[allow(loop_clone)]
+fn slp_vec_flat_checked(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  param_mode: Vec<u8>,
+  fn_muts: Vec<u8>,
+  seed_known: Vec<u8>,
+  seed_tab: Vec<C.SlpIdx>,
+  own blk: L.Block,
+) -> L.Block ! Alloc
+  decreases blk.stmts.len
+{
+  let n_st = blk.stmts.len
+  if n_st < 4 {
+    return blk
+  }
+  let defs = tree_analyze_block_defs(vars, fn_muts, seed_known, seed_tab, blk.stmts)
+  if let Some(grp) = find_profitable_store_group(blk, vars, param_mode, defs, true) {
+    if grp.emit_pos < n_st and grp.min_span <= grp.emit_pos {
+      let emit_pos = grp.emit_pos
+      let after_len = n_st - (emit_pos + 1)
+      var after_stmts: Vec<L.Stmt> = Vec.with_capacity(after_len)
+      for j in emit_pos + 1..n_st
+          invariant after_stmts.len == j - (emit_pos + 1) { after_stmts.push(blk.stmts[j].clone()) }
+      let after_blk = slp_vec_flat_checked(
+        &vars,
+        &labels,
+        param_mode,
+        fn_muts,
+        seed_known,
+        seed_tab,
+        { stmts: after_stmts, term: blk.term.clone() },
+      )
+      var head_stmts: Vec<L.Stmt> = Vec.with_capacity(emit_pos + 1)
+      for j in 0..emit_pos + 1
+          invariant head_stmts.len == j { head_stmts.push(blk.stmts[j].clone()) }
+      let after_lbl = U.lin_fresh_label(&labels)
+      let head_blk: L.Block = { stmts: head_stmts, term: L.Term.TJump(after_lbl, Vec.new()) }
+      var rew = rewrite_block_with_store_group(&vars, &labels, true, defs, head_blk, grp)
+      rew.stmts.push(L.Stmt.SJoin(after_lbl, Vec.new(), after_blk))
+      return rew
+    }
+  }
+  if let Some(rseed) = find_profitable_reduction(blk, vars, param_mode, defs, true) {
+    if rseed.root_si < n_st and rseed.min_span <= rseed.root_si {
+      return rewrite_block_with_reduction(&vars, &labels, true, blk, rseed)
+    }
+  }
+  if let Some(aseed) = find_profitable_agg_seed(blk, vars, param_mode, defs, true) {
+    if aseed.agg_si < n_st and aseed.min_span <= aseed.agg_si {
+      return rewrite_block_with_agg_seed(&vars, blk, aseed)
+    }
+  }
+  blk
+}
+
+fn dummy_stmt() -> L.Stmt = L.Stmt.SLet(None, .RLit(.LitUnit), None)
+
+fn dummy_arm() -> L.Arm {
+  { pat: .PatBool(false), body: { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) } }
+}
+
+/// Recursively apply straight-line Tree-SLP vectorization across `blk0`.
+pub fn slp_vec_block_rec(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  param_mode: Vec<u8>,
+  fn_muts: Vec<u8>,
+  seed_known: Vec<u8>,
+  seed_tab: Vec<C.SlpIdx>,
+  checked: bool,
+  own blk0: L.Block,
+) -> L.Block ! Alloc
+  decreases blk0.size
+{
+  var src = blk0.stmts
+  var nstmts: Vec<L.Stmt> = Vec.with_capacity(src.len)
+  var k: usize = 0
+  while k < src.len
+      invariant k <= src.len
+      invariant src.len == blk0.stmts.len
+      invariant forall (j: usize) => k <= j and j < src.len ==> src[j] == blk0.stmts[j]
+      decreases src.len - k {
+    let st = replace(&src[k], dummy_stmt())
+    match st {
+      SJoin(l, ps, jb) => {
+        let njb = slp_vec_block_rec(
+          &vars,
+          &labels,
+          param_mode,
+          fn_muts,
+          seed_known,
+          seed_tab,
+          checked,
+          jb,
+        )
+        nstmts.push(L.Stmt.SJoin(l, ps, njb))
+      }
+      other => nstmts.push(other)
+    }
+    k = k + 1
+  }
+  let nterm: L.Term = match blk0.term {
+    TCase(s, arms0, def_) => {
+      var cur_arms = arms0
+      var nas: Vec<L.Arm> = Vec.with_capacity(cur_arms.len)
+      var ai: usize = 0
+      while ai < cur_arms.len
+          invariant ai <= cur_arms.len
+          invariant cur_arms.len == arms0.len
+          invariant forall (j: usize) => ai <= j and j < cur_arms.len ==> cur_arms[j] == arms0[j]
+          decreases cur_arms.len - ai {
+        let arm = replace(&cur_arms[ai], dummy_arm())
+        nas.push({
+          pat: arm.pat,
+          body: slp_vec_block_rec(
+            &vars,
+            &labels,
+            param_mode,
+            fn_muts,
+            seed_known,
+            seed_tab,
+            checked,
+            arm.body,
+          ),
+        })
+        ai = ai + 1
+      }
+      let nd: L.Block? = if let Some(db) = def_ {
+        Some(
+          slp_vec_block_rec(&vars, &labels, param_mode, fn_muts, seed_known, seed_tab, checked, db),
+        )
+      } else {
+        None
+      }
+      L.Term.TCase(s, nas, nd)
+    }
+    TLoop(l, ps, is, lb) => {
+      L.Term.TLoop(
+        l,
+        ps,
+        is,
+        slp_vec_block_rec(&vars, &labels, param_mode, fn_muts, seed_known, seed_tab, checked, lb),
+      )
+    }
+    other => other
+  }
+  var cur: L.Block = { stmts: nstmts, term: nterm }
+  if checked {
+    return slp_vec_flat_checked(&vars, &labels, param_mode, fn_muts, seed_known, seed_tab, cur)
+  }
+  let max_tries = cur.stmts.len
+  var tries: usize = 0
+  var changed = true
+  while changed and tries < max_tries
+      decreases max_tries - tries {
+    tries = tries + 1
+    let (nxt, ch) =
+      try_vec_block_once(&vars, &labels, param_mode, fn_muts, seed_known, seed_tab, false, cur)
+    cur = nxt
+    changed = ch
+  }
+  cur
+}
+
+test "SlpTree profitability gates (store, extract, reduce)" {
+  var t0 = SlpTree.new()
+  assert_eq(t0.is_profitable(), false)
+  assert_eq(t0.is_profitable_store(2u32, 1u32, true, false), false)
+  t0.n_loads = 1u32
+  t0.scalar_cost = 4u32
+  t0.vec_cost = 2u32
+  assert_eq(t0.is_profitable(), true)
+  assert_eq(t0.is_profitable_store(2u32, 1u32, true, false), true)
+  assert_eq(t0.is_profitable_store(2u32, 1u32, true, true), false)
+  assert_eq(t0.is_profitable_extract(2u32, 1u32), false)
+  t0.n_arith = 5u32
+  t0.scalar_cost = 24u32
+  t0.vec_cost = 10u32
+  assert_eq(t0.is_profitable_extract(2u32, 1u32), true)
+  assert_eq(t0.is_profitable_reduce(2u32, 1u32, true), true)
+}
+
+test "slp_emit_tree_cse deduplicates loads and splats" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let sl = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(L.FloatTy.TF64)))
+  let idx_v = U.lin_fresh_var(&vars, C.slp_usize_ty())
+  let c_v = U.lin_fresh_var(&vars, L.Ty.TyFloat(L.FloatTy.TF64))
+  var tree = SlpTree.new()
+  tree.nodes.push(.SnLoad(sl, .SaVar(idx_v)))
+  tree.nodes.push(.SnSplat(.SaVar(c_v)))
+  tree.nodes.push(.SnBin(.OpMul, 0usize, 1usize))
+  var ld_sls: Vec<L.VarId> = Vec.new()
+  var ld_idxs: Vec<C.SlpAtom> = Vec.new()
+  var ld_vs: Vec<L.VarId> = Vec.new()
+  var sp_as: Vec<C.SlpAtom> = Vec.new()
+  var sp_vs: Vec<L.VarId> = Vec.new()
+  var out: Vec<L.Stmt> = Vec.new()
+  let r1 = slp_emit_tree_cse(
+    &vars,
+    tree,
+    2usize,
+    .LtF64,
+    &ld_sls,
+    &ld_idxs,
+    &ld_vs,
+    &sp_as,
+    &sp_vs,
+    &out,
+  )
+  assert_eq(out.len, 3usize)
+  let r2 = slp_emit_tree_cse(
+    &vars,
+    tree,
+    2usize,
+    .LtF64,
+    &ld_sls,
+    &ld_idxs,
+    &ld_vs,
+    &sp_as,
+    &sp_vs,
+    &out,
+  )
+  assert_eq(out.len, 4usize)
+  assert_ne(r1, r2)
+}
+
+test "slp_vec_block_rec vectorizes out-of-order 4x u32 rotate/shift store bundle" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let st = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyInt(.TU32)))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  var xs: Vec<L.VarId> = Vec.new()
+  var ys: Vec<L.VarId> = Vec.new()
+  for k in 0u64..4u64 {
+    let lv = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+    let rv = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+    let sv = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+    stmts.push(
+      .SLet(
+        Some(lv),
+        .RRead({ root: st, projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(k), false)) }),
+        None,
+      ),
+    )
+    stmts.push(
+      .SLet(Some(rv), U.lin_mk_bin(.OpRol, .AVar(lv), .ALit(.LitInt(.TU32, L.Z.of(9u64)))), None),
+    )
+    stmts.push(
+      .SLet(Some(sv), U.lin_mk_bin(.OpShl, .AVar(rv), .ALit(.LitInt(.TU32, L.Z.of(1u64)))), None),
+    )
+    xs.push(lv)
+    ys.push(sv)
+  }
+  let order: [usize; 4] = [2usize, 0usize, 3usize, 1usize]
+  for idx in order {
+    stmts.push(
+      .SStore(
+        {
+          root: st,
+          projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(idx as u64), false)),
+        },
+        .AVar(ys[idx]),
+        None,
+      ),
+    )
+  }
+  let blk: L.Block = { stmts, term: .TRet(.ALit(.LitUnit)) }
+  var pm: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  pm[0] = 2u8
+  let muts: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let sk: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let st_tab: Vec<C.SlpIdx> = Vec.filled(vars.elems.len, C.SlpIdx.const_of(0i64))
+  var labels: Vec<Vec<u8>> = Vec.new()
+  let out_blk = slp_vec_block_rec(&vars, &labels, pm, muts, sk, st_tab, false, blk)
+  let saw_store = out_blk.stmts.any(s => s is SLet(_, RPrim(OpSimdStore, _), _))
+  assert_eq(saw_store, true)
+}
+
+test "slp_vec_block_rec vectorizes alternate add/sub butterfly store bundle" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let dst = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(.TF64)))
+  let src0 = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(.TF64)))
+  let src1 = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(.TF64)))
+  let a0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let a1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let b0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let b1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let r0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let r1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(
+    .SLet(
+      Some(a0),
+      .RRead({
+        root: src0,
+        projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(0u64), false)),
+      }),
+      None,
+    ),
+  )
+  stmts.push(
+    .SLet(
+      Some(a1),
+      .RRead({
+        root: src0,
+        projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(1u64), false)),
+      }),
+      None,
+    ),
+  )
+  stmts.push(
+    .SLet(
+      Some(b0),
+      .RRead({
+        root: src1,
+        projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(0u64), false)),
+      }),
+      None,
+    ),
+  )
+  stmts.push(
+    .SLet(
+      Some(b1),
+      .RRead({
+        root: src1,
+        projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(1u64), false)),
+      }),
+      None,
+    ),
+  )
+  stmts.push(.SLet(Some(r0), U.lin_mk_bin(.OpAdd, .AVar(a0), .AVar(b0)), None))
+  stmts.push(.SLet(Some(r1), U.lin_mk_bin(.OpSub, .AVar(a1), .AVar(b1)), None))
+  stmts.push(
+    .SStore(
+      { root: dst, projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(0u64), false)) },
+      .AVar(r0),
+      None,
+    ),
+  )
+  stmts.push(
+    .SStore(
+      { root: dst, projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(1u64), false)) },
+      .AVar(r1),
+      None,
+    ),
+  )
+  let blk: L.Block = { stmts, term: .TRet(.ALit(.LitUnit)) }
+  var pm: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  pm[0] = 2u8
+  pm[1] = 2u8
+  pm[2] = 2u8
+  let muts: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let sk: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let st_tab: Vec<C.SlpIdx> = Vec.filled(vars.elems.len, C.SlpIdx.const_of(0i64))
+  var labels: Vec<Vec<u8>> = Vec.new()
+  let out_blk = slp_vec_block_rec(&vars, &labels, pm, muts, sk, st_tab, false, blk)
+  let saw_store = out_blk.stmts.any(s => s is SLet(_, RPrim(OpSimdStore, _), _))
+  assert_eq(saw_store, true)
+}
+
+test "slp_vec_block_rec vectorizes horizontal 4-lane u32 wrapping sum reduction" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let src0 = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyInt(.TU32)))
+  let src1 = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyInt(.TU32)))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  var ps: Vec<L.VarId> = Vec.new()
+  for k in 0u64..4u64 {
+    let a = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+    let b = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+    let p = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+    stmts.push(
+      .SLet(
+        Some(a),
+        .RRead({
+          root: src0,
+          projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(k), false)),
+        }),
+        None,
+      ),
+    )
+    stmts.push(
+      .SLet(
+        Some(b),
+        .RRead({
+          root: src1,
+          projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(k), false)),
+        }),
+        None,
+      ),
+    )
+    stmts.push(.SLet(Some(p), U.lin_mk_bin(.OpMulWrap, .AVar(a), .AVar(b)), None))
+    ps.push(p)
+  }
+  let s01 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+  let s012 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+  let s0123 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+  stmts.push(.SLet(Some(s01), U.lin_mk_bin(.OpAddWrap, .AVar(ps[0]), .AVar(ps[1])), None))
+  stmts.push(.SLet(Some(s012), U.lin_mk_bin(.OpAddWrap, .AVar(s01), .AVar(ps[2])), None))
+  stmts.push(.SLet(Some(s0123), U.lin_mk_bin(.OpAddWrap, .AVar(s012), .AVar(ps[3])), None))
+  let blk: L.Block = { stmts, term: .TRet(.AVar(s0123)) }
+  var pm: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  pm[0] = 1u8
+  pm[1] = 1u8
+  let muts: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let sk: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let st_tab: Vec<C.SlpIdx> = Vec.filled(vars.elems.len, C.SlpIdx.const_of(0i64))
+  var labels: Vec<Vec<u8>> = Vec.new()
+  let out_blk = slp_vec_block_rec(&vars, &labels, pm, muts, sk, st_tab, false, blk)
+  let saw_hsum = out_blk.stmts.any(s => s is SLet(_, RPrim(.OpSimdHsumWrap, _), _))
+  assert_eq(saw_hsum, true)
+}
+
+test "slp_vec_block_rec matches constant rotation idiom (x << R) | (x >> (32 - R))" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let st = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyInt(.TU32)))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  var outs: Vec<L.VarId> = Vec.new()
+  for k in 0u64..4u64 {
+    let lv = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+    let sl = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+    let sr = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+    let ro = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+    stmts.push(
+      .SLet(
+        Some(lv),
+        .RRead({ root: st, projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(k), false)) }),
+        None,
+      ),
+    )
+    stmts.push(
+      .SLet(Some(sl), U.lin_mk_bin(.OpShl, .AVar(lv), .ALit(.LitInt(.TU32, L.Z.of(9u64)))), None),
+    )
+    stmts.push(
+      .SLet(Some(sr), U.lin_mk_bin(.OpShr, .AVar(lv), .ALit(.LitInt(.TU32, L.Z.of(23u64)))), None),
+    )
+    stmts.push(.SLet(Some(ro), U.lin_mk_bin(.OpOr, .AVar(sl), .AVar(sr)), None))
+    outs.push(ro)
+  }
+  for k in 0usize..4usize {
+    stmts.push(
+      .SStore(
+        { root: st, projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(k as u64), false)) },
+        .AVar(outs[k]),
+        None,
+      ),
+    )
+  }
+  let blk: L.Block = { stmts, term: .TRet(.ALit(.LitUnit)) }
+  var pm: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  pm[0] = 2u8
+  let muts: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let sk: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let st_tab: Vec<C.SlpIdx> = Vec.filled(vars.elems.len, C.SlpIdx.const_of(0i64))
+  var labels: Vec<Vec<u8>> = Vec.new()
+  let out_blk = slp_vec_block_rec(&vars, &labels, pm, muts, sk, st_tab, false, blk)
+  let saw_rol = out_blk.stmts.any(s => s is SLet(_, RPrim(.OpRol, _), _))
+  assert_eq(saw_rol, true)
+}
+
+test "P0-1: intervening OpSimdLoad WAR across store bundle blocks vectorization" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let dst = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(.TF64)))
+  let src = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(.TF64)))
+  let a0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let a1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let v_war = U.lin_fresh_var(&vars, L.Ty.TySimd(2u32, L.Ty.TyFloat(.TF64)))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(
+    .SLet(
+      Some(a0),
+      .RRead({
+        root: src,
+        projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(0u64), false)),
+      }),
+      None,
+    ),
+  )
+  stmts.push(
+    .SLet(
+      Some(a1),
+      .RRead({
+        root: src,
+        projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(1u64), false)),
+      }),
+      None,
+    ),
+  )
+  stmts.push(
+    .SStore(
+      { root: dst, projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(0u64), false)) },
+      .AVar(a0),
+      None,
+    ),
+  )
+  stmts.push(
+    .SLet(Some(v_war), U.lin_mk_bin(.OpSimdLoad, .AVar(dst), C.slp_usize_lit_atom(0u64)), None),
+  )
+  stmts.push(
+    .SStore(
+      { root: dst, projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(1u64), false)) },
+      .AVar(a1),
+      None,
+    ),
+  )
+  let blk: L.Block = { stmts, term: .TRet(.AVar(v_war)) }
+  var pm: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  pm[0] = 2u8
+  pm[1] = 2u8
+  let muts: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let sk: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let st_tab: Vec<C.SlpIdx> = Vec.filled(vars.elems.len, C.SlpIdx.const_of(0i64))
+  var labels: Vec<Vec<u8>> = Vec.new()
+  let out_blk = slp_vec_block_rec(&vars, &labels, pm, muts, sk, st_tab, false, blk)
+  let saw_store = out_blk.stmts.any(s => s is SLet(_, RPrim(OpSimdStore, _), _))
+  assert_eq(saw_store, false)
+}
+
+test "P0-2: resolve_copy_atom does not chase reads of mutable SVar" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let x = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+  let t0 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+  let t1 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(.SLet(Some(t0), .RRead({ root: x, projs: Vec.new() }), None))
+  stmts.push(.SStore({ root: x, projs: Vec.new() }, .ALit(.LitInt(.TI32, L.Z.of(7u64))), None))
+  stmts.push(.SLet(Some(t1), .RRead({ root: x, projs: Vec.new() }), None))
+  var muts: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  muts[0] = 1u8
+  let sk: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let st_tab: Vec<C.SlpIdx> = Vec.filled(vars.elems.len, C.SlpIdx.const_of(0i64))
+  let defs = C.slp_analyze_block_defs(vars, muts, sk, st_tab, None, stmts)
+  assert_eq(resolve_copy_atom(.SaVar(t0), stmts, defs), .SaVar(t0))
+  assert_eq(resolve_copy_atom(.SaVar(t1), stmts, defs), .SaVar(t1))
+  assert_ne(resolve_copy_atom(.SaVar(t0), stmts, defs), resolve_copy_atom(.SaVar(t1), stmts, defs))
+}
+
+test "P1-5: slp_stmt_may_trap flags OpNeg, OpDivFloor, OpWindowLoad, OpSimdExtract" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let a = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+  let b = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+  let d = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+  assert_eq(C.slp_stmt_may_trap(.SLet(Some(d), U.mk_un(.OpNeg, .AVar(a)), None)), true)
+  assert_eq(
+    C.slp_stmt_may_trap(.SLet(Some(d), U.lin_mk_bin(.OpDivFloor, .AVar(a), .AVar(b)), None)),
+    true,
+  )
+  assert_eq(
+    C.slp_stmt_may_trap(.SLet(Some(d), U.lin_mk_bin(.OpWindowLoad, .AVar(a), .AVar(b)), None)),
+    true,
+  )
+  assert_eq(
+    C.slp_stmt_may_trap(.SLet(Some(d), U.lin_mk_bin(.OpSimdExtract, .AVar(a), .AVar(b)), None)),
+    true,
+  )
+  assert_eq(
+    C.slp_stmt_may_trap(.SLet(Some(d), U.lin_mk_bin(.OpAddWrap, .AVar(a), .AVar(b)), None)),
+    false,
+  )
+}
+
+test "slp_build_tree handles depth > 6 shared diamond DAG in O(V) nodes" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let src = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(L.FloatTy.TF64)))
+  var cur0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(L.FloatTy.TF64))
+  var cur1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(L.FloatTy.TF64))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  var p0: Vec<L.Proj> = Vec.new()
+  p0.push(.PIndex(C.slp_usize_lit_atom(0u64), false))
+  var p1: Vec<L.Proj> = Vec.new()
+  p1.push(.PIndex(C.slp_usize_lit_atom(1u64), false))
+  stmts.push(.SLet(Some(cur0), .RRead({ root: src, projs: p0 }), None))
+  stmts.push(.SLet(Some(cur1), .RRead({ root: src, projs: p1 }), None))
+  for _ in 0..10 {
+    let nxt0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(L.FloatTy.TF64))
+    let nxt1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(L.FloatTy.TF64))
+    stmts.push(.SLet(Some(nxt0), U.lin_mk_bin(.OpAdd, .AVar(cur0), .AVar(cur0)), None))
+    stmts.push(.SLet(Some(nxt1), U.lin_mk_bin(.OpAdd, .AVar(cur1), .AVar(cur1)), None))
+    cur0 = nxt0
+    cur1 = nxt1
+  }
+  var pm: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  pm[0] = 1u8
+  let muts: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let sk: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let st: Vec<C.SlpIdx> = Vec.filled(vars.elems.len, C.SlpIdx.const_of(0i64))
+  let defs = C.slp_analyze_block_defs(vars, muts, sk, st, None, stmts)
+  var lanes: Vec<C.SlpAtom> = Vec.with_capacity(2usize)
+  lanes.push(.SaVar(cur0))
+  lanes.push(.SaVar(cur1))
+  var tree = SlpTree.new()
+  let root = slp_build_tree(
+    lanes,
+    .LtF64,
+    stmts,
+    vars,
+    pm,
+    None,
+    true,
+    0u32,
+    0u32,
+    defs,
+    &tree,
+    false,
+  )
+  assert_eq(root is Some(_), true)
+  assert_eq(tree.n_loads, 1u32)
+  assert_eq(tree.n_arith, 10u32)
+  assert_eq(tree.nodes.len, 11usize)
+}
+
+test "failed recursive weave rolls back memo so later memo_lookup sees no stale node id" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let src = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(.TF64)))
+  let a0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let a1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let b0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let b1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let r0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let r1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(
+    .SLet(
+      Some(a0),
+      .RRead({
+        root: src,
+        projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(0u64), false)),
+      }),
+      None,
+    ),
+  )
+  stmts.push(
+    .SLet(
+      Some(a1),
+      .RRead({
+        root: src,
+        projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(1u64), false)),
+      }),
+      None,
+    ),
+  )
+  stmts.push(.SLet(Some(r0), U.lin_mk_bin(.OpAdd, .AVar(a0), .AVar(b0)), None))
+  stmts.push(.SLet(Some(r1), U.lin_mk_bin(.OpAdd, .AVar(a1), .AVar(b1)), None))
+  var pm: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  pm[0] = 1u8
+  let muts: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let sk: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let st_tab: Vec<C.SlpIdx> = Vec.filled(vars.elems.len, C.SlpIdx.const_of(0i64))
+  let defs = C.slp_analyze_block_defs(vars, muts, sk, st_tab, None, stmts)
+  let cfg = SlpBuildCfg {
+    lane_ty: .LtF64,
+    dst_sl_opt: None,
+    allow_same_dst: true,
+    min_ep: 0u32,
+    max_ep: 0u32,
+    ignore_ep: true,
+    allow_pack: false,
+    allow_alt: false,
+    max_packs: 0u32,
+  }
+  let lhs_lanes = Vec.new().push(C.SlpAtom.SaVar(a0)).push(C.SlpAtom.SaVar(a1))
+  let lhs_key = make_lane_key(lhs_lanes)
+  let root_lanes = Vec.new().push(C.SlpAtom.SaVar(r0)).push(C.SlpAtom.SaVar(r1))
+  var tree = SlpTree.new()
+  var memo: Vec<SlpTreeMemo> = Vec.new()
+  let res = try_build_bin_or_un_node(
+    root_lanes,
+    cfg,
+    stmts,
+    vars,
+    pm,
+    defs,
+    &tree,
+    stmts.len,
+    1u32,
+    make_lane_key(root_lanes),
+    &memo,
+  )
+  assert_eq(res is None, true)
+  assert_eq(tree.nodes.len, 0usize)
+  let (hit, val) = memo_lookup(memo, lhs_key)
+  assert_eq(hit, false)
+  assert_eq(val is None, true)
+}
+
+test "slp_emit_guards threads alias disjointness onto returned guard and gates interleaved copy" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let dst = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyInt(.TU32)))
+  let src = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyInt(.TU32)))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  for k in 0u64..4u64 {
+    let lv = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+    let add_v = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+    stmts.push(
+      .SLet(
+        Some(lv),
+        .RRead({
+          root: src,
+          projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(k), false)),
+        }),
+        None,
+      ),
+    )
+    stmts.push(
+      .SLet(
+        Some(add_v),
+        U.lin_mk_bin(.OpAddWrap, .AVar(lv), .ALit(.LitInt(.TU32, L.Z.of(1u64)))),
+        None,
+      ),
+    )
+    stmts.push(
+      .SStore(
+        { root: dst, projs: Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(k), false)) },
+        .AVar(add_v),
+        None,
+      ),
+    )
+  }
+  var pm: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  pm[0] = 2u8
+  pm[1] = 1u8
+  let muts: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let sk: Vec<u8> = Vec.filled(vars.elems.len, 0u8)
+  let st_tab: Vec<C.SlpIdx> = Vec.filled(vars.elems.len, C.SlpIdx.const_of(0i64))
+  var labels: Vec<Vec<u8>> = Vec.new()
+  let blk: L.Block = { stmts, term: .TRet(.ALit(.LitUnit)) }
+  let out_blk = slp_vec_block_rec(&vars, &labels, pm, muts, sk, st_tab, false, blk)
+  assert_eq(out_blk.stmts.any(s => s is .SLet(_, .RPrim(.OpBitcast, _), _)), true)
+  match out_blk.term {
+    TCase(AVar(guard_v), arms, _) => {
+      assert_eq(arms.len, 2usize)
+      let mut_last_ok: L.VarId? = if out_blk.stmts.len >= 2 {
+        if let .SLet(Some(dv), .RPrim(.OpAnd, _), _) = out_blk.stmts[out_blk.stmts.len - 2] {
+          Some(dv)
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+      assert_eq(mut_last_ok, Some(guard_v))
+    }
+    _ => assert_eq(true, false)
+  }
+}
+
+test "SlpTree store cost gates integer GP-pack while allowing 4-lane float packs and local slices" {
+  var ti = SlpTree.new()
+  ti.n_loads = 1u32
+  ti.n_packs = 1u32
+  ti.n_arith = 1u32
+  ti.scalar_cost = 16u32
+  ti.vec_cost = 14u32
+  assert_eq(ti.is_profitable_store(4u32, 1u32, false, false), false)
+  assert_eq(ti.is_profitable_store(4u32, 1u32, true, false), true)
+  ti.n_packs = 2u32
+  assert_eq(ti.is_profitable_store(4u32, 1u32, true, false), false)
+  ti.n_packs = 1u32
+  ti.n_arith = 3u32
+  ti.scalar_cost = 32u32
+  ti.vec_cost = 18u32
+  assert_eq(ti.is_profitable_store(4u32, 1u32, false, true), true)
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let local_sl = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(.TF64)))
+  let a0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let a1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let stmts: Vec<L.Stmt> = [
+    .SStore(
+      { root: local_sl, projs: [.PIndex(C.slp_usize_lit_atom(0u64), false)] },
+      .AVar(a0),
+      None,
+    ),
+    .SStore(
+      { root: local_sl, projs: [.PIndex(C.slp_usize_lit_atom(1u64), false)] },
+      .AVar(a1),
+      None,
+    ),
+  ]
+  let nv = vars.elems.len
+  let pm: Vec<u8> = Vec.filled(nv, 0u8)
+  let defs = C.slp_analyze_block_defs(
+    vars,
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, C.SlpIdx.const_of(0i64)),
+    None,
+    stmts,
+  )
+  let seeds = collect_window_store_seeds(stmts, 0usize, stmts.len, vars, pm, defs)
+  assert_eq(seeds.len, 1usize)
+  assert_eq(seeds[0].width, 2u32)
+}
+
+test "seeds_disjoint_stores accepts distinct MMut slices for multi-slice DAG groups" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let q_sl = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(.TF64)))
+  let k_sl = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(.TF64)))
+  let v0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let v1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let v2 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let v3 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let stmts: Vec<L.Stmt> = [
+    .SStore({ root: q_sl, projs: [.PIndex(C.slp_usize_lit_atom(0u64), false)] }, .AVar(v0), None),
+    .SStore({ root: q_sl, projs: [.PIndex(C.slp_usize_lit_atom(1u64), false)] }, .AVar(v1), None),
+    .SStore({ root: k_sl, projs: [.PIndex(C.slp_usize_lit_atom(0u64), false)] }, .AVar(v2), None),
+    .SStore({ root: k_sl, projs: [.PIndex(C.slp_usize_lit_atom(1u64), false)] }, .AVar(v3), None),
+  ]
+  let nv = vars.elems.len
+  var pm: Vec<u8> = Vec.filled(nv, 0u8)
+  pm[U.lin_var_idx(q_sl)] = 2u8
+  pm[U.lin_var_idx(k_sl)] = 2u8
+  let defs = C.slp_analyze_block_defs(
+    vars,
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, C.SlpIdx.const_of(0i64)),
+    None,
+    stmts,
+  )
+  let seeds = collect_window_store_seeds(stmts, 0usize, stmts.len, vars, pm, defs)
+  assert_eq(seeds.len, 2usize)
+  assert seeds_disjoint_stores(seeds[0], seeds[1], pm)
+}
+
+test "try_match_widen_u8_load_bundle matches 4 contiguous u8->i32 widening loads" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let qb = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyInt(.TU8)))
+  let base_i = U.lin_fresh_var(&vars, C.slp_usize_ty())
+  var stmts: Vec<L.Stmt> = Vec.new()
+  var lanes: Vec<C.SlpAtom> = Vec.with_capacity(4)
+  for k in 0u64..4u64 {
+    let idx_a: L.Atom = if k == 0u64 {
+      .AVar(base_i)
+    } else {
+      let kv = U.lin_fresh_var(&vars, C.slp_usize_ty())
+      stmts.push(
+        .SLet(Some(kv), U.lin_mk_bin(.OpAdd, .AVar(base_i), C.slp_usize_lit_atom(k)), None),
+      )
+      .AVar(kv)
+    }
+    let bv = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU8))
+    let cv = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+    stmts.push(.SLet(Some(bv), .RRead({ root: qb, projs: [.PIndex(idx_a, false)] }), None))
+    stmts.push(.SLet(Some(cv), U.mk_un(.OpConv, .AVar(bv)), None))
+    lanes.push(.SaVar(cv))
+  }
+  let nv = vars.elems.len
+  let defs = C.slp_analyze_block_defs(
+    vars,
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, C.SlpIdx.const_of(0i64)),
+    None,
+    stmts,
+  )
+  let got = try_match_widen_u8_load_bundle(
+    lanes,
+    .LtI32,
+    stmts,
+    vars,
+    Vec.filled(nv, 1u8),
+    None,
+    false,
+    0u32,
+    0u32,
+    true,
+    defs,
+  )
+  assert_eq(got is Some(_), true)
+  if let Some((sl, _, recs, conv_sis, _)) = got {
+    assert_eq(sl, qb)
+    assert_eq(recs.len, 4usize)
+    assert_eq(conv_sis.len, 4usize)
+  }
+}
+
+test "slp_emit_tree_all folds SnAltBin negation into SnPack child for complex rotation" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let q0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let q1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let c = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let s = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  var tree = SlpTree.new()
+  tree.nodes.push(.SnSplat(.SaVar(q0)))
+  tree.nodes.push(.SnPack([.SaVar(c), .SaVar(s)]))
+  tree.nodes.push(.SnBin(.OpMul, 0usize, 1usize))
+  tree.nodes.push(.SnSplat(.SaVar(q1)))
+  tree.nodes.push(.SnPack([.SaVar(s), .SaVar(c)]))
+  tree.nodes.push(.SnBin(.OpMul, 3usize, 4usize))
+  tree.nodes.push(.SnAltBin(.OpAdd, 1u8, 2usize, 5usize))
+  var out: Vec<L.Stmt> = Vec.new()
+  let nvars = slp_emit_tree_all(&vars, tree, .LtF64, &out)
+  assert_eq(nvars.len, 7usize)
+  assert_eq(out.any(st => st is SLet(_, RPrim(.OpNeg, _), _)), true)
+}
+
+test "seed_dom_read_proved certifies store bounds when dominating reads cover every lane" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let q_sl = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(.TF64)))
+  let i0 = U.lin_fresh_var(&vars, C.slp_usize_ty())
+  let i1 = U.lin_fresh_var(&vars, C.slp_usize_ty())
+  let q0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let q1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+  let stmts: Vec<L.Stmt> = [
+    .SLet(Some(i1), U.lin_mk_bin(.OpAdd, .AVar(i0), C.slp_usize_lit_atom(1u64)), None),
+    .SLet(Some(q0), .RRead({ root: q_sl, projs: [.PIndex(.AVar(i0), false)] }), None),
+    .SLet(Some(q1), .RRead({ root: q_sl, projs: [.PIndex(.AVar(i1), false)] }), None),
+    .SStore({ root: q_sl, projs: [.PIndex(.AVar(i0), false)] }, .AVar(q0), None),
+    .SStore({ root: q_sl, projs: [.PIndex(.AVar(i1), false)] }, .AVar(q1), None),
+  ]
+  let nv = vars.elems.len
+  let defs = C.slp_analyze_block_defs(
+    vars,
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, C.SlpIdx.const_of(0i64)),
+    None,
+    stmts,
+  )
+  let sd: SlpStoreSeed = {
+    dst_sl: q_sl,
+    lane_ty: .LtF64,
+    width: 2u32,
+    idx0_atom: .SaVar(i0),
+    idx0_key: C.SlpIdx { n_bases: 1u8, b1: i0, b2: Id.of(0), off: 0i64 },
+    store_sis: [3usize, 4usize],
+    val_atoms: [.SaVar(q0), .SaVar(q1)],
+    min_si: 3usize,
+    max_si: 4usize,
+  }
+  assert_eq(seed_dom_read_proved(stmts, sd, defs), true)
+}
+
+test "unchecked SnLoadWidenU8I32 always emits 16-byte bounds guard on store groups" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  var labels: Vec<Vec<u8>> = Vec.new()
+  let src = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyInt(.TU8)))
+  let dst = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyInt(.TI32)))
+  let base_i = U.lin_fresh_var(&vars, C.slp_usize_ty())
+  var stmts: Vec<L.Stmt> = Vec.new()
+  var store_sis: Vec<usize> = Vec.with_capacity(4)
+  var val_atoms: Vec<C.SlpAtom> = Vec.with_capacity(4)
+  var used: Vec<usize> = Vec.with_capacity(8)
+  for k in 0u64..4u64 {
+    let idx_a: L.Atom = if k == 0u64 {
+      .AVar(base_i)
+    } else {
+      let kv = U.lin_fresh_var(&vars, C.slp_usize_ty())
+      stmts.push(
+        .SLet(Some(kv), U.lin_mk_bin(.OpAdd, .AVar(base_i), C.slp_usize_lit_atom(k)), None),
+      )
+      .AVar(kv)
+    }
+    let bv = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU8))
+    let cv = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+    used.push(stmts.len)
+    stmts.push(.SLet(Some(bv), .RRead({ root: src, projs: [.PIndex(idx_a.clone(), true)] }), None))
+    used.push(stmts.len)
+    stmts.push(.SLet(Some(cv), U.mk_un(.OpConv, .AVar(bv)), None))
+    store_sis.push(stmts.len)
+    stmts.push(.SStore({ root: dst, projs: [.PIndex(idx_a, true)] }, .AVar(cv), None))
+    val_atoms.push(.SaVar(cv))
+  }
+  let nv = vars.elems.len
+  let defs = C.slp_analyze_block_defs(
+    vars,
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, C.SlpIdx.const_of(0i64)),
+    None,
+    stmts,
+  )
+  var tree = SlpTree.new()
+  tree.nodes.push(.SnLoadWidenU8I32(src, .SaVar(base_i)))
+  tree.add_used_all(used)
+  let sd: SlpStoreSeed = {
+    dst_sl: dst,
+    lane_ty: .LtI32,
+    width: 4u32,
+    idx0_atom: .SaVar(base_i),
+    idx0_key: C.SlpIdx { n_bases: 1u8, b1: base_i, b2: Id.of(0), off: 0i64 },
+    store_sis: store_sis.clone(),
+    val_atoms,
+    min_si: store_sis[0],
+    max_si: store_sis[3],
+  }
+  let grp: SlpFoundStoreGroup = {
+    lane_ty: .LtI32,
+    width: 4u32,
+    seeds: [sd],
+    tree,
+    root_nids: [0usize],
+    alias_pairs: Vec.new(),
+    min_span: 0usize,
+    emit_pos: stmts.len - 1,
+  }
+  let blk: L.Block = { stmts, term: .TRet(.ALit(.LitUnit)) }
+  let out_blk = rewrite_block_with_store_group(&vars, &labels, false, defs, blk, grp)
+  assert out_blk.term is .TCase(_, _, _)
+  var saw_len = false
+  var saw_16 = false
+  out_blk
+    .stmts
+    .for_each(st => {
+      if let .SLet(_, .RPrim(op, xs), _) = st {
+        if op == .OpLen {
+          saw_len = true
+        }
+        if xs.any(o => {
+          if let .OAtom(.ALit(.LitInt(.TUsize, z))) = o {
+            not z.neg and z.mag == 16u64
+          } else {
+            false
+          }
+        }) {
+          saw_16 = true
+        }
+      }
+    })
+  assert saw_len
+  assert saw_16
+}
+
+test "unchecked u8->i32 OpTrunc widening matches SnLoadWidenU8I32 and retains 16-byte guard" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let qb = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyInt(.TU8)))
+  let base = U.lin_fresh_var(&vars, C.slp_usize_ty())
+  let i1 = U.lin_fresh_var(&vars, C.slp_usize_ty())
+  let i2 = U.lin_fresh_var(&vars, C.slp_usize_ty())
+  let i3 = U.lin_fresh_var(&vars, C.slp_usize_ty())
+  let b0 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU8))
+  let b1 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU8))
+  let b2 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU8))
+  let b3 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU8))
+  let c0 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+  let c1 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+  let c2 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+  let c3 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+  let stmts: Vec<L.Stmt> = [
+    .SLet(Some(i1), U.lin_mk_bin(.OpAddWrap, .AVar(base), C.slp_usize_lit_atom(1u64)), None),
+    .SLet(Some(i2), U.lin_mk_bin(.OpAddWrap, .AVar(base), C.slp_usize_lit_atom(2u64)), None),
+    .SLet(Some(i3), U.lin_mk_bin(.OpAddWrap, .AVar(base), C.slp_usize_lit_atom(3u64)), None),
+    .SLet(Some(b0), .RRead({ root: qb, projs: [.PIndex(.AVar(base), true)] }), None),
+    .SLet(Some(b1), .RRead({ root: qb, projs: [.PIndex(.AVar(i1), true)] }), None),
+    .SLet(Some(b2), .RRead({ root: qb, projs: [.PIndex(.AVar(i2), true)] }), None),
+    .SLet(Some(b3), .RRead({ root: qb, projs: [.PIndex(.AVar(i3), true)] }), None),
+    .SLet(Some(c0), U.mk_un(.OpTrunc, .AVar(b0)), None),
+    .SLet(Some(c1), U.mk_un(.OpTrunc, .AVar(b1)), None),
+    .SLet(Some(c2), U.mk_un(.OpTrunc, .AVar(b2)), None),
+    .SLet(Some(c3), U.mk_un(.OpTrunc, .AVar(b3)), None),
+  ]
+  let nv = vars.elems.len
+  let defs = C.slp_analyze_block_defs(
+    vars,
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, C.SlpIdx.const_of(0i64)),
+    None,
+    stmts,
+  )
+  var pm: Vec<u8> = Vec.filled(nv, 0u8)
+  pm[U.lin_var_idx(qb)] = 1u8
+  let got = try_match_widen_u8_load_bundle(
+    [.SaVar(c0), .SaVar(c1), .SaVar(c2), .SaVar(c3)],
+    .LtI32,
+    stmts,
+    vars,
+    pm,
+    None,
+    true,
+    0u32,
+    0u32,
+    true,
+    defs,
+  )
+  assert_eq(got is Some(_), true)
+  var tree = SlpTree.new()
+  if let Some((sl, ia, _, _, _)) = got { tree.nodes.push(.SnLoadWidenU8I32(sl, ia)) }
+  var g_out: Vec<L.Stmt> = Vec.new()
+  let _ = slp_emit_guards(&vars, tree, Vec.new(), 4u32, false, Vec.new(), &g_out)
+  assert_eq(g_out.any(s => s is .SLet(_, .RPrim(.OpLe, _), _)), true)
+}
+
+test "stmt_is_barrier keeps impure SJoin and mutated SVar as barriers while allowing pure ones" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let a = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let b = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let t = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let sl = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF64)))
+  let nv = vars.elems.len
+  let no_muts: Vec<u8> = Vec.filled(nv, 0u8)
+  var t_muts: Vec<u8> = Vec.filled(nv, 0u8)
+  t_muts[U.lin_var_idx(t)] = 1u8
+  let pure_svar = L.Stmt.SVar(t, U.lin_mk_bin(.OpAdd, .AVar(a), .AVar(b)), None)
+  let pure_join = L.Stmt.SJoin(
+    Id.of(0usize),
+    Vec.new(),
+    {
+      stmts: [.SLet(Some(t), U.lin_mk_bin(.OpAdd, .AVar(a), .AVar(b)), None)],
+      term: .TRet(.AVar(t)),
+    },
+  )
+  let store_join = L.Stmt.SJoin(
+    Id.of(1usize),
+    Vec.new(),
+    {
+      stmts: [
+        .SStore({ root: sl, projs: [.PIndex(C.slp_usize_lit_atom(0u64), true)] }, .AVar(a), None),
+      ],
+      term: .TRet(.ALit(.LitUnit)),
+    },
+  )
+  let call_join = L.Stmt.SJoin(
+    Id.of(2usize),
+    Vec.new(),
+    { stmts: [.SLet(None, .RCall(Id.of(0usize), Vec.new()), None)], term: .TRet(.ALit(.LitUnit)) },
+  )
+  let drop_join = L.Stmt.SJoin(
+    Id.of(3usize),
+    Vec.new(),
+    { stmts: [.SDrop({ root: sl, projs: Vec.new() })], term: .TRet(.ALit(.LitUnit)) },
+  )
+  let move_join = L.Stmt.SJoin(
+    Id.of(4usize),
+    Vec.new(),
+    {
+      stmts: [.SLet(Some(t), .RMove({ root: a, projs: Vec.new() }), None)],
+      term: .TRet(.ALit(.LitUnit)),
+    },
+  )
+  let memread_join = L.Stmt.SJoin(
+    Id.of(5usize),
+    Vec.new(),
+    {
+      stmts: [
+        .SLet(
+          Some(t),
+          .RRead({ root: sl, projs: [.PIndex(C.slp_usize_lit_atom(0u64), true)] }),
+          None,
+        ),
+      ],
+      term: .TRet(.AVar(t)),
+    },
+  )
+  let call_svar = L.Stmt.SVar(t, .RCall(Id.of(0usize), Vec.new()), None)
+  assert not stmt_is_barrier(pure_svar, no_muts[..])
+  assert stmt_is_barrier(pure_svar, t_muts[..])
+  assert stmt_is_barrier(call_svar, no_muts[..])
+  assert not stmt_is_barrier(pure_join, no_muts[..])
+  assert stmt_is_barrier(store_join, no_muts[..])
+  assert stmt_is_barrier(call_join, no_muts[..])
+  assert stmt_is_barrier(drop_join, no_muts[..])
+  assert stmt_is_barrier(move_join, no_muts[..])
+  assert stmt_is_barrier(memread_join, no_muts[..])
+}
+
+test "tree_analyze_block_defs marks repeated SVar and SStore-mutated scalar as barrier and non-SSA" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  var labels: Vec<Vec<u8>> = Vec.new()
+  let a = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF64)))
+  let b = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF64)))
+  let t = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let t_mut = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let t_once = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let nv = vars.elems.len
+  let reused_stmts: Vec<L.Stmt> = [
+    .SVar(t, .RRead({ root: a, projs: [.PIndex(C.slp_usize_lit_atom(0u64), true)] }), None),
+    .SStore({ root: b, projs: [.PIndex(C.slp_usize_lit_atom(0u64), true)] }, .AVar(t), None),
+    .SVar(t, .RRead({ root: a, projs: [.PIndex(C.slp_usize_lit_atom(1u64), true)] }), None),
+    .SStore({ root: b, projs: [.PIndex(C.slp_usize_lit_atom(1u64), true)] }, .AVar(t), None),
+  ]
+  let sk: Vec<u8> = Vec.filled(nv, 0u8)
+  let st: Vec<C.SlpIdx> = Vec.filled(nv, C.SlpIdx.const_of(0i64))
+  let defs_reuse = tree_analyze_block_defs(vars, Vec.filled(nv, 0u8), sk, st, reused_stmts)
+  let ti = U.lin_var_idx(t)
+  assert_eq(defs_reuse.fn_muts[ti], 1u8)
+  assert_eq(defs_reuse.has_def[ti], 0u8)
+  assert stmt_is_barrier(reused_stmts[0], defs_reuse.fn_muts[..])
+  assert stmt_is_barrier(reused_stmts[2], defs_reuse.fn_muts[..])
+  var pm: Vec<u8> = Vec.filled(nv, 0u8)
+  pm[U.lin_var_idx(a)] = 1u8
+  pm[U.lin_var_idx(b)] = 2u8
+  let (_, changed) = try_vec_block_once(
+    &vars,
+    &labels,
+    pm,
+    Vec.filled(nv, 0u8),
+    sk,
+    st,
+    false,
+    { stmts: reused_stmts, term: .TRet(.ALit(.LitUnit)) },
+  )
+  assert not changed
+  let stored_stmts: Vec<L.Stmt> = [
+    .SVar(t_mut, .RRead({ root: a, projs: [.PIndex(C.slp_usize_lit_atom(0u64), true)] }), None),
+    .SStore({ root: t_mut, projs: Vec.new() }, .AVar(t_once), None),
+    .SVar(t_once, .RRead({ root: a, projs: [.PIndex(C.slp_usize_lit_atom(1u64), true)] }), None),
+  ]
+  let defs_store = tree_analyze_block_defs(vars, Vec.filled(nv, 0u8), sk, st, stored_stmts)
+  assert_eq(defs_store.fn_muts[U.lin_var_idx(t_mut)], 1u8)
+  assert_eq(defs_store.has_def[U.lin_var_idx(t_mut)], 0u8)
+  assert stmt_is_barrier(stored_stmts[0], defs_store.fn_muts[..])
+  assert_eq(defs_store.fn_muts[U.lin_var_idx(t_once)], 0u8)
+  assert_eq(defs_store.has_def[U.lin_var_idx(t_once)], 1u8)
+  assert not stmt_is_barrier(stored_stmts[2], defs_store.fn_muts[..])
+}
+
+test "W38B-5: tree_buf_elem_lane accepts TyVec(f32/f64) and rejects TyVec(bool) and scalars" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let v32 = U.lin_fresh_var(&vars, .TyVec(.TyFloat(.TF32)))
+  let v64 = U.lin_fresh_var(&vars, .TyVec(.TyFloat(.TF64)))
+  let vb = U.lin_fresh_var(&vars, .TyVec(.TyBool))
+  let sc = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+  assert_eq(tree_buf_elem_lane(vars, v32), Some(.LtF32))
+  assert_eq(tree_buf_elem_lane(vars, v64), Some(.LtF64))
+  assert_eq(tree_buf_elem_lane(vars, vb), None)
+  assert_eq(tree_buf_elem_lane(vars, sc), None)
+}
+
+test "W38B-6: check_intervening_stmts allows pure immutable PField read after min_store_si" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let p = U.lin_fresh_var(&vars, .TyNamed(Id.of(0usize)))
+  let out = U.lin_fresh_var(&vars, .TyVec(.TyFloat(.TF32)))
+  let v0 = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+  let v1 = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+  let pf = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF32)))
+  let stmts: Vec<L.Stmt> = [
+    .SStore({ root: out, projs: [.PIndex(C.slp_usize_lit_atom(0u64), false)] }, .AVar(v0), None),
+    .SLet(Some(pf), .RRead({ root: p, projs: [.PField(0u32)] }), None),
+    .SStore({ root: out, projs: [.PIndex(C.slp_usize_lit_atom(1u64), false)] }, .AVar(v1), None),
+  ]
+  let nv = vars.elems.len
+  var pm: Vec<u8> = Vec.filled(nv, 0u8)
+  pm[U.lin_var_idx(p)] = 1u8
+  pm[U.lin_var_idx(out)] = 2u8
+  let defs = C.slp_analyze_block_defs(
+    vars,
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, C.SlpIdx.const_of(0i64)),
+    None,
+    stmts,
+  )
+  let sd: SlpStoreSeed = {
+    dst_sl: out,
+    lane_ty: .LtF32,
+    width: 2u32,
+    idx0_atom: .SaInt(.TUsize, false, 0u64),
+    idx0_key: C.SlpIdx.const_of(0i64),
+    store_sis: [0usize, 2usize],
+    val_atoms: [.SaVar(v0), .SaVar(v1)],
+    min_si: 0usize,
+    max_si: 2usize,
+  }
+  let in_grp: Vec<u8> = [1u8, 0u8, 1u8]
+  assert_eq(
+    check_intervening_stmts(
+      stmts,
+      in_grp,
+      [sd],
+      Vec.new(),
+      pm,
+      defs,
+      0usize,
+      2usize,
+      0usize,
+      false,
+    ),
+    true,
+  )
+}
+
+test "W38B-7: check_intervening_stmts rejects RMove(PField) and mutable-root RRead(PField)" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let p = U.lin_fresh_var(&vars, .TyNamed(Id.of(0usize)))
+  let out = U.lin_fresh_var(&vars, .TyVec(.TyFloat(.TF32)))
+  let v0 = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+  let v1 = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+  let pf = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF32)))
+  let stmts_mv: Vec<L.Stmt> = [
+    .SStore({ root: out, projs: [.PIndex(C.slp_usize_lit_atom(0u64), false)] }, .AVar(v0), None),
+    .SLet(Some(pf), .RMove({ root: p, projs: [.PField(0u32)] }), None),
+    .SStore({ root: out, projs: [.PIndex(C.slp_usize_lit_atom(1u64), false)] }, .AVar(v1), None),
+  ]
+  let nv = vars.elems.len
+  var pm: Vec<u8> = Vec.filled(nv, 0u8)
+  pm[U.lin_var_idx(p)] = 1u8
+  pm[U.lin_var_idx(out)] = 2u8
+  let defs_ro = C.slp_analyze_block_defs(
+    vars,
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, C.SlpIdx.const_of(0i64)),
+    None,
+    stmts_mv,
+  )
+  let sd: SlpStoreSeed = {
+    dst_sl: out,
+    lane_ty: .LtF32,
+    width: 2u32,
+    idx0_atom: .SaInt(.TUsize, false, 0u64),
+    idx0_key: C.SlpIdx.const_of(0i64),
+    store_sis: [0usize, 2usize],
+    val_atoms: [.SaVar(v0), .SaVar(v1)],
+    min_si: 0usize,
+    max_si: 2usize,
+  }
+  let in_grp: Vec<u8> = [1u8, 0u8, 1u8]
+  assert_eq(
+    check_intervening_stmts(
+      stmts_mv,
+      in_grp.clone(),
+      [sd.clone()],
+      Vec.new(),
+      pm.clone(),
+      defs_ro,
+      0usize,
+      2usize,
+      0usize,
+      false,
+    ),
+    false,
+  )
+  let stmts_rd: Vec<L.Stmt> = [
+    .SStore({ root: out, projs: [.PIndex(C.slp_usize_lit_atom(0u64), false)] }, .AVar(v0), None),
+    .SLet(Some(pf), .RRead({ root: p, projs: [.PField(0u32)] }), None),
+    .SStore({ root: out, projs: [.PIndex(C.slp_usize_lit_atom(1u64), false)] }, .AVar(v1), None),
+  ]
+  var pm_mut: Vec<u8> = Vec.filled(nv, 0u8)
+  pm_mut[U.lin_var_idx(p)] = 2u8
+  pm_mut[U.lin_var_idx(out)] = 2u8
+  var fn_muts: Vec<u8> = Vec.filled(nv, 0u8)
+  fn_muts[U.lin_var_idx(p)] = 1u8
+  let defs_mut = C.slp_analyze_block_defs(
+    vars,
+    fn_muts,
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, C.SlpIdx.const_of(0i64)),
+    None,
+    stmts_rd,
+  )
+  assert_eq(
+    check_intervening_stmts(
+      stmts_rd,
+      in_grp,
+      [sd],
+      Vec.new(),
+      pm_mut,
+      defs_mut,
+      0usize,
+      2usize,
+      0usize,
+      false,
+    ),
+    false,
+  )
+}
+
+test "W38B-8: check_intervening_stmts rejects multi-proj RRead(p, [PField, PIndex]) after store" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let p = U.lin_fresh_var(&vars, .TyNamed(Id.of(0usize)))
+  let out = U.lin_fresh_var(&vars, .TyVec(.TyFloat(.TF32)))
+  let v0 = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+  let v1 = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+  let elem = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+  let stmts: Vec<L.Stmt> = [
+    .SStore({ root: out, projs: [.PIndex(C.slp_usize_lit_atom(0u64), false)] }, .AVar(v0), None),
+    .SLet(
+      Some(elem),
+      .RRead({ root: p, projs: [.PField(0u32), .PIndex(C.slp_usize_lit_atom(0u64), false)] }),
+      None,
+    ),
+    .SStore({ root: out, projs: [.PIndex(C.slp_usize_lit_atom(1u64), false)] }, .AVar(v1), None),
+  ]
+  let nv = vars.elems.len
+  var pm: Vec<u8> = Vec.filled(nv, 0u8)
+  pm[U.lin_var_idx(p)] = 1u8
+  pm[U.lin_var_idx(out)] = 2u8
+  let defs = C.slp_analyze_block_defs(
+    vars,
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, 0u8),
+    Vec.filled(nv, C.SlpIdx.const_of(0i64)),
+    None,
+    stmts,
+  )
+  let sd: SlpStoreSeed = {
+    dst_sl: out,
+    lane_ty: .LtF32,
+    width: 2u32,
+    idx0_atom: .SaInt(.TUsize, false, 0u64),
+    idx0_key: C.SlpIdx.const_of(0i64),
+    store_sis: [0usize, 2usize],
+    val_atoms: [.SaVar(v0), .SaVar(v1)],
+    min_si: 0usize,
+    max_si: 2usize,
+  }
+  let in_grp: Vec<u8> = [1u8, 0u8, 1u8]
+  assert_eq(
+    check_intervening_stmts(
+      stmts,
+      in_grp,
+      [sd],
+      Vec.new(),
+      pm,
+      defs,
+      0usize,
+      2usize,
+      0usize,
+      false,
+    ),
+    false,
+  )
+}

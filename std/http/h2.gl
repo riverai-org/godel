@@ -1,0 +1,419 @@
+//! Unified sans-I/O RFC 9113 HTTP/2 server bridge over `std.http.types`.
+//!
+//! Wraps the verified `H2.Conn` state machine (HPACK, flow-control windows,
+//! CVE-2023-44487 Rapid Reset & CVE-2024-27316 CONTINUATION guards) and dispatches
+//! every completed request stream through the wire-agnostic `Request -> Response`
+//! interface, including trailing `HEADERS + END_STREAM` frames for `resp.trailers`.
+module std.http.h2
+import std.bits
+import std.format.{format}
+import std.http.h2.conn.{
+  H2.Config,
+  H2.Config.default,
+  H2.Conn,
+  H2.Conn.feed,
+  H2.Conn.new,
+  H2.Conn.next_ready_slot,
+  H2.Conn.send_response_blocks,
+  H2.ConnPhase,
+}
+import std.http.h2.frame.{H2}
+import std.http.h2.hpack.{Hpack}
+import std.http.h2.stream
+import std.http.radix.{RouteParams}
+import std.http.types.{
+  H2,
+  HeaderSlice,
+  Headers,
+  Method,
+  Request,
+  Response,
+  Status,
+  Version,
+  is_reserved_framing_header,
+  split_target,
+  utf8_or_empty,
+}
+import std.slice.*
+import std.string.*
+import std.utf8
+
+/// HPACK-encode a `Response`'s status and headers (excluding hop-by-hop framing headers).
+pub fn h2_encode_response_headers(resp: Response, alt_svc: Slice<u8>) -> Vec<u8> ! Alloc {
+  var hbuf: [u8; 4096] = [0; 4096]
+  var hpos: usize = 0
+  let _ = Hpack.encode_status_header(&hbuf[..], &hpos, resp.status.code)
+  for i in 0..resp.headers.entries.len {
+    let e = resp.headers.entries[i]
+    let nb = e.name.as_bytes()
+    if not is_reserved_framing_header(nb) {
+      let _ = Hpack.encode_literal_header(&hbuf[..], &hpos, nb, e.value.as_bytes())
+    }
+  }
+  let body_sl = resp.body.as_bytes()
+  if not resp.has_trailers() and not resp.status.forbids_body() {
+    let cl_str = format(f"{body_sl.len}")
+    let _ = Hpack.encode_literal_header(&hbuf[..], &hpos, "content-length".as_bytes, cl_str)
+  }
+  if not alt_svc.is_empty {
+    let _ = Hpack.encode_literal_header(&hbuf[..], &hpos, "alt-svc".as_bytes, alt_svc)
+  }
+  let hend = if hpos <= hbuf.len { hpos } else { hbuf.len }
+  Vec.from_slice(hbuf[0..hend])
+}
+
+/// HPACK-encode a `Headers` trailer block for a trailing `HEADERS + END_STREAM` frame.
+pub fn h2_encode_trailers(trailers: Headers) -> Vec<u8> ! Alloc {
+  if trailers.is_empty() {
+    return Vec.new()
+  }
+  var tbuf: [u8; 2048] = [0; 2048]
+  var tpos: usize = 0
+  for i in 0..trailers.entries.len {
+    let e = trailers.entries[i]
+    let _ = Hpack.encode_literal_header(&tbuf[..], &tpos, e.name.as_bytes(), e.value.as_bytes())
+  }
+  let tend = if tpos <= tbuf.len { tpos } else { tbuf.len }
+  Vec.from_slice(tbuf[0..tend])
+}
+
+/// Unified sans-I/O HTTP/2 multiplexed server connection bridging `H2.Conn` to
+/// `Request -> Response`.
+pub struct H2Server {
+  conn: H2.Conn
+  tx: Vec<u8>
+  alt_svc: String
+  preface_emitted: bool
+}
+
+impl H2Server {
+  /// Create a new HTTP/2 server connection with default RFC 9113 settings and DoS limits.
+  pub fn new() -> H2Server ! Alloc = H2Server.with_config(H2.Config.default())
+
+  /// Create a new HTTP/2 server connection with explicit `H2.Config`.
+  pub fn with_config(cfg: H2.Config) -> H2Server ! Alloc {
+    {
+      conn: H2.Conn.new(cfg),
+      tx: Vec.with_capacity(4096),
+      alt_svc: String.new(),
+      preface_emitted: false,
+    }
+  }
+
+  /// Configure an automatic `alt-svc: h3=":<quic_port>"; ma=86400` header on all responses.
+  pub fn with_alt_svc(own self, quic_port: u16) -> H2Server ! Alloc {
+    let av = if quic_port > 0 {
+      String.from_bytes(format(f"h3=\":{quic_port}\"; ma=86400"))
+    } else {
+      String.new()
+    }
+    { conn: self.conn, tx: self.tx, alt_svc: av, preface_emitted: self.preface_emitted }
+  }
+
+  /// True while the HTTP/2 connection remains open (`AwaitingPreface` or `Active`).
+  pub fn is_alive(self) -> bool {
+    self.conn.phase == H2.ConnPhase.AwaitingPreface or self.conn.phase == H2.ConnPhase.Active
+  }
+
+  /// Emit the server's initial RFC 9113 `SETTINGS` frame into `self.tx` (idempotent).
+  pub fn emit_server_settings(mut self) ! Alloc {
+    if self.preface_emitted {
+      return ()
+    }
+    var buf: [u8; 64] = [0; 64]
+    var n: usize = 0
+    let _ = H2.emit_server_settings(
+      &buf[..],
+      &n,
+      self.conn.cfg.max_concurrent_streams,
+      self.conn.cfg.max_frame_size,
+    )
+    if n > 0 and n <= buf.len { self.tx.extend_from_slice(buf[0..n]) }
+    self.preface_emitted = true
+  }
+
+  /// Drain all pending outbound HTTP/2 wire bytes accumulated in `self.tx`.
+  pub fn take_tx(mut self) -> Vec<u8> {
+    let out = self.tx
+    self.tx = Vec.new()
+    out
+  }
+
+  /// Dispatch one ready HTTP/2 stream slot `slot` through `handler` and append wire frames to
+  /// `self.tx`.
+  fn dispatch_slot(
+    mut self,
+    slot: usize,
+    handler: Request -> Response ! {Alloc | e},
+  ) -> bool ! {Alloc | e} {
+    if slot >= 64 or slot >= self.conn.streams.len {
+      return false
+    }
+    let mlen = if self.conn.streams[slot].method_len <= 16 {
+      self.conn.streams[slot].method_len
+    } else {
+      16
+    }
+    let slen = if self.conn.streams[slot].scheme_len <= 16 {
+      self.conn.streams[slot].scheme_len
+    } else {
+      16
+    }
+    let alen = if self.conn.streams[slot].authority_len <= 128 {
+      self.conn.streams[slot].authority_len
+    } else {
+      128
+    }
+    let plen = if self.conn.streams[slot].path_len <= 256 {
+      self.conn.streams[slot].path_len
+    } else {
+      256
+    }
+    let hlen = if self.conn.streams[slot].raw_headers_len <= 2048 {
+      self.conn.streams[slot].raw_headers_len
+    } else {
+      2048
+    }
+    let blen = if self.conn.streams[slot].body_len <= 4096 {
+      self.conn.streams[slot].body_len
+    } else {
+      4096
+    }
+    let mb = self.conn.streams[slot].method[0..mlen]
+    let sb = self.conn.streams[slot].scheme[0..slen]
+    let ab = self.conn.streams[slot].authority[0..alen]
+    let target = self.conn.streams[slot].path[0..plen]
+    let raw_hdrs = self.conn.streams[slot].raw_headers[0..hlen]
+    let body_sl = self.conn.streams[slot].body[0..blen]
+    let method = Method.from_bytes(mb) ?: Method.Get
+    let (pe0, qs0) = split_target(target)
+    let path_end = if pe0 <= target.len { pe0 } else { target.len }
+    let query_start = if qs0 <= target.len { qs0 } else { target.len }
+    let path_sl = target[0..path_end]
+    let query_sl = target[query_start..target.len]
+    let req = Request.from_parts(
+      Version.H2,
+      method,
+      utf8_or_empty(sb),
+      utf8_or_empty(ab),
+      utf8_or_empty(path_sl),
+      utf8_or_empty(query_sl),
+      HeaderSlice.parse_h1(raw_hdrs),
+      RouteParams.empty(path_sl),
+      body_sl,
+    )
+    let resp0 = handler(req)
+    let resp = if method == Method.Head { resp0.with_head_only(true) } else { resp0 }
+    let hblock = h2_encode_response_headers(resp, self.alt_svc.as_bytes())
+    let rbody = if resp.head_only or resp.status.forbids_body() {
+      "".as_bytes
+    } else {
+      resp.body.as_bytes()
+    }
+    let tblock = h2_encode_trailers(resp.trailers)
+    var out_buf: Vec<u8> = Vec.filled(4096 + rbody.len + tblock.len + 512, 0)
+    var out_len: usize = 0
+    let ok = H2.Conn.send_response_blocks(
+      &self.conn,
+      slot,
+      hblock,
+      rbody,
+      tblock,
+      &out_buf[..],
+      &out_len,
+    )
+    if ok and out_len > 0 and out_len <= out_buf.len {
+      self.tx.extend_from_slice(out_buf[0..out_len])
+    }
+    ok
+  }
+
+  /// Feed raw inbound HTTP/2 bytes, run RFC 9113 framing/HPACK/flow-control, and dispatch
+  /// every completed request stream through `handler`. Returns the number of streams answered.
+  pub fn pump(
+    mut self,
+    incoming: Slice<u8>,
+    handler: Request -> Response ! {Alloc | e},
+  ) -> u64 ! {Alloc | e} {
+    self.emit_server_settings()
+    var proto_out: Vec<u8> = Vec.filled(16384, 0)
+    var proto_len: usize = 0
+    let _alive = H2.Conn.feed(&self.conn, incoming, &proto_out[..], &proto_len)
+    if proto_len > 0 and proto_len <= proto_out.len {
+      self.tx.extend_from_slice(proto_out[0..proto_len])
+    }
+    var answered: u64 = 0
+    var guard: usize = 0
+    while guard < 64
+        invariant ha: answered <= guard as u64
+        decreases 64 - guard {
+      let slot = H2.Conn.next_ready_slot(self.conn)
+      if slot >= 64 {
+        break
+      }
+      if self.dispatch_slot(slot, handler) {
+        answered += 1
+      } else {
+        break
+      }
+      guard += 1
+    }
+    answered
+  }
+}
+
+test "H2Server dispatches unified Request -> Response and emits trailing HEADERS + END_STREAM" {
+  var srv = H2Server.new().with_alt_svc(443)
+  var wire: [u8; 256] = [0; 256]
+  let pref = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_bytes
+  Slice.copy_from(&wire[..24], pref)
+  var wpos: usize = 24
+  H2.write_frame_hdr({ length: 0, ftype: H2.FT_SETTINGS, flags: 0, stream_id: 0 }, &wire[..], wpos)
+  wpos += 9
+  var req_h: [u8; 128] = [0; 128]
+  var rhpos: usize = 0
+  let _ = Hpack.encode_int(&req_h[..], &rhpos, 128, 7, 3)
+  let _ = Hpack.encode_int(&req_h[..], &rhpos, 128, 7, 6)
+  let _ = Hpack.encode_literal_header(
+    &req_h[..],
+    &rhpos,
+    ":path".as_bytes,
+    "/kv.v1.Kv/Put".as_bytes,
+  )
+  let _ = Hpack.encode_literal_header(
+    &req_h[..],
+    &rhpos,
+    "content-type".as_bytes,
+    "application/grpc".as_bytes,
+  )
+  assert H2.emit_headers_frame(&wire[..], &wpos, 1, req_h[0..rhpos], false)
+  let grpc_body: [u8; 7] = [0, 0, 0, 0, 2, b'o', b'k']
+  assert H2.emit_data_frame(&wire[..], &wpos, 1, grpc_body, true)
+  let count = srv.pump(
+    wire[0..wpos],
+    req => {
+      let ok = req.version == Version.H2 and
+        req.method == Method.Post and
+          req.path.as_bytes().eq("/kv.v1.Kv/Put".as_bytes) and
+            req.is_grpc() and req.body.eq(grpc_body)
+      if ok {
+        Response.bytes(Status.OK, "application/grpc", Vec.from_slice(req.body))
+          .with_trailer("grpc-status", "0")
+          .with_trailer("grpc-message", "ok")
+      } else {
+        Response.bad_request("mismatch")
+      }
+    },
+  )
+  assert_eq(count, 1u64)
+  let tx = srv.take_tx()
+  var pos: usize = 0
+  var saw_resp_hdrs = false
+  var saw_data = false
+  var saw_trailers = false
+  var dyn = Hpack.DynTable.new()
+  var hlist = Hpack.HeaderList.new()
+  while pos + 9 <= tx.len
+      decreases tx.len - pos {
+    let fh = H2.parse_frame_hdr(tx, pos)
+    let flen = fh.length as usize
+    if pos + 9 + flen > tx.len {
+      break
+    }
+    let payload = tx[pos + 9..pos + 9 + flen]
+    if fh.stream_id == 1 {
+      if fh.ftype == H2.FT_HEADERS and (fh.flags & H2.FLAG_END_STREAM) == 0 {
+        saw_resp_hdrs = true
+        assert_ok(Hpack.decode_block(&dyn, payload, &hlist))
+        var saw_alt_svc = false
+        for i in 0..hlist.count {
+          if i < hlist.spans.len {
+            let sp = hlist.spans[i]
+            if sp.name_off <= hlist.buf.len and
+              sp.name_len <= hlist.buf.len - sp.name_off and
+                sp.val_off <= hlist.buf.len and sp.val_len <= hlist.buf.len - sp.val_off {
+              if hlist.buf[sp.name_off..sp.name_off + sp.name_len].eq("alt-svc".as_bytes) and
+                hlist.buf[sp.val_off..sp.val_off + sp.val_len].eq(
+                  "h3=\":443\"; ma=86400".as_bytes,
+                ) {
+                saw_alt_svc = true
+              }
+            }
+          }
+        }
+        assert_eq(saw_alt_svc, true)
+      } else if fh.ftype == H2.FT_DATA {
+        saw_data = true
+        assert_eq(fh.flags & H2.FLAG_END_STREAM, 0)
+        assert_eq(payload.eq(grpc_body), true)
+      } else if fh.ftype == H2.FT_HEADERS and (fh.flags & H2.FLAG_END_STREAM) != 0 {
+        saw_trailers = true
+        assert_ok(Hpack.decode_block(&dyn, payload, &hlist))
+        assert_eq(hlist.count, 2usize)
+      }
+    }
+    pos = pos + 9 + flen
+  }
+  assert_eq(saw_resp_hdrs, true)
+  assert_eq(saw_data, true)
+  assert_eq(saw_trailers, true)
+}
+
+test "H2Server emits single HEADERS + END_STREAM frame for gRPC Trailers-Only empty-body errors" {
+  var srv = H2Server.new()
+  var wire: [u8; 160] = [0; 160]
+  Slice.copy_from(&wire[..24], "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_bytes)
+  var wpos: usize = 24
+  H2.write_frame_hdr({ length: 0, ftype: H2.FT_SETTINGS, flags: 0, stream_id: 0 }, &wire[..], wpos)
+  wpos += 9
+  var req_h: [u8; 96] = [0; 96]
+  var rhpos: usize = 0
+  let _ = Hpack.encode_int(&req_h[..], &rhpos, 128, 7, 3)
+  let _ = Hpack.encode_int(&req_h[..], &rhpos, 128, 7, 6)
+  let _ = Hpack.encode_literal_header(
+    &req_h[..],
+    &rhpos,
+    ":path".as_bytes,
+    "/kv.v1.Kv/Fail".as_bytes,
+  )
+  assert H2.emit_headers_frame(&wire[..], &wpos, 1, req_h[0..rhpos], true)
+  let count = srv.pump(
+    wire[0..wpos],
+    _req => {
+      Response.empty(Status.OK)
+        .with_header("content-type", "application/grpc")
+        .with_trailer("grpc-status", "13")
+        .with_trailer("grpc-message", "internal")
+    },
+  )
+  assert_eq(count, 1u64)
+  let tx = srv.take_tx()
+  var pos: usize = 0
+  var hdr_count: usize = 0
+  var data_count: usize = 0
+  var end_stream_on_hdr = false
+  var dyn = Hpack.DynTable.new()
+  var hlist = Hpack.HeaderList.new()
+  while pos + 9 <= tx.len
+      decreases tx.len - pos {
+    let fh = H2.parse_frame_hdr(tx, pos)
+    let flen = fh.length as usize
+    if pos + 9 + flen > tx.len {
+      break
+    }
+    if fh.stream_id == 1 {
+      if fh.ftype == H2.FT_HEADERS {
+        hdr_count += 1
+        end_stream_on_hdr = (fh.flags & H2.FLAG_END_STREAM) != 0
+        assert_ok(Hpack.decode_block(&dyn, tx[pos + 9..pos + 9 + flen], &hlist))
+      } else if fh.ftype == H2.FT_DATA {
+        data_count += 1
+      }
+    }
+    pos = pos + 9 + flen
+  }
+  assert_eq(hdr_count, 1usize)
+  assert_eq(data_count, 0usize)
+  assert_eq(end_stream_on_hdr, true)
+  assert_eq(hlist.count >= 4usize, true)
+}

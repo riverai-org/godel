@@ -1,0 +1,1750 @@
+//! Elementwise 1D GPU kernel analysis, thread-guard extraction, and host slice region tracking.
+//!
+//! Audits producer and consumer kernels for canonical 1D `gid` indexing, extracts
+//! producer MUST-write and consumer MAY-read bounds, tracks host `HdSliceRegion`
+//! offsets and lengths flow-sensitively, and computes `BitSet` escape/liveness
+//! families for producer->consumer kernel fusion.
+module godelc.lin.vec.host_device_elem
+import std.bitset.{BitSet}
+import std.classes
+import std.seq
+import std.slice.*
+import std.vec.*
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.linir.{
+  ALit,
+  AVar,
+  ArgMut,
+  ArgOwn,
+  ArgRead,
+  LitInt,
+  OAtom,
+  OMut,
+  OpAdd,
+  OpAddWrap,
+  OpBox,
+  OpConv,
+  OpLen,
+  OpLitBytes,
+  OpLt,
+  OpMul,
+  OpMulWrap,
+  OpTrunc,
+  OpVecNew,
+  OpVecWithCapacity,
+  PIndex,
+  PRange,
+  PatBool,
+  RArray,
+  RCall,
+  RCtor,
+  RExt,
+  RLit,
+  RMove,
+  RPrim,
+  RRead,
+  RRepeat,
+  RStatic,
+  RStruct,
+  RTuple,
+  SDrop,
+  SFor,
+  SJoin,
+  SLet,
+  SStore,
+  SVar,
+  TCase,
+  TContinue,
+  TJump,
+  TLoop,
+  TRet,
+  TTrap,
+  TU32,
+  TU64,
+  TUsize,
+  TYield,
+  TyInt,
+  XSimtAtomicAdd,
+  XSimtBlockDim,
+  XSimtBlockIdx,
+  XSimtClusterSync,
+  XSimtSharedLoad,
+  XSimtSharedStore,
+  XSimtSyncthreads,
+  XSimtThreadIdx,
+  XSimtWarpReduce,
+  XSimtWarpShflXor,
+}
+import godelc.lin.ir.util as U
+import godelc.lin.vec.host_device_spec as S
+
+/// Structural analysis result for a candidate 1D elementwise GPU kernel.
+pub struct HdElemKernelInfo {
+  ok: bool
+  reject_reason: Vec<u8>
+  gid_vars: Vec<u8>
+  target_reads: u32
+  target_writes: u32
+  other_mem_writes: u32
+  uses_tmp_len: bool
+}
+
+/// Guard describing the subset of 1D threads on which `K1` MUST write `tmp[gid]`
+/// or on which `K2` MAY read `tmp[gid]`.
+pub enum HdWriteGuard {
+  WgUncond
+  WgLtConst(u64)
+  WgLtParam(usize)
+  WgLtTmpLen
+  WgUnknown
+} deriving(Copy, Eq, Clone)
+
+/// Host-resolved thread-coverage bound for a producer or consumer guard.
+pub enum HdResolvedBound {
+  RbAll
+  RbConst(u64)
+  RbVar(usize)
+  RbUnknown
+} deriving(Copy, Eq, Clone)
+
+impl HdResolvedBound {
+  /// Return `true` iff producer MUST-write bound `self` covers every thread in consumer MAY-read
+  /// bound `other`.
+  pub fn covers(self, other: HdResolvedBound, total_threads: u64) -> bool {
+    match self {
+      RbAll => true
+      RbConst(n1) => {
+        if n1 >= total_threads { true } else if let RbConst(n2) = other { n1 >= n2 } else { false }
+      }
+      RbVar(v1) => if let RbVar(v2) = other { v1 == v2 } else { false }
+      RbUnknown => false
+    }
+  }
+}
+
+/// Flow-sensitive host slice region `(alloc_root, byte_offset, slice_len, elem_bytes)`.
+pub struct HdSliceRegion {
+  has_root: bool = false
+  alloc_root: usize = 0
+  root_is_fresh_local: bool = false
+  root_is_param: bool = false
+  byte_offset: u64 = 0u64
+  len_kind: u8 = 0u8
+  slice_len: u64 = 0u64
+  elem_bytes: u64 = 0u64
+  range_bounds_proved: bool = false
+} deriving(Copy, Eq, Clone)
+
+impl HdSliceRegion {
+  /// Unknown / unanalyzed host slice region.
+  pub fn unknown() -> HdSliceRegion = HdSliceRegion { .. }
+
+  /// Return `true` iff `self` and `other` are provably disjoint in memory
+  /// (assuming at least one is passed mutably under `LinIR` exclusivity).
+  pub fn is_provably_disjoint(self, other: HdSliceRegion) -> bool {
+    if not self.has_root or not other.has_root {
+      return false
+    }
+    if self.alloc_root != other.alloc_root {
+      return (self.root_is_param or self.root_is_fresh_local) and
+        (other.root_is_param or other.root_is_fresh_local)
+    }
+    let bounds_ok = self.len_kind == 1u8 and
+      other.len_kind == 1u8 and
+        self.elem_bytes > 0u64 and
+          other.elem_bytes > 0u64 and
+            self.elem_bytes <= 64u64 and
+              other.elem_bytes <= 64u64 and
+                self.slice_len <= 1073741824u64 and
+                  other.slice_len <= 1073741824u64 and
+                    self.byte_offset <= 1000000000000u64 and other.byte_offset <= 1000000000000u64
+    if not bounds_ok {
+      return false
+    }
+    let e1 = self.byte_offset + self.slice_len * self.elem_bytes
+    let e2 = other.byte_offset + other.slice_len * other.elem_bytes
+    e1 <= other.byte_offset or e2 <= self.byte_offset
+  }
+}
+
+/// Return the canonical 1D `gid` tag for atom `a` (`5` denotes canonical `gid`).
+pub fn tag_of_atom(tags: Vec<u8>, a: L.Atom) -> u8 {
+  let AVar(v) = a else {
+    return 0u8
+  }
+  let vi = U.lin_var_idx(v)
+  if vi < tags.len { tags[vi] } else { 0u8 }
+}
+
+fn tag_of_operand(tags: Vec<u8>, o: L.Operand) -> u8 {
+  if let OAtom(a) = o { tag_of_atom(tags, a) } else { 0u8 }
+}
+
+fn is_zero_dim_arg(args: Vec<L.Arg>) -> bool {
+  if args.len != 1 {
+    return false
+  }
+  match args[0] {
+    ArgRead(ALit(LitInt(_, z))) | ArgOwn(ALit(LitInt(_, z))) => not z.neg and z.mag == 0u64
+    _ => false
+  }
+}
+
+fn classify_gid_rhs(rhs: L.Rhs, tags: Vec<u8>, const_bdim: u32) -> u8 {
+  match rhs {
+    RExt(XSimtThreadIdx, args) => if is_zero_dim_arg(args) { 1u8 } else { 0u8 }
+    RExt(XSimtBlockIdx, args) => if is_zero_dim_arg(args) { 2u8 } else { 0u8 }
+    RExt(XSimtBlockDim, args) => if is_zero_dim_arg(args) { 3u8 } else { 0u8 }
+    RLit(LitInt(_, z)) => {
+      if const_bdim > 0u32 and not z.neg and z.mag == const_bdim as u64 { 3u8 } else { 0u8 }
+    }
+    RRead(pl) | RMove(pl) => {
+      if pl.projs.len == 0 { tag_of_atom(tags, L.Atom.AVar(pl.root)) } else { 0u8 }
+    }
+    RPrim(op, xs) => {
+      match op {
+        OpMul | OpMulWrap => {
+          if xs.len != 2 {
+            return 0u8
+          }
+          let ta = tag_of_operand(tags, xs[0])
+          let tb = tag_of_operand(tags, xs[1])
+          if ta == 2u8 and tb == 3u8 or ta == 3u8 and tb == 2u8 { 4u8 } else { 0u8 }
+        }
+        OpAdd | OpAddWrap => {
+          if xs.len != 2 {
+            return 0u8
+          }
+          let ta = tag_of_operand(tags, xs[0])
+          let tb = tag_of_operand(tags, xs[1])
+          if ta == 4u8 and tb == 1u8 or ta == 1u8 and tb == 4u8 { 5u8 } else { 0u8 }
+        }
+        OpConv => if xs.len == 1 and tag_of_operand(tags, xs[0]) == 5u8 { 5u8 } else { 0u8 }
+        _ => 0u8
+      }
+    }
+    _ => 0u8
+  }
+}
+
+fn ext_forbids_fusion(op: L.ExtOp) -> bool {
+  match op {
+    XSimtSyncthreads | XSimtClusterSync | XSimtSharedLoad | XSimtSharedStore | XSimtWarpShflXor |
+    XSimtWarpReduce | XSimtAtomicAdd => true
+    _ => false
+  }
+}
+
+/// Return `true` iff `a` is `AVar(v)` with index `target_vi`.
+pub fn atom_is_var(a: L.Atom, target_vi: usize) -> bool {
+  if let AVar(v) = a { U.lin_var_idx(v) == target_vi } else { false }
+}
+
+/// Return `true` iff any projection index/range inside `pl` mentions `target_vi`.
+pub fn place_projs_mention_var(pl: L.Place, target_vi: usize) -> bool {
+  for i in 0..pl.projs.len {
+    match pl.projs[i] {
+      PIndex(a, _) => {
+        if atom_is_var(a, target_vi) {
+          return true
+        }
+      }
+      PRange(a, b, _) => {
+        if atom_is_var(a, target_vi) or atom_is_var(b, target_vi) {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+/// Return `true` iff `pl`'s root or any projection mentions `target_vi`.
+pub fn place_mentions_var(pl: L.Place, target_vi: usize) -> bool {
+  U.lin_var_idx(pl.root) == target_vi or place_projs_mention_var(pl, target_vi)
+}
+
+fn mark_rhs_mut_roots(rhs: L.Rhs, mut mutated: BitSet)
+  ensures mutated.limit == old(mutated).limit
+{
+  match rhs {
+    RPrim(_, xs) => {
+      for k in 0..xs.len
+          invariant mutated.limit == old(mutated).limit {
+        if let OMut(pl) = xs[k] {
+          S.bs_set_checked(&mutated, U.lin_var_idx(pl.root))
+        }
+      }
+    }
+    RCall(_, args) | RExt(_, args) => {
+      for k in 0..args.len
+          invariant mutated.limit == old(mutated).limit {
+        if let ArgMut(pl) = args[k] {
+          S.bs_set_checked(&mutated, U.lin_var_idx(pl.root))
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+/// Pre-scan kernel block `b` to mark every variable mutated by `SStore(root, ...)`,
+/// `OMut`, `ArgMut`, `SJoin` params, or `SFor`/`TLoop` params.
+pub fn collect_kernel_mut_vars(b: L.Block, mut mutated: BitSet)
+  ensures mutated.limit == old(mutated).limit
+  decreases b.size
+{
+  for i in 0..b.stmts.len
+      invariant mutated.limit == old(mutated).limit {
+    match b.stmts[i] {
+      SLet(_, rhs, _) | SVar(_, rhs, _) => mark_rhs_mut_roots(rhs, &mutated)
+      SStore(pl, _, _) => {
+        if pl.projs.len == 0 {
+          S.bs_set_checked(&mutated, U.lin_var_idx(pl.root))
+        }
+      }
+      SJoin(_, ps, jb) => {
+        for k in 0..ps.len
+            invariant mutated.limit == old(mutated).limit {
+          S.bs_set_checked(&mutated, U.lin_var_idx(ps[k].v))
+        }
+        let _ = collect_kernel_mut_vars(jb, &mutated)
+      }
+      SFor(iv, _, _, _, fargs, fb) => {
+        S.bs_set_checked(&mutated, U.lin_var_idx(iv))
+        for k in 0..fargs.len
+            invariant mutated.limit == old(mutated).limit {
+          S.bs_set_checked(&mutated, U.lin_var_idx(fargs[k].param.v))
+          S.bs_set_checked(&mutated, U.lin_var_idx(fargs[k].out))
+        }
+        let _ = collect_kernel_mut_vars(fb, &mutated)
+      }
+      SDrop(_) => ()
+    }
+  }
+  match b.term {
+    TCase(_, arms, def_) => {
+      for k in 0..arms.len
+          invariant mutated.limit == old(mutated).limit {
+        let _ = collect_kernel_mut_vars(arms[k].body, &mutated)
+      }
+      if let Some(db) = def_ {
+        let _ = collect_kernel_mut_vars(db, &mutated)
+      }
+    }
+    TLoop(_, ps, _, lb) => {
+      for k in 0..ps.len
+          invariant mutated.limit == old(mutated).limit {
+        S.bs_set_checked(&mutated, U.lin_var_idx(ps[k].v))
+      }
+      let _ = collect_kernel_mut_vars(lb, &mutated)
+    }
+    _ => ()
+  }
+}
+
+struct ElemCheckState {
+  out_tags: Vec<u8>
+  out_seen: Vec<u8>
+  target_reads: u32 = 0u32
+  target_writes: u32 = 0u32
+  other_writes: u32 = 0u32
+  uses_tmp_len: bool = false
+}
+
+impl ElemCheckState {
+  fn new(nv: usize) -> ElemCheckState ! Alloc {
+    ElemCheckState { out_tags: Vec.filled(nv, 0u8), out_seen: Vec.filled(nv, 0u8), .. }
+  }
+
+  fn record_gid_tag(mut self, dvi: usize, tg: u8) {
+    if dvi < self.out_tags.len and dvi < self.out_seen.len {
+      if self.out_seen[dvi] == 0u8 {
+        self.out_seen[dvi] = 1u8
+        self.out_tags[dvi] = tg
+      } else if self.out_tags[dvi] != tg {
+        self.out_tags[dvi] = 0u8
+      }
+    }
+  }
+}
+
+fn err_bytes(msg: Slice<u8>) -> Result<Unit, Vec<u8>> ! Alloc = Err(Vec.from_slice(msg))
+
+fn audit_elem_read_place(
+  pl: L.Place,
+  target_vi: usize,
+  is_writer: bool,
+  tags: Vec<u8>,
+  mut st: ElemCheckState,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  if place_projs_mention_var(pl, target_vi) {
+    return err_bytes(b"fusion-reject: tmp slice used inside place projection")
+  }
+  if U.lin_var_idx(pl.root) != target_vi {
+    return Ok()
+  }
+  if is_writer {
+    return err_bytes(b"fusion-reject: producer kernel reads or aliases its own tmp output")
+  }
+  if pl.projs.len != 1 {
+    return err_bytes(b"fusion-reject: tmp slice aliased or nested projection in consumer")
+  }
+  match pl.projs[0] {
+    PIndex(idx_a, _) => {
+      if tag_of_atom(tags, idx_a) != 5u8 {
+        return err_bytes(
+          b"fusion-reject: consumer reads tmp at non-identical thread index (stencil/shuffle)",
+        )
+      }
+      st.target_reads = st.target_reads +% 1u32
+      Ok()
+    }
+    _ => err_bytes(b"fusion-reject: unsupported projection on tmp slice")
+  }
+}
+
+fn audit_elem_prim(
+  pop: L.PrimOp,
+  xs: Vec<L.Operand>,
+  target_vi: usize,
+  mut tags: Vec<u8>,
+  mut st: ElemCheckState,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  if pop == L.PrimOp.OpLen and xs.len == 1 {
+    if let OAtom(AVar(sv)) = xs[0] {
+      if U.lin_var_idx(sv) == target_vi {
+        st.uses_tmp_len = true
+        return Ok()
+      }
+    }
+  }
+  for elem in xs {
+    match elem {
+      OAtom(a) => {
+        if atom_is_var(a, target_vi) {
+          return err_bytes(b"fusion-reject: unsupported primop on fused tmp slice")
+        }
+      }
+      OMut(pl) => {
+        let ri = U.lin_var_idx(pl.root)
+        if ri < tags.len {
+          tags[ri] = 0u8
+        }
+        if place_mentions_var(pl, target_vi) {
+          return err_bytes(b"fusion-reject: primop mutates fused tmp slice")
+        }
+      }
+    }
+  }
+  Ok()
+}
+
+fn audit_elem_rhs(
+  rhs: L.Rhs,
+  target_vi: usize,
+  is_writer: bool,
+  mut tags: Vec<u8>,
+  mut st: ElemCheckState,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  match rhs {
+    RCall(_, _) => err_bytes(b"fusion-reject: uninlined call in candidate kernel")
+    RExt(eop, args) => {
+      if ext_forbids_fusion(eop) {
+        return err_bytes(b"fusion-reject: barrier/shared/warp/atomic op forbids elementwise fusion")
+      }
+      for k in 0..args.len {
+        match args[k] {
+          ArgRead(a) | ArgOwn(a) => {
+            if atom_is_var(a, target_vi) {
+              return err_bytes(b"fusion-reject: tmp slice passed to ext op")
+            }
+          }
+          ArgMut(pl) => {
+            let ri = U.lin_var_idx(pl.root)
+            if ri < tags.len {
+              tags[ri] = 0u8
+            }
+            if place_mentions_var(pl, target_vi) {
+              return err_bytes(b"fusion-reject: tmp slice passed mutably to ext op")
+            }
+          }
+        }
+      }
+      Ok()
+    }
+    RRead(pl) | RMove(pl) => audit_elem_read_place(pl, target_vi, is_writer, tags, &st)
+    RPrim(pop, xs) => audit_elem_prim(pop, xs, target_vi, &tags, &st)
+    RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => {
+      for k in 0..xs.len {
+        if atom_is_var(xs[k], target_vi) {
+          return err_bytes(b"fusion-reject: tmp slice escapes into aggregate")
+        }
+      }
+      Ok()
+    }
+    RRepeat(a, _) => {
+      if atom_is_var(a, target_vi) {
+        err_bytes(b"fusion-reject: tmp slice escapes into repeat aggregate")
+      } else {
+        Ok()
+      }
+    }
+    RLit(_) | RStatic(_) => Ok()
+  }
+}
+
+fn var_is_unsigned_idx(f: L.Function, vi: usize) -> bool {
+  if vi >= f.vars.elems.len {
+    return false
+  }
+  match f.vars.elems[vi].ty {
+    TyInt(TU32) | TyInt(TU64) | TyInt(TUsize) => true
+    _ => false
+  }
+}
+
+fn apply_elem_bind(
+  f: L.Function,
+  dst_opt: L.VarId?,
+  rhs: L.Rhs,
+  target_vi: usize,
+  is_writer: bool,
+  const_bdim: u32,
+  mut_vars: BitSet,
+  mut tags: Vec<u8>,
+  mut st: ElemCheckState,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  audit_elem_rhs(rhs, target_vi, is_writer, &tags, &st)?
+  if let Some(dv) = dst_opt {
+    let dvi = U.lin_var_idx(dv)
+    let raw_tg = if dvi < mut_vars.limit and mut_vars.test(dvi) {
+      0u8
+    } else {
+      classify_gid_rhs(rhs, tags, const_bdim)
+    }
+    let tg = if raw_tg == 5u8 and not var_is_unsigned_idx(f, dvi) { 0u8 } else { raw_tg }
+    if dvi < tags.len {
+      tags[dvi] = tg
+    }
+    st.record_gid_tag(dvi, tg)
+  }
+  Ok()
+}
+
+fn apply_elem_store(
+  pl: L.Place,
+  val_a: L.Atom,
+  target_vi: usize,
+  is_writer: bool,
+  mut tags: Vec<u8>,
+  mut st: ElemCheckState,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  if atom_is_var(val_a, target_vi) or place_projs_mention_var(pl, target_vi) {
+    return err_bytes(b"fusion-reject: tmp slice stored as value or used in index")
+  }
+  let ri = U.lin_var_idx(pl.root)
+  if ri == target_vi {
+    if not is_writer {
+      return err_bytes(b"fusion-reject: consumer writes to tmp slice")
+    }
+    if pl.projs.len != 1 {
+      return err_bytes(b"fusion-reject: producer tmp store must be single PIndex")
+    }
+    match pl.projs[0] {
+      PIndex(idx_a, _) => {
+        if tag_of_atom(tags, idx_a) != 5u8 {
+          return err_bytes(b"fusion-reject: producer stores tmp at non-identical thread index")
+        }
+        st.target_writes = st.target_writes +% 1u32
+      }
+      _ => {
+        return err_bytes(b"fusion-reject: producer tmp store projection is not PIndex")
+      }
+    }
+  } else if pl.projs.len == 0 {
+    if ri < tags.len {
+      tags[ri] = 0u8
+    }
+    st.record_gid_tag(ri, 0u8)
+  } else {
+    st.other_writes = st.other_writes +% 1u32
+  }
+  Ok()
+}
+
+@[allow(loop_clone)]
+fn check_elem_block(
+  f: L.Function,
+  b: L.Block,
+  target_vi: usize,
+  is_writer: bool,
+  const_bdim: u32,
+  mut_vars: BitSet,
+  mut tags: Vec<u8>,
+  mut st: ElemCheckState,
+) -> Result<Unit, Vec<u8>> ! Alloc
+  decreases b.size
+{
+  for i in 0..b.stmts.len {
+    match b.stmts[i] {
+      SLet(dst_opt, rhs, _) => {
+        apply_elem_bind(f, dst_opt, rhs, target_vi, is_writer, const_bdim, mut_vars, &tags, &st)?
+      }
+      SVar(v, rhs, _) => {
+        apply_elem_bind(f, Some(v), rhs, target_vi, is_writer, const_bdim, mut_vars, &tags, &st)?
+      }
+      SStore(pl, val_a, _) => apply_elem_store(pl, val_a, target_vi, is_writer, &tags, &st)?
+      SJoin(_, ps, jb) => {
+        var jtags = tags.clone()
+        for k in 0..ps.len {
+          let pvi = U.lin_var_idx(ps[k].v)
+          if pvi < jtags.len {
+            jtags[pvi] = 0u8
+          }
+          st.record_gid_tag(pvi, 0u8)
+        }
+        let _ = check_elem_block(f, jb, target_vi, is_writer, const_bdim, mut_vars, &jtags, &st)?
+      }
+      SFor(_, _, _, _, _, _) => {
+        return err_bytes(b"fusion-reject: counted SFor loop inside candidate elementwise kernel")
+      }
+      SDrop(pl) => {
+        if place_mentions_var(pl, target_vi) {
+          return err_bytes(b"fusion-reject: tmp slice dropped inside candidate kernel")
+        }
+      }
+    }
+  }
+  match b.term {
+    TRet(a) => {
+      if atom_is_var(a, target_vi) {
+        err_bytes(b"fusion-reject: tmp slice returned from kernel")
+      } else {
+        Ok()
+      }
+    }
+    TJump(_, args) | TContinue(_, args) | TYield(args) => {
+      for k in 0..args.len {
+        if atom_is_var(args[k], target_vi) {
+          return err_bytes(b"fusion-reject: tmp slice passed across control-flow edge")
+        }
+      }
+      Ok()
+    }
+    TCase(sc, arms, def_) => {
+      if atom_is_var(sc, target_vi) {
+        return err_bytes(b"fusion-reject: tmp slice used as case scrutinee")
+      }
+      for k in 0..arms.len {
+        var atags = tags.clone()
+        let _ = check_elem_block(
+          f,
+          arms[k].body,
+          target_vi,
+          is_writer,
+          const_bdim,
+          mut_vars,
+          &atags,
+          &st,
+        )?
+      }
+      if let Some(db) = def_ {
+        var dtags = tags.clone()
+        let _ = check_elem_block(f, db, target_vi, is_writer, const_bdim, mut_vars, &dtags, &st)?
+      }
+      Ok()
+    }
+    TLoop(_, _, _, _) => err_bytes(b"fusion-reject: TLoop inside candidate elementwise kernel")
+    TTrap(_, _) => Ok()
+  }
+}
+
+/// Analyze whether `f` is a pure 1D elementwise kernel wrt slice parameter `target_param_idx`.
+pub fn analyze_elemwise_kernel(
+  f: L.Function,
+  target_param_idx: usize,
+  is_writer: bool,
+  const_bdim: u32,
+) -> HdElemKernelInfo ! Alloc {
+  let nv = f.vars.elems.len
+  if target_param_idx >= f.params.len {
+    return {
+      ok: false,
+      reject_reason: b"fusion-reject: target param index out of bounds".to_vec(),
+      gid_vars: Vec.new(),
+      target_reads: 0u32,
+      target_writes: 0u32,
+      other_mem_writes: 0u32,
+      uses_tmp_len: false,
+    }
+  }
+  let target_vi = U.lin_var_idx(f.params[target_param_idx].v)
+  var mut_vars = BitSet.new(nv)
+  collect_kernel_mut_vars(f.body, &mut_vars)
+  var tags: Vec<u8> = Vec.filled(nv, 0u8)
+  var st = ElemCheckState.new(nv)
+  match check_elem_block(f, f.body, target_vi, is_writer, const_bdim, mut_vars, &tags, &st) {
+    Err(msg) => {
+      {
+        ok: false,
+        reject_reason: msg,
+        gid_vars: st.out_tags,
+        target_reads: st.target_reads,
+        target_writes: st.target_writes,
+        other_mem_writes: st.other_writes,
+        uses_tmp_len: st.uses_tmp_len,
+      }
+    }
+    Ok(_) => {
+      if is_writer and (st.target_writes != 1u32 or st.other_writes != 0u32) {
+        {
+          ok: false,
+          reject_reason: b"fusion-reject: producer must perform exactly 1 write to tmp[gid] and 0 other global writes".to_vec(),
+          gid_vars: st.out_tags,
+          target_reads: st.target_reads,
+          target_writes: st.target_writes,
+          other_mem_writes: st.other_writes,
+          uses_tmp_len: st.uses_tmp_len,
+        }
+      } else if not is_writer and st.target_reads == 0u32 {
+        {
+          ok: false,
+          reject_reason: b"fusion-reject: consumer never reads tmp[gid]".to_vec(),
+          gid_vars: st.out_tags,
+          target_reads: st.target_reads,
+          target_writes: st.target_writes,
+          other_mem_writes: st.other_writes,
+          uses_tmp_len: st.uses_tmp_len,
+        }
+      } else {
+        {
+          ok: true,
+          reject_reason: Vec.new(),
+          gid_vars: st.out_tags,
+          target_reads: st.target_reads,
+          target_writes: st.target_writes,
+          other_mem_writes: st.other_writes,
+          uses_tmp_len: st.uses_tmp_len,
+        }
+      }
+    }
+  }
+}
+
+fn block_has_direct_tmp_write(b: L.Block, target_vi: usize) -> bool {
+  for i in 0..b.stmts.len {
+    if let SStore(pl, _, _) = b.stmts[i] {
+      if U.lin_var_idx(pl.root) == target_vi and pl.projs.len == 1 {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn block_any_tmp_write(b: L.Block, target_vi: usize) -> bool
+  decreases b.size
+{
+  for i in 0..b.stmts.len {
+    match b.stmts[i] {
+      SStore(pl, _, _) => {
+        if U.lin_var_idx(pl.root) == target_vi {
+          return true
+        }
+      }
+      SJoin(_, _, jb) => {
+        if block_any_tmp_write(jb, target_vi) {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  if let TCase(_, arms, def_) = b.term {
+    for k in 0..arms.len {
+      if block_any_tmp_write(arms[k].body, target_vi) {
+        return true
+      }
+    }
+    if let Some(db) = def_ {
+      let r = block_any_tmp_write(db, target_vi)
+      return r
+    }
+  }
+  false
+}
+
+fn block_any_tmp_read(b: L.Block, target_vi: usize) -> bool
+  decreases b.size
+{
+  for i in 0..b.stmts.len {
+    match b.stmts[i] {
+      SLet(_, RRead(pl), _) | SLet(_, RMove(pl), _) | SVar(_, RRead(pl), _) |
+      SVar(_, RMove(pl), _) => {
+        if U.lin_var_idx(pl.root) == target_vi {
+          return true
+        }
+      }
+      SJoin(_, _, jb) => {
+        if block_any_tmp_read(jb, target_vi) {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  if let TCase(_, arms, def_) = b.term {
+    for k in 0..arms.len {
+      if block_any_tmp_read(arms[k].body, target_vi) {
+        return true
+      }
+    }
+    if let Some(db) = def_ {
+      let r = block_any_tmp_read(db, target_vi)
+      return r
+    }
+  }
+  false
+}
+
+fn block_is_pure_trap(b: L.Block) -> bool = b.stmts.len == 0 and b.term is TTrap(_, _)
+
+fn find_join_idx(stmts: Vec<L.Stmt>, lbl: L.LabelId) -> usize?
+  ensures match result {
+    Some(k) => (k: Int) >= 0 and k < stmts.len
+    None => true
+  }
+{
+  let target_li = U.lin_lbl_idx(lbl)
+  for i in 0..stmts.len {
+    if let SJoin(jl, ps, _) = stmts[i] {
+      if U.lin_lbl_idx(jl) == target_li and ps.len == 0 {
+        return Some(i)
+      }
+    }
+  }
+  None
+}
+
+fn find_bool_arm_idxs(arms: Vec<L.Arm>, def_: L.Block?) -> (usize, usize)?
+  ensures match result {
+    Some((ti, fi)) => (ti: Int) >= 0 and (fi: Int) >= 0 and ti < arms.len and fi < arms.len
+    None => true
+  }
+{
+  if def_ is Some(_) or arms.len != 2 {
+    return None
+  }
+  match (arms[0].pat, arms[1].pat) {
+    (PatBool(true), PatBool(false)) => Some((0, 1))
+    (PatBool(false), PatBool(true)) => Some((1, 0))
+    _ => None
+  }
+}
+
+fn classify_guard_bound(
+  f: L.Function,
+  dom_stmts: Vec<L.Stmt>,
+  target_vi: usize,
+  mut_vars: BitSet,
+  b_a: L.Atom,
+) -> HdWriteGuard {
+  match b_a {
+    ALit(LitInt(_, z)) => {
+      if not z.neg { HdWriteGuard.WgLtConst(z.mag) } else { HdWriteGuard.WgUnknown }
+    }
+    AVar(bv) => {
+      let bvi = U.lin_var_idx(bv)
+      if bvi < mut_vars.limit and mut_vars.test(bvi) {
+        return HdWriteGuard.WgUnknown
+      }
+      for pi in 0..f.params.len {
+        if U.lin_var_idx(f.params[pi].v) == bvi {
+          return HdWriteGuard.WgLtParam(pi)
+        }
+      }
+      for dom_stmt in dom_stmts {
+        if let SLet(Some(dv), RPrim(OpLen, xs), _) = dom_stmt {
+          if U.lin_var_idx(dv) == bvi and xs.len == 1 {
+            if let OAtom(AVar(tv)) = xs[0] {
+              if U.lin_var_idx(tv) == target_vi {
+                return HdWriteGuard.WgLtTmpLen
+              }
+            }
+          }
+        }
+      }
+      HdWriteGuard.WgUnknown
+    }
+    _ => HdWriteGuard.WgUnknown
+  }
+}
+
+fn extract_lt_gid_guard(
+  f: L.Function,
+  dom_stmts: Vec<L.Stmt>,
+  target_vi: usize,
+  mut_vars: BitSet,
+  tags: Vec<u8>,
+  cv: L.VarId,
+) -> HdWriteGuard {
+  let cvi = U.lin_var_idx(cv)
+  if cvi < mut_vars.limit and mut_vars.test(cvi) {
+    return HdWriteGuard.WgUnknown
+  }
+  for dom_stmt in dom_stmts {
+    if let SLet(Some(dv), RPrim(OpLt, xs), _) = dom_stmt {
+      if U.lin_var_idx(dv) == cvi and xs.len == 2 {
+        if let (OAtom(g_a), OAtom(b_a)) = (xs[0], xs[1]) {
+          if tag_of_atom(tags, g_a) == 5u8 {
+            return classify_guard_bound(f, dom_stmts, target_vi, mut_vars, b_a)
+          }
+        }
+      }
+    }
+  }
+  HdWriteGuard.WgUnknown
+}
+
+fn append_stmts(dst0: Vec<L.Stmt>, extra: Vec<L.Stmt>) -> Vec<L.Stmt> ! Alloc {
+  var out: Vec<L.Stmt> = Vec.with_capacity(dst0.len + extra.len)
+  dst0.for_each(x => out.push(x.clone()))
+  extra.for_each(x => out.push(x.clone()))
+  out
+}
+
+/// Determine the MUST-write thread guard for producer kernel `k1`.
+pub fn producer_write_guard(
+  k1: L.Function,
+  b: L.Block,
+  dom_stmts: Vec<L.Stmt>,
+  target_vi: usize,
+  mut_vars: BitSet,
+  tags: Vec<u8>,
+) -> HdWriteGuard ! Alloc
+  decreases b.size
+{
+  if block_has_direct_tmp_write(b, target_vi) {
+    return HdWriteGuard.WgUncond
+  }
+  let all_dom = append_stmts(dom_stmts, b.stmts)
+  let TCase(AVar(cv), arms, def_) = b.term else {
+    return HdWriteGuard.WgUnknown
+  }
+  let Some((ti, fi)) = find_bool_arm_idxs(arms, def_) else {
+    return HdWriteGuard.WgUnknown
+  }
+  if block_is_pure_trap(arms[fi].body) {
+    if arms[ti].body.stmts.len == 0 {
+      if let TJump(jlbl, jargs) = arms[ti].body.term {
+        if jargs.len == 0 {
+          if let Some(ji) = find_join_idx(b.stmts, jlbl) {
+            if let SJoin(_, _, jb) = b.stmts[ji] {
+              let r = producer_write_guard(k1, jb, all_dom, target_vi, mut_vars, tags)
+              return r
+            }
+          }
+        }
+      }
+    }
+    let r = producer_write_guard(k1, arms[ti].body, all_dom, target_vi, mut_vars, tags)
+    return r
+  }
+  if block_has_direct_tmp_write(arms[ti].body, target_vi) and
+    not block_any_tmp_write(arms[fi].body, target_vi) {
+    return extract_lt_gid_guard(k1, all_dom, target_vi, mut_vars, tags, cv)
+  }
+  HdWriteGuard.WgUnknown
+}
+
+/// Determine the MAY-read thread guard for consumer kernel `k2` (conservatively `WgUncond`).
+pub fn consumer_read_guard(
+  k2: L.Function,
+  b: L.Block,
+  dom_stmts: Vec<L.Stmt>,
+  target_vi: usize,
+  mut_vars: BitSet,
+  tags: Vec<u8>,
+) -> HdWriteGuard ! Alloc
+  decreases b.size
+{
+  for i in 0..b.stmts.len {
+    match b.stmts[i] {
+      SLet(_, RRead(pl), _) | SLet(_, RMove(pl), _) | SVar(_, RRead(pl), _) |
+      SVar(_, RMove(pl), _) => {
+        if U.lin_var_idx(pl.root) == target_vi {
+          return HdWriteGuard.WgUncond
+        }
+      }
+      _ => ()
+    }
+  }
+  let all_dom = append_stmts(dom_stmts, b.stmts)
+  let TCase(AVar(cv), arms, def_) = b.term else {
+    return HdWriteGuard.WgUncond
+  }
+  let Some((ti, fi)) = find_bool_arm_idxs(arms, def_) else {
+    return HdWriteGuard.WgUncond
+  }
+  if block_is_pure_trap(arms[fi].body) {
+    if arms[ti].body.stmts.len == 0 {
+      if let TJump(jlbl, jargs) = arms[ti].body.term {
+        if jargs.len == 0 {
+          if let Some(ji) = find_join_idx(b.stmts, jlbl) {
+            if let SJoin(_, _, jb) = b.stmts[ji] {
+              let r = consumer_read_guard(k2, jb, all_dom, target_vi, mut_vars, tags)
+              return r
+            }
+          }
+        }
+      }
+    }
+    let r = consumer_read_guard(k2, arms[ti].body, all_dom, target_vi, mut_vars, tags)
+    return r
+  }
+  var join_reads = false
+  for i in 0..b.stmts.len {
+    if let SJoin(_, _, jb) = b.stmts[i] {
+      if block_any_tmp_read(jb, target_vi) {
+        join_reads = true
+      }
+    }
+  }
+  if not join_reads and not block_any_tmp_read(arms[fi].body, target_vi) {
+    match extract_lt_gid_guard(k2, all_dom, target_vi, mut_vars, tags, cv) {
+      WgUnknown => HdWriteGuard.WgUncond
+      other => other
+    }
+  } else {
+    HdWriteGuard.WgUncond
+  }
+}
+
+/// Resolve a kernel guard into a concrete host thread-coverage bound.
+pub fn resolve_write_guard(
+  wg: HdWriteGuard,
+  args: Vec<L.Arg>,
+  const_known: Vec<u8>,
+  const_val: Vec<u64>,
+  tmp_region: HdSliceRegion,
+) -> HdResolvedBound {
+  match wg {
+    WgUncond => HdResolvedBound.RbAll
+    WgLtConst(c) => HdResolvedBound.RbConst(c)
+    WgLtParam(pi) => {
+      if pi >= args.len {
+        return HdResolvedBound.RbUnknown
+      }
+      match args[pi] {
+        ArgRead(ALit(LitInt(_, z))) | ArgOwn(ALit(LitInt(_, z))) => {
+          if not z.neg { HdResolvedBound.RbConst(z.mag) } else { HdResolvedBound.RbUnknown }
+        }
+        ArgRead(AVar(v)) | ArgOwn(AVar(v)) => {
+          let vi = U.lin_var_idx(v)
+          if vi < const_known.len and vi < const_val.len and const_known[vi] != 0u8 {
+            HdResolvedBound.RbConst(const_val[vi])
+          } else {
+            HdResolvedBound.RbVar(vi)
+          }
+        }
+        _ => HdResolvedBound.RbUnknown
+      }
+    }
+    WgLtTmpLen => {
+      if tmp_region.len_kind == 1u8 {
+        HdResolvedBound.RbConst(tmp_region.slice_len)
+      } else if tmp_region.len_kind == 2u8 {
+        HdResolvedBound.RbVar(tmp_region.slice_len as usize)
+      } else {
+        HdResolvedBound.RbUnknown
+      }
+    }
+    WgUnknown => HdResolvedBound.RbUnknown
+  }
+}
+
+fn bs_mark_var(mut bs: BitSet, v: L.VarId)
+  ensures bs.limit == old(bs).limit
+{ S.bs_set_checked(&bs, U.lin_var_idx(v)) }
+
+fn bs_mark_atom(mut bs: BitSet, a: L.Atom)
+  ensures bs.limit == old(bs).limit
+{
+  if let AVar(v) = a { bs_mark_var(&bs, v) }
+}
+
+fn bs_mark_place(mut bs: BitSet, pl: L.Place)
+  ensures bs.limit == old(bs).limit
+{
+  bs_mark_var(&bs, pl.root)
+  for i in 0..pl.projs.len
+      invariant bs.limit == old(bs).limit {
+    match pl.projs[i] {
+      PIndex(a, _) => bs_mark_atom(&bs, a)
+      PRange(a, b, _) => {
+        bs_mark_atom(&bs, a)
+        bs_mark_atom(&bs, b)
+      }
+      _ => ()
+    }
+  }
+}
+
+fn bs_mark_rhs(mut bs: BitSet, rhs: L.Rhs)
+  ensures bs.limit == old(bs).limit
+{
+  match rhs {
+    RRead(pl) | RMove(pl) => bs_mark_place(&bs, pl)
+    RPrim(_, xs) => {
+      for i in 0..xs.len
+          invariant bs.limit == old(bs).limit {
+        match xs[i] {
+          OAtom(a) => bs_mark_atom(&bs, a)
+          OMut(pl) => bs_mark_place(&bs, pl)
+        }
+      }
+    }
+    RCall(_, args) | RExt(_, args) => {
+      for i in 0..args.len
+          invariant bs.limit == old(bs).limit {
+        match args[i] {
+          ArgRead(a) | ArgOwn(a) => bs_mark_atom(&bs, a)
+          ArgMut(pl) => bs_mark_place(&bs, pl)
+        }
+      }
+    }
+    RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => {
+      for i in 0..xs.len
+          invariant bs.limit == old(bs).limit { bs_mark_atom(&bs, xs[i]) }
+    }
+    RRepeat(a, _) => bs_mark_atom(&bs, a)
+    RLit(_) | RStatic(_) => ()
+  }
+}
+
+/// Mark every variable referenced by statement `st` into `bs`.
+pub fn bs_mark_stmt(mut bs: BitSet, st: L.Stmt, skip_drop_root: bool)
+  ensures bs.limit == old(bs).limit
+  decreases st.size
+{
+  match st {
+    SLet(_, rhs, _) | SVar(_, rhs, _) => bs_mark_rhs(&bs, rhs)
+    SStore(pl, a, _) => {
+      bs_mark_place(&bs, pl)
+      bs_mark_atom(&bs, a)
+    }
+    SDrop(pl) => if not skip_drop_root { bs_mark_place(&bs, pl) }
+    SJoin(_, _, jb) => {
+      let _ = bs_mark_block(&bs, jb, false)
+    }
+    SFor(_, lo, hi, step, args, fb) => {
+      bs_mark_atom(&bs, lo)
+      bs_mark_atom(&bs, hi)
+      bs_mark_atom(&bs, step)
+      for i in 0..args.len
+          invariant bs.limit == old(bs).limit { bs_mark_atom(&bs, args[i].init) }
+      let _ = bs_mark_block(&bs, fb, false)
+    }
+  }
+}
+
+/// Mark every variable referenced inside block `b` into `bs`.
+pub fn bs_mark_block(mut bs: BitSet, b: L.Block, skip_drop_root: bool)
+  ensures bs.limit == old(bs).limit
+  decreases b.size
+{
+  for i in 0..b.stmts.len
+      invariant bs.limit == old(bs).limit {
+    let _ = bs_mark_stmt(&bs, b.stmts[i], skip_drop_root)
+  }
+  match b.term {
+    TRet(a) => bs_mark_atom(&bs, a)
+    TJump(_, args) | TContinue(_, args) | TYield(args) => {
+      for i in 0..args.len
+          invariant bs.limit == old(bs).limit { bs_mark_atom(&bs, args[i]) }
+    }
+    TCase(sc, arms, def_) => {
+      bs_mark_atom(&bs, sc)
+      for k in 0..arms.len
+          invariant bs.limit == old(bs).limit {
+        let _ = bs_mark_block(&bs, arms[k].body, false)
+      }
+      if let Some(db) = def_ {
+        let _ = bs_mark_block(&bs, db, false)
+      }
+    }
+    TLoop(_, _, inits, lb) => {
+      for i in 0..inits.len
+          invariant bs.limit == old(bs).limit { bs_mark_atom(&bs, inits[i]) }
+      let _ = bs_mark_block(&bs, lb, false)
+    }
+    TTrap(_, _) => ()
+  }
+}
+
+fn collect_tmp_family_block(b: L.Block, mut fam: BitSet, mut changed: bool) ! Alloc
+  ensures fam.limit == old(fam).limit
+  decreases b.size
+{
+  for i in 0..b.stmts.len
+      invariant fam.limit == old(fam).limit {
+    match b.stmts[i] {
+      SLet(Some(dv), rhs, _) | SVar(dv, rhs, _) => {
+        var used = BitSet.new(fam.limit)
+        bs_mark_rhs(&used, rhs)
+        let di = U.lin_var_idx(dv)
+        if S.bitset_intersects(fam, used) and di < fam.limit and not fam.test(di) {
+          S.bs_set_checked(&fam, di)
+          changed = true
+        }
+      }
+      SStore(pl, val_a, _) => {
+        var used = BitSet.new(fam.limit)
+        bs_mark_place(&used, pl)
+        bs_mark_atom(&used, val_a)
+        let ri = U.lin_var_idx(pl.root)
+        if S.bitset_intersects(fam, used) and ri < fam.limit and not fam.test(ri) {
+          S.bs_set_checked(&fam, ri)
+          changed = true
+        }
+      }
+      SJoin(_, _, jb) => {
+        let _ = collect_tmp_family_block(jb, &fam, &changed)
+      }
+      SFor(_, _, _, _, _, fb) => {
+        let _ = collect_tmp_family_block(fb, &fam, &changed)
+      }
+      _ => ()
+    }
+  }
+  match b.term {
+    TCase(_, arms, def_) => {
+      for k in 0..arms.len
+          invariant fam.limit == old(fam).limit {
+        let _ = collect_tmp_family_block(arms[k].body, &fam, &changed)
+      }
+      if let Some(db) = def_ {
+        let _ = collect_tmp_family_block(db, &fam, &changed)
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let _ = collect_tmp_family_block(lb, &fam, &changed)
+    }
+    _ => ()
+  }
+}
+
+/// Build the `BitSet` of all variables transitively derived from `tmp_alloc_root` across `hf`.
+pub fn collect_tmp_family_full(hf: L.Function, tmp_alloc_root: usize) -> BitSet ! Alloc {
+  let nv = hf.vars.elems.len
+  var fam = BitSet.new(nv)
+  S.bs_set_checked(&fam, tmp_alloc_root)
+  var changed = true
+  var iters: usize = nv +% 1
+  while changed and iters > 0
+      decreases iters {
+    iters -= 1
+    changed = false
+    collect_tmp_family_block(hf.body, &fam, &changed)
+  }
+  fam
+}
+
+fn host_atom_const(const_known: Vec<u8>, const_val: Vec<u64>, a: L.Atom) -> u64? {
+  match a {
+    ALit(LitInt(_, z)) => if not z.neg { Some(z.mag) } else { None }
+    AVar(v) => {
+      let vi = U.lin_var_idx(v)
+      if vi < const_known.len and vi < const_val.len and const_known[vi] != 0u8 {
+        Some(const_val[vi])
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+/// Evaluate the exact `HdSliceRegion` denoted by place `pl` under host region state.
+pub fn eval_place_region(
+  regions: Vec<HdSliceRegion>,
+  const_known: Vec<u8>,
+  const_val: Vec<u64>,
+  pl: L.Place,
+) -> HdSliceRegion {
+  let ri = U.lin_var_idx(pl.root)
+  if ri >= regions.len {
+    return HdSliceRegion.unknown()
+  }
+  let base = regions[ri]
+  if not base.has_root {
+    return HdSliceRegion.unknown()
+  }
+  if pl.projs.len == 0 {
+    return base
+  }
+  if pl.projs.len != 1 {
+    return HdSliceRegion.unknown()
+  }
+  let PRange(lo_a, hi_a, _) = pl.projs[0] else {
+    return HdSliceRegion.unknown()
+  }
+  if base.elem_bytes == 0u64 or base.elem_bytes > 64u64 {
+    return HdSliceRegion.unknown()
+  }
+  let Some(lo_c) = host_atom_const(const_known, const_val, lo_a) else {
+    return HdSliceRegion.unknown()
+  }
+  if lo_c > 1073741824u64 or base.byte_offset > 1000000000000u64 {
+    return HdSliceRegion.unknown()
+  }
+  let off_b = base.byte_offset + lo_c * base.elem_bytes
+  let (lk, slen, bnd_ok) = match host_atom_const(const_known, const_val, hi_a) {
+    Some(hi_c) => {
+      if hi_c >= lo_c and (base.len_kind != 1u8 or hi_c <= base.slice_len) {
+        (
+          1u8,
+          hi_c - lo_c,
+          base.range_bounds_proved and base.len_kind == 1u8 and hi_c <= base.slice_len,
+        )
+      } else {
+        (0u8, 0u64, false)
+      }
+    }
+    None => {
+      if lo_c == 0u64 {
+        if let AVar(hv) = hi_a {
+          let hvi = U.lin_var_idx(hv) as u64
+          (2u8, hvi, base.range_bounds_proved and base.len_kind == 2u8 and base.slice_len == hvi)
+        } else {
+          (0u8, 0u64, false)
+        }
+      } else {
+        (0u8, 0u64, false)
+      }
+    }
+  }
+  HdSliceRegion {
+    has_root: true,
+    alloc_root: base.alloc_root,
+    root_is_fresh_local: base.root_is_fresh_local,
+    root_is_param: base.root_is_param,
+    byte_offset: off_b,
+    len_kind: lk,
+    slice_len: slen,
+    elem_bytes: base.elem_bytes,
+    range_bounds_proved: bnd_ok,
+  }
+}
+
+/// Evaluate the exact `HdSliceRegion` denoted by call argument `arg`.
+pub fn eval_arg_region(
+  regions: Vec<HdSliceRegion>,
+  const_known: Vec<u8>,
+  const_val: Vec<u64>,
+  arg: L.Arg,
+) -> HdSliceRegion {
+  match arg {
+    ArgRead(AVar(v)) | ArgOwn(AVar(v)) => {
+      eval_place_region(regions, const_known, const_val, { root: v, projs: Vec.new() })
+    }
+    ArgMut(pl) => eval_place_region(regions, const_known, const_val, pl)
+    _ => HdSliceRegion.unknown()
+  }
+}
+
+fn invalidate_region_var(mut regions: Vec<HdSliceRegion>, mut const_known: Vec<u8>, vi: usize)
+  ensures regions.len == old(regions).len and const_known.len == old(const_known).len
+{
+  let n = regions.len
+  if vi < regions.len {
+    regions[vi] = HdSliceRegion.unknown()
+  }
+  if vi < const_known.len {
+    const_known[vi] = 0u8
+  }
+  let vi_u64 = vi as u64
+  for j in 0..n
+      invariant regions.len == n {
+    let r = regions[j]
+    if r.has_root and r.alloc_root == vi {
+      regions[j] = HdSliceRegion.unknown()
+    } else if r.len_kind == 2u8 and r.slice_len == vi_u64 {
+      regions[j] = HdSliceRegion {
+        has_root: r.has_root,
+        alloc_root: r.alloc_root,
+        root_is_fresh_local: r.root_is_fresh_local,
+        root_is_param: r.root_is_param,
+        byte_offset: r.byte_offset,
+        elem_bytes: r.elem_bytes,
+        ..
+      }
+    }
+  }
+}
+
+fn invalidate_region_rhs_muts(
+  hf: L.Function,
+  mut regions: Vec<HdSliceRegion>,
+  mut const_known: Vec<u8>,
+  rhs: L.Rhs,
+)
+  ensures regions.len == old(regions).len and const_known.len == old(const_known).len
+{
+  match rhs {
+    RCall(_, args) | RExt(_, args) => {
+      for k in 0..args.len
+          invariant regions.len == old(regions).len and const_known.len == old(const_known).len {
+        if let ArgMut(pl) = args[k] {
+          if not S.place_is_array_range(hf, pl) {
+            invalidate_region_var(&regions, &const_known, U.lin_var_idx(pl.root))
+          }
+        }
+      }
+    }
+    RPrim(_, xs) => {
+      for k in 0..xs.len
+          invariant regions.len == old(regions).len and const_known.len == old(const_known).len {
+        if let OMut(pl) = xs[k] {
+          invalidate_region_var(&regions, &const_known, U.lin_var_idx(pl.root))
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn eval_alloc_call_region(
+  prog: L.Program,
+  const_known: Vec<u8>,
+  const_val: Vec<u64>,
+  fid: L.FnId,
+  args: Vec<L.Arg>,
+  dst_vi: usize,
+  eb: u64,
+) -> HdSliceRegion {
+  let fi = U.lin_fn_idx(fid)
+  if fi >= prog.fns.elems.len or not S.is_alloc_fn_name(prog.fns.elems[fi].name) {
+    return HdSliceRegion.unknown()
+  }
+  let nm = prog.fns.elems[fi].name[..]
+  let is_filled = nm.eq(b"Vec.filled") or nm.starts_with(b"Vec__filled")
+  let (lk, lv) = if is_filled and args.len >= 1 {
+    match args[0] {
+      ArgRead(a) | ArgOwn(a) => {
+        match host_atom_const(const_known, const_val, a) {
+          Some(c) => (1u8, c)
+          None => if let AVar(v) = a { (2u8, U.lin_var_idx(v) as u64) } else { (0u8, 0u64) }
+        }
+      }
+      _ => (0u8, 0u64)
+    }
+  } else {
+    (0u8, 0u64)
+  }
+  HdSliceRegion {
+    has_root: true,
+    alloc_root: dst_vi,
+    root_is_fresh_local: true,
+    len_kind: lk,
+    slice_len: lv,
+    elem_bytes: eb,
+    range_bounds_proved: true,
+    ..
+  }
+}
+
+fn eval_rhs_region(
+  prog: L.Program,
+  hf: L.Function,
+  regions: Vec<HdSliceRegion>,
+  const_known: Vec<u8>,
+  const_val: Vec<u64>,
+  rhs: L.Rhs,
+  dst_vi: usize,
+) -> (HdSliceRegion, u8, u64) {
+  let eb = if dst_vi < hf.vars.elems.len { S.ty_elem_bytes(hf.vars.elems[dst_vi].ty) } else { 0u64 }
+  match rhs {
+    RLit(LitInt(_, z)) => {
+      if not z.neg {
+        (HdSliceRegion.unknown(), 1u8, z.mag)
+      } else {
+        (HdSliceRegion.unknown(), 0u8, 0u64)
+      }
+    }
+    RRead(pl) | RMove(pl) => {
+      let reg = eval_place_region(regions, const_known, const_val, pl)
+      let (ck, cv) = if pl.projs.len == 0 {
+        if let Some(c) = host_atom_const(const_known, const_val, L.Atom.AVar(pl.root)) {
+          (1u8, c)
+        } else {
+          (0u8, 0u64)
+        }
+      } else {
+        (0u8, 0u64)
+      }
+      (reg, ck, cv)
+    }
+    RRepeat(_, n) => {
+      (
+        HdSliceRegion {
+          has_root: true,
+          alloc_root: dst_vi,
+          root_is_fresh_local: true,
+          len_kind: 1u8,
+          slice_len: n,
+          elem_bytes: eb,
+          range_bounds_proved: true,
+          ..
+        },
+        0u8,
+        0u64,
+      )
+    }
+    RArray(xs) => {
+      (
+        HdSliceRegion {
+          has_root: true,
+          alloc_root: dst_vi,
+          root_is_fresh_local: true,
+          len_kind: 1u8,
+          slice_len: xs.len as u64,
+          elem_bytes: eb,
+          range_bounds_proved: true,
+          ..
+        },
+        0u8,
+        0u64,
+      )
+    }
+    RPrim(op, xs) => {
+      match op {
+        OpVecWithCapacity | OpVecNew | OpBox | OpLitBytes => {
+          (
+            HdSliceRegion {
+              has_root: true,
+              alloc_root: dst_vi,
+              root_is_fresh_local: true,
+              elem_bytes: eb,
+              range_bounds_proved: true,
+              ..
+            },
+            0u8,
+            0u64,
+          )
+        }
+        OpConv | OpTrunc => {
+          if xs.len >= 1 {
+            if let OAtom(a) = xs[0] {
+              if let Some(c) = host_atom_const(const_known, const_val, a) {
+                if let Some(v) = S.eval_int_conv_trunc(hf, dst_vi, op, c) {
+                  return (HdSliceRegion.unknown(), 1u8, v)
+                }
+              }
+            }
+          }
+          (HdSliceRegion.unknown(), 0u8, 0u64)
+        }
+        _ => (HdSliceRegion.unknown(), 0u8, 0u64)
+      }
+    }
+    RCall(fid, args) => {
+      (eval_alloc_call_region(prog, const_known, const_val, fid, args, dst_vi, eb), 0u8, 0u64)
+    }
+    _ => (HdSliceRegion.unknown(), 0u8, 0u64)
+  }
+}
+
+fn step_host_region_stmt(
+  prog: L.Program,
+  hf: L.Function,
+  st: L.Stmt,
+  nv: usize,
+  mut regions: Vec<HdSliceRegion>,
+  mut const_known: Vec<u8>,
+  mut const_val: Vec<u64>,
+) ! Alloc
+  requires regions.len == nv and const_known.len == nv and const_val.len == nv
+  ensures regions.len == nv and const_known.len == nv and const_val.len == nv
+{
+  match st {
+    SLet(dst_opt, rhs, _) => {
+      let eval_opt = match dst_opt {
+        Some(dv) => {
+          let vi = U.lin_var_idx(dv)
+          let (r, ck, cv) = eval_rhs_region(prog, hf, regions, const_known, const_val, rhs, vi)
+          Some((vi, r, ck, cv))
+        }
+        None => None
+      }
+      invalidate_region_rhs_muts(hf, &regions, &const_known, rhs)
+      if let Some((vi, r, ck, cv)) = eval_opt {
+        if vi < nv {
+          regions[vi] = r
+          const_known[vi] = ck
+          const_val[vi] = cv
+        }
+      }
+    }
+    SVar(v, rhs, _) => {
+      let vi = U.lin_var_idx(v)
+      let (r, ck, cv) = eval_rhs_region(prog, hf, regions, const_known, const_val, rhs, vi)
+      invalidate_region_rhs_muts(hf, &regions, &const_known, rhs)
+      if vi < nv {
+        regions[vi] = r
+        const_known[vi] = ck
+        const_val[vi] = cv
+      }
+    }
+    SStore(pl, val_a, _) => {
+      let vi = U.lin_var_idx(pl.root)
+      if pl.projs.len == 0 {
+        let r = if let AVar(sv) = val_a {
+          eval_place_region(regions, const_known, const_val, { root: sv, projs: Vec.new() })
+        } else {
+          HdSliceRegion.unknown()
+        }
+        let (ck, cv) = if let Some(c) = host_atom_const(const_known, const_val, val_a) {
+          (1u8, c)
+        } else {
+          (0u8, 0u64)
+        }
+        invalidate_region_var(&regions, &const_known, vi)
+        if vi < nv {
+          regions[vi] = r
+          const_known[vi] = ck
+          const_val[vi] = cv
+        }
+      } else if not S.place_is_array_elem(hf, pl) {
+        invalidate_region_var(&regions, &const_known, vi)
+      }
+    }
+    SFor(iv, _, _, _, fargs, fb) => {
+      var mut_bs = BitSet.new(nv)
+      S.bs_set_checked(&mut_bs, U.lin_var_idx(iv))
+      for k in 0..fargs.len {
+        S.bs_set_checked(&mut_bs, U.lin_var_idx(fargs[k].param.v))
+        S.bs_set_checked(&mut_bs, U.lin_var_idx(fargs[k].out))
+      }
+      S.collect_mutated_vars_block(hf, fb, &mut_bs)
+      for vi in 0..nv
+          invariant regions.len == nv and const_known.len == nv {
+        if vi < mut_bs.limit and mut_bs.test(vi) {
+          invalidate_region_var(&regions, &const_known, vi)
+        }
+      }
+    }
+    SJoin(_, _, _) | SDrop(_) => ()
+  }
+}
+
+/// Compute flow-sensitive host slice regions and scalar constants at top-level statement
+/// `stop_idx`.
+pub fn compute_host_regions_at(
+  prog: L.Program,
+  hf: L.Function,
+  stop_idx: usize,
+) -> (Vec<HdSliceRegion>, Vec<u8>, Vec<u64>) ! Alloc {
+  let nv = hf.vars.elems.len
+  var regions: Vec<HdSliceRegion> = Vec.with_capacity(nv)
+  for ri in 0..nv
+      invariant regions.len == ri { regions.push(HdSliceRegion.unknown()) }
+  var const_known: Vec<u8> = Vec.filled(nv, 0u8)
+  var const_val: Vec<u64> = Vec.filled(nv, 0u64)
+  for pi in 0..hf.params.len
+      invariant regions.len == nv {
+    let pvi = U.lin_var_idx(hf.params[pi].v)
+    if pvi < nv {
+      let eb = S.ty_elem_bytes(hf.vars.elems[pvi].ty)
+      regions[pvi] = HdSliceRegion {
+        has_root: true,
+        alloc_root: pvi,
+        root_is_param: true,
+        elem_bytes: eb,
+        range_bounds_proved: true,
+        ..
+      }
+    }
+  }
+  let lim = if stop_idx <= hf.body.stmts.len { stop_idx } else { hf.body.stmts.len }
+  for si in 0..lim
+      invariant regions.len == nv and const_known.len == nv and const_val.len == nv {
+    step_host_region_stmt(prog, hf, hf.body.stmts[si], nv, &regions, &const_known, &const_val)
+  }
+  (regions, const_known, const_val)
+}
+
+test "HdResolvedBound.covers and HdSliceRegion.is_provably_disjoint" {
+  assert_eq(HdResolvedBound.RbAll.covers(HdResolvedBound.RbUnknown, 64u64), true)
+  assert_eq(HdResolvedBound.RbConst(64u64).covers(HdResolvedBound.RbUnknown, 64u64), true)
+  assert_eq(HdResolvedBound.RbConst(32u64).covers(HdResolvedBound.RbConst(32u64), 64u64), true)
+  assert_eq(HdResolvedBound.RbConst(16u64).covers(HdResolvedBound.RbConst(32u64), 64u64), false)
+  assert_eq(HdResolvedBound.RbVar(3).covers(HdResolvedBound.RbVar(3), 64u64), true)
+  assert_eq(HdResolvedBound.RbVar(3).covers(HdResolvedBound.RbVar(4), 64u64), false)
+  assert_eq(HdResolvedBound.RbUnknown.covers(HdResolvedBound.RbConst(1u64), 64u64), false)
+  let r_a = HdSliceRegion {
+    has_root: true,
+    alloc_root: 1,
+    root_is_fresh_local: true,
+    byte_offset: 0u64,
+    len_kind: 1u8,
+    slice_len: 16u64,
+    elem_bytes: 4u64,
+    range_bounds_proved: true,
+    ..
+  }
+  let r_b = HdSliceRegion {
+    has_root: true,
+    alloc_root: 1,
+    root_is_fresh_local: true,
+    byte_offset: 64u64,
+    len_kind: 1u8,
+    slice_len: 16u64,
+    elem_bytes: 4u64,
+    range_bounds_proved: true,
+    ..
+  }
+  let r_overlap = HdSliceRegion {
+    has_root: true,
+    alloc_root: 1,
+    root_is_fresh_local: true,
+    byte_offset: 32u64,
+    len_kind: 1u8,
+    slice_len: 16u64,
+    elem_bytes: 4u64,
+    range_bounds_proved: true,
+    ..
+  }
+  let r_other = HdSliceRegion { has_root: true, alloc_root: 2, root_is_param: true, .. }
+  assert_eq(r_a.is_provably_disjoint(r_b), true)
+  assert_eq(r_a.is_provably_disjoint(r_overlap), false)
+  assert_eq(r_a.is_provably_disjoint(r_other), true)
+  assert_eq(r_a.is_provably_disjoint(HdSliceRegion.unknown()), false)
+}
+
+test "resolve_write_guard handles constants, params, and tmp_len" {
+  let reg_c = HdSliceRegion { has_root: true, len_kind: 1u8, slice_len: 128u64, .. }
+  let reg_v = HdSliceRegion { has_root: true, len_kind: 2u8, slice_len: 5u64, .. }
+  assert_eq(
+    resolve_write_guard(HdWriteGuard.WgUncond, Vec.new(), Vec.new(), Vec.new(), reg_c),
+    HdResolvedBound.RbAll,
+  )
+  assert_eq(
+    resolve_write_guard(HdWriteGuard.WgLtConst(64u64), Vec.new(), Vec.new(), Vec.new(), reg_c),
+    HdResolvedBound.RbConst(64u64),
+  )
+  assert_eq(
+    resolve_write_guard(HdWriteGuard.WgLtTmpLen, Vec.new(), Vec.new(), Vec.new(), reg_c),
+    HdResolvedBound.RbConst(128u64),
+  )
+  assert_eq(
+    resolve_write_guard(HdWriteGuard.WgLtTmpLen, Vec.new(), Vec.new(), Vec.new(), reg_v),
+    HdResolvedBound.RbVar(5),
+  )
+  assert_eq(
+    resolve_write_guard(HdWriteGuard.WgUnknown, Vec.new(), Vec.new(), Vec.new(), reg_c),
+    HdResolvedBound.RbUnknown,
+  )
+}

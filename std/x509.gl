@@ -1,0 +1,3410 @@
+//! Strict-DER X.509v3 certificate parser, chain verifier, and hybrid trust store.
+//!
+//! Implements ITU-T X.690 canonical DER, RFC 5280 certificate and path
+//! validation, and RFC 6125 single-label wildcard hostname matching.
+//! `TrustStore.system_or_embedded` loads OS/container CA bundles (`SSL_CERT_FILE`,
+//! `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`,
+//! `/etc/ssl/cert.pem`) when present, and falls back to 12 embedded `.rodata`
+//! WebPKI root CAs for minimal container environments.
+//!
+//! Invariants:
+//! - Every ASN.1 DER TLV enforces minimal-length encoding and proves
+//!   `val_start == pos + hdr_len`, `next_pos == val_start + val_len <= buf.len`,
+//!   rejecting BER indefinite lengths (`0x80`), length smuggling, and OOB slices.
+//! - Enforces `BasicConstraints.cA`, `pathLenConstraint`, `keyCertSign`,
+//!   `UTCTime`/`GeneralizedTime` validity windows, and ECDSA P-256/P-384,
+//!   RSA-2048/4096 (PKCS#1 v1.5 and PSS, SHA-256/SHA-384), and Ed25519 signatures.
+//!
+//! ```godel
+//! import std.x509.{Der, X509}
+//!
+//! test "DER TLV decode and wildcard DNS match" {
+//!   let tlv: [u8; 5] = [0x04, 0x03, b'a', b'b', b'c']
+//!   assert_ok(Der.read_tlv(tlv, 0usize))
+//!   assert_eq(X509.dns_pattern_matches("*.example.com".as_bytes, "api.example.com".as_bytes), true)
+//! }
+//! ```
+module std.x509
+import std.bits
+import std.dns.{Dns}
+import std.ed25519.{Ed25519.verify, Sha512}
+import std.hex_base64.{Base64}
+import std.p256_rsa.{
+  P256,
+  Rsa.verify_pkcs1v15_sha256,
+  Rsa.verify_pkcs1v15_sha384,
+  Rsa.verify_pss_sha256,
+  Rsa.verify_pss_sha384,
+  Sha384,
+}
+import std.secret.{Secret}
+import std.sha256.{Sha256}
+import std.slice.*
+import std.sync.{linux_syscall6, raw_load_u8, slice_mut_ptr, slice_ptr}
+import std.sys.{
+  SYS_AT_FDCWD,
+  SYS_CLOCK_REALTIME,
+  SYS_DARWIN_GETENV,
+  SYS_O_RDONLY,
+  Sys,
+  sys_clock_gettime,
+  sys_close,
+  sys_openat,
+  sys_read,
+}
+import std.text.*
+
+/// Errors returned by DER decoding, X.509v3 parsing, PEM loading, and chain verification.
+pub enum X509Error {
+  DerTruncated
+  DerBadTag
+  DerNonCanonicalLength
+  DerIndefiniteLength
+  DerLengthOverflow
+  DerTrailingData
+  DerBadInteger
+  DerBadBitString
+  DerBadTime
+  DerDepthExceeded
+  UnsupportedKeyAlg
+  UnsupportedSigAlg
+  SigAlgMismatch
+  Expired
+  NotYetValid
+  HostnameMismatch
+  InvalidSignature
+  NotACa
+  PathLenExceeded
+  KeyUsageViolation
+  UntrustedRoot
+  ChainTooLong
+  EmptyChain
+  InvalidPem
+} deriving(Eq, Show)
+
+/// Supported SubjectPublicKeyInfo (SPKI) key algorithms.
+pub enum X509KeyAlg {
+  EcP256
+  EcP384
+  Rsa
+  Ed25519
+  Unknown
+} deriving(Eq, Show)
+
+/// Supported X.509v3 certificate signature algorithms.
+pub enum X509SigAlg {
+  EcdsaSha256
+  EcdsaSha384
+  RsaPkcs1Sha256
+  RsaPkcs1Sha384
+  RsaPssSha256
+  RsaPssSha384
+  Ed25519
+  Unknown
+} deriving(Eq, Show)
+
+/// Origin from which a `TrustStore` populated its root CA bundle.
+pub enum TrustSource {
+  EnvFile
+  SystemOs
+  EmbeddedFallback
+  CustomPem
+} deriving(Eq, Show)
+
+/// Byte span of a decoded ASN.1 DER Tag-Length-Value element within its source slice.
+pub struct DerTlv {
+  tag: u8
+  hdr_len: usize
+  val_start: usize
+  val_len: usize
+  next_pos: usize
+}
+
+/// Strict canonical ASN.1 DER TLV decoding helpers.
+pub struct Der {
+}
+
+impl Der {
+  /// Read a single strict canonical ASN.1 DER TLV header at `buf[pos..]`.
+  /// Statically proves `val_start == pos + hdr_len`, `next_pos == val_start + val_len <= buf.len`,
+  /// rejects indefinite lengths (`0x80`), rejects lengths `> 4` bytes, and rejects non-minimal
+  /// encodings.
+  pub fn read_tlv(buf: Slice<u8>, pos: usize) -> Result<DerTlv, X509Error>
+    requires pos <= buf.len
+    ensures bounds: match result {
+      Ok(t) => {
+        t.val_start == pos + t.hdr_len and
+          t.next_pos == t.val_start + t.val_len and
+            t.next_pos <= buf.len and 2 <= t.hdr_len and t.hdr_len <= 6
+      }
+      Err(_) => true
+    }
+  {
+    let n = buf.len
+    if n - pos < 2 {
+      return Err(X509Error.DerTruncated)
+    }
+    let tag = buf[pos]
+    if tag % 32 == 31 {
+      return Err(X509Error.DerBadTag)
+    }
+    let b1 = buf[pos + 1]
+    if b1 < 128 {
+      let vlen: usize = b1 as usize
+      let vstart: usize = pos + 2
+      if vlen > n - vstart {
+        return Err(X509Error.DerTruncated)
+      }
+      return Ok({ tag, hdr_len: 2, val_start: vstart, val_len: vlen, next_pos: vstart + vlen })
+    }
+    if b1 == 128 {
+      return Err(X509Error.DerIndefiniteLength)
+    }
+    let num_len_bytes: usize = b1 - 128 as usize
+    if num_len_bytes == 0 {
+      return Err(X509Error.DerLengthOverflow)
+    }
+    if num_len_bytes > 4 {
+      return Err(X509Error.DerLengthOverflow)
+    }
+    let hdr_len: usize = 2 + num_len_bytes
+    if n - pos < hdr_len {
+      return Err(X509Error.DerTruncated)
+    }
+    if buf[pos + 2] == 0 {
+      return Err(X509Error.DerNonCanonicalLength)
+    }
+    var vlen: usize = 0
+    if num_len_bytes == 1 {
+      vlen = buf[pos + 2] as usize
+      if vlen < 128 {
+        return Err(X509Error.DerNonCanonicalLength)
+      }
+    } else if num_len_bytes == 2 {
+      vlen = (buf[pos + 2] as usize) * 256 + (buf[pos + 3] as usize)
+    } else if num_len_bytes == 3 {
+      vlen = (buf[pos + 2] as usize) * 65536 + (buf[pos + 3] as usize) * 256 +
+        (buf[pos + 4] as usize)
+    } else if num_len_bytes == 4 {
+      let b_hi: usize = buf[pos + 2] as usize
+      if b_hi > 15 {
+        return Err(X509Error.DerLengthOverflow)
+      }
+      vlen = b_hi * 16777216 + (buf[pos + 3] as usize) * 65536 + (buf[pos + 4] as usize) * 256 +
+        (buf[pos + 5] as usize)
+    } else {
+      return Err(X509Error.DerLengthOverflow)
+    }
+    let vstart: usize = pos + hdr_len
+    if vlen > n - vstart {
+      return Err(X509Error.DerTruncated)
+    }
+    Ok({ tag, hdr_len, val_start: vstart, val_len: vlen, next_pos: vstart + vlen })
+  }
+
+  /// Read a strict DER TLV and verify its tag equals `expected_tag`.
+  fn expect_tag(buf: Slice<u8>, pos: usize, expected_tag: u8) -> Result<DerTlv, X509Error>
+    requires pos <= buf.len
+    ensures bounds: match result {
+      Ok(t) => {
+        t.tag == expected_tag and
+          t.val_start == pos + t.hdr_len and
+            t.next_pos == t.val_start + t.val_len and t.next_pos <= buf.len
+      }
+      Err(_) => true
+    }
+  {
+    match Der.read_tlv(buf, pos) {
+      Err(e) => Err(e)
+      Ok(t) => {
+        if t.tag != expected_tag {
+          return Err(X509Error.DerBadTag)
+        }
+        Ok(t)
+      }
+    }
+  }
+}
+
+struct DerRange {
+  start: usize
+  len: usize
+  next_pos: usize
+}
+
+impl Der {
+  /// Parse a canonical non-negative DER INTEGER, stripping the optional single `0x00` sign pad.
+  fn parse_uint(buf: Slice<u8>, pos: usize) -> Result<DerRange, X509Error>
+    requires pos <= buf.len
+    ensures bounds: match result {
+      Ok(r) => r.start + r.len <= r.next_pos and r.next_pos <= buf.len
+      Err(_) => true
+    }
+  {
+    match Der.expect_tag(buf, pos, 0x02) {
+      Err(e) => Err(e)
+      Ok(t) => {
+        if t.val_len == 0 {
+          return Err(X509Error.DerBadInteger)
+        }
+        let first = buf[t.val_start]
+        if first >= 128 {
+          return Err(X509Error.DerBadInteger)
+        }
+        if first == 0 and t.val_len > 1 {
+          if buf[t.val_start + 1] < 128 {
+            return Err(X509Error.DerBadInteger)
+          }
+          return Ok({ start: t.val_start + 1, len: t.val_len - 1, next_pos: t.next_pos })
+        }
+        Ok({ start: t.val_start, len: t.val_len, next_pos: t.next_pos })
+      }
+    }
+  }
+
+  /// Parse a DER BIT STRING requiring `unused_bits == 0` (for X.509 SPKI keys & signatures).
+  fn parse_bit_string(buf: Slice<u8>, pos: usize) -> Result<DerRange, X509Error>
+    requires pos <= buf.len
+    ensures bounds: match result {
+      Ok(r) => r.start + r.len == r.next_pos and r.next_pos <= buf.len
+      Err(_) => true
+    }
+  {
+    match Der.expect_tag(buf, pos, 0x03) {
+      Err(e) => Err(e)
+      Ok(t) => {
+        if t.val_len < 1 {
+          return Err(X509Error.DerBadBitString)
+        }
+        if buf[t.val_start] != 0 {
+          return Err(X509Error.DerBadBitString)
+        }
+        Ok({ start: t.val_start + 1, len: t.val_len - 1, next_pos: t.next_pos })
+      }
+    }
+  }
+}
+
+/// X.509v3 certificate parsing, hostname matching, and chain verification.
+pub struct X509 {
+}
+
+impl X509 {
+  /// Byte equality on two slices.
+  pub fn bytes_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if a.len != b.len {
+      return false
+    }
+    let n = a.len
+    for i in 0..n
+        invariant hi: a.len == n and b.len == n {
+      if a[i] != b[i] {
+        return false
+      }
+    }
+    true
+  }
+
+  /// Lowercase an ASCII byte (`'A'..'Z'` -> `'a'..'z'`), leaving all other bytes unchanged.
+  pub fn ascii_lower(b: u8) -> u8 {
+    if 65 <= b and b <= 90 { b + 32 } else { b }
+  }
+
+  /// ASCII case-insensitive byte equality on two slices.
+  pub fn bytes_eq_ci(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if a.len != b.len {
+      return false
+    }
+    let n = a.len
+    for i in 0..n
+        invariant hi: a.len == n and b.len == n {
+      if X509.ascii_lower(a[i]) != X509.ascii_lower(b[i]) {
+        return false
+      }
+    }
+    true
+  }
+
+  fn parse_2digits(buf: Slice<u8>, off: usize) -> u64?
+    requires off + 2 <= buf.len
+    ensures bound: match result {
+      Some(v) => v <= 99
+      None => true
+    }
+  {
+    let b0 = buf[off]
+    let b1 = buf[off + 1]
+    if b0 < 48 or b0 > 57 {
+      return None
+    }
+    if b1 < 48 or b1 > 57 {
+      return None
+    }
+    Some((b0 - 48 as u64) * 10 + (b1 - 48 as u64))
+  }
+
+  /// Convert validated Gregorian `(year, month, day, hour, min, sec)` to Unix epoch seconds.
+  fn gregorian_to_unix(year: u64, month: u64, day: u64, hour: u64, min: u64, sec: u64) -> u64? {
+    if year < 1950 or year > 9999 {
+      return None
+    }
+    if month < 1 or month > 12 {
+      return None
+    }
+    if day < 1 or day > 31 {
+      return None
+    }
+    if hour > 23 or min > 59 or sec > 60 {
+      return None
+    }
+    if year < 1970 {
+      return Some(0)
+    }
+    let y: u64 = if month <= 2 { year - 1 } else { year }
+    let era: u64 = y / 400
+    let yoe: u64 = y - era * 400
+    let mp: u64 = if month > 2 { month - 3 } else { month + 9 }
+    let doy: u64 = (153 * mp + 2) / 5 + day - 1
+    let doe: u64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days_0: u64 = era * 146097 + doe
+    if days_0 < 719468 {
+      return Some(0)
+    }
+    let days: u64 = days_0 - 719468
+    Some(days * 86400 + hour * 3600 + min * 60 + sec)
+  }
+}
+
+struct X509TimeRes {
+  ts: u64
+  next_pos: usize
+}
+
+impl X509 {
+  /// Parse DER `UTCTime` (`0x17`, `YYMMDDHHMMSSZ`) or `GeneralizedTime` (`0x18`,
+  /// `YYYYMMDDHHMMSSZ`).
+  fn parse_time(buf: Slice<u8>, pos: usize) -> Result<X509TimeRes, X509Error>
+    requires pos <= buf.len
+    ensures bound: match result {
+      Ok(r) => r.next_pos <= buf.len
+      Err(_) => true
+    }
+  {
+    match Der.read_tlv(buf, pos) {
+      Err(e) => Err(e)
+      Ok(t) => {
+        let s = t.val_start
+        if t.tag == 0x17 {
+          if t.val_len != 13 {
+            return Err(X509Error.DerBadTime)
+          }
+          if buf[s + 12] != b'Z' {
+            return Err(X509Error.DerBadTime)
+          }
+          match X509.parse_2digits(buf, s), X509.parse_2digits(buf, s + 2), X509.parse_2digits(
+            buf,
+            s + 4,
+          ), X509.parse_2digits(buf, s + 6), X509.parse_2digits(buf, s + 8), X509.parse_2digits(
+            buf,
+            s + 10,
+          ) {
+            Some(yy), Some(mo), Some(dd), Some(hh), Some(mi), Some(ss) => {
+              let year: u64 = if yy >= 50 { 1900 + yy } else { 2000 + yy }
+              match X509.gregorian_to_unix(year, mo, dd, hh, mi, ss) {
+                Some(ts) => Ok({ ts, next_pos: t.next_pos })
+                None => Err(X509Error.DerBadTime)
+              }
+            }
+            _, _, _, _, _, _ => Err(X509Error.DerBadTime)
+          }
+        } else if t.tag == 0x18 {
+          if t.val_len != 15 {
+            return Err(X509Error.DerBadTime)
+          }
+          if buf[s + 14] != b'Z' {
+            return Err(X509Error.DerBadTime)
+          }
+          match X509.parse_2digits(buf, s), X509.parse_2digits(buf, s + 2), X509.parse_2digits(
+            buf,
+            s + 4,
+          ), X509.parse_2digits(buf, s + 6), X509.parse_2digits(buf, s + 8), X509.parse_2digits(
+            buf,
+            s + 10,
+          ) {
+            Some(cc), Some(yy), Some(mo), Some(dd), Some(hh), Some(mi) => {
+              match X509.parse_2digits(buf, s + 12) {
+                None => Err(X509Error.DerBadTime)
+                Some(ss) => {
+                  let year: u64 = cc * 100 + yy
+                  match X509.gregorian_to_unix(year, mo, dd, hh, mi, ss) {
+                    Some(ts) => Ok({ ts, next_pos: t.next_pos })
+                    None => Err(X509Error.DerBadTime)
+                  }
+                }
+              }
+            }
+            _, _, _, _, _, _ => Err(X509Error.DerBadTime)
+          }
+        } else {
+          Err(X509Error.DerBadTime)
+        }
+      }
+    }
+  }
+
+  fn oid_is_sha256(o: Slice<u8>) -> bool {
+    o.len == 9 and
+      o[0] == 0x60 and
+        o[1] == 0x86 and
+          o[2] == 0x48 and
+            o[3] == 0x01 and
+              o[4] == 0x65 and o[5] == 0x03 and o[6] == 0x04 and o[7] == 0x02 and o[8] == 0x01
+  }
+
+  fn oid_is_sha384(o: Slice<u8>) -> bool {
+    o.len == 9 and
+      o[0] == 0x60 and
+        o[1] == 0x86 and
+          o[2] == 0x48 and
+            o[3] == 0x01 and
+              o[4] == 0x65 and o[5] == 0x03 and o[6] == 0x04 and o[7] == 0x02 and o[8] == 0x02
+  }
+
+  fn oid_is_ec256(o: Slice<u8>) -> bool {
+    o.len == 8 and
+      o[0] == 0x2a and
+        o[1] == 0x86 and
+          o[2] == 0x48 and
+            o[3] == 0xce and o[4] == 0x3d and o[5] == 0x04 and o[6] == 0x03 and o[7] == 0x02
+  }
+
+  fn oid_is_ec384(o: Slice<u8>) -> bool {
+    o.len == 8 and
+      o[0] == 0x2a and
+        o[1] == 0x86 and
+          o[2] == 0x48 and
+            o[3] == 0xce and o[4] == 0x3d and o[5] == 0x04 and o[6] == 0x03 and o[7] == 0x03
+  }
+
+  fn oid_is_rsa_sha256(o: Slice<u8>) -> bool {
+    o.len == 9 and
+      o[0] == 0x2a and
+        o[1] == 0x86 and
+          o[2] == 0x48 and
+            o[3] == 0x86 and
+              o[4] == 0xf7 and o[5] == 0x0d and o[6] == 0x01 and o[7] == 0x01 and o[8] == 0x0b
+  }
+
+  fn oid_is_rsa_sha384(o: Slice<u8>) -> bool {
+    o.len == 9 and
+      o[0] == 0x2a and
+        o[1] == 0x86 and
+          o[2] == 0x48 and
+            o[3] == 0x86 and
+              o[4] == 0xf7 and o[5] == 0x0d and o[6] == 0x01 and o[7] == 0x01 and o[8] == 0x0c
+  }
+
+  fn oid_is_rsa_pss(o: Slice<u8>) -> bool {
+    o.len == 9 and
+      o[0] == 0x2a and
+        o[1] == 0x86 and
+          o[2] == 0x48 and
+            o[3] == 0x86 and
+              o[4] == 0xf7 and o[5] == 0x0d and o[6] == 0x01 and o[7] == 0x01 and o[8] == 0x0a
+  }
+
+  fn oid_is_ed25519(o: Slice<u8>) -> bool {
+    o.len == 3 and o[0] == 0x2b and o[1] == 0x65 and o[2] == 0x70
+  }
+
+  fn oid_is_rsa_pub(o: Slice<u8>) -> bool {
+    o.len == 9 and
+      o[0] == 0x2a and
+        o[1] == 0x86 and
+          o[2] == 0x48 and
+            o[3] == 0x86 and
+              o[4] == 0xf7 and o[5] == 0x0d and o[6] == 0x01 and o[7] == 0x01 and o[8] == 0x01
+  }
+
+  fn oid_is_ec_pub(o: Slice<u8>) -> bool {
+    o.len == 7 and
+      o[0] == 0x2a and
+        o[1] == 0x86 and
+          o[2] == 0x48 and o[3] == 0xce and o[4] == 0x3d and o[5] == 0x02 and o[6] == 0x01
+  }
+
+  fn oid_is_p256_curve(o: Slice<u8>) -> bool {
+    o.len == 8 and
+      o[0] == 0x2a and
+        o[1] == 0x86 and
+          o[2] == 0x48 and
+            o[3] == 0xce and o[4] == 0x3d and o[5] == 0x03 and o[6] == 0x01 and o[7] == 0x07
+  }
+
+  /// OID `1.3.132.0.34` (`secp384r1` / NIST P-384).
+  fn oid_is_p384_curve(o: Slice<u8>) -> bool {
+    o.len == 5 and o[0] == 0x2b and o[1] == 0x81 and o[2] == 0x04 and o[3] == 0x00 and o[4] == 0x22
+  }
+
+  fn oid_is_ext_bc(o: Slice<u8>) -> bool {
+    o.len == 3 and o[0] == 0x55 and o[1] == 0x1d and o[2] == 0x13
+  }
+
+  fn oid_is_ext_ku(o: Slice<u8>) -> bool {
+    o.len == 3 and o[0] == 0x55 and o[1] == 0x1d and o[2] == 0x0f
+  }
+
+  fn oid_is_ext_san(o: Slice<u8>) -> bool {
+    o.len == 3 and o[0] == 0x55 and o[1] == 0x1d and o[2] == 0x11
+  }
+
+  fn oid_is_ext_acme(o: Slice<u8>) -> bool {
+    o.len == 8 and
+      o[0] == 0x2b and
+        o[1] == 0x06 and
+          o[2] == 0x01 and
+            o[3] == 0x05 and o[4] == 0x05 and o[5] == 0x07 and o[6] == 0x01 and o[7] == 0x1f
+  }
+
+  fn classify_pss_params(buf: Slice<u8>, pos: usize, end_pos: usize) -> X509SigAlg
+    requires pos <= end_pos and end_pos <= buf.len
+  {
+    if pos == end_pos {
+      return X509SigAlg.Unknown
+    }
+    match Der.expect_tag(buf, pos, 0x30) {
+      Err(_) => X509SigAlg.Unknown
+      Ok(seq) => {
+        if seq.next_pos > end_pos or seq.val_len == 0 {
+          return X509SigAlg.Unknown
+        }
+        match Der.expect_tag(buf, seq.val_start, 0xa0) {
+          Err(_) => X509SigAlg.Unknown
+          Ok(ctx0) => {
+            match Der.expect_tag(buf, ctx0.val_start, 0x30) {
+              Err(_) => X509SigAlg.Unknown
+              Ok(halg) => {
+                match Der.expect_tag(buf, halg.val_start, 0x06) {
+                  Err(_) => X509SigAlg.Unknown
+                  Ok(hoid) => {
+                    let oid = buf[hoid.val_start..hoid.next_pos]
+                    if X509.oid_is_sha256(oid) {
+                      return X509SigAlg.RsaPssSha256
+                    }
+                    if X509.oid_is_sha384(oid) {
+                      return X509SigAlg.RsaPssSha384
+                    }
+                    X509SigAlg.Unknown
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+struct X509SigAlgRes {
+  alg: X509SigAlg
+  next_pos: usize
+}
+
+impl X509 {
+  /// Parse an X.509 `AlgorithmIdentifier` SEQUENCE for certificate signature algorithms.
+  fn parse_sig_alg(buf: Slice<u8>, pos: usize) -> Result<X509SigAlgRes, X509Error>
+    requires pos <= buf.len
+    ensures bound: match result {
+      Ok(r) => r.next_pos <= buf.len
+      Err(_) => true
+    }
+  {
+    match Der.expect_tag(buf, pos, 0x30) {
+      Err(e) => Err(e)
+      Ok(seq) => {
+        match Der.expect_tag(buf, seq.val_start, 0x06) {
+          Err(e) => Err(e)
+          Ok(oid_t) => {
+            if oid_t.next_pos > seq.next_pos {
+              return Err(X509Error.DerTruncated)
+            }
+            let oid = buf[oid_t.val_start..oid_t.next_pos]
+            if X509.oid_is_ec256(oid) {
+              return Ok({ alg: X509SigAlg.EcdsaSha256, next_pos: seq.next_pos })
+            }
+            if X509.oid_is_ec384(oid) {
+              return Ok({ alg: X509SigAlg.EcdsaSha384, next_pos: seq.next_pos })
+            }
+            if X509.oid_is_rsa_sha256(oid) {
+              return Ok({ alg: X509SigAlg.RsaPkcs1Sha256, next_pos: seq.next_pos })
+            }
+            if X509.oid_is_rsa_sha384(oid) {
+              return Ok({ alg: X509SigAlg.RsaPkcs1Sha384, next_pos: seq.next_pos })
+            }
+            if X509.oid_is_ed25519(oid) {
+              return Ok({ alg: X509SigAlg.Ed25519, next_pos: seq.next_pos })
+            }
+            if X509.oid_is_rsa_pss(oid) {
+              let alg = X509.classify_pss_params(buf, oid_t.next_pos, seq.next_pos)
+              return Ok({ alg, next_pos: seq.next_pos })
+            }
+            Ok({ alg: X509SigAlg.Unknown, next_pos: seq.next_pos })
+          }
+        }
+      }
+    }
+  }
+
+  fn oid_is_cn(o: Slice<u8>) -> bool = o.len == 3 and o[0] == 0x55 and o[1] == 0x04 and o[2] == 0x03
+
+  fn check_ava_cn(buf: Slice<u8>, ava_val_start: usize, ava_end: usize) -> (usize, usize)
+    requires ava_val_start <= ava_end and ava_end <= buf.len
+    ensures bound: result.0 + result.1 <= buf.len
+  {
+    match Der.expect_tag(buf, ava_val_start, 0x06) {
+      Err(_) => (0, 0)
+      Ok(oid_t) => {
+        if oid_t.next_pos >= ava_end {
+          return (0, 0)
+        }
+        if not X509.oid_is_cn(buf[oid_t.val_start..oid_t.next_pos]) {
+          return (0, 0)
+        }
+        match Der.read_tlv(buf, oid_t.next_pos) {
+          Err(_) => (0, 0)
+          Ok(val_t) => {
+            if val_t.next_pos <= ava_end { (val_t.val_start, val_t.val_len) } else { (0, 0) }
+          }
+        }
+      }
+    }
+  }
+
+  /// Extract the Common Name (`CN`, OID `2.5.4.3`) byte range `(start, len)` from a DER `Name`
+  /// SEQUENCE.
+  fn extract_cn_from_rdn(buf: Slice<u8>, rdn_start: usize, rdn_end: usize) -> (usize, usize)
+    requires rdn_start <= rdn_end and rdn_end <= buf.len
+    ensures bound: result.0 + result.1 <= buf.len
+  {
+    var p = rdn_start
+    var steps: usize = 0
+    while p < rdn_end and steps < 16
+        invariant hp: p <= rdn_end and rdn_end <= buf.len and steps <= 16
+        decreases 16 - steps {
+      match Der.expect_tag(buf, p, 0x30) {
+        Err(_) => {
+          return (0, 0)
+        }
+        Ok(ava) => {
+          if ava.next_pos > rdn_end {
+            return (0, 0)
+          }
+          let (s, l) = X509.check_ava_cn(buf, ava.val_start, ava.next_pos)
+          if l > 0 {
+            return (s, l)
+          }
+          p = ava.next_pos
+        }
+      }
+      steps += 1
+    }
+    (0, 0)
+  }
+
+  fn extract_cn(buf: Slice<u8>, name_val_start: usize, name_end: usize) -> (usize, usize)
+    requires name_val_start <= name_end and name_end <= buf.len
+    ensures bound: result.0 + result.1 <= buf.len
+  {
+    var p = name_val_start
+    var cn_s: usize = 0
+    var cn_l: usize = 0
+    var steps: usize = 0
+    while p < name_end and steps < 32
+        invariant hp: p <= name_end and
+          name_end <= buf.len and cn_s + cn_l <= buf.len and steps <= 32
+        decreases 32 - steps {
+      match Der.expect_tag(buf, p, 0x31) {
+        Err(_) => {
+          return (cn_s, cn_l)
+        }
+        Ok(rdn) => {
+          if rdn.next_pos > name_end {
+            return (cn_s, cn_l)
+          }
+          let (s, l) = X509.extract_cn_from_rdn(buf, rdn.val_start, rdn.next_pos)
+          if l > 0 {
+            cn_s = s
+            cn_l = l
+          }
+          p = rdn.next_pos
+        }
+      }
+      steps += 1
+    }
+    (cn_s, cn_l)
+  }
+}
+
+/// Parsed X.509v3 certificate metadata (zero-copy offsets into its DER buffer).
+pub struct X509Cert {
+  der_len: usize
+  version: u8
+  tbs_start: usize
+  tbs_end: usize
+  sig_alg: X509SigAlg
+  issuer_start: usize
+  issuer_end: usize
+  subject_start: usize
+  subject_end: usize
+  cn_start: usize
+  cn_len: usize
+  not_before: u64
+  not_after: u64
+  spki_start: usize
+  spki_end: usize
+  key_alg: X509KeyAlg
+  key_start: usize
+  key_len: usize
+  rsa_n_start: usize
+  rsa_n_len: usize
+  rsa_e_start: usize
+  rsa_e_len: usize
+  sig_start: usize
+  sig_end: usize
+  has_bc: bool
+  is_ca: bool
+  has_path_len: bool
+  path_len: usize
+  has_ku: bool
+  ku_cert_sign: bool
+  ku_digital_sig: bool
+  san_dns_starts: [usize; 8]
+  san_dns_lens: [usize; 8]
+  san_dns_count: usize
+  san_ip4s: [u32; 4]
+  san_ip4_count: usize
+  has_acme_id: bool
+  acme_id_critical: bool
+  acme_digest: [u8; 32]
+}
+
+impl X509 {
+  fn zero8_usize() -> [usize; 8]
+    ensures hlen: result.len == 8
+  { [0, 0, 0, 0, 0, 0, 0, 0] }
+
+  fn zero4_u32() -> [u32; 4]
+    ensures hlen: result.len == 4
+  { [0, 0, 0, 0] }
+
+  /// Return a 32-byte all-zero array for initializing SHA-256 digests or key buffers.
+  pub fn zero32() -> [u8; 32]
+    ensures hlen: result.len == 32
+  {
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  }
+}
+
+impl X509Cert {
+  /// Construct a zeroed `X509Cert` descriptor for a DER certificate of `der_len` bytes.
+  pub fn empty(der_len: usize) -> X509Cert
+    ensures wf: result.san_dns_starts.len == 8 and
+      result.san_dns_lens.len == 8 and
+        result.san_dns_count == 0 and
+          result.san_ip4s.len == 4 and result.san_ip4_count == 0 and result.acme_digest.len == 32
+  {
+    {
+      der_len,
+      version: 0,
+      tbs_start: 0,
+      tbs_end: 0,
+      sig_alg: X509SigAlg.Unknown,
+      issuer_start: 0,
+      issuer_end: 0,
+      subject_start: 0,
+      subject_end: 0,
+      cn_start: 0,
+      cn_len: 0,
+      not_before: 0,
+      not_after: 0,
+      spki_start: 0,
+      spki_end: 0,
+      key_alg: X509KeyAlg.Unknown,
+      key_start: 0,
+      key_len: 0,
+      rsa_n_start: 0,
+      rsa_n_len: 0,
+      rsa_e_start: 0,
+      rsa_e_len: 0,
+      sig_start: 0,
+      sig_end: 0,
+      has_bc: false,
+      is_ca: false,
+      has_path_len: false,
+      path_len: 0,
+      has_ku: false,
+      ku_cert_sign: false,
+      ku_digital_sig: false,
+      san_dns_starts: X509.zero8_usize(),
+      san_dns_lens: X509.zero8_usize(),
+      san_dns_count: 0,
+      san_ip4s: X509.zero4_u32(),
+      san_ip4_count: 0,
+      has_acme_id: false,
+      acme_id_critical: false,
+      acme_digest: X509.zero32(),
+    }
+  }
+}
+
+struct X509Spki {
+  spki_start: usize
+  spki_end: usize
+  key_alg: X509KeyAlg
+  key_start: usize
+  key_len: usize
+  rsa_n_start: usize
+  rsa_n_len: usize
+  rsa_e_start: usize
+  rsa_e_len: usize
+}
+
+struct X509RsaParts {
+  n_start: usize
+  n_len: usize
+  e_start: usize
+  e_len: usize
+}
+
+impl X509 {
+  fn parse_rsa_key_body(
+    buf: Slice<u8>,
+    ks: usize,
+    bit_end: usize,
+  ) -> Result<X509RsaParts, X509Error>
+    requires ks <= bit_end and bit_end <= buf.len
+    ensures bound: match result {
+      Ok(r) => r.n_start + r.n_len <= buf.len and r.e_start + r.e_len <= buf.len
+      Err(_) => true
+    }
+  {
+    match Der.expect_tag(buf, ks, 0x30) {
+      Err(e) => Err(e)
+      Ok(rsa_seq) => {
+        if rsa_seq.next_pos != bit_end {
+          return Err(X509Error.DerTrailingData)
+        }
+        match Der.parse_uint(buf, rsa_seq.val_start) {
+          Err(e) => Err(e)
+          Ok(rn) => {
+            if rn.next_pos >= rsa_seq.next_pos {
+              return Err(X509Error.DerTruncated)
+            }
+            match Der.parse_uint(buf, rn.next_pos) {
+              Err(e) => Err(e)
+              Ok(re) => {
+                if re.next_pos != rsa_seq.next_pos {
+                  return Err(X509Error.DerTrailingData)
+                }
+                Ok({ n_start: rn.start, n_len: rn.len, e_start: re.start, e_len: re.len })
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fn parse_spki_alg(
+    buf: Slice<u8>,
+    alg_start: usize,
+    alg_end: usize,
+  ) -> Result<X509KeyAlg, X509Error>
+    requires alg_start <= alg_end and alg_end <= buf.len
+  {
+    match Der.expect_tag(buf, alg_start, 0x06) {
+      Err(e) => Err(e)
+      Ok(alg_oid) => {
+        if alg_oid.next_pos > alg_end {
+          return Err(X509Error.DerTruncated)
+        }
+        let oid = buf[alg_oid.val_start..alg_oid.next_pos]
+        if X509.oid_is_ed25519(oid) {
+          return Ok(X509KeyAlg.Ed25519)
+        }
+        if X509.oid_is_rsa_pub(oid) {
+          return Ok(X509KeyAlg.Rsa)
+        }
+        if X509.oid_is_ec_pub(oid) and alg_oid.next_pos < alg_end {
+          if let Ok(curve_oid) = Der.expect_tag(buf, alg_oid.next_pos, 0x06) {
+            if curve_oid.next_pos <= alg_end {
+              let curve = buf[curve_oid.val_start..curve_oid.next_pos]
+              if X509.oid_is_p256_curve(curve) {
+                return Ok(X509KeyAlg.EcP256)
+              }
+              if X509.oid_is_p384_curve(curve) {
+                return Ok(X509KeyAlg.EcP384)
+              }
+            }
+          }
+        }
+        Ok(X509KeyAlg.Unknown)
+      }
+    }
+  }
+}
+
+struct X509SpkiRes {
+  spki: X509Spki
+  next_pos: usize
+}
+
+impl X509 {
+  fn build_spki(
+    buf: Slice<u8>,
+    pos: usize,
+    spki_end: usize,
+    kalg: X509KeyAlg,
+    ks: usize,
+    kl: usize,
+    bit_end: usize,
+  ) -> Result<X509SpkiRes, X509Error>
+    requires ks + kl == bit_end and bit_end == spki_end and spki_end <= buf.len
+    ensures bound: match result {
+      Ok(r) => r.next_pos <= buf.len
+      Err(_) => true
+    }
+  {
+    if kalg == X509KeyAlg.Ed25519 {
+      if kl != 32 {
+        return Err(X509Error.DerBadBitString)
+      }
+      return Ok({
+        spki: {
+          spki_start: pos,
+          spki_end,
+          key_alg: kalg,
+          key_start: ks,
+          key_len: kl,
+          rsa_n_start: 0,
+          rsa_n_len: 0,
+          rsa_e_start: 0,
+          rsa_e_len: 0,
+        },
+        next_pos: spki_end,
+      })
+    }
+    if kalg == X509KeyAlg.EcP256 {
+      if kl != 65 or buf[ks] != 0x04 {
+        return Err(X509Error.DerBadBitString)
+      }
+      return Ok({
+        spki: {
+          spki_start: pos,
+          spki_end,
+          key_alg: kalg,
+          key_start: ks,
+          key_len: kl,
+          rsa_n_start: 0,
+          rsa_n_len: 0,
+          rsa_e_start: 0,
+          rsa_e_len: 0,
+        },
+        next_pos: spki_end,
+      })
+    }
+    if kalg == X509KeyAlg.EcP384 {
+      if kl != 97 or buf[ks] != 0x04 {
+        return Err(X509Error.DerBadBitString)
+      }
+      return Ok({
+        spki: {
+          spki_start: pos,
+          spki_end,
+          key_alg: kalg,
+          key_start: ks,
+          key_len: kl,
+          rsa_n_start: 0,
+          rsa_n_len: 0,
+          rsa_e_start: 0,
+          rsa_e_len: 0,
+        },
+        next_pos: spki_end,
+      })
+    }
+    if kalg == X509KeyAlg.Rsa {
+      match X509.parse_rsa_key_body(buf, ks, bit_end) {
+        Err(e) => {
+          return Err(e)
+        }
+        Ok(rp) => {
+          return Ok({
+            spki: {
+              spki_start: pos,
+              spki_end,
+              key_alg: kalg,
+              key_start: ks,
+              key_len: kl,
+              rsa_n_start: rp.n_start,
+              rsa_n_len: rp.n_len,
+              rsa_e_start: rp.e_start,
+              rsa_e_len: rp.e_len,
+            },
+            next_pos: spki_end,
+          })
+        }
+      }
+    }
+    Ok({
+      spki: {
+        spki_start: pos,
+        spki_end,
+        key_alg: X509KeyAlg.Unknown,
+        key_start: ks,
+        key_len: kl,
+        rsa_n_start: 0,
+        rsa_n_len: 0,
+        rsa_e_start: 0,
+        rsa_e_len: 0,
+      },
+      next_pos: spki_end,
+    })
+  }
+
+  fn parse_spki_inner(
+    buf: Slice<u8>,
+    pos: usize,
+    spki_val: usize,
+    spki_end: usize,
+  ) -> Result<X509SpkiRes, X509Error>
+    requires pos <= spki_val and spki_val <= spki_end and spki_end <= buf.len
+    ensures bound: match result {
+      Ok(r) => r.next_pos <= buf.len
+      Err(_) => true
+    }
+  {
+    match Der.expect_tag(buf, spki_val, 0x30) {
+      Err(e) => Err(e)
+      Ok(alg_seq) => {
+        if alg_seq.next_pos > spki_end {
+          return Err(X509Error.DerTruncated)
+        }
+        match X509.parse_spki_alg(buf, alg_seq.val_start, alg_seq.next_pos) {
+          Err(e) => Err(e)
+          Ok(kalg) => {
+            match Der.parse_bit_string(buf, alg_seq.next_pos) {
+              Err(e) => Err(e)
+              Ok(bs) => {
+                if bs.next_pos != spki_end {
+                  return Err(X509Error.DerTrailingData)
+                }
+                X509.build_spki(buf, pos, spki_end, kalg, bs.start, bs.len, bs.next_pos)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Parse `SubjectPublicKeyInfo` (`SEQUENCE { AlgorithmIdentifier, BIT STRING }`).
+  fn parse_spki(buf: Slice<u8>, pos: usize) -> Result<X509SpkiRes, X509Error>
+    requires pos <= buf.len
+    ensures bound: match result {
+      Ok(r) => r.next_pos <= buf.len
+      Err(_) => true
+    }
+  {
+    match Der.expect_tag(buf, pos, 0x30) {
+      Err(e) => Err(e)
+      Ok(spki) => X509.parse_spki_inner(buf, pos, spki.val_start, spki.next_pos)
+    }
+  }
+
+  fn parse_ext_basic_constraints(buf: Slice<u8>, vs: usize, vend: usize, cert: X509Cert) -> X509Cert
+    requires vs <= vend and vend <= buf.len
+  {
+    match Der.expect_tag(buf, vs, 0x30) {
+      Err(_) => cert
+      Ok(seq) => {
+        if seq.next_pos > vend {
+          return cert
+        }
+        var p = seq.val_start
+        var is_ca = false
+        var has_pl = false
+        var pl: usize = 0
+        if p < seq.next_pos and buf[p] == 0x01 {
+          match Der.expect_tag(buf, p, 0x01) {
+            Ok(bt) => {
+              if bt.val_len == 1 and bt.next_pos <= seq.next_pos {
+                is_ca = buf[bt.val_start] != 0
+                p = bt.next_pos
+              }
+            }
+            Err(_) => ()
+          }
+        }
+        if p < seq.next_pos and buf[p] == 0x02 {
+          match Der.parse_uint(buf, p) {
+            Ok(ru) => {
+              if ru.len == 1 {
+                has_pl = true
+                pl = buf[ru.start] as usize
+              } else if ru.len == 0 {
+                has_pl = true
+                pl = 0
+              }
+            }
+            Err(_) => ()
+          }
+        }
+        { ...cert, has_bc: true, is_ca, has_path_len: has_pl, path_len: pl }
+      }
+    }
+  }
+
+  fn parse_ext_key_usage(buf: Slice<u8>, vs: usize, vend: usize, cert: X509Cert) -> X509Cert
+    requires vs <= vend and vend <= buf.len
+  {
+    match Der.expect_tag(buf, vs, 0x03) {
+      Err(_) => cert
+      Ok(bt) => {
+        if bt.next_pos > vend or bt.val_len < 2 {
+          return cert
+        }
+        let bits = buf[bt.val_start + 1]
+        let dig_bits = bits & 0x80
+        let cert_bits = bits & 0x04
+        let dig_sig = dig_bits != 0
+        let cert_sign = cert_bits != 0
+        { ...cert, has_ku: true, ku_cert_sign: cert_sign, ku_digital_sig: dig_sig }
+      }
+    }
+  }
+
+  fn add_san_dns(cert: X509Cert, s: usize, l: usize) -> X509Cert {
+    if cert.san_dns_count >= 8 {
+      return cert
+    }
+    var starts = cert.san_dns_starts
+    var lens = cert.san_dns_lens
+    if starts.len != 8 {
+      return cert
+    }
+    if lens.len != 8 {
+      return cert
+    }
+    starts[cert.san_dns_count] = s
+    lens[cert.san_dns_count] = l
+    { ...cert, san_dns_starts: starts, san_dns_lens: lens, san_dns_count: cert.san_dns_count + 1 }
+  }
+
+  fn add_san_ip4(cert: X509Cert, ip4: u32) -> X509Cert {
+    if cert.san_ip4_count >= 4 {
+      return cert
+    }
+    var ips = cert.san_ip4s
+    if ips.len != 4 {
+      return cert
+    }
+    ips[cert.san_ip4_count] = ip4
+    { ...cert, san_ip4s: ips, san_ip4_count: cert.san_ip4_count + 1 }
+  }
+
+  /// Read an unsigned 32-bit big-endian integer from `buf[off..off + 4]`.
+  pub fn read_be32(buf: Slice<u8>, off: usize) -> u32
+    requires off + 4 <= buf.len
+  {
+    let b0 = (buf[off] as u32) << 24
+    let b1 = (buf[off + 1] as u32) << 16
+    let b2 = (buf[off + 2] as u32) << 8
+    let b3 = buf[off + 3] as u32
+    b0 | b1 | b2 | b3
+  }
+
+  fn parse_san_step(buf: Slice<u8>, p: usize, seq_end: usize, cert: X509Cert) -> (usize, X509Cert)
+    requires p <= seq_end and seq_end <= buf.len
+    ensures bound: result.0 <= seq_end + 1
+  {
+    match Der.read_tlv(buf, p) {
+      Err(_) => (seq_end + 1, cert)
+      Ok(gn) => {
+        if gn.next_pos > seq_end {
+          return (seq_end + 1, cert)
+        }
+        if gn.tag == 0x82 and gn.val_len > 0 {
+          return (gn.next_pos, X509.add_san_dns(cert, gn.val_start, gn.val_len))
+        }
+        if gn.tag == 0x87 and gn.val_len == 4 {
+          let ip4 = X509.read_be32(buf, gn.val_start)
+          let c2 = X509.add_san_ip4(cert, ip4)
+          return (gn.next_pos, c2)
+        }
+        (gn.next_pos, cert)
+      }
+    }
+  }
+
+  fn parse_ext_san(buf: Slice<u8>, vs: usize, vend: usize, cert: X509Cert) -> X509Cert
+    requires vs <= vend and vend <= buf.len
+  {
+    match Der.expect_tag(buf, vs, 0x30) {
+      Err(_) => cert
+      Ok(seq) => {
+        if seq.next_pos > vend {
+          return cert
+        }
+        var cur_cert = cert
+        var p = seq.val_start
+        var steps: usize = 0
+        while p < seq.next_pos and steps < 32
+            invariant hp: p <= seq.next_pos + 1 and seq.next_pos <= buf.len and steps <= 32
+            decreases 32 - steps {
+          let (np, nc) = X509.parse_san_step(buf, p, seq.next_pos, cur_cert)
+          p = np
+          cur_cert = nc
+          steps += 1
+        }
+        cur_cert
+      }
+    }
+  }
+
+  fn copy32(buf: Slice<u8>, off: usize) -> [u8; 32]
+    requires off + 32 <= buf.len
+    ensures hlen: result.len == 32
+  {
+    var d = X509.zero32()
+    for i in 0..32
+        invariant hi: d.len == 32 and off + 32 <= buf.len {
+      d[i] = buf[off + i]
+    }
+    d
+  }
+
+  fn parse_ext_acme_id(
+    buf: Slice<u8>,
+    vs: usize,
+    vend: usize,
+    critical: bool,
+    cert: X509Cert,
+  ) -> X509Cert
+    requires vs <= vend and vend <= buf.len
+  {
+    match Der.expect_tag(buf, vs, 0x04) {
+      Err(_) => cert
+      Ok(oct) => {
+        if oct.next_pos > vend {
+          return cert
+        }
+        if oct.val_len != 32 {
+          return cert
+        }
+        let d = X509.copy32(buf, oct.val_start)
+        { ...cert, has_acme_id: true, acme_id_critical: critical, acme_digest: d }
+      }
+    }
+  }
+
+  fn parse_one_extension(buf: Slice<u8>, ext_s: usize, ext_end: usize, cert: X509Cert) -> X509Cert
+    requires ext_s <= ext_end and ext_end <= buf.len
+  {
+    match Der.expect_tag(buf, ext_s, 0x06) {
+      Err(_) => cert
+      Ok(oid_t) => {
+        if oid_t.next_pos >= ext_end {
+          return cert
+        }
+        var p = oid_t.next_pos
+        var critical = false
+        if buf[p] == 0x01 {
+          match Der.expect_tag(buf, p, 0x01) {
+            Ok(ct) => {
+              if ct.val_len == 1 and ct.next_pos < ext_end {
+                critical = buf[ct.val_start] != 0
+                p = ct.next_pos
+              }
+            }
+            Err(_) => {
+              return cert
+            }
+          }
+        }
+        if p > buf.len {
+          return cert
+        }
+        match Der.expect_tag(buf, p, 0x04) {
+          Err(_) => cert
+          Ok(val_oct) => {
+            if val_oct.next_pos != ext_end {
+              return cert
+            }
+            let oid = buf[oid_t.val_start..oid_t.next_pos]
+            if X509.oid_is_ext_bc(oid) {
+              return X509.parse_ext_basic_constraints(
+                buf,
+                val_oct.val_start,
+                val_oct.next_pos,
+                cert,
+              )
+            }
+            if X509.oid_is_ext_ku(oid) {
+              return X509.parse_ext_key_usage(buf, val_oct.val_start, val_oct.next_pos, cert)
+            }
+            if X509.oid_is_ext_san(oid) {
+              return X509.parse_ext_san(buf, val_oct.val_start, val_oct.next_pos, cert)
+            }
+            if X509.oid_is_ext_acme(oid) {
+              return X509.parse_ext_acme_id(
+                buf,
+                val_oct.val_start,
+                val_oct.next_pos,
+                critical,
+                cert,
+              )
+            }
+            cert
+          }
+        }
+      }
+    }
+  }
+
+  fn parse_extensions(
+    buf: Slice<u8>,
+    pos: usize,
+    tbs_end: usize,
+    cert: X509Cert,
+  ) -> Result<X509Cert, X509Error>
+    requires pos <= tbs_end and tbs_end <= buf.len
+  {
+    match Der.expect_tag(buf, pos, 0xa3) {
+      Err(e) => Err(e)
+      Ok(ctx3) => {
+        if ctx3.next_pos > tbs_end {
+          return Err(X509Error.DerTruncated)
+        }
+        match Der.expect_tag(buf, ctx3.val_start, 0x30) {
+          Err(e) => Err(e)
+          Ok(ext_seq) => {
+            if ext_seq.next_pos != ctx3.next_pos {
+              return Err(X509Error.DerTrailingData)
+            }
+            var cur = cert
+            var p = ext_seq.val_start
+            var steps: usize = 0
+            while p < ext_seq.next_pos and steps < 32
+                invariant hp: p <= ext_seq.next_pos and ext_seq.next_pos <= buf.len and steps <= 32
+                decreases 32 - steps {
+              match Der.expect_tag(buf, p, 0x30) {
+                Err(e) => {
+                  return Err(e)
+                }
+                Ok(ext_t) => {
+                  if ext_t.next_pos > ext_seq.next_pos {
+                    return Err(X509Error.DerTruncated)
+                  }
+                  cur = X509.parse_one_extension(buf, ext_t.val_start, ext_t.next_pos, cur)
+                  p = ext_t.next_pos
+                }
+              }
+              steps += 1
+            }
+            Ok(cur)
+          }
+        }
+      }
+    }
+  }
+
+  /// Parse TBS optional tail (`issuerUniqueID [1]`, `subjectUniqueID [2]`, `extensions [3]`).
+  fn parse_tbs_tail(
+    buf: Slice<u8>,
+    start: usize,
+    tbs_end: usize,
+    cert: X509Cert,
+  ) -> Result<X509Cert, X509Error>
+    requires start <= tbs_end and tbs_end <= buf.len
+  {
+    var p = start
+    if p < tbs_end and buf[p] == 0x81 {
+      match Der.read_tlv(buf, p) {
+        Err(e) => {
+          return Err(e)
+        }
+        Ok(t) => {
+          if t.next_pos > tbs_end {
+            return Err(X509Error.DerTruncated)
+          }
+          p = t.next_pos
+        }
+      }
+    }
+    if p < tbs_end and buf[p] == 0x82 {
+      match Der.read_tlv(buf, p) {
+        Err(e) => {
+          return Err(e)
+        }
+        Ok(t) => {
+          if t.next_pos > tbs_end {
+            return Err(X509Error.DerTruncated)
+          }
+          p = t.next_pos
+        }
+      }
+    }
+    if p < tbs_end and buf[p] == 0xa3 {
+      return X509.parse_extensions(buf, p, tbs_end, cert)
+    }
+    Ok(cert)
+  }
+}
+
+struct X509VerRes {
+  ver: u8
+  next_pos: usize
+}
+
+struct X509ValRes {
+  not_before: u64
+  not_after: u64
+  next_pos: usize
+}
+
+impl X509 {
+  fn parse_tbs_version(
+    der: Slice<u8>,
+    start: usize,
+    tbs_end: usize,
+  ) -> Result<X509VerRes, X509Error>
+    requires start <= tbs_end and tbs_end <= der.len
+    ensures bound: match result {
+      Ok(r) => r.next_pos <= tbs_end
+      Err(_) => true
+    }
+  {
+    if start >= tbs_end {
+      return Ok({ ver: 0, next_pos: start })
+    }
+    if der[start] != 0xa0 {
+      return Ok({ ver: 0, next_pos: start })
+    }
+    match Der.expect_tag(der, start, 0xa0) {
+      Err(e) => Err(e)
+      Ok(vctx) => {
+        if vctx.next_pos > tbs_end {
+          return Err(X509Error.DerTruncated)
+        }
+        match Der.expect_tag(der, vctx.val_start, 0x02) {
+          Err(e) => Err(e)
+          Ok(vt) => {
+            if vt.val_len != 1 {
+              return Err(X509Error.DerBadInteger)
+            }
+            if vt.next_pos != vctx.next_pos {
+              return Err(X509Error.DerBadInteger)
+            }
+            Ok({ ver: der[vt.val_start], next_pos: vctx.next_pos })
+          }
+        }
+      }
+    }
+  }
+
+  fn parse_validity_seq(der: Slice<u8>, pos: usize, tbs_end: usize) -> Result<X509ValRes, X509Error>
+    requires pos <= tbs_end and tbs_end <= der.len
+    ensures bound: match result {
+      Ok(r) => r.next_pos <= tbs_end
+      Err(_) => true
+    }
+  {
+    match Der.expect_tag(der, pos, 0x30) {
+      Err(e) => Err(e)
+      Ok(val_t) => {
+        if val_t.next_pos > tbs_end {
+          return Err(X509Error.DerTruncated)
+        }
+        match X509.parse_time(der, val_t.val_start) {
+          Err(e) => Err(e)
+          Ok(t1) => {
+            if t1.next_pos >= val_t.next_pos {
+              return Err(X509Error.DerBadTime)
+            }
+            match X509.parse_time(der, t1.next_pos) {
+              Err(e) => Err(e)
+              Ok(t2) => {
+                if t2.next_pos != val_t.next_pos {
+                  return Err(X509Error.DerTrailingData)
+                }
+                Ok({ not_before: t1.ts, not_after: t2.ts, next_pos: val_t.next_pos })
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+struct X509TbsPrefix {
+  version: u8
+  sig_alg: X509SigAlg
+  issuer_start: usize
+  issuer_end: usize
+  not_before: u64
+  not_after: u64
+  subj_pos: usize
+}
+
+impl X509 {
+  fn parse_tbs_prefix(
+    der: Slice<u8>,
+    tbs_val: usize,
+    tbs_end: usize,
+  ) -> Result<X509TbsPrefix, X509Error>
+    requires tbs_val <= tbs_end and tbs_end <= der.len
+    ensures bound: match result {
+      Ok(p) => p.subj_pos <= tbs_end
+      Err(_) => true
+    }
+  {
+    match X509.parse_tbs_version(der, tbs_val, tbs_end) {
+      Err(e) => Err(e)
+      Ok(vr) => {
+        match Der.expect_tag(der, vr.next_pos, 0x02) {
+          Err(e) => Err(e)
+          Ok(serial_t) => {
+            if serial_t.next_pos >= tbs_end {
+              return Err(X509Error.DerTruncated)
+            }
+            match X509.parse_sig_alg(der, serial_t.next_pos) {
+              Err(e) => Err(e)
+              Ok(sr) => {
+                if sr.next_pos >= tbs_end {
+                  return Err(X509Error.DerTruncated)
+                }
+                match Der.expect_tag(der, sr.next_pos, 0x30) {
+                  Err(e) => Err(e)
+                  Ok(iss_t) => {
+                    if iss_t.next_pos >= tbs_end {
+                      return Err(X509Error.DerTruncated)
+                    }
+                    match X509.parse_validity_seq(der, iss_t.next_pos, tbs_end) {
+                      Err(e) => Err(e)
+                      Ok(valr) => {
+                        Ok({
+                          version: vr.ver,
+                          sig_alg: sr.alg,
+                          issuer_start: sr.next_pos,
+                          issuer_end: iss_t.next_pos,
+                          not_before: valr.not_before,
+                          not_after: valr.not_after,
+                          subj_pos: valr.next_pos,
+                        })
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fn parse_tbs_cert(der: Slice<u8>, tbs_pos: usize, tbs: DerTlv) -> Result<X509Cert, X509Error>
+    requires tbs_pos <= tbs.val_start and tbs.val_start <= tbs.next_pos and tbs.next_pos <= der.len
+  {
+    match X509.parse_tbs_prefix(der, tbs.val_start, tbs.next_pos) {
+      Err(e) => Err(e)
+      Ok(pfx) => {
+        if pfx.subj_pos >= tbs.next_pos {
+          return Err(X509Error.DerTruncated)
+        }
+        match Der.expect_tag(der, pfx.subj_pos, 0x30) {
+          Err(e) => Err(e)
+          Ok(subj_t) => {
+            if subj_t.next_pos >= tbs.next_pos {
+              return Err(X509Error.DerTruncated)
+            }
+            let (cn_s, cn_l) = X509.extract_cn(der, subj_t.val_start, subj_t.next_pos)
+            match X509.parse_spki(der, subj_t.next_pos) {
+              Err(e) => Err(e)
+              Ok(spki_r) => {
+                if spki_r.next_pos > tbs.next_pos {
+                  return Err(X509Error.DerTruncated)
+                }
+                let spki = spki_r.spki
+                let c0 = X509Cert.empty(der.len)
+                let c2 = {
+                  ...c0,
+                  version: pfx.version,
+                  tbs_start: tbs_pos,
+                  tbs_end: tbs.next_pos,
+                  sig_alg: pfx.sig_alg,
+                  issuer_start: pfx.issuer_start,
+                  issuer_end: pfx.issuer_end,
+                  subject_start: pfx.subj_pos,
+                  subject_end: subj_t.next_pos,
+                  cn_start: cn_s,
+                  cn_len: cn_l,
+                  not_before: pfx.not_before,
+                  not_after: pfx.not_after,
+                  spki_start: spki.spki_start,
+                  spki_end: spki.spki_end,
+                  key_alg: spki.key_alg,
+                  key_start: spki.key_start,
+                  key_len: spki.key_len,
+                  rsa_n_start: spki.rsa_n_start,
+                  rsa_n_len: spki.rsa_n_len,
+                  rsa_e_start: spki.rsa_e_start,
+                  rsa_e_len: spki.rsa_e_len,
+                }
+                X509.parse_tbs_tail(der, spki_r.next_pos, tbs.next_pos, c2)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Strictly parse an X.509v3 DER certificate
+  /// (`Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }`).
+  pub fn parse_cert(der: Slice<u8>) -> Result<X509Cert, X509Error> {
+    if der.len < 64 {
+      return Err(X509Error.DerTruncated)
+    }
+    match Der.expect_tag(der, 0, 0x30) {
+      Err(e) => Err(e)
+      Ok(outer) => {
+        if outer.next_pos != der.len {
+          return Err(X509Error.DerTrailingData)
+        }
+        match Der.expect_tag(der, outer.val_start, 0x30) {
+          Err(e) => Err(e)
+          Ok(tbs) => {
+            if tbs.next_pos >= outer.next_pos {
+              return Err(X509Error.DerTruncated)
+            }
+            match X509.parse_tbs_cert(der, outer.val_start, tbs) {
+              Err(e) => Err(e)
+              Ok(c3) => {
+                match X509.parse_sig_alg(der, tbs.next_pos) {
+                  Err(e) => Err(e)
+                  Ok(osr) => {
+                    if osr.alg != c3.sig_alg {
+                      return Err(X509Error.SigAlgMismatch)
+                    }
+                    if osr.next_pos >= outer.next_pos {
+                      return Err(X509Error.DerTruncated)
+                    }
+                    match Der.parse_bit_string(der, osr.next_pos) {
+                      Err(e) => Err(e)
+                      Ok(sig_r) => {
+                        if sig_r.next_pos != outer.next_pos {
+                          return Err(X509Error.DerTrailingData)
+                        }
+                        Ok({ ...c3, sig_start: sig_r.start, sig_end: sig_r.start + sig_r.len })
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fn contains_byte(s: Slice<u8>, b: u8) -> bool {
+    let n = s.len
+    for i in 0..n
+        invariant hi: s.len == n {
+      if s[i] == b {
+        return true
+      }
+    }
+    false
+  }
+
+  fn first_dot(s: Slice<u8>) -> usize
+    ensures bound: result <= s.len
+  {
+    let n = s.len
+    var i: usize = 0
+    while i < n and s[i] != b'.'
+        invariant hi: i <= n and s.len == n
+        decreases n - i {
+      i += 1
+    }
+    i
+  }
+
+  /// Strict RFC 6125 DNS name matching:
+  /// - Exact case-insensitive match when pattern has no `*`.
+  /// - Single-label leftmost wildcard `*.example.com`:
+  ///   * Must start with `*.`
+  ///   * Suffix must contain no `*` and at least one `.` (rejects `*.com`, `*`, `a.*.com`)
+  ///   * Matches only a single non-empty leftmost label (so `*.a.com` matches `foo.a.com`,
+  ///     rejects `a.com` and rejects `x.y.a.com`).
+  pub fn dns_pattern_matches(pat: Slice<u8>, host: Slice<u8>) -> bool {
+    if pat.is_empty or host.is_empty {
+      return false
+    }
+    if pat.len >= 3 and pat[0] == b'*' and pat[1] == b'.' {
+      let suffix = pat[2..pat.len]
+      if X509.contains_byte(suffix, b'*') {
+        return false
+      }
+      if not X509.contains_byte(suffix, b'.') {
+        return false
+      }
+      let dot = X509.first_dot(host)
+      if dot == 0 or dot >= host.len {
+        return false
+      }
+      let host_rest = host[dot + 1..host.len]
+      return X509.bytes_eq_ci(suffix, host_rest)
+    }
+    if X509.contains_byte(pat, b'*') {
+      return false
+    }
+    X509.bytes_eq_ci(pat, host)
+  }
+
+  /// Verify that `cert` (parsed from `der`) matches `hostname` (either IPv4 SAN or DNS SAN / CN
+  /// fallback).
+  fn cert_matches_host(der: Slice<u8>, cert: X509Cert, hostname: Slice<u8>) -> bool {
+    if hostname.is_empty {
+      return false
+    }
+    match Dns.parse_ipv4(hostname) {
+      Some(target_ip) => {
+        let n4 = cert.san_ip4_count
+        if n4 <= 4 and cert.san_ip4s.len == 4 {
+          for i in 0..n4
+              invariant hi: n4 <= 4 and cert.san_ip4s.len == 4 {
+            if cert.san_ip4s[i] == target_ip {
+              return true
+            }
+          }
+        }
+        if cert.san_dns_count == 0 and
+          cert.san_ip4_count == 0 and
+            cert.cn_len > 0 and
+              cert.cn_start <= der.len and cert.cn_len <= der.len - cert.cn_start {
+          return X509.bytes_eq(der[cert.cn_start..cert.cn_start + cert.cn_len], hostname)
+        }
+        return false
+      }
+      None => ()
+    }
+    if cert.san_dns_count > 0 or cert.san_ip4_count > 0 {
+      let nd = cert.san_dns_count
+      if nd <= 8 and cert.san_dns_starts.len == 8 and cert.san_dns_lens.len == 8 {
+        for i in 0..nd
+            invariant hi: nd <= 8 and cert.san_dns_starts.len == 8 and cert.san_dns_lens.len == 8 {
+          let s = cert.san_dns_starts[i]
+          let l = cert.san_dns_lens[i]
+          if s <= der.len and l <= der.len - s {
+            if X509.dns_pattern_matches(der[s..s + l], hostname) {
+              return true
+            }
+          }
+        }
+      }
+      return false
+    }
+    if cert.cn_len > 0 and cert.cn_start <= der.len and cert.cn_len <= der.len - cert.cn_start {
+      return X509.dns_pattern_matches(der[cert.cn_start..cert.cn_start + cert.cn_len], hostname)
+    }
+    false
+  }
+}
+
+// NIST P-384 (`secp384r1`) ECDSA-SHA384 verification for WebPKI intermediates & roots.
+const P384_P0_INV: u64 = 0x0000000100000001
+const P384_N0_INV: u64 = 0x6ed46089e88fdc45
+
+fn u384_zero() -> [u64; 6]
+  ensures hlen: result.len == 6
+{ [0, 0, 0, 0, 0, 0] }
+
+fn u384_one() -> [u64; 6]
+  ensures hlen: result.len == 6
+{ [1, 0, 0, 0, 0, 0] }
+
+fn u384_is_zero(a: [u64; 6]) -> bool
+  requires a.len == 6
+{
+  (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) == 0
+}
+
+fn u384_eq(a: [u64; 6], b: [u64; 6]) -> bool
+  requires a.len == 6
+  requires b.len == 6
+{
+  ((a[0] ^ b[0]) | (a[1] ^ b[1]) | (a[2] ^ b[2]) | (a[3] ^ b[3]) | (a[4] ^ b[4]) | (a[5] ^ b[5])) ==
+    0
+}
+
+fn u384_add_raw(a: [u64; 6], b: [u64; 6]) -> ([u64; 6], u64)
+  requires a.len == 6
+  requires b.len == 6
+  ensures hlen: result.0.len == 6
+{
+  let (r0, c0) = Sha512.adc64(a[0], b[0], 0)
+  let (r1, c1) = Sha512.adc64(a[1], b[1], c0)
+  let (r2, c2) = Sha512.adc64(a[2], b[2], c1)
+  let (r3, c3) = Sha512.adc64(a[3], b[3], c2)
+  let (r4, c4) = Sha512.adc64(a[4], b[4], c3)
+  let (r5, c5) = Sha512.adc64(a[5], b[5], c4)
+  ([r0, r1, r2, r3, r4, r5], c5)
+}
+
+fn u384_sub_raw(a: [u64; 6], b: [u64; 6]) -> ([u64; 6], u64)
+  requires a.len == 6
+  requires b.len == 6
+  ensures hlen: result.0.len == 6
+{
+  let (r0, b0) = Sha512.sbb64(a[0], b[0], 0)
+  let (r1, b1) = Sha512.sbb64(a[1], b[1], b0)
+  let (r2, b2) = Sha512.sbb64(a[2], b[2], b1)
+  let (r3, b3) = Sha512.sbb64(a[3], b[3], b2)
+  let (r4, b4) = Sha512.sbb64(a[4], b[4], b3)
+  let (r5, b5) = Sha512.sbb64(a[5], b[5], b4)
+  ([r0, r1, r2, r3, r4, r5], b5)
+}
+
+fn u384_ge(a: [u64; 6], b: [u64; 6]) -> bool
+  requires a.len == 6
+  requires b.len == 6
+{ u384_sub_raw(a, b).1 == 0 }
+
+fn u384_add_mod(a: [u64; 6], b: [u64; 6], m: [u64; 6]) -> [u64; 6]
+  requires a.len == 6
+  requires b.len == 6
+  requires m.len == 6
+  ensures hlen: result.len == 6
+{
+  let (s, carry) = u384_add_raw(a, b)
+  let (d, borrow) = u384_sub_raw(s, m)
+  if carry != 0 or borrow == 0 { d } else { s }
+}
+
+fn u384_sub_mod(a: [u64; 6], b: [u64; 6], m: [u64; 6]) -> [u64; 6]
+  requires a.len == 6
+  requires b.len == 6
+  requires m.len == 6
+  ensures hlen: result.len == 6
+{
+  let (d, borrow) = u384_sub_raw(a, b)
+  if borrow != 0 { u384_add_raw(d, m).0 } else { d }
+}
+
+fn u384_from_be_bytes(src: Slice<u8>) -> [u64; 6]
+  requires src.len == 48
+  ensures hlen: result.len == 6
+{
+  [
+    Sha512.read_be64(src, 40),
+    Sha512.read_be64(src, 32),
+    Sha512.read_be64(src, 24),
+    Sha512.read_be64(src, 16),
+    Sha512.read_be64(src, 8),
+    Sha512.read_be64(src, 0),
+  ]
+}
+
+fn u384_bit(a: [u64; 6], bit_idx: usize) -> u64
+  requires a.len == 6
+  requires bit_idx < 384
+{
+  let limb = bit_idx >> 6
+  let sh = bit_idx & 63 as u64
+  (a[limb] >> sh) & 1
+}
+
+/// CIOS 6-limb Montgomery multiplication: `a * b * 2^{-384} mod m`.
+fn u384_mont_mul(a: [u64; 6], b: [u64; 6], m: [u64; 6], m0_inv: u64) -> [u64; 6]
+  requires a.len == 6
+  requires b.len == 6
+  requires m.len == 6
+  ensures hlen: result.len == 6
+{
+  var t: [u64; 8] = [0; 8]
+  if t.len != 8 {
+    return u384_zero()
+  }
+  for i in 0..6
+      invariant hi: t.len == 8 and a.len == 6 and b.len == 6 and m.len == 6 {
+    let bi = b[i]
+    var c: u64 = 0
+    for j in 0..6
+        invariant hj1: t.len == 8 and a.len == 6 and m.len == 6 {
+      let (hi, lo) = Sha512.mul64_wide(a[j], bi)
+      let (s1, c1) = Sha512.adc64(t[j], lo, 0)
+      let (s2, c2) = Sha512.adc64(s1, c, 0)
+      t[j] = s2
+      c = hi +% c1 +% c2
+    }
+    let (s3, c3) = Sha512.adc64(t[6], c, 0)
+    t[6] = s3
+    t[7] = c3
+    let q: u64 = t[0] *% m0_inv
+    let (h0, l0) = Sha512.mul64_wide(q, m[0])
+    let (_, cc0) = Sha512.adc64(t[0], l0, 0)
+    var cr: u64 = h0 +% cc0
+    for j in 1..6
+        invariant hj2: t.len == 8 and m.len == 6 {
+      let (hi, lo) = Sha512.mul64_wide(q, m[j])
+      let (s1, c1) = Sha512.adc64(t[j], lo, 0)
+      let (s2, c2) = Sha512.adc64(s1, cr, 0)
+      t[j - 1] = s2
+      cr = hi +% c1 +% c2
+    }
+    let (s4, c4) = Sha512.adc64(t[6], cr, 0)
+    t[5] = s4
+    t[6] = t[7] +% c4
+    t[7] = 0
+  }
+  let res: [u64; 6] = [t[0], t[1], t[2], t[3], t[4], t[5]]
+  let (sub_res, borrow) = u384_sub_raw(res, m)
+  if t[6] != 0 or borrow == 0 { sub_res } else { res }
+}
+
+fn u384_mont_pow(
+  base_m: [u64; 6],
+  exp: [u64; 6],
+  one_m: [u64; 6],
+  m: [u64; 6],
+  m0_inv: u64,
+) -> [u64; 6]
+  requires base_m.len == 6
+  requires exp.len == 6
+  requires one_m.len == 6
+  requires m.len == 6
+  ensures hlen: result.len == 6
+{
+  var acc = one_m
+  for i in 0..384
+      invariant hi: acc.len == 6 and base_m.len == 6 and exp.len == 6 and m.len == 6 {
+    let bit_pos: usize = 383 - i
+    let sq = u384_mont_mul(acc, acc, m, m0_inv)
+    acc = if u384_bit(exp, bit_pos) != 0 { u384_mont_mul(sq, base_m, m, m0_inv) } else { sq }
+  }
+  acc
+}
+
+fn p384_prime_p() -> [u64; 6]
+  ensures hlen: result.len == 6
+{
+  [
+    0x00000000ffffffff, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff,
+  ]
+}
+
+fn p384_p_minus_2() -> [u64; 6]
+  ensures hlen: result.len == 6
+{
+  [
+    0x00000000fffffffd, 0xffffffff00000000, 0xfffffffffffffffe, 0xffffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff,
+  ]
+}
+
+fn p384_r_mod_p() -> [u64; 6]
+  ensures hlen: result.len == 6
+{
+  [
+    0xffffffff00000001, 0x00000000ffffffff, 0x0000000000000001, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000,
+  ]
+}
+
+fn p384_r2_mod_p() -> [u64; 6]
+  ensures hlen: result.len == 6
+{
+  [
+    0xfffffffe00000001, 0x0000000200000000, 0xfffffffe00000000, 0x0000000200000000,
+    0x0000000000000001, 0x0000000000000000,
+  ]
+}
+
+fn p384_order_n() -> [u64; 6]
+  ensures hlen: result.len == 6
+{
+  [
+    0xecec196accc52973, 0x581a0db248b0a77a, 0xc7634d81f4372ddf, 0xffffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff,
+  ]
+}
+
+fn p384_n_minus_2() -> [u64; 6]
+  ensures hlen: result.len == 6
+{
+  [
+    0xecec196accc52971, 0x581a0db248b0a77a, 0xc7634d81f4372ddf, 0xffffffffffffffff,
+    0xffffffffffffffff, 0xffffffffffffffff,
+  ]
+}
+
+fn p384_r_mod_n() -> [u64; 6]
+  ensures hlen: result.len == 6
+{
+  [
+    0x1313e695333ad68d, 0xa7e5f24db74f5885, 0x389cb27e0bc8d220, 0x0000000000000000,
+    0x0000000000000000, 0x0000000000000000,
+  ]
+}
+
+fn p384_r2_mod_n() -> [u64; 6]
+  ensures hlen: result.len == 6
+{
+  [
+    0x2d319b2419b409a9, 0xff3d81e5df1aa419, 0xbc3e483afcb82947, 0xd40d49174aab1cc5,
+    0x3fb05b7a28266895, 0x0c84ee012b39bf21,
+  ]
+}
+
+fn p384_b_mont() -> [u64; 6]
+  ensures hlen: result.len == 6
+{
+  [
+    0x081188719d412dcc, 0xf729add87a4c32ec, 0x77f2209b1920022e, 0xe3374bee94938ae2,
+    0xb62b21f41f022094, 0xcd08114b604fbff9,
+  ]
+}
+
+fn p384_gx_mont() -> [u64; 6]
+  ensures hlen: result.len == 6
+{
+  [
+    0x3dd0756649c0b528, 0x20e378e2a0d6ce38, 0x879c3afc541b4d6e, 0x6454868459a30eff,
+    0x812ff723614ede2b, 0x4d3aadc2299e1513,
+  ]
+}
+
+fn p384_gy_mont() -> [u64; 6]
+  ensures hlen: result.len == 6
+{
+  [
+    0x23043dad4b03a4fe, 0xa1bfa8bf7bb4a9ac, 0x8bade7562e83b050, 0xc6c3521968f4ffd9,
+    0xdd8002263969a840, 0x2b78abc25a15c5e9,
+  ]
+}
+
+fn p384_fe_add(a: [u64; 6], b: [u64; 6]) -> [u64; 6]
+  requires a.len == 6
+  requires b.len == 6
+  ensures hlen: result.len == 6
+{ u384_add_mod(a, b, p384_prime_p()) }
+
+fn p384_fe_sub(a: [u64; 6], b: [u64; 6]) -> [u64; 6]
+  requires a.len == 6
+  requires b.len == 6
+  ensures hlen: result.len == 6
+{ u384_sub_mod(a, b, p384_prime_p()) }
+
+fn p384_fe_mul(a: [u64; 6], b: [u64; 6]) -> [u64; 6]
+  requires a.len == 6
+  requires b.len == 6
+  ensures hlen: result.len == 6
+{
+  u384_mont_mul(a, b, p384_prime_p(), P384_P0_INV)
+}
+
+fn p384_fe_sqr(a: [u64; 6]) -> [u64; 6]
+  requires a.len == 6
+  ensures hlen: result.len == 6
+{
+  u384_mont_mul(a, a, p384_prime_p(), P384_P0_INV)
+}
+
+fn p384_fe_to_mont(a: [u64; 6]) -> [u64; 6]
+  requires a.len == 6
+  ensures hlen: result.len == 6
+{
+  u384_mont_mul(a, p384_r2_mod_p(), p384_prime_p(), P384_P0_INV)
+}
+
+fn p384_fe_from_mont(a_m: [u64; 6]) -> [u64; 6]
+  requires a_m.len == 6
+  ensures hlen: result.len == 6
+{
+  u384_mont_mul(a_m, u384_one(), p384_prime_p(), P384_P0_INV)
+}
+
+fn p384_sc_reduce(a: [u64; 6]) -> [u64; 6]
+  requires a.len == 6
+  ensures hlen: result.len == 6
+{
+  let n = p384_order_n()
+  if u384_ge(a, n) { u384_sub_raw(a, n).0 } else { a }
+}
+
+fn p384_sc_mul(a: [u64; 6], b: [u64; 6]) -> [u64; 6]
+  requires a.len == 6
+  requires b.len == 6
+  ensures hlen: result.len == 6
+{
+  let n = p384_order_n()
+  let r2 = p384_r2_mod_n()
+  let am = u384_mont_mul(a, r2, n, P384_N0_INV)
+  let bm = u384_mont_mul(b, r2, n, P384_N0_INV)
+  let pm = u384_mont_mul(am, bm, n, P384_N0_INV)
+  u384_mont_mul(pm, u384_one(), n, P384_N0_INV)
+}
+
+fn p384_sc_inv(a: [u64; 6]) -> [u64; 6]
+  requires a.len == 6
+  ensures hlen: result.len == 6
+{
+  let n = p384_order_n()
+  let am = u384_mont_mul(a, p384_r2_mod_n(), n, P384_N0_INV)
+  let inv_m = u384_mont_pow(am, p384_n_minus_2(), p384_r_mod_n(), n, P384_N0_INV)
+  u384_mont_mul(inv_m, u384_one(), n, P384_N0_INV)
+}
+
+fn p384_is_on_curve(x: [u64; 6], y: [u64; 6]) -> bool
+  requires x.len == 6
+  requires y.len == 6
+{
+  let p = p384_prime_p()
+  if u384_ge(x, p) or u384_ge(y, p) {
+    return false
+  }
+  let xm = p384_fe_to_mont(x)
+  let ym = p384_fe_to_mont(y)
+  let lhs = p384_fe_sqr(ym)
+  let x3 = p384_fe_mul(p384_fe_sqr(xm), xm)
+  let x3_m = p384_fe_add(p384_fe_add(xm, xm), xm)
+  let rhs = p384_fe_add(p384_fe_sub(x3, x3_m), p384_b_mont())
+  u384_eq(lhs, rhs)
+}
+
+@[large_copy]
+struct P384Jac {
+  x: [u64; 6]
+  y: [u64; 6]
+  z: [u64; 6]
+  inf: bool
+}
+
+impl P384Jac {
+  fn infinity() -> P384Jac = { x: u384_zero(), y: p384_r_mod_p(), z: u384_zero(), inf: true }
+
+  fn generator() -> P384Jac {
+    { x: p384_gx_mont(), y: p384_gy_mont(), z: p384_r_mod_p(), inf: false }
+  }
+
+  fn from_affine(x: [u64; 6], y: [u64; 6]) -> P384Jac
+    requires x.len == 6
+    requires y.len == 6
+  {
+    { x: p384_fe_to_mont(x), y: p384_fe_to_mont(y), z: p384_r_mod_p(), inf: false }
+  }
+
+  /// Jacobian doubling on `y^2 = x^3 - 3x + b` (`dbl-2001-b`).
+  fn double(self) -> P384Jac {
+    if self.inf or self.x.len != 6 or self.y.len != 6 or self.z.len != 6 or u384_is_zero(self.y) {
+      return P384Jac.infinity()
+    }
+    let delta = p384_fe_sqr(self.z)
+    let gamma = p384_fe_sqr(self.y)
+    let beta = p384_fe_mul(self.x, gamma)
+    let prod = p384_fe_mul(p384_fe_sub(self.x, delta), p384_fe_add(self.x, delta))
+    let alpha = p384_fe_add(p384_fe_add(prod, prod), prod)
+    let beta2 = p384_fe_add(beta, beta)
+    let beta4 = p384_fe_add(beta2, beta2)
+    let beta8 = p384_fe_add(beta4, beta4)
+    let x3 = p384_fe_sub(p384_fe_sqr(alpha), beta8)
+    let z3 = p384_fe_sub(p384_fe_sub(p384_fe_sqr(p384_fe_add(self.y, self.z)), gamma), delta)
+    let g2 = p384_fe_sqr(gamma)
+    let g4 = p384_fe_add(g2, g2)
+    let g8 = p384_fe_add(p384_fe_add(g4, g4), p384_fe_add(g4, g4))
+    let y3 = p384_fe_sub(p384_fe_mul(alpha, p384_fe_sub(beta4, x3)), g8)
+    { x: x3, y: y3, z: z3, inf: false }
+  }
+
+  fn add(p1: P384Jac, p2: P384Jac) -> P384Jac {
+    if p1.inf {
+      return p2
+    }
+    if p2.inf {
+      return p1
+    }
+    if p1.x.len != 6 or
+      p1.y.len != 6 or p1.z.len != 6 or p2.x.len != 6 or p2.y.len != 6 or p2.z.len != 6 {
+      return P384Jac.infinity()
+    }
+    let z1z1 = p384_fe_sqr(p1.z)
+    let z2z2 = p384_fe_sqr(p2.z)
+    let u1 = p384_fe_mul(p1.x, z2z2)
+    let u2 = p384_fe_mul(p2.x, z1z1)
+    let s1 = p384_fe_mul(p1.y, p384_fe_mul(p2.z, z2z2))
+    let s2 = p384_fe_mul(p2.y, p384_fe_mul(p1.z, z1z1))
+    let h = p384_fe_sub(u2, u1)
+    let r = p384_fe_sub(s2, s1)
+    if u384_is_zero(h) {
+      if u384_is_zero(r) {
+        return p1.double()
+      }
+      return P384Jac.infinity()
+    }
+    let hh = p384_fe_sqr(h)
+    let hhh = p384_fe_mul(h, hh)
+    let v = p384_fe_mul(u1, hh)
+    let x3 = p384_fe_sub(p384_fe_sub(p384_fe_sqr(r), hhh), p384_fe_add(v, v))
+    let y3 = p384_fe_sub(p384_fe_mul(r, p384_fe_sub(v, x3)), p384_fe_mul(s1, hhh))
+    let z3 = p384_fe_mul(h, p384_fe_mul(p1.z, p2.z))
+    { x: x3, y: y3, z: z3, inf: false }
+  }
+
+  /// Compute `u1 * G + u2 * Q` via Shamir's trick (single 384-doubling loop).
+  fn dual_scalar_mul(u1: [u64; 6], u2: [u64; 6], q: P384Jac) -> P384Jac
+    requires u1.len == 6
+    requires u2.len == 6
+  {
+    let g = P384Jac.generator()
+    let gq = P384Jac.add(g, q)
+    var acc = P384Jac.infinity()
+    for i in 0..384
+        invariant hi: u1.len == 6 and u2.len == 6 {
+      let bit_pos: usize = 383 - i
+      acc = acc.double()
+      let b1 = u384_bit(u1, bit_pos) != 0
+      let b2 = u384_bit(u2, bit_pos) != 0
+      if b1 and b2 {
+        acc = P384Jac.add(acc, gq)
+      } else if b1 {
+        acc = P384Jac.add(acc, g)
+      } else if b2 {
+        acc = P384Jac.add(acc, q)
+      }
+    }
+    acc
+  }
+
+  fn to_affine_x(self) -> [u64; 6]? {
+    if self.inf or self.x.len != 6 or self.z.len != 6 or u384_is_zero(self.z) {
+      return None
+    }
+    let z_inv = u384_mont_pow(self.z, p384_p_minus_2(), p384_r_mod_p(), p384_prime_p(), P384_P0_INV)
+    let z_inv2 = p384_fe_sqr(z_inv)
+    Some(p384_fe_from_mont(p384_fe_mul(self.x, z_inv2)))
+  }
+}
+
+fn p384_parse_der_int48(buf: Slice<u8>, pos: usize) -> ([u8; 48], usize)?
+  requires pos <= buf.len
+  ensures bound: match result {
+    Some((_, nxt)) => pos < nxt and nxt <= buf.len
+    None => true
+  }
+{
+  if buf.len - pos < 3 or buf[pos] != 0x02 {
+    return None
+  }
+  let ilen: usize = buf[pos + 1] as usize
+  if ilen == 0 or ilen > 49 {
+    return None
+  }
+  let vstart: usize = pos + 2
+  if ilen > buf.len - vstart {
+    return None
+  }
+  let first = buf[vstart]
+  if first >= 0x80 {
+    return None
+  }
+  var start: usize = vstart
+  var eff_len: usize = ilen
+  if first == 0x00 {
+    if ilen == 1 or buf[vstart + 1] < 0x80 {
+      return None
+    }
+    start = vstart + 1
+    eff_len = ilen - 1
+  }
+  if eff_len == 0 or eff_len > 48 {
+    return None
+  }
+  var out: [u8; 48] = [0; 48]
+  if out.len != 48 {
+    return None
+  }
+  let pad: usize = 48 - eff_len
+  for i in 0..eff_len
+      invariant hi: out.len == 48 and pad + eff_len == 48 and start + eff_len <= buf.len {
+    out[pad + i] = buf[start + i]
+  }
+  Some((out, vstart + ilen))
+}
+
+fn p384_parse_der_sig(der: Slice<u8>) -> ([u8; 48], [u8; 48])? {
+  if der.len < 8 or der.len > 104 or der[0] != 0x30 {
+    return None
+  }
+  let seq_len: usize = der[1] as usize
+  if seq_len >= 128 or 2 + seq_len != der.len {
+    return None
+  }
+  let Some((r_b, pos2)) = p384_parse_der_int48(der, 2) else {
+    return None
+  }
+  let Some((s_b, end_pos)) = p384_parse_der_int48(der, pos2) else {
+    return None
+  }
+  if end_pos != der.len { None } else { Some((r_b, s_b)) }
+}
+
+/// Verify a DER-encoded ECDSA P-384 (`secp384r1`) SHA-384 signature over `msg`.
+fn p384_ecdsa_verify_der(pub_xy: Slice<u8>, msg: Slice<u8>, der_sig: Slice<u8>) -> bool {
+  let off: usize = if pub_xy.len == 97 and pub_xy[0] == 0x04 {
+    1
+  } else if pub_xy.len == 96 {
+    0
+  } else {
+    return false
+  }
+  let qx = u384_from_be_bytes(pub_xy[off..off + 48])
+  let qy = u384_from_be_bytes(pub_xy[off + 48..off + 96])
+  if not p384_is_on_curve(qx, qy) {
+    return false
+  }
+  let Some((r_b, s_b)) = p384_parse_der_sig(der_sig) else {
+    return false
+  }
+  if r_b.len != 48 or s_b.len != 48 {
+    return false
+  }
+  let r = u384_from_be_bytes(r_b)
+  let s = u384_from_be_bytes(s_b)
+  let n = p384_order_n()
+  if u384_is_zero(r) or u384_ge(r, n) or u384_is_zero(s) or u384_ge(s, n) {
+    return false
+  }
+  let digest = Sha384.hash(msg)
+  if digest.len != 48 {
+    return false
+  }
+  let z = p384_sc_reduce(u384_from_be_bytes(digest))
+  let w = p384_sc_inv(s)
+  let u1 = p384_sc_mul(z, w)
+  let u2 = p384_sc_mul(r, w)
+  let sum = P384Jac.dual_scalar_mul(u1, u2, P384Jac.from_affine(qx, qy))
+  match sum.to_affine_x() {
+    None => false
+    Some(rx) => if rx.len == 6 { u384_eq(p384_sc_reduce(rx), r) } else { false }
+  }
+}
+
+impl X509 {
+  /// Verify `child_cert`'s signature over its `tbsCertificate` using `issuer_cert`'s public key.
+  fn verify_cert_signature(
+    child_der: Slice<u8>,
+    child: X509Cert,
+    issuer_der: Slice<u8>,
+    issuer: X509Cert,
+  ) -> bool {
+    if child.tbs_start > child.tbs_end or child.tbs_end > child_der.len {
+      return false
+    }
+    if child.sig_start > child.sig_end or child.sig_end > child_der.len {
+      return false
+    }
+    let tbs = child_der[child.tbs_start..child.tbs_end]
+    let sig = child_der[child.sig_start..child.sig_end]
+    if issuer.key_alg == X509KeyAlg.EcP256 {
+      if child.sig_alg != X509SigAlg.EcdsaSha256 {
+        return false
+      }
+      if issuer.key_start > issuer_der.len or issuer.key_len > issuer_der.len - issuer.key_start {
+        return false
+      }
+      return P256.ecdsa_verify_der(
+        issuer_der[issuer.key_start..issuer.key_start + issuer.key_len],
+        tbs,
+        sig,
+      )
+    }
+    if issuer.key_alg == X509KeyAlg.EcP384 {
+      if child.sig_alg != X509SigAlg.EcdsaSha384 {
+        return false
+      }
+      if issuer.key_start > issuer_der.len or issuer.key_len > issuer_der.len - issuer.key_start {
+        return false
+      }
+      return p384_ecdsa_verify_der(
+        issuer_der[issuer.key_start..issuer.key_start + issuer.key_len],
+        tbs,
+        sig,
+      )
+    }
+    if issuer.key_alg == X509KeyAlg.Ed25519 {
+      if child.sig_alg != X509SigAlg.Ed25519 {
+        return false
+      }
+      if issuer.key_len != 32 {
+        return false
+      }
+      if sig.len != 64 {
+        return false
+      }
+      if issuer.key_start > issuer_der.len {
+        return false
+      }
+      if 32 > issuer_der.len - issuer.key_start {
+        return false
+      }
+      return Ed25519.verify(issuer_der[issuer.key_start..issuer.key_start + 32], tbs, sig)
+    }
+    if issuer.key_alg == X509KeyAlg.Rsa {
+      if issuer.rsa_n_start > issuer_der.len or
+        issuer.rsa_n_len > issuer_der.len - issuer.rsa_n_start {
+        return false
+      }
+      if issuer.rsa_e_start > issuer_der.len or
+        issuer.rsa_e_len > issuer_der.len - issuer.rsa_e_start {
+        return false
+      }
+      let n_b = issuer_der[issuer.rsa_n_start..issuer.rsa_n_start + issuer.rsa_n_len]
+      let e_b = issuer_der[issuer.rsa_e_start..issuer.rsa_e_start + issuer.rsa_e_len]
+      if child.sig_alg == X509SigAlg.RsaPkcs1Sha256 {
+        return Rsa.verify_pkcs1v15_sha256(n_b, e_b, tbs, sig)
+      }
+      if child.sig_alg == X509SigAlg.RsaPkcs1Sha384 {
+        return Rsa.verify_pkcs1v15_sha384(n_b, e_b, tbs, sig)
+      }
+      if child.sig_alg == X509SigAlg.RsaPssSha256 {
+        return Rsa.verify_pss_sha256(n_b, e_b, tbs, sig)
+      }
+      if child.sig_alg == X509SigAlg.RsaPssSha384 {
+        return Rsa.verify_pss_sha384(n_b, e_b, tbs, sig)
+      }
+      return false
+    }
+    false
+  }
+
+  /// Verify a TLS 1.3 `CertificateVerify` signature (RFC 8446 §4.4.3) against a parsed leaf cert.
+  pub fn verify_tls13_cert_verify(
+    leaf_der: Slice<u8>,
+    leaf: X509Cert,
+    sig_scheme: u16,
+    msg: Slice<u8>,
+    sig: Slice<u8>,
+  ) -> bool {
+    if sig_scheme == 0x0403 and leaf.key_alg == X509KeyAlg.EcP256 {
+      if leaf.key_start > leaf_der.len or leaf.key_len > leaf_der.len - leaf.key_start {
+        return false
+      }
+      return P256.ecdsa_verify_der(
+        leaf_der[leaf.key_start..leaf.key_start + leaf.key_len],
+        msg,
+        sig,
+      )
+    }
+    if sig_scheme == 0x0503 and leaf.key_alg == X509KeyAlg.EcP384 {
+      if leaf.key_start > leaf_der.len or leaf.key_len > leaf_der.len - leaf.key_start {
+        return false
+      }
+      return p384_ecdsa_verify_der(
+        leaf_der[leaf.key_start..leaf.key_start + leaf.key_len],
+        msg,
+        sig,
+      )
+    }
+    if sig_scheme == 0x0807 and leaf.key_alg == X509KeyAlg.Ed25519 {
+      if leaf.key_len != 32 {
+        return false
+      }
+      if sig.len != 64 {
+        return false
+      }
+      if leaf.key_start > leaf_der.len {
+        return false
+      }
+      if 32 > leaf_der.len - leaf.key_start {
+        return false
+      }
+      return Ed25519.verify(leaf_der[leaf.key_start..leaf.key_start + 32], msg, sig)
+    }
+    if leaf.key_alg == X509KeyAlg.Rsa {
+      if leaf.rsa_n_start > leaf_der.len or leaf.rsa_n_len > leaf_der.len - leaf.rsa_n_start {
+        return false
+      }
+      if leaf.rsa_e_start > leaf_der.len or leaf.rsa_e_len > leaf_der.len - leaf.rsa_e_start {
+        return false
+      }
+      let n_b = leaf_der[leaf.rsa_n_start..leaf.rsa_n_start + leaf.rsa_n_len]
+      let e_b = leaf_der[leaf.rsa_e_start..leaf.rsa_e_start + leaf.rsa_e_len]
+      if sig_scheme == 0x0804 {
+        return Rsa.verify_pss_sha256(n_b, e_b, msg, sig)
+      }
+      if sig_scheme == 0x0805 {
+        return Rsa.verify_pss_sha384(n_b, e_b, msg, sig)
+      }
+      if sig_scheme == 0x0401 {
+        return Rsa.verify_pkcs1v15_sha256(n_b, e_b, msg, sig)
+      }
+      if sig_scheme == 0x0501 {
+        return Rsa.verify_pkcs1v15_sha384(n_b, e_b, msg, sig)
+      }
+    }
+    false
+  }
+
+  /// Verify an RFC 8737 `TLS-ALPN-01` challenge certificate against `domain` and
+  /// `expected_digest32`:
+  /// checks strict DER syntax, critical `id-pe-acmeIdentifier`, SAN match, self-signature, and
+  /// digest equality.
+  pub fn verify_acme_alpn01(
+    cert_der: Slice<u8>,
+    domain: Slice<u8>,
+    expected_digest: Slice<u8>,
+  ) -> bool
+    requires expected_digest.len == 32
+  {
+    match X509.parse_cert(cert_der) {
+      Err(_) => false
+      Ok(cert) => {
+        if not cert.has_acme_id or not cert.acme_id_critical {
+          return false
+        }
+        if not X509.cert_matches_host(cert_der, cert, domain) {
+          return false
+        }
+        if not X509.verify_cert_signature(cert_der, cert, cert_der, cert) {
+          return false
+        }
+        let cd = cert.acme_digest
+        if cd.len != 32 {
+          return false
+        }
+        Secret.ct_eq_slice_declassify(cd, expected_digest)
+      }
+    }
+  }
+
+  /// Compute the 32-byte SHA-256 fingerprint of a certificate's DER `SubjectPublicKeyInfo`
+  /// (RFC 7469 / fleet mTLS SPKI pinning).
+  pub fn spki_sha256(der: Slice<u8>, cert: X509Cert) -> [u8; 32]? {
+    if cert.spki_start > cert.spki_end or cert.spki_end > der.len {
+      return None
+    }
+    let h = Sha256.hash(der[cert.spki_start..cert.spki_end])
+    if h.len != 32 {
+      return None
+    }
+    Some(h)
+  }
+
+  /// Current Unix wall-clock seconds via `clock_gettime(CLOCK_REALTIME)` (Linux) or
+  /// `gettimeofday` (Darwin). Returns `0` on clock failure so certificate validation fails closed.
+  pub fn now_unix_s() -> u64 {
+    var ts: [u64; 2] = [0, 0]
+    let r = sys_clock_gettime(SYS_CLOCK_REALTIME, slice_mut_ptr(&ts[..]))
+    if r == 0 { ts[0] } else { 0 }
+  }
+
+  fn b64_flush4(q: [u8; 4], pads: usize, mut out: Slice<u8>, out_pos: usize) -> usize?
+    requires q.len == 4
+    requires pads <= 2
+    requires out_pos <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures bound: match result {
+      Some(np) => np <= out.len
+      None => true
+    }
+  {
+    let olen = out.len
+    let b0_hi = q[0] << 2
+    let b0_lo = q[1] >> 4
+    if pads == 0 {
+      if out_pos + 3 > olen {
+        return None
+      }
+      let q1_lo = q[1] & 15
+      let b1_hi = q1_lo << 4
+      let b1_lo = q[2] >> 2
+      let q2_lo = q[2] & 3
+      let b2_hi = q2_lo << 6
+      out[out_pos] = b0_hi | b0_lo
+      out[out_pos + 1] = b1_hi | b1_lo
+      out[out_pos + 2] = b2_hi | q[3]
+      return Some(out_pos + 3)
+    }
+    if pads == 1 {
+      if out_pos + 2 > olen {
+        return None
+      }
+      let q1_lo = q[1] & 15
+      let b1_hi = q1_lo << 4
+      let b1_lo = q[2] >> 2
+      out[out_pos] = b0_hi | b0_lo
+      out[out_pos + 1] = b1_hi | b1_lo
+      return Some(out_pos + 2)
+    }
+    if out_pos + 1 > olen {
+      return None
+    }
+    out[out_pos] = b0_hi | b0_lo
+    Some(out_pos + 1)
+  }
+
+  /// Decode Base64 text (skipping ASCII whitespace `\r`, `\n`, ` `, `\t`) into `out`, returning
+  /// byte count.
+  fn b64_decode_ws(src: Slice<u8>, mut out: Slice<u8>) -> usize?
+    ensures len_eq: out.len == old(out).len
+    ensures bound: match result {
+      Some(n) => n <= out.len
+      None => true
+    }
+  {
+    let olen = out.len
+    var q: [u8; 4] = [0, 0, 0, 0]
+    var qlen: usize = 0
+    var pads: usize = 0
+    var out_pos: usize = 0
+    let n = src.len
+    for i in 0..n
+        invariant hi: out.len == olen and out_pos <= olen and qlen <= 4 and pads <= 2 and q.len == 4 {
+      let b = src[i]
+      if b == 32 or b == 9 or b == 10 or b == 13 {
+        ()
+      } else if b == b'=' {
+        if pads >= 2 {
+          return None
+        }
+        pads += 1
+        if qlen < 4 {
+          q[qlen] = 0
+          qlen += 1
+        }
+      } else {
+        if pads > 0 {
+          return None
+        }
+        let s = Base64.decode_sextet_std_raw(b)
+        if s >= 64 {
+          return None
+        }
+        if qlen < 4 {
+          q[qlen] = s
+          qlen += 1
+        }
+      }
+      if qlen == 4 {
+        match X509.b64_flush4(q, pads, &out, out_pos) {
+          None => {
+            return None
+          }
+          Some(np) => {
+            out_pos = np
+            qlen = 0
+          }
+        }
+      }
+    }
+    if qlen != 0 {
+      return None
+    }
+    Some(out_pos)
+  }
+
+  /// Find the first occurrence of `needle` in `hay[start..]`.
+  pub fn find_subslice(hay: Slice<u8>, start: usize, needle: Slice<u8>) -> usize?
+    requires start <= hay.len
+    ensures bound: match result {
+      Some(idx) => start <= idx and idx + needle.len <= hay.len
+      None => true
+    }
+  {
+    let n = hay.len
+    let m = needle.len
+    if m == 0 or m > n - start {
+      return None
+    }
+    let lim: usize = n - m + 1
+    var i: usize = start
+    while i < lim
+        invariant hi: start <= i and
+          i <= lim and lim + m == n + 1 and hay.len == n and needle.len == m
+        decreases lim - i {
+      if X509.bytes_eq(hay[i..i + m], needle) {
+        return Some(i)
+      }
+      i += 1
+    }
+    None
+  }
+
+  /// Decode one Base64 DER certificate string into an owned `Vec<u8>`.
+  fn decode_b64_cert(b64: Slice<u8>) -> Vec<u8>? ! Alloc {
+    var buf: [u8; 4096] = [0; 4096]
+    if buf.len != 4096 {
+      return None
+    }
+    match X509.b64_decode_ws(b64, &buf[..]) {
+      None => None
+      Some(n) => {
+        if n == 0 {
+          return None
+        }
+        var v: Vec<u8> = Vec.with_capacity(n)
+        Vec.extend_from_slice(&v, buf[0..n])
+        Some(v)
+      }
+    }
+  }
+}
+
+/// Trust store holding trusted root CA DER certificates and recording which source loaded them.
+pub struct TrustStore {
+  certs: Vec<Vec<u8>>
+  source: TrustSource
+}
+
+impl TrustStore {
+  /// Create an empty `TrustStore` tagged with `source`.
+  pub fn empty(source: TrustSource) -> TrustStore = { certs: Vec.new(), source }
+
+  /// Return the number of trusted root CA certificates in `store`.
+  pub fn count(self) -> usize = self.certs.len
+
+  fn push_b64_root(mut self, b64: str) ! Alloc {
+    match X509.decode_b64_cert(b64.as_bytes) {
+      Some(der) => self.certs.push(der)
+      None => ()
+    }
+  }
+}
+
+struct X509PemBlock {
+  start: usize
+  end: usize
+  next_pos: usize
+}
+
+impl X509 {
+  @[allow(match_simplifiable)]
+  fn pem_next_block(pem: Slice<u8>, pos: usize) -> X509PemBlock?
+    requires pos <= pem.len
+    ensures bound: match result {
+      Some(b) => b.start <= b.end and b.end <= b.next_pos and b.next_pos <= pem.len
+      None => true
+    }
+  {
+    let begin_m = "-----BEGIN CERTIFICATE-----"
+    let end_m = "-----END CERTIFICATE-----"
+    let bm = begin_m.as_bytes
+    let em = end_m.as_bytes
+    match X509.find_subslice(pem, pos, bm) {
+      None => None
+      Some(b_idx) => {
+        let body_start = b_idx + bm.len
+        match X509.find_subslice(pem, body_start, em) {
+          None => None
+          Some(e_idx) => Some({ start: body_start, end: e_idx, next_pos: e_idx + em.len })
+        }
+      }
+    }
+  }
+}
+
+impl TrustStore {
+  /// Parse all `-----BEGIN CERTIFICATE-----` blocks from a PEM bundle buffer into a `TrustStore`.
+  fn from_pem_bytes(pem: Slice<u8>, source: TrustSource) -> TrustStore ! Alloc {
+    var store = TrustStore.empty(source)
+    var pos: usize = 0
+    var done = false
+    var iters: usize = 0
+    while pos < pem.len and not done and iters < 512
+        invariant hp: pos <= pem.len and iters <= 512
+        decreases 512 - iters {
+      match X509.pem_next_block(pem, pos) {
+        None => {
+          done = true
+        }
+        Some(blk) => {
+          match X509.decode_b64_cert(pem[blk.start..blk.end]) {
+            Some(der) => store.certs.push(der)
+            None => ()
+          }
+          pos = blk.next_pos
+        }
+      }
+      iters += 1
+    }
+    store
+  }
+}
+
+impl X509 {
+  /// Read an entire file (up to 1 MiB) via OS-portable `sys_openat`/`sys_read`/`sys_close`
+  /// (Linux `openat` and macOS `libSystem.B.dylib` `_open`) into a `Vec<u8>`.
+  pub fn read_file_vec(path: Slice<u8>) -> Vec<u8>? ! Alloc {
+    if path.is_empty or path.len >= 4095 or X509.contains_byte(path, 0) {
+      return None
+    }
+    var pbuf: [u8; 4096] = [0; 4096]
+    if pbuf.len != 4096 {
+      return None
+    }
+    let plen = path.len
+    for i in 0..plen
+        invariant hi: pbuf.len == 4096 and path.len == plen and plen < 4095 {
+      pbuf[i] = path[i]
+    }
+    pbuf[plen] = 0
+    let fd_i = sys_openat(SYS_AT_FDCWD, slice_ptr(pbuf[0..plen + 1]), SYS_O_RDONLY, 0)
+    if fd_i < 0 {
+      return None
+    }
+    let fd_u = fd_i as u64
+    var out: Vec<u8> = Vec.new()
+    var chunk: [u8; 8192] = [0; 8192]
+    if chunk.len != 8192 {
+      let _ = sys_close(fd_u)
+      return None
+    }
+    let cptr = slice_mut_ptr(&chunk[..])
+    var done = false
+    var iters: usize = 0
+    while not done and iters < 128
+        invariant hc: chunk.len == 8192 and iters <= 128
+        decreases 128 - iters {
+      let n = sys_read(fd_u, cptr, 8192)
+      if n <= 0 or n > 8192 {
+        done = true
+      } else {
+        let nu = n as usize
+        Vec.extend_from_slice(&out, chunk[0..nu])
+      }
+      iters += 1
+    }
+    let _ = sys_close(fd_u)
+    Some(out)
+  }
+
+  fn find_nul(buf: Slice<u8>, start: usize) -> usize
+    requires start <= buf.len
+    ensures bound: start <= result and result <= buf.len
+  {
+    let n = buf.len
+    var i = start
+    while i < n and buf[i] != 0
+        invariant hi: start <= i and i <= n and buf.len == n
+        decreases n - i {
+      i += 1
+    }
+    i
+  }
+
+  /// Read an environment variable portably: `libSystem.B.dylib` `_getenv` on macOS,
+  /// `/proc/self/environ` on Linux.
+  fn getenv(name: Slice<u8>) -> Vec<u8>? ! Alloc {
+    if name.is_empty or name.len >= 4095 or X509.contains_byte(name, 0) {
+      return None
+    }
+    if Sys.is_darwin() {
+      var cnm: [u8; 4096] = [0; 4096]
+      if cnm.len != 4096 {
+        return None
+      }
+      let nlen = name.len
+      for i in 0..nlen
+          invariant hi: cnm.len == 4096 and name.len == nlen and nlen < 4095 {
+        if name[i] == b'=' {
+          return None
+        }
+        cnm[i] = name[i]
+      }
+      cnm[nlen] = 0
+      let p = linux_syscall6(SYS_DARWIN_GETENV, slice_ptr(cnm[0..nlen + 1]), 0, 0, 0, 0, 0)
+      if p <= 0 {
+        return None
+      }
+      let up = p as% u64
+      var out: Vec<u8> = Vec.new()
+      var k: usize = 0
+      while k < 4096
+          decreases 4096 - k {
+        let b = raw_load_u8(up +% (k as u64))
+        if b == 0 {
+          break
+        }
+        out.push(b)
+        k += 1
+      }
+      return Some(out)
+    }
+    let proc_env = "/proc/self/environ"
+    match X509.read_file_vec(proc_env.as_bytes) {
+      None => None
+      Some(buf) => {
+        let n = buf.len
+        let klen = name.len
+        var pos: usize = 0
+        var steps: usize = 0
+        while pos < n and steps < 512
+            invariant hp: pos <= n and buf.len == n and steps <= 512
+            decreases 512 - steps {
+          let end_i = X509.find_nul(buf, pos)
+          let elen = end_i - pos
+          if elen > klen and buf[pos + klen] == b'=' and X509.bytes_eq(buf[pos..pos + klen], name) {
+            var val: Vec<u8> = Vec.with_capacity(elen - klen - 1)
+            Vec.extend_from_slice(&val, buf[pos + klen + 1..end_i])
+            return Some(val)
+          }
+          pos = if end_i < n { end_i + 1 } else { n }
+          steps += 1
+        }
+        None
+      }
+    }
+  }
+}
+
+impl TrustStore {
+  /// Load a PEM CA bundle from a filesystem path.
+  pub fn from_pem_file(path: Slice<u8>, source: TrustSource) -> TrustStore? ! Alloc {
+    match X509.read_file_vec(path) {
+      None => None
+      Some(data) => {
+        let st = TrustStore.from_pem_bytes(data, source)
+        if st.certs.is_empty { None } else { Some(st) }
+      }
+    }
+  }
+
+  /// Build the embedded `.rodata` WebPKI fallback trust store (12 real top WebPKI root CAs).
+  /// Works with zero filesystem dependencies (suitable for minimal containers).
+  pub fn embedded_only() -> TrustStore ! Alloc {
+    var st = TrustStore.empty(TrustSource.EmbeddedFallback)
+    TrustStore.push_b64_root(&st, X509.ROOT_ISRG_X1)
+    TrustStore.push_b64_root(&st, X509.ROOT_ISRG_X2)
+    TrustStore.push_b64_root(&st, X509.ROOT_DIGICERT_G2)
+    TrustStore.push_b64_root(&st, X509.ROOT_DIGICERT_G3)
+    TrustStore.push_b64_root(&st, X509.ROOT_GTS_R1)
+    TrustStore.push_b64_root(&st, X509.ROOT_GTS_R4)
+    TrustStore.push_b64_root(&st, X509.ROOT_AMAZON_1)
+    TrustStore.push_b64_root(&st, X509.ROOT_SSLCOM_RSA)
+    TrustStore.push_b64_root(&st, X509.ROOT_SSLCOM_TLS_2022)
+    TrustStore.push_b64_root(&st, X509.ROOT_SECTIGO_R46)
+    TrustStore.push_b64_root(&st, X509.ROOT_USERTRUST_RSA)
+    TrustStore.push_b64_root(&st, X509.ROOT_GLOBALSIGN_R3)
+    st
+  }
+
+  /// Smarter-Than-Ecosystem Hybrid Trust Store:
+  /// 1. Honors `SSL_CERT_FILE` if set and readable (corporate proxies / K8s private CAs).
+  ///    If `SSL_CERT_FILE` points to a missing/empty file (e.g. `FROM scratch`), falls back cleanly
+  ///    to the embedded WebPKI roots.
+  /// 2. Checks the macOS system root bundle (`/etc/ssl/cert.pem`) first on Darwin, and the
+  ///    standard Linux paths (`/etc/ssl/certs/ca-certificates.crt`,
+  ///    `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/ssl/cert.pem`) on Linux.
+  /// 3. If no OS bundle exists (`FROM scratch` container), seamlessly loads the 12 embedded `.rodata`
+  ///    WebPKI root CAs so outbound HTTPS works out of the box.
+  pub fn system_or_embedded() -> TrustStore ! Alloc {
+    let env_key = "SSL_CERT_FILE"
+    if let Some(p) = X509.getenv(env_key.as_bytes) {
+      return TrustStore.from_pem_file(p, TrustSource.EnvFile) ?: TrustStore.embedded_only()
+    }
+    let darwin_paths: [str; 3] = [
+      "/etc/ssl/cert.pem",
+      "/etc/ssl/certs/ca-certificates.crt",
+      "/etc/pki/tls/certs/ca-bundle.crt",
+    ]
+    let linux_paths: [str; 3] = [
+      "/etc/ssl/certs/ca-certificates.crt",
+      "/etc/pki/tls/certs/ca-bundle.crt",
+      "/etc/ssl/cert.pem",
+    ]
+    let paths = if Sys.is_darwin() { darwin_paths } else { linux_paths }
+    for path in paths {
+      if let Some(st) = TrustStore.from_pem_file(path.as_bytes, TrustSource.SystemOs) {
+        return st
+      }
+    }
+    TrustStore.embedded_only()
+  }
+}
+
+impl X509 {
+  /// Verify `now_unix_s > 0` and `cert.not_before <= now_unix_s <= cert.not_after`, failing closed
+  /// with `NotYetValid` or `Expired` when the system clock is unavailable (`0`) or out of range.
+  fn check_time_valid(cert: X509Cert, now_unix_s: u64) -> Result<Unit, X509Error> {
+    if now_unix_s == 0 or now_unix_s < cert.not_before {
+      return Err(X509Error.NotYetValid)
+    }
+    if now_unix_s > cert.not_after {
+      return Err(X509Error.Expired)
+    }
+    Ok()
+  }
+
+  fn check_ca_constraints(issuer: X509Cert, intermediates_below: usize) -> Result<Unit, X509Error> {
+    if not issuer.is_ca {
+      return Err(X509Error.NotACa)
+    }
+    if issuer.has_ku and not issuer.ku_cert_sign {
+      return Err(X509Error.KeyUsageViolation)
+    }
+    if issuer.has_path_len and intermediates_below > issuer.path_len {
+      return Err(X509Error.PathLenExceeded)
+    }
+    Ok()
+  }
+
+  fn issuer_matches_subject(
+    child_der: Slice<u8>,
+    child: X509Cert,
+    parent_der: Slice<u8>,
+    parent: X509Cert,
+  ) -> bool {
+    if child.issuer_start > child.issuer_end or child.issuer_end > child_der.len {
+      return false
+    }
+    if parent.subject_start > parent.subject_end or parent.subject_end > parent_der.len {
+      return false
+    }
+    X509.bytes_eq(
+      child_der[child.issuer_start..child.issuer_end],
+      parent_der[parent.subject_start..parent.subject_end],
+    )
+  }
+
+  /// Check if `cur_der`/`cur_cert` is directly signed by any trusted root in `store`.
+  fn signed_by_trust_store(
+    cur_der: Slice<u8>,
+    cur_cert: X509Cert,
+    store: TrustStore,
+    intermediates_below: usize,
+    now_unix_s: u64,
+  ) -> bool {
+    let n = store.certs.len
+    for i in 0..n
+        invariant hi: store.certs.len == n {
+      let rder = store.certs[i]
+      match X509.parse_cert(rder) {
+        Err(_) => ()
+        Ok(rcert) => {
+          if X509.issuer_matches_subject(cur_der, cur_cert, rder, rcert) {
+            match X509.check_time_valid(rcert, now_unix_s) {
+              Err(_) => ()
+              Ok(()) => {
+                match X509.check_ca_constraints(rcert, intermediates_below) {
+                  Err(_) => ()
+                  Ok(()) => {
+                    if X509.verify_cert_signature(cur_der, cur_cert, rder, rcert) {
+                      return true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    false
+  }
+
+  fn find_next_issuer(
+    chain: Vec<Vec<u8>>,
+    cur_idx: usize,
+    cur_cert: X509Cert,
+    depth: usize,
+    now_unix_s: u64,
+  ) -> Result<(usize, X509Cert), X509Error>
+    requires cur_idx < chain.len
+    ensures bound: match result {
+      Ok((idx, _)) => idx < chain.len
+      Err(_) => true
+    }
+  {
+    let clen = chain.len
+    let cur_der = chain[cur_idx]
+    var last_err = X509Error.UntrustedRoot
+    for j in 1..clen
+        invariant hj: chain.len == clen and cur_idx < clen {
+      if j != cur_idx {
+        let pder = chain[j]
+        match X509.parse_cert(pder) {
+          Err(_) => ()
+          Ok(pcert) => {
+            if X509.issuer_matches_subject(cur_der, cur_cert, pder, pcert) {
+              match X509.check_time_valid(pcert, now_unix_s) {
+                Err(te) => {
+                  last_err = te
+                }
+                Ok(()) => {
+                  match X509.check_ca_constraints(pcert, depth) {
+                    Err(ce) => {
+                      last_err = ce
+                    }
+                    Ok(()) => {
+                      if X509.verify_cert_signature(cur_der, cur_cert, pder, pcert) {
+                        return Ok((j, pcert))
+                      } else {
+                        last_err = X509Error.InvalidSignature
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    Err(last_err)
+  }
+
+  /// Verify a complete X.509v3 certificate chain `chain[0..k]` (`chain[0]` = leaf, `chain[1..]` =
+  /// intermediates)
+  /// against `store`, `hostname`, and `now_unix_s`. Returns the parsed leaf `X509Cert` on success.
+  pub fn verify_chain(
+    chain: Vec<Vec<u8>>,
+    store: TrustStore,
+    hostname: Slice<u8>,
+    now_unix_s: u64,
+  ) -> Result<X509Cert, X509Error> {
+    let clen = chain.len
+    if clen == 0 {
+      return Err(X509Error.EmptyChain)
+    }
+    if clen > 8 {
+      return Err(X509Error.ChainTooLong)
+    }
+    let leaf_der = chain[0]
+    match X509.parse_cert(leaf_der) {
+      Err(e) => Err(e)
+      Ok(leaf_cert) => {
+        match X509.check_time_valid(leaf_cert, now_unix_s) {
+          Err(e) => {
+            return Err(e)
+          }
+          Ok(()) => ()
+        }
+        if not hostname.is_empty and not X509.cert_matches_host(leaf_der, leaf_cert, hostname) {
+          return Err(X509Error.HostnameMismatch)
+        }
+        var cur_idx: usize = 0
+        var cur_cert = leaf_cert
+        var depth: usize = 0
+        while depth < 8
+            invariant hd: depth <= 8 and cur_idx < clen and chain.len == clen
+            decreases 8 - depth {
+          let cur_der = chain[cur_idx]
+          if X509.signed_by_trust_store(cur_der, cur_cert, store, depth, now_unix_s) {
+            return Ok(leaf_cert)
+          }
+          match X509.find_next_issuer(chain, cur_idx, cur_cert, depth, now_unix_s) {
+            Err(e) => {
+              return Err(e)
+            }
+            Ok((next_idx, next_cert)) => {
+              cur_idx = next_idx
+              cur_cert = next_cert
+            }
+          }
+          depth += 1
+        }
+        Err(X509Error.ChainTooLong)
+      }
+    }
+  }
+
+  /// Embedded WebPKI Root CA: ISRG Root X1
+  const ROOT_ISRG_X1: str = "MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAwTzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2VhcmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygch77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6UA5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sWT8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyHB5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UCB5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUvKBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWnOlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTnjh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbwqHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CIrU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkqhkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZLubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KKNFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7UrTkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdCjNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVcoyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPAmRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57demyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc="
+
+  /// Embedded WebPKI Root CA: ISRG Root X2
+  const ROOT_ISRG_X2: str = "MIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00MDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBTZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW+1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9ItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZIzj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdWtL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1/q4AaOeMSQ+2b1tbFfLn"
+
+  /// Embedded WebPKI Root CA: DigiCert Global Root G2
+  const ROOT_DIGICERT_G2: str = "MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBhMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBHMjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQq2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5WztCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQvIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4NeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NGFdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ918rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTepLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTflMrY="
+
+  /// Embedded WebPKI Root CA: DigiCert Global Root G3
+  const ROOT_DIGICERT_G3: str = "MIICPzCCAcWgAwIBAgIQBVVWvPJepDU1w6QP1atFcjAKBggqhkjOPQQDAzBhMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBHMzAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVTMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5jb20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEczMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE3afZu4q4C/sLfyHS8L6+c/MzXRq8NOrexpu80JX28MzQC7phW1FGfp4tn+6OYwwX7Adw9c+ELkCDnOg/QW07rdOkFFk2eJ0DQ+4QE2xy3q6Ip6FrtUPOZ9wj/wMco+I+o0IwQDAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUs9tIpPmhxdiuNkHMEWNpYim8S8YwCgYIKoZIzj0EAwMDaAAwZQIxAK288mw/EkrRLTnDCgmXc/SINoyIJ7vmiI1Qhadj+Z4y3maTD/HMsQmP3Wyr+mt/oAIwOWZbwmSNuJ5Q3KjVSaLtx9zRSX8XAbjIho9OjIgrqJqpisXRAL34VOKa5Vt8sycX"
+
+  /// Embedded WebPKI Root CA: GTS Root R1
+  const ROOT_GTS_R1: str = "MIIFVzCCAz+gAwIBAgINAgPlk28xsBNJiGuiFzANBgkqhkiG9w0BAQwFADBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjEwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAwWjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjEwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQC2EQKLHuOhd5s73L+UPreVp0A8of2C+X0yBoJx9vaMf/vo27xqLpeXo4xL+Sv2sfnOhB2x+cWX3u+58qPpvBKJXqeqUqv4IyfLpLGcY9vXmX7wCl7raKb0xlpHDU0QM+NOsROjyBhsS+z8CZDfnWQpJSMHobTSPS5g4M/SCYe7zUjwTcLCeoiKu7rPWRnWr4+wB7CeMfGCwcDfLqZtbBkOtdh+JhpFAz2weaSUKK0PfyblqAj+lug8aJRT7oM6iCsVlgmy4HqMLnXWnOunVmSPlk9orj2XwoSPwLxAwAtcvfaHszVsrBhQf4TgTM2S0yDpM7xSma8ytSmzJSq0SPly4cpk9+aCEI3oncKKiPo4Zor8Y/kB+Xj9e1x3+naH+uzfsQ55lVe0vSbv1gHR6xYKu44LtcXFilWr06zqkUspzBmkMiVOKvFlRNACzqrOSbTqn3yDsEB750Orp2yjj32JgfpMpf/VjsPOS+C12LOORc92wO1AK/1TD7Cn1TsNsYqiA94xrcx36m97PtbfkSIS5r762DL8EGMUUXLeXdYWk70paDPvOmbsB4om3xPXV2V4J95eSRQAogB/mqghtqmxlbCluQ0WEdrHbEg8QOB+DVrNVjzRlwW5y0vtOUucxD/SVRNuJLDWcfr0wbrM7Rv1/oFB2ACYPTrIrnqYNxgFlQIDAQABo0IwQDAOBgNVHQ8BAf8EBAMCAYYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQU5K8rJnEaK0gnhS9SZizv8IkTcT4wDQYJKoZIhvcNAQEMBQADggIBAJ+qQibbC5u+/x6Wki4+omVKapi6Ist9wTrYggoGxval3sBOh2Z5ofmmWJyq+bXmYOfg6LEeQkEzCzc9zolwFcq1JKjPa7XSQCGYzyI0zzvFIoTgxQ6KfF2I5DUkzps+GlQebtuyh6f88/qBVRRiClmpIgUxPoLW7ttXNLwzldMXG+gnoot7TiYaelpkttGsN/H9oPM47HLwEXWdyzRSjeZ2axfG34arJ45JK3VmgRAhpuo+9K4l/3wV3s6MJT/KYnAK9y8JZgfIPxz88NtFMN9iiMG1D53Dn0reWVlHxYciNuaCp+0KueIHoI17eko8cdLiA6EfMgfdG+RCzgwARWGAtQsgWSl4vflVy2PFPEz0tv/bal8xa5meLMFrUKTX5hgUvYU/Z6tGn6D/Qqc6f1zLXbBwHSs09dR2CQzreExZBfMzQsNhFRAbd03OIozUhfJFfbdT6u9AWpQKXCBfTkBdYiJ23//OYb2MI3jSNwLgjt7RETeJ9r/tSQdirpLsQBqvFAnZ0E6yove+7u7Y/9waLd64NnHi/Hm3lCXRSHNboTXns5lndcEZOitHTtNCjv0xyBZm2tIMPNuzjsmhDYAPexZ3FL//2wmUspO8IFgV6dtxQ/PeEMMA3KgqlbbC1j+Qa3bbbP6MvPJwNQzcmRk13NfIRmPVNnGuV/u3gm3c"
+
+  /// Embedded WebPKI Root CA: GTS Root R4
+  const ROOT_GTS_R4: str = "MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAwWjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyiQHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvRHYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD"
+
+  /// Embedded WebPKI Root CA: Amazon Root CA 1
+  const ROOT_AMAZON_1: str = "MIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsFADA5MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6b24gUm9vdCBDQSAxMB4XDTE1MDUyNjAwMDAwMFoXDTM4MDExNzAwMDAwMFowOTELMAkGA1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJvb3QgQ0EgMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALJ4gHHKeNXjca9HgFB0fW7Y14h29Jlo91ghYPl0hAEvrAIthtOgQ3pOsqTQNroBvo3bSMgHFzZM9O6II8c+6zf1tRn4SWiw3te5djgdYZ6k/oI2peVKVuRF4fn9tBb6dNqcmzU5L/qwIFAGbHrQgLKm+a/sRxmPUDgH3KKHOVj4utWp+UhnMJbulHheb4mjUcAwhmahRWa6VOujw5H5SNz/0egwLX0tdHA114gk957EWW67c4cX8jJGKLhD+rcdqsq08p8kDi1L93FcXmn/6pUCyziKrlA4b9v7LWIbxcceVOF34GfID5yHI9Y/QCB/IIDEgEw+OyQmjgSubJrIqg0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAYYwHQYDVR0OBBYEFIQYzIU07LwMlJQuCFmcx7IQTgoIMA0GCSqGSIb3DQEBCwUAA4IBAQCY8jdaQZChGsV2USggNiMOruYou6r4lK5IpDB/G/wkjUu0yKGX9rbxenDIU5PMCCjjmCXPI6T53iHTfIUJrU6adTrCC2qJeHZERxhlbI1Bjjt/msv0tadQ1wUsN+gDS63pYaACbvXy8MWy7Vu33PqUXHeeE6V/Uq2V8viTO96LXFvKWlJbYK8U90vvo/ufQJVtMVT8QtPHRh8jrdkPSHCa2XV4cdFyQzR1bldZwgJcJmApzyMZFo6IQ6XU5MsI+yMRQ+hDKXJioaldXgjUkK642M4UwtBV8ob2xJNDd2ZhwLnoQdeXeGADbkpyrqXRfboQnoZsG4q5WTP468SQvvG5"
+
+  /// Embedded WebPKI Root CA: SSL.com Root Certification Authority RSA
+  const ROOT_SSLCOM_RSA: str = "MIIF3TCCA8WgAwIBAgIIeyyb0xaAMpkwDQYJKoZIhvcNAQELBQAwfDELMAkGA1UEBhMCVVMxDjAMBgNVBAgMBVRleGFzMRAwDgYDVQQHDAdIb3VzdG9uMRgwFgYDVQQKDA9TU0wgQ29ycG9yYXRpb24xMTAvBgNVBAMMKFNTTC5jb20gUm9vdCBDZXJ0aWZpY2F0aW9uIEF1dGhvcml0eSBSU0EwHhcNMTYwMjEyMTczOTM5WhcNNDEwMjEyMTczOTM5WjB8MQswCQYDVQQGEwJVUzEOMAwGA1UECAwFVGV4YXMxEDAOBgNVBAcMB0hvdXN0b24xGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjExMC8GA1UEAwwoU1NMLmNvbSBSb290IENlcnRpZmljYXRpb24gQXV0aG9yaXR5IFJTQTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAPkP3aMrfcvQKv7sZ4Wm5y4bunfh4/WvpOz6Sl2RxFdHaxh3a3by/ZPkPQ/CFp4LZsNWlJ4Xg4XOVu/yFv0AYvUiCVToZRdOQbngT0aXqhvIuG5iXmmxX9sqAn78bMrzQdjt0Oj8P2FI7bADFB0QDksZ4LtO7IZl/zbzXmcCC52GVWH9ejjt/uIZALdvoVBidXQ8oPrIJZK0bnoix/geoeOy3ZExqysdBP+lSgQ36YWkMyv94tZVNHwZpEpox7Ko07fKoZOI68GXvIz5HdkihCR0xwQ9aqkpk8zruFvh/l8lqjRYyMEjVJ0bmBHDOJx+PYZspQ9AhnwC9FwCTyjLrnGfDzrIM/4RJTXq/LrFYD3ZfBjVsqnTdXgDciLKOsMf7yzlLqn6niy2UUb9rwPW6mBo6oUWNmuF6R7As93EJNyAKoFBbZQ+yODJgUEAnl6/f8UImKIYLEJAs/lvOCdLToD0PYFH4Ih86hzOtXVcUS4cK38acijnALXRdMbX5J+tB5O2UzU1/Dfkw/ZdFr4hc96SCvigY2q8lpJqPvi8ZVWb3vUNiSYE/CUapiVpy8JtynziWV+XrOvvLsi81xtZPCvM8hnIk2snYxnP/Okm+Mpxm3+T/jRnhE6Z6/yzeAkzcLpmpnbtG3PrGqUNxCITIJRWCk4sbE6x/c+cCbqiM+2HAgMBAAGjYzBhMB0GA1UdDgQWBBTdBAkHovV6fVJTEpKV7jiAJQ2mWTAPBgNVHRMBAf8EBTADAQH/MB8GA1UdIwQYMBaAFN0ECQei9Xp9UlMSkpXuOIAlDaZZMA4GA1UdDwEB/wQEAwIBhjANBgkqhkiG9w0BAQsFAAOCAgEAIBgRlCn7Jp0cHh5wYfGVcpNxJK1ok1iOMq8bs3AD/CUrdIWQPXhq9LmLpZc7tRiRux6n+UBbkflVma8eEdBcHadm47GUBwwyOabqG7B52B2ccETjit3E+ZUfijhDPwGFpUenPUayvOUiaPd7nNgsPgohyC0zrL/FgZkxdMF1ccW+sfAjRfSda/wZY52jvATGGAslu1OJD7OAUN5F7kR/q5R4ZJjT9ijdh9hwZXT7DrkT66cPYakylszeu+1jTBi7qUD3oFRuIIhxdRjqerQ0cuAjJ3dctpDqhiVAq+8zD8ufgr6iIPv2tS0a5sKFsXQP+8hlAqRSAUfdSSLBv9jra6x+3uxjMxW3IwiPxg+NQVrdjsW5j+VFP3jbutIbQLH+cU0/4IGiul607BXgk90IH37hVZkLId6Tngr75qNJvTYw/ud3sqB1l7UtgYgXZSD32pAAn8lSzDLKNXz1PQ/YK9f1JmzJBjSWFupwWRoyeXkLtoh/D1JIPb9s2KJELtFOt3JY04kTlf5Eq/jXixtunLwsoFvVagCvXzfh1foQC5ichucmj87w7G6KVwuA406ywKBjYZC6VWg3dGq2ktufoYYitmUnDuy2n0Jg5GfCtdpBC8TTi2EbvPofkSvXRAdeuims2cXp71NIWuuA8ShYIc2wBlX7Jz9TkHCpBB5XJ7k="
+
+  /// Embedded WebPKI Root CA: SSL.com TLS RSA Root CA 2022
+  const ROOT_SSLCOM_TLS_2022: str = "MIIFiTCCA3GgAwIBAgIQb77arXO9CEDii02+1PdbkTANBgkqhkiG9w0BAQsFADBOMQswCQYDVQQGEwJVUzEYMBYGA1UECgwPU1NMIENvcnBvcmF0aW9uMSUwIwYDVQQDDBxTU0wuY29tIFRMUyBSU0EgUm9vdCBDQSAyMDIyMB4XDTIyMDgyNTE2MzQyMloXDTQ2MDgxOTE2MzQyMVowTjELMAkGA1UEBhMCVVMxGDAWBgNVBAoMD1NTTCBDb3Jwb3JhdGlvbjElMCMGA1UEAwwcU1NMLmNvbSBUTFMgUlNBIFJvb3QgQ0EgMjAyMjCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBANCkCXJPQIgSYT41I57u9nTPL3tYPc48DRAokC+X94xI2KDYJbFMsBFMF3NQ0CJKY7uB0ylu1bUJPiYYf7ISf5OYt6/wNr/y7hienDtSxUcZXXTzZGbVXcdotL8bHAajvI9AI7YexoS9UcQbOcGV0insS657Lb85/bRi3pZ7QcacoOAGcvvwB5cJOYF0r/c0WRFXCsJbwST0MXMwgsadugL3PnxEX4MN8/HdIGkWCVDi1FW24IBydm5MR7d1VVm0U3TZlMZBrViKMWYPHqIbKUBOL9975hYsLfy/7PO0+r4Y9ptJ1O4Fbtk085zx7AGL0SDGD6C1vBdOSHtRwvzpXGk3R2azaPgVKPC506QVzFpPulJwoxJF3ca6TvvC0PeoUidtbnm1jPx7jMEWTO6Af77wdr5BUxIzrlo4QqvXDz5BjXYHMtWrifZOZ9mxQnUjbvPNQrL8VfVThxc7wDNY8VLS+YCk8OjwO4s4zKTGkH8PnP2L0aPP2oOnaclQNtVcBdIKQXTbYxE3waWglksejBYSd66UNHsef8JmAOSqg+qKkK3ONkRN0VHpvB/zagX9wHQfJRlAUW7qglFA35u5CCoGAtUjHBPW6dvbxrB6y3snm/vg1UYk7RBLY0ulBY+6uB0rpvqR4pJSvezrZ5dtmi2fgTIFZzL7SAg/2SW4BCUvAgMBAAGjYzBhMA8GA1UdEwEB/wQFMAMBAf8wHwYDVR0jBBgwFoAU+y437uOEeicuzRk1sTN8/9REQrkwHQYDVR0OBBYEFPsuN+7jhHonLs0ZNbEzfP/UREK5MA4GA1UdDwEB/wQEAwIBhjANBgkqhkiG9w0BAQsFAAOCAgEAjYlthEUY8U+zoO9opMAdrDC8Z2awms22qyIZZtM7QbUQnRC6cm4pJCAcAZli05bg4vsMQtfhWsSWTVTNj8pDU/0quOr4ZcoBwq1gaAafORpR2eCNJvkLTqVTJXojpBzOCBvfR4iyrT7gJ4eLSYwfqUdYe5byiB0YrrPRpgqU+tvT5TgKa3kSM/tKWTcWQA673vWJDPFs0/dRa1419dvAJuoSc06pkZCmF8NsLzjUo3KUQyxi4U5cMj29TH0ZR6LDSeeWP4+a0zvkEdiLA9z2tmBVGKaBUfPhqBVq6+AL8BQx1rmMRTqoENjwuSfr98t67wVylrXEj5ZzxOhWc5y8aVFjvO9nHEMaX3cZHxj4HCUp+UmZKbaSPaKDN7EgkaibMOlqbLQjk2UEqxHzDh1TJElTHaE/nUiSEeJ9DU/1172iWD54nR4fK/4huxoTtrEoZP2wAgDHbICivRZQIA9ygV/MlP+7mea6kMvq+cYMwq7FGc4zoWtcu358NFcXrfA/rs3qr5nsLFR+jM4uElZI7xc7P0peYNLcdDa8pUNjyw9bowJWCZ4kLOGGgYz+qxcs+sjiMho6/4UIyYOf8kpIEFR3N+2ivEC+5BB09+Rbu7nzifmPQdjH5FCQNYA+HLhNkNPU98OwoX6EyneSMSy4kLGCenROmxMmtNVQZlR4rmA="
+
+  /// Embedded WebPKI Root CA: Sectigo Public Server Authentication Root R46
+  const ROOT_SECTIGO_R46: str = "MIIFijCCA3KgAwIBAgIQdY39i658BwD6qSWn4cetFDANBgkqhkiG9w0BAQwFADBfMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTYwNAYDVQQDEy1TZWN0aWdvIFB1YmxpYyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gUm9vdCBSNDYwHhcNMjEwMzIyMDAwMDAwWhcNNDYwMzIxMjM1OTU5WjBfMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTYwNAYDVQQDEy1TZWN0aWdvIFB1YmxpYyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gUm9vdCBSNDYwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQCTvtU2UnXYASOgHEdCSe5jtrch/cSV1UgrJnwUUxDaef0rty2k1Cz66jLdScK5vQ9IPXtamFSvnl0xdE8H/FAh3aTPaE8bEmNtJZlMKpnzSDBh+oF8HqcIStw+KxwfGExxqjWMrfhu6DtK2eWUAtaJhBOqbchPM8xQljeSM9xfiOefVNlI8JhD1mb9nxc4Q8UBUQvX4yMPFF1bFOdLvt30yNoDN9HWOaEhUTCDsG3XME6WW5HwcCSrv0WBZEMNvSE6Lzzpng3LILVCJ8zab5vuZDCQOc2TZYEhMbUjUDM3IuM47fgxMMxF/mL50V0yeUKH32rMVhlATc6qu/m1dkmU8Sf4kaWD5QazYw6A3OASVYCmO2a0OYctyPDQ0RTp5A1NDvZdV3LFOxxHVp3i1fuBYYzMTYCQNFu31xR13NgESJ/AwSiItOkcyqex8Va3e0lMWeUgFaiEAin6OJRpmkkGj80feRQXEgyDet4fsZfu+Zd4KKTIRJLpfSYFplhym3kT2BFfrsU4YjRosoYwjviQYZ4ybPUHNs2iTG7sijbt8uaZFURww3y8nDnAtOFr94MlI1fZEoDlSfB1D++N6xybVCi0ITz8fAr/73trdf+LHaAZBav6+CuBQug4urv7qv094PPK306Xlynt8xhW6aWWrL3DkJiy4Pmi1KZHQ3xtzwIDAQABo0IwQDAdBgNVHQ4EFgQUVnNYZJX5khqwEioEYnmhQBWIIUkwDgYDVR0PAQH/BAQDAgGGMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEMBQADggIBAC9cmTz8Bl6MlC5w6tIyMY208FHVvArzZJ8HXtXBc2hkeqK5Duj5XYUtqDdFqij0lgVQYKlJfp/imTYpE0RHap1VIDzYm/EDMrraQKFz6oOht0SmDpkBm+S8f74TlH7Kph52gDY9hAaLMyZlbcp+nv4fjFg4exqDsQ+8FxG75gbMY/qB8oFM2gsQa6H61SilzwZAFv97fRheORKkU55+MkIQpiGRqRxOF3yEvJ+M0ejf5lG5Nkc/kLnHvALcWxxPDkjBJYOcCj+esQMzEhonrPcibCTRAUH4WAP+JWgiH5paPHxsnnVI84HxZmduTILA7rpXDhjvLpr3Etiga+kFpaHpaPi8TD8SHkXoUsCjvxInebnMMTzD9joiFgOgyY9mpFuiTdaBJQbpdqQACj7LzTWb4OE4y2BThihCQRxEV+ioratF4yUQvNs+ZUH7G6aXD+u5dHn5HrwdVw1Hr8Mvn4dGp+smWg9WY7ViYG4A++MnESLn/pmPNPW56MORcr3Ywx65LvKRRFHQV80MNNVIIb/bE/FmJUNS0nAiNs2fxBx1IK1jcmMGDw4nztJqDby1ORrp0XZ60Vzk50lJLVU3aPAaOpg+VBeHVOmmJ1CJeyAvP/+/oYtKR5j/K3tJPsMpRmAYQqszKbrAKbkTidOIijlBO8n9pu0f9GBj39ItVQGL"
+
+  /// Embedded WebPKI Root CA: USERTrust RSA Certification Authority
+  const ROOT_USERTRUST_RSA: str = "MIIF3jCCA8agAwIBAgIQAf1tMPyjylGoG7xkDjUDLTANBgkqhkiG9w0BAQwFADCBiDELMAkGA1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0plcnNleSBDaXR5MR4wHAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNVBAMTJVVTRVJUcnVzdCBSU0EgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkwHhcNMTAwMjAxMDAwMDAwWhcNMzgwMTE4MjM1OTU5WjCBiDELMAkGA1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0plcnNleSBDaXR5MR4wHAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNVBAMTJVVTRVJUcnVzdCBSU0EgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQCAEmUXNg7D2wiz0KxXDXbtzSfTTK1Qg2HiqiBNCS1kCdzOiZ/MPans9s/B3PHTsdZ7NygRK0faOca8Ohm0X6a9fZ2jY0K2dvKpOyuR+OJv0OwWIJAJPuLodMkYtJHUYmTbf6MG8YgYapAiPLz+E/CHFHv25B+O1ORRxhFnRghRy4YUVD+8M/5+bJz/Fp0YvVGONaanZshyZ9shZrHUm3gDwFA66Mzw3LyeTP6vBZY1H1dat//O+T23LLb2VN3I5xI6Ta5MirdcmrS3ID3KfyI0rn47aGYBROcBTkZTmzNg95S+UzeQc0PzMsNT79uq/nROacdrjGCT3sTHDN/hMq7MkztReJVni+49Vv4M0GkPGw/zJSZrM233bkf6c0Plfg6lZrEpfDKEY1WJxA3Bk1QwGROs0303p+tdOmw1XNtB1xLaqUkL39iAigmTYo61Zs8liM2EuLE/pDkP2QKe6xJMlXzzawWpXhaDzLhn4ugTncxbgtNMs+1b/97lc6wjOy0AvzVVdAlJ2ElYGn+SNuZRkg7zJn0cTRe8yexDJtC/QV9AqURE9JnnV4eeUB9XVKg+/XRjL7FQZQnmWEIuQxpMtPAlR1n6BB6T1CZGSlCBst6+eLf8ZxXhyVeEHg9j1uliutZfVS7qXMYoCAQlObgOK6nyTJccBz8NUvXt7y+CDwIDAQABo0IwQDAdBgNVHQ4EFgQUU3m/WqorSs9UgOHYm8Cd8rIDZsswDgYDVR0PAQH/BAQDAgEGMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEMBQADggIBAFzUfA3P9wF9QZllDHPFUp/L+M+ZBn8b2kMVn54CVVeWFPFSPCeHlCjtHzoBN6J2/FNQwISbxmtOuowhT6KOVWKR82kV2LyI48SqC/3vqOlLVSoGIG1VeCkZ7l8wXEskEVX/JJpuXior7gtNn3/3ATiUFJVDBwn7YKnuHKsSjKCaXqeYalltiz8I+8jRRa8YFWSQEg9zKC7F4iRO/Fjs8PRF/iKz6y+O0tlFYQXBl2+odnKPi4w2r78NBc5xjeambx9spnFixdjQg3IM8WcRiQycE0xyNN+81XHfqnHd4blsjDwSXWXavVcStkNr/+XeTWYRUc+ZruwXtuhxkYzeSf7dNXGiFSeUHM9h4ya7b6NnJSFd5t0dCy5oGzuCr+yDZ4XUmFF0sbmZgIn/f3gZXHlKYC6SQK5MNyosycdiyA5d9zZbyuAlJQG03RoHnHcAP9Dc1ew91Pq7P8yF1m9/qS3fuQL39ZeatTXaw2ewh0qpKJ4jjv9cJ2vhsE/zB+4ALtRZh8tSQZXq9EfX7mRBVXyNWQKV3WKdwrnuWih0hKWbt5DHDAff9Yk2dDLWKMGwsAvgnEzDHNb842m1R0aBL6KCq9NjRHDEjf8tM7qtj3u1cIiuPhnPQCjY/MiQu12ZIvVS5ljFH4gxQ+6IHdfGjjxDah2nGN59PRbxYvnKkKj9"
+
+  /// Embedded WebPKI Root CA: GlobalSign Root CA - R3
+  const ROOT_GLOBALSIGN_R3: str = "MIIDXzCCAkegAwIBAgILBAAAAAABIVhTCKIwDQYJKoZIhvcNAQELBQAwTDEgMB4GA1UECxMXR2xvYmFsU2lnbiBSb290IENBIC0gUjMxEzARBgNVBAoTCkdsb2JhbFNpZ24xEzARBgNVBAMTCkdsb2JhbFNpZ24wHhcNMDkwMzE4MTAwMDAwWhcNMjkwMzE4MTAwMDAwWjBMMSAwHgYDVQQLExdHbG9iYWxTaWduIFJvb3QgQ0EgLSBSMzETMBEGA1UEChMKR2xvYmFsU2lnbjETMBEGA1UEAxMKR2xvYmFsU2lnbjCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAMwldpB5BngiFvXAg7aEyiie/QV2EcWtiHL8RgJDx7KKnQRfJMsuS+FggkbhUqsMgUdwbN1k0ev1LKMPgj0MK66X17YUhhB5uzsTgHeMCOFJ0mpiLx9e+pZo34knlTifBtc+ycsmWQ1z3rDI6SYOgxXG71uL0gRgykmmKPZpO/bLyCiR5Z2KYVc3rHQU3HTgOu5yLy6c+9C7v/U9AOEGM+iCK65TpjoWc4zdQQ4gOsC0p6Hpsk+QLjJg6VfLuQSSaGjlOCZgdbKfd/+RFO+uIEn8rUAVSNECMWEZXriX7613t2Saer9fwRPvm2L7DWzgVGkWqQPabumDk3F2xmmFghcCAwEAAaNCMEAwDgYDVR0PAQH/BAQDAgEGMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0OBBYEFI/wS3+oLkUkrk1Q+mOai97i3Ru8MA0GCSqGSIb3DQEBCwUAA4IBAQBLQNvAUKr+yAzv95ZURUm7lgAJQayzE4aGKAczymvmdLm6AC2upArT9fHxD4q/c2dKg8dEe3jgr25sbwMpjjM5RcOO5LlXbKr8EpbsU8Yt5CRsuZRj+9xTaGdWPoO4zzUhw8lo/s7awlOqzJCK6fBdRoyV3XpYKBovHd7NADdBj+1EbddTKJd+82cEHhXXipa0095MJ6RMG3NzdvQXmcIfeg7jLQitChws/zyrVQ4PkX4268NXSb7hLi18YIvDQVETI53O9zJrlAGomecsMx86OyXShkDOOyyGeMlhLxS67ttVb9+E7gUJTb0o2HLO02JQZR7rkpeDMdmztcpHWD9f"
+}
+
+test "ASN.1 DER TLV parsing edge cases: short, long-form, indefinite, non-canonical, and truncated" {
+  let ok_short: [u8; 5] = [0x04, 0x03, b'a', b'b', b'c']
+  match Der.read_tlv(ok_short, 0) {
+    Err(_) => assert(false)
+    Ok(t) => {
+      assert_eq(t.tag, 0x04)
+      assert_eq(t.hdr_len, 2)
+      assert_eq(t.val_start, 2)
+      assert_eq(t.val_len, 3)
+      assert_eq(t.next_pos, 5)
+    }
+  }
+  var ok_long: [u8; 131] = [0; 131]
+  ok_long[0] = 0x04
+  ok_long[1] = 0x81
+  ok_long[2] = 0x80
+  match Der.read_tlv(ok_long, 0) {
+    Err(_) => assert(false)
+    Ok(t) => {
+      assert_eq(t.hdr_len, 3)
+      assert_eq(t.val_len, 128)
+      assert_eq(t.next_pos, 131)
+    }
+  }
+  let indef: [u8; 4] = [0x30, 0x80, 0x00, 0x00]
+  match Der.read_tlv(indef, 0) {
+    Err(e) => assert_eq(e, X509Error.DerIndefiniteLength)
+    Ok(_) => assert(false)
+  }
+  let nonmin: [u8; 8] = [0x04, 0x81, 0x05, 1, 2, 3, 4, 5]
+  match Der.read_tlv(nonmin, 0) {
+    Err(e) => assert_eq(e, X509Error.DerNonCanonicalLength)
+    Ok(_) => assert(false)
+  }
+  let lead_zero: [u8; 4] = [0x04, 0x82, 0x00, 0x80]
+  match Der.read_tlv(lead_zero, 0) {
+    Err(e) => assert_eq(e, X509Error.DerNonCanonicalLength)
+    Ok(_) => assert(false)
+  }
+  let too_wide: [u8; 7] = [0x04, 0x85, 0x01, 0x00, 0x00, 0x00, 0x00]
+  match Der.read_tlv(too_wide, 0) {
+    Err(e) => assert_eq(e, X509Error.DerLengthOverflow)
+    Ok(_) => assert(false)
+  }
+  let high_tag: [u8; 3] = [0x1f, 0x01, 0x00]
+  match Der.read_tlv(high_tag, 0) {
+    Err(e) => assert_eq(e, X509Error.DerBadTag)
+    Ok(_) => assert(false)
+  }
+  let trunc: [u8; 4] = [0x04, 0x05, 0xaa, 0xbb]
+  match Der.read_tlv(trunc, 0) {
+    Err(e) => assert_eq(e, X509Error.DerTruncated)
+    Ok(_) => assert(false)
+  }
+}
+
+test "X.509 RFC 6125 wildcard hostname matching and time validation" {
+  assert X509.dns_pattern_matches("Example.COM".as_bytes, "example.com".as_bytes)
+  assert X509.dns_pattern_matches("*.a.com".as_bytes, "foo.a.com".as_bytes)
+  assert not X509.dns_pattern_matches("*.a.com".as_bytes, "x.y.a.com".as_bytes)
+  assert not X509.dns_pattern_matches("*.a.com".as_bytes, "a.com".as_bytes)
+  assert not X509.dns_pattern_matches("*.com".as_bytes, "foo.com".as_bytes)
+  assert not X509.dns_pattern_matches("f*.a.com".as_bytes, "foo.a.com".as_bytes)
+  var c = X509Cert.empty(0)
+  c.not_before = 1000
+  c.not_after = 2000
+  assert_ok(X509.check_time_valid(c, 1500))
+  assert_eq(X509.check_time_valid(c, 999), Err(X509Error.NotYetValid))
+  assert_eq(X509.check_time_valid(c, 2001), Err(X509Error.Expired))
+  c.not_before = 0
+  assert_eq(X509.check_time_valid(c, 0), Err(X509Error.NotYetValid))
+  assert_ne(X509.now_unix_s(), 1795900000u64)
+}
+
+test "X.509 embedded root parsing, SPKI hashing, and PEM trust store loading" {
+  match X509.decode_b64_cert(X509.ROOT_ISRG_X1.as_bytes) {
+    None => assert(false)
+    Some(der) => {
+      match X509.parse_cert(der) {
+        Err(_) => assert(false)
+        Ok(cert) => {
+          assert cert.is_ca
+          assert_eq(cert.key_alg, X509KeyAlg.Rsa)
+          assert_eq(cert.sig_alg, X509SigAlg.RsaPkcs1Sha256)
+          assert cert.not_before < cert.not_after
+          match X509.spki_sha256(der, cert) {
+            None => assert(false)
+            Some(pin) => assert_eq(pin.len, 32)
+          }
+        }
+      }
+    }
+  }
+  var pem: Vec<u8> = Vec.with_capacity(1024)
+  Vec.extend_from_slice(&pem, "comment\n-----BEGIN CERTIFICATE-----\n".as_bytes)
+  Vec.extend_from_slice(&pem, X509.ROOT_ISRG_X2.as_bytes)
+  Vec.extend_from_slice(&pem, "\n-----END CERTIFICATE-----\n".as_bytes)
+  let store = TrustStore.from_pem_bytes(pem, TrustSource.CustomPem)
+  assert_eq(TrustStore.count(store), 1)
+  assert_eq(store.source, TrustSource.CustomPem)
+  let empty_store = TrustStore.from_pem_bytes("not a pem".as_bytes, TrustSource.CustomPem)
+  assert_eq(TrustStore.count(empty_store), 0)
+  let empty_path: [u8; 0] = []
+  let nul_path: [u8; 4] = [b'a', 0, b'b', b'c']
+  assert_none(X509.read_file_vec(empty_path))
+  assert_none(X509.read_file_vec(nul_path))
+}
+
+test "X.509 EcP384 (secp384r1) SPKI parsing, curve membership, and DER signature checks" {
+  let p384_roots: [str; 3] = [X509.ROOT_ISRG_X2, X509.ROOT_DIGICERT_G3, X509.ROOT_GTS_R4]
+  for root_b64 in p384_roots {
+    match X509.decode_b64_cert(root_b64.as_bytes) {
+      None => assert(false)
+      Some(der) => {
+        match X509.parse_cert(der) {
+          Err(_) => assert(false)
+          Ok(cert) => {
+            assert cert.is_ca
+            assert_eq(cert.key_alg, X509KeyAlg.EcP384)
+            assert_eq(cert.sig_alg, X509SigAlg.EcdsaSha384)
+            assert_eq(cert.key_len, 97)
+            let pub_xy = der[cert.key_start..cert.key_start + cert.key_len]
+            assert_eq(pub_xy[0], 0x04)
+            let qx = u384_from_be_bytes(pub_xy[1..49])
+            let qy = u384_from_be_bytes(pub_xy[49..97])
+            assert p384_is_on_curve(qx, qy)
+            let bad_y: [u64; 6] = [qy[0] +% 1, qy[1], qy[2], qy[3], qy[4], qy[5]]
+            assert not p384_is_on_curve(qx, bad_y)
+            let sig = der[cert.sig_start..cert.sig_end]
+            assert_some(p384_parse_der_sig(sig))
+            let wrong_alg_cert = { ...cert, sig_alg: X509SigAlg.EcdsaSha256 }
+            assert not X509.verify_cert_signature(der, wrong_alg_cert, der, cert)
+            let bad_sig: [u8; 4] = [0x30, 0x02, 0x02, 0x00]
+            assert not X509.verify_tls13_cert_verify(der, cert, 0x0503, "msg".as_bytes, bad_sig)
+          }
+        }
+      }
+    }
+  }
+  let g = P384Jac.generator()
+  let g2 = g.double()
+  let g2_add = P384Jac.add(g, g)
+  assert u384_eq(g2.x, g2_add.x)
+  assert u384_eq(g2.y, g2_add.y)
+  assert u384_eq(g2.z, g2_add.z)
+}

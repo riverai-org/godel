@@ -1,0 +1,1605 @@
+//! Persistent futex-parked work-stealing thread pool and safe typed data-parallel
+//! combinators (`Par.for_each_index`, `Par.map`, `Par.map_index`,
+//! `Par.for_each_with_scratch`, `Par.map_with_scratch`, and context-passing variants).
+//!
+//! - **Persistent pool**: Lazily spawns up to `N` background OS worker threads once
+//!   per process (with demand-paged `256 MiB` virtual stacks so untouched pages cost
+//!   zero physical RSS) and parks idle workers on per-worker cache-line-aligned futex
+//!   words. Back-to-back stages wake in microseconds without repeated `clone`/`mmap`/
+//!   `munmap` overhead.
+//! - **Caller participation**: The calling thread always steals chunks alongside the
+//!   background workers; `n <= 1`, `max_workers <= 1`, interpreter mode (`tcb_self()
+//!   == 0`), and comptime (`clock_ns() == 0`) execute 100% inline with zero sync.
+//! - **Re-entrancy & fork safety**: Nested `Par.*` calls from inside a pool worker
+//!   execute inline via TLS guard (`PAR_TLS_IN_WORKER`); concurrent external callers
+//!   contending on `POOL_BUSY` fall back to scoped workers; `sys_getpid()` detects
+//!   `fork()` children and reinitializes cleanly.
+//!
+//! ```godel
+//! import std.par.{Par}
+//!
+//! test "Par.map squares elements in index order" {
+//!   let xs: [u64; 4] = [2, 3, 4, 5]
+//!   let out = Par.map(xs[..], 4, x => x *% x)
+//!   assert_eq(out.len, 4)
+//!   assert_eq(out[0], 4)
+//!   assert_eq(out[3], 25)
+//! }
+//! ```
+module std.par
+import std.slice.*
+import std.sync.{
+  Send,
+  Share,
+  atomic_cas_u32,
+  atomic_fetch_add_u32,
+  atomic_fetch_add_u64,
+  atomic_load_u32,
+  atomic_store_u32,
+  clock_ns,
+  cpu_relax,
+  dmb_ish,
+  fn_addr_u64,
+  futex_wait,
+  futex_wake,
+  jit_call2,
+  raw_alloc,
+  raw_free,
+  raw_load_u64,
+  raw_store_u64,
+  slice_mut_ptr,
+  slice_ptr,
+  tcb_self,
+  thread_join,
+  thread_spawn,
+  vec_from_raw,
+  vec_into_raw,
+}
+import std.sys.{sys_getpid}
+import std.vec.*
+
+// Reserved TCB TLS slots `[1632..1648)` inside the 2048-byte TCB:
+// - Strictly after `TASK_TLS_LAST_SLABS_FREED = 1624` (`std/task.gl`) and before
+//   `NET_TLS_FORCE_FALLBACK = 1648` (`std/net_fiber.gl`).
+// - Strictly `< 1664` so it never collides with `x86_64-linux` `XraRetSpill`
+//   (`[1664..2048)` in `godelc/codegen/x86_64.gl`), and `>= 1536` so Darwin
+//   pthread-exit TLS cleanup (`[1536..2048)` in `godelc/codegen/macho64.gl`) clears it.
+const PAR_TLS_POOL: u64 = 1632
+const PAR_TLS_IN_WORKER: u64 = 1640
+
+// Pool capacity and stack geometry.
+const PAR_MAX_BG_WORKERS: usize = 63
+const PAR_MAX_TOTAL_WORKERS: usize = 64
+const PAR_WORKER_STACK: u64 = 268435456
+const PAR_FALLBACK_STACK: u64 = 67108864
+const PAR_WORKER_STRIDE: u64 = 64
+const PAR_POOL_BYTES: u64 = 256
+const PAR_WORKER_SPIN_ITERS: u32 = 2048
+const PAR_CALLER_SPIN_ITERS: u32 = 128
+
+// Pool control-block byte offsets (cache-line separated).
+const POOL_NUM_BG: u64 = 0
+const POOL_PID: u64 = 8
+const POOL_DISPATCH_OK: u64 = 16
+const POOL_WS_PTR: u64 = 24
+const POOL_BUSY: u64 = 64
+const POOL_ACTIVE_BG: u64 = 72
+const POOL_FN_PTR: u64 = 80
+const POOL_BASE_ARG: u64 = 88
+const POOL_STRIDE: u64 = 96
+const POOL_DONE_BG: u64 = 128
+const POOL_CALLER_PARKED: u64 = 132
+
+// Per-worker cache-line slot byte offsets (`PAR_WORKER_STRIDE = 64`).
+const W_POOL: u64 = 0
+const W_ID: u64 = 8
+const W_EPOCH: u64 = 16
+const W_PARKED: u64 = 20
+const W_HANDLE: u64 = 24
+const W_READY: u64 = 32
+
+/// Persistent work-stealing parallel execution combinators.
+pub struct Par {
+}
+
+/// Shared lock-free work-stealing index counter passed to `Par.steal_workers_ctx` workers.
+pub struct ParCounter {
+  addr: u64
+  local: u64
+} deriving(Copy, Eq, Clone)
+
+impl ParCounter {
+  /// Atomically claim the next `grain` indices, returning the starting index.
+  /// On native targets uses hardware `atomic_fetch_add_u64`; in interpreter mode
+  /// (`tcb_self() == 0`) advances sequentially via `mut self`.
+  pub fn next(mut self, grain: usize) -> usize {
+    let step = if grain == 0 { 1u64 } else { grain as u64 }
+    if tcb_self() != 0 {
+      atomic_fetch_add_u64(self.addr, step) as usize
+    } else {
+      let cur = self.local
+      self.local = cur +% step
+      cur as usize
+    }
+  }
+}
+
+fn par_probe_indirect(slot_ptr: u64) -> Unit {
+  if slot_ptr != 0 { raw_store_u64(slot_ptr, 1) }
+}
+
+fn par_check_indirect_dispatch() -> bool {
+  var probe: [u64; 1] = [0]
+  let pp = slice_mut_ptr(&probe[..])
+  let fp = fn_addr_u64(par_probe_indirect, 1)
+  if fp == 0 {
+    return false
+  }
+  let _ = jit_call2(fp, pp, 0)
+  probe[0] == 1
+}
+
+fn par_plan_workers(n: usize, max_workers: usize, grain: usize) -> usize
+  requires grain >= 1
+  ensures ge_one: result >= 1
+  ensures le_max: result <= PAR_MAX_TOTAL_WORKERS
+{
+  if n <= 1 or max_workers <= 1 {
+    return 1
+  }
+  let chunks = (n - 1) / grain + 1
+  if chunks <= 1 {
+    return 1
+  }
+  let lim0 = if max_workers < chunks { max_workers } else { chunks }
+  if lim0 > PAR_MAX_TOTAL_WORKERS { PAR_MAX_TOTAL_WORKERS } else { lim0 }
+}
+
+fn par_in_worker_raw() -> u64 {
+  let tcb = tcb_self()
+  if tcb != 0 { raw_load_u64(tcb +% PAR_TLS_IN_WORKER) } else { 0 }
+}
+
+fn par_set_in_worker(val: u64) -> Unit {
+  let tcb = tcb_self()
+  if tcb != 0 { raw_store_u64(tcb +% PAR_TLS_IN_WORKER, val) }
+}
+
+fn par_in_worker() -> bool = par_in_worker_raw() != 0
+
+fn par_worker_wait_epoch(wp: u64, my_ep: u32) -> u32 {
+  var cur_ep = atomic_load_u32(wp +% W_EPOCH)
+  if cur_ep == my_ep {
+    var sp: u32 = 0
+    while sp < PAR_WORKER_SPIN_ITERS and cur_ep == my_ep
+        decreases PAR_WORKER_SPIN_ITERS - sp {
+      cpu_relax()
+      cur_ep = atomic_load_u32(wp +% W_EPOCH)
+      sp += 1
+    }
+  }
+  for _ in 0u64..u64.max {
+    if cur_ep != my_ep {
+      break
+    }
+    atomic_store_u32(wp +% W_PARKED, 1)
+    dmb_ish()
+    cur_ep = atomic_load_u32(wp +% W_EPOCH)
+    if cur_ep == my_ep {
+      let _ = futex_wait(wp +% W_EPOCH, my_ep)
+      cur_ep = atomic_load_u32(wp +% W_EPOCH)
+    }
+    atomic_store_u32(wp +% W_PARKED, 0)
+  }
+  cur_ep
+}
+
+fn par_worker_main(wp: u64) -> Unit {
+  let pool = raw_load_u64(wp +% W_POOL)
+  let wid = raw_load_u64(wp +% W_ID)
+  let tcb = tcb_self()
+  if tcb != 0 { raw_store_u64(tcb +% PAR_TLS_IN_WORKER, 1) }
+  atomic_store_u32(wp +% W_READY, 1)
+  var my_ep: u32 = 0
+  for _ in 0u64..u64.max {
+    my_ep = par_worker_wait_epoch(wp, my_ep)
+    dmb_ish()
+    let fn_ptr = raw_load_u64(pool +% POOL_FN_PTR)
+    if fn_ptr == 0 {
+      break
+    }
+    let base_arg = raw_load_u64(pool +% POOL_BASE_ARG)
+    let stride = raw_load_u64(pool +% POOL_STRIDE)
+    let w_arg = base_arg +% (wid +% 1) *% stride
+    let _ = jit_call2(fn_ptr, w_arg, 0)
+    let active_bg = raw_load_u64(pool +% POOL_ACTIVE_BG) as% u32
+    let prev = atomic_fetch_add_u32(pool +% POOL_DONE_BG, 1)
+    dmb_ish()
+    if prev +% 1 == active_bg and atomic_load_u32(pool +% POOL_CALLER_PARKED) != 0 {
+      let _ = futex_wake(pool +% POOL_DONE_BG, 1)
+    }
+  }
+  if tcb != 0 { raw_store_u64(tcb +% PAR_TLS_IN_WORKER, 0) }
+}
+
+fn par_pool_alloc(pid: u64) -> u64 {
+  let pool = raw_alloc(PAR_POOL_BYTES, 64)
+  if pool == 0 {
+    return 0
+  }
+  for k in 0..32 { raw_store_u64(pool +% (k as u64) *% 8, 0) }
+  let ws_bytes = (PAR_MAX_BG_WORKERS as u64) *% PAR_WORKER_STRIDE
+  let ws = raw_alloc(ws_bytes, 64)
+  if ws == 0 {
+    raw_free(pool, PAR_POOL_BYTES, 64)
+    return 0
+  }
+  let ws_words = PAR_MAX_BG_WORKERS * 8
+  for k in 0..ws_words { raw_store_u64(ws +% (k as u64) *% 8, 0) }
+  let ok = par_check_indirect_dispatch()
+  raw_store_u64(pool +% POOL_PID, pid)
+  raw_store_u64(pool +% POOL_DISPATCH_OK, if ok { 1 } else { 0 })
+  raw_store_u64(pool +% POOL_WS_PTR, ws)
+  pool
+}
+
+fn par_pool_grow(pool: u64, want_bg: usize) -> Unit {
+  let cap_bg = if want_bg > PAR_MAX_BG_WORKERS { PAR_MAX_BG_WORKERS } else { want_bg }
+  let cur_bg = raw_load_u64(pool +% POOL_NUM_BG) as usize
+  if cap_bg <= cur_bg {
+    return
+  }
+  let ws = raw_load_u64(pool +% POOL_WS_PTR)
+  var spawned = cur_bg
+  for w in cur_bg..cap_bg {
+    let wp = ws +% (w as u64) *% PAR_WORKER_STRIDE
+    raw_store_u64(wp +% W_POOL, pool)
+    raw_store_u64(wp +% W_ID, w as u64)
+    atomic_store_u32(wp +% W_EPOCH, 0)
+    atomic_store_u32(wp +% W_PARKED, 0)
+    atomic_store_u32(wp +% W_READY, 0)
+    let h = thread_spawn(par_worker_main, wp, PAR_WORKER_STACK)
+    if h == 0 {
+      break
+    }
+    raw_store_u64(wp +% W_HANDLE, h)
+    spawned += 1
+  }
+  raw_store_u64(pool +% POOL_NUM_BG, spawned as u64)
+}
+
+fn par_ensure_pool(need_bg: usize) -> u64 {
+  let tcb = tcb_self()
+  if tcb == 0 or clock_ns() == 0 {
+    return 0
+  }
+  if raw_load_u64(tcb +% PAR_TLS_IN_WORKER) != 0 {
+    return 0
+  }
+  let pid = sys_getpid() as% u64
+  var pool = raw_load_u64(tcb +% PAR_TLS_POOL)
+  if pool != 0 and raw_load_u64(pool +% POOL_PID) != pid {
+    raw_store_u64(tcb +% PAR_TLS_POOL, 0)
+    pool = 0
+  }
+  if pool == 0 {
+    pool = par_pool_alloc(pid)
+    if pool == 0 {
+      return 0
+    }
+    raw_store_u64(tcb +% PAR_TLS_POOL, pool)
+  }
+  if raw_load_u64(pool +% POOL_DISPATCH_OK) != 0 and
+    need_bg > 0 and atomic_cas_u32(pool +% POOL_BUSY, 0, 1) == 0 {
+    par_pool_grow(pool, need_bg)
+    atomic_store_u32(pool +% POOL_BUSY, 0)
+  }
+  pool
+}
+
+fn par_pool_launch(pool: u64, use_bg: usize, fn_ptr: u64, base_arg: u64, stride: u64) -> Unit {
+  raw_store_u64(pool +% POOL_ACTIVE_BG, use_bg as u64)
+  raw_store_u64(pool +% POOL_FN_PTR, fn_ptr)
+  raw_store_u64(pool +% POOL_BASE_ARG, base_arg)
+  raw_store_u64(pool +% POOL_STRIDE, stride)
+  atomic_store_u32(pool +% POOL_DONE_BG, 0)
+  atomic_store_u32(pool +% POOL_CALLER_PARKED, 0)
+  dmb_ish()
+  let ws = raw_load_u64(pool +% POOL_WS_PTR)
+  for w in 0..use_bg {
+    let wp = ws +% (w as u64) *% PAR_WORKER_STRIDE
+    let cur_ep = atomic_load_u32(wp +% W_EPOCH)
+    atomic_store_u32(wp +% W_EPOCH, cur_ep +% 1)
+  }
+  dmb_ish()
+  for w in 0..use_bg {
+    let wp = ws +% (w as u64) *% PAR_WORKER_STRIDE
+    if atomic_load_u32(wp +% W_PARKED) != 0 {
+      let _ = futex_wake(wp +% W_EPOCH, 1)
+    }
+  }
+}
+
+fn par_pool_wait_done(pool: u64, use_bg: usize) -> Unit {
+  let target = use_bg as% u32
+  var d = atomic_load_u32(pool +% POOL_DONE_BG)
+  if d < target {
+    var sp: u32 = 0
+    while sp < PAR_CALLER_SPIN_ITERS and d < target
+        decreases PAR_CALLER_SPIN_ITERS - sp {
+      cpu_relax()
+      d = atomic_load_u32(pool +% POOL_DONE_BG)
+      sp += 1
+    }
+  }
+  for _ in 0u64..u64.max {
+    if d >= target {
+      break
+    }
+    atomic_store_u32(pool +% POOL_CALLER_PARKED, 1)
+    dmb_ish()
+    d = atomic_load_u32(pool +% POOL_DONE_BG)
+    if d < target {
+      let _ = futex_wait(pool +% POOL_DONE_BG, d)
+      d = atomic_load_u32(pool +% POOL_DONE_BG)
+    }
+    atomic_store_u32(pool +% POOL_CALLER_PARKED, 0)
+  }
+  dmb_ish()
+}
+
+fn par_run_scoped(nw: usize, worker: u64 -> Unit ! e, base_arg: u64, stride: u64) -> Unit ! e {
+  if nw == 0 {
+    return
+  }
+  if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+    let prev = par_in_worker_raw()
+    par_set_in_worker(1)
+    defer { par_set_in_worker(prev) }
+    if stride == 0 {
+      worker(base_arg)
+    } else {
+      for w in 0..nw { worker(base_arg +% (w as u64) *% stride) }
+    }
+    return
+  }
+  let cap_w = if nw > PAR_MAX_TOTAL_WORKERS { PAR_MAX_TOTAL_WORKERS } else { nw }
+  var handles: [u64; 64] = [0; 64]
+  var unspawned: [usize; 64] = [0; 64]
+  var spawned: usize = 0
+  var n_unspawned: usize = 0
+  for w in 1..cap_w {
+    let w_arg = base_arg +% (w as u64) *% stride
+    let h = thread_spawn(
+      (arg: u64) => {
+        par_set_in_worker(1)
+        defer { par_set_in_worker(0) }
+        worker(arg)
+      },
+      w_arg,
+      PAR_FALLBACK_STACK,
+    )
+    if h == 0 {
+      if stride != 0 and n_unspawned < 64 {
+        unspawned[n_unspawned] = w
+        n_unspawned += 1
+      }
+    } else if spawned < 64 {
+      handles[spawned] = h
+      spawned += 1
+    }
+  }
+  let fin_handles = handles
+  let prev = par_in_worker_raw()
+  defer {
+    par_set_in_worker(prev)
+    for h in fin_handles {
+      if h != 0 {
+        let _ = thread_join(h)
+      }
+    }
+    dmb_ish()
+  }
+  par_set_in_worker(1)
+  worker(base_arg)
+  for uw in unspawned {
+    if uw != 0 { worker(base_arg +% (uw as u64) *% stride) }
+  }
+  if stride != 0 and nw > cap_w {
+    for w in cap_w..nw { worker(base_arg +% (w as u64) *% stride) }
+  }
+}
+
+fn par_dispatch(nw: usize, worker: u64 -> Unit ! e, base_arg: u64, stride: u64) -> Unit ! e {
+  if nw == 0 {
+    return
+  }
+  if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+    let prev = par_in_worker_raw()
+    par_set_in_worker(1)
+    defer { par_set_in_worker(prev) }
+    if stride == 0 {
+      worker(base_arg)
+    } else {
+      for w in 0..nw { worker(base_arg +% (w as u64) *% stride) }
+    }
+    return
+  }
+  let cap_w = if nw > PAR_MAX_TOTAL_WORKERS { PAR_MAX_TOTAL_WORKERS } else { nw }
+  let need_bg = cap_w - 1
+  let pool = par_ensure_pool(need_bg)
+  if pool != 0 and
+    raw_load_u64(pool +% POOL_DISPATCH_OK) != 0 and atomic_cas_u32(pool +% POOL_BUSY, 0, 1) == 0 {
+    let fn_ptr = fn_addr_u64(worker, 1)
+    let avail_bg = raw_load_u64(pool +% POOL_NUM_BG) as usize
+    let use_bg = if need_bg <= avail_bg { need_bg } else { avail_bg }
+    if fn_ptr != 0 and use_bg > 0 and (stride == 0 or use_bg == need_bg) {
+      par_pool_launch(pool, use_bg, fn_ptr, base_arg, stride)
+      let prev = par_in_worker_raw()
+      defer {
+        par_set_in_worker(prev)
+        par_pool_wait_done(pool, use_bg)
+        atomic_store_u32(pool +% POOL_BUSY, 0)
+      }
+      par_set_in_worker(1)
+      worker(base_arg)
+      if stride != 0 and nw > cap_w {
+        for w in cap_w..nw { worker(base_arg +% (w as u64) *% stride) }
+      }
+      return
+    }
+    atomic_store_u32(pool +% POOL_BUSY, 0)
+  }
+  par_run_scoped(nw, worker, base_arg, stride)
+}
+
+impl Par {
+  /// Number of background OS worker threads currently parked in this process's persistent pool.
+  pub fn pool_workers() -> usize {
+    let tcb = tcb_self()
+    if tcb == 0 {
+      return 0
+    }
+    let pool = raw_load_u64(tcb +% PAR_TLS_POOL)
+    if pool == 0 {
+      return 0
+    }
+    if raw_load_u64(pool +% POOL_PID) != sys_getpid() as% u64 {
+      return 0
+    }
+    raw_load_u64(pool +% POOL_NUM_BG) as usize
+  }
+
+  /// Return `true` when executing on a `Par` worker thread (nested calls run inline).
+  pub fn is_in_worker() -> bool = par_in_worker()
+
+  /// Compute an adaptive chunk size (`>= 1`) yielding roughly `4 * workers` stealable chunks.
+  pub fn default_grain(n: usize, workers: usize) -> usize
+    ensures pos: result >= 1
+  {
+    let w = if workers > PAR_MAX_TOTAL_WORKERS { PAR_MAX_TOTAL_WORKERS } else { workers }
+    if w <= 1 or n <= w * 4 {
+      1
+    } else {
+      let g = n / (w * 4)
+      if g < 1 { 1 } else { g }
+    }
+  }
+
+  /// Gracefully stop and join all persistent pool workers for this thread's process.
+  /// Subsequent `Par.*` calls lazily recreate the pool on demand.
+  pub fn shutdown() -> Unit {
+    let tcb = tcb_self()
+    if tcb == 0 or par_in_worker() {
+      return
+    }
+    let pool = raw_load_u64(tcb +% PAR_TLS_POOL)
+    if pool == 0 {
+      return
+    }
+    if raw_load_u64(pool +% POOL_PID) != sys_getpid() as% u64 {
+      raw_store_u64(tcb +% PAR_TLS_POOL, 0)
+      return
+    }
+    if atomic_cas_u32(pool +% POOL_BUSY, 0, 1) != 0 {
+      return
+    }
+    let num_bg = raw_load_u64(pool +% POOL_NUM_BG) as usize
+    let ws = raw_load_u64(pool +% POOL_WS_PTR)
+    if num_bg > 0 {
+      raw_store_u64(pool +% POOL_FN_PTR, 0)
+      dmb_ish()
+      for w in 0..num_bg {
+        let wp = ws +% (w as u64) *% PAR_WORKER_STRIDE
+        let cur_ep = atomic_load_u32(wp +% W_EPOCH)
+        atomic_store_u32(wp +% W_EPOCH, cur_ep +% 1)
+      }
+      dmb_ish()
+      for w in 0..num_bg {
+        let wp = ws +% (w as u64) *% PAR_WORKER_STRIDE
+        if atomic_load_u32(wp +% W_PARKED) != 0 {
+          let _ = futex_wake(wp +% W_EPOCH, 1)
+        }
+      }
+      for w in 0..num_bg {
+        let wp = ws +% (w as u64) *% PAR_WORKER_STRIDE
+        let h = raw_load_u64(wp +% W_HANDLE)
+        if h != 0 {
+          let _ = thread_join(h)
+        }
+      }
+    }
+    raw_store_u64(tcb +% PAR_TLS_POOL, 0)
+    raw_free(ws, (PAR_MAX_BG_WORKERS as u64) *% PAR_WORKER_STRIDE, 64)
+    raw_free(pool, PAR_POOL_BYTES, 64)
+  }
+
+  /// Execute `nw` workers on the persistent pool (`nw - 1` parked threads + calling thread),
+  /// passing `arg` to each invocation of zero-capture `worker`.
+  pub fn run_workers(nw: usize, worker: u64 -> Unit ! e, arg: u64) -> Unit ! e {
+    par_dispatch(nw, worker, arg, 0)
+  }
+
+  /// Execute `nw` workers on the persistent pool where worker `w in 0..nw` receives
+  /// `base_arg + w * stride_bytes` (`w = 0` runs on the calling thread).
+  pub fn run_workers_strided(
+    nw: usize,
+    stride_bytes: u64,
+    base_arg: u64,
+    worker: u64 -> Unit ! e,
+  ) -> Unit ! e = par_dispatch(nw, worker, base_arg, stride_bytes)
+
+  /// Execute `nw` background workers on the persistent pool while running `poll()` on the
+  /// calling thread until all workers complete (for live progress UIs).
+  pub fn run_bg_workers_monitored(
+    nw: usize,
+    worker: u64 -> Unit ! e,
+    arg: u64,
+    poll: () -> Unit ! e,
+  ) -> Unit ! e {
+    if nw == 0 {
+      return
+    }
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      let prev = par_in_worker_raw()
+      par_set_in_worker(1)
+      defer { par_set_in_worker(prev) }
+      worker(arg)
+      return
+    }
+    let cap_bg = if nw > PAR_MAX_BG_WORKERS { PAR_MAX_BG_WORKERS } else { nw }
+    let pool = par_ensure_pool(cap_bg)
+    if pool != 0 and
+      raw_load_u64(pool +% POOL_DISPATCH_OK) != 0 and atomic_cas_u32(pool +% POOL_BUSY, 0, 1) == 0 {
+      let fn_ptr = fn_addr_u64(worker, 1)
+      let avail_bg = raw_load_u64(pool +% POOL_NUM_BG) as usize
+      let use_bg = if cap_bg <= avail_bg { cap_bg } else { avail_bg }
+      if fn_ptr != 0 and use_bg > 0 {
+        par_pool_launch(pool, use_bg, fn_ptr, arg, 0)
+        defer {
+          par_pool_wait_done(pool, use_bg)
+          atomic_store_u32(pool +% POOL_BUSY, 0)
+        }
+        let target = use_bg as% u32
+        for _ in 0u64..u64.max {
+          if atomic_load_u32(pool +% POOL_DONE_BG) >= target {
+            break
+          }
+          poll()
+        }
+        return
+      }
+      atomic_store_u32(pool +% POOL_BUSY, 0)
+    }
+    par_run_scoped(cap_bg, worker, arg, 0)
+  }
+
+  /// Launch `nw - 1` background pool workers executing `worker(arg)` while running `caller()`
+  /// concurrently on the calling thread, then help finish `worker(arg)` and wait for completion.
+  pub fn run_workers_with_caller(
+    nw: usize,
+    worker: u64 -> Unit ! e,
+    arg: u64,
+    caller: () -> a ! e,
+  ) -> a ! e {
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      let prev = par_in_worker_raw()
+      par_set_in_worker(1)
+      defer { par_set_in_worker(prev) }
+      let res = caller()
+      if nw >= 1 { worker(arg) }
+      return res
+    }
+    let cap_w = if nw > PAR_MAX_TOTAL_WORKERS { PAR_MAX_TOTAL_WORKERS } else { nw }
+    let need_bg = cap_w - 1
+    let pool = par_ensure_pool(need_bg)
+    if pool != 0 and
+      raw_load_u64(pool +% POOL_DISPATCH_OK) != 0 and atomic_cas_u32(pool +% POOL_BUSY, 0, 1) == 0 {
+      let fn_ptr = fn_addr_u64(worker, 1)
+      let avail_bg = raw_load_u64(pool +% POOL_NUM_BG) as usize
+      let use_bg = if need_bg <= avail_bg { need_bg } else { avail_bg }
+      if fn_ptr != 0 and use_bg > 0 {
+        par_pool_launch(pool, use_bg, fn_ptr, arg, 0)
+        let prev = par_in_worker_raw()
+        defer {
+          par_set_in_worker(prev)
+          par_pool_wait_done(pool, use_bg)
+          atomic_store_u32(pool +% POOL_BUSY, 0)
+        }
+        par_set_in_worker(1)
+        let res = caller()
+        worker(arg)
+        return res
+      }
+      atomic_store_u32(pool +% POOL_BUSY, 0)
+    }
+    let res = caller()
+    par_run_scoped(nw, worker, arg, 0)
+    res
+  }
+
+  /// Execute `body(i)` for every `i in 0..n` using dynamic work-stealing chunks of `grain`
+  /// across up to `max_workers` threads (calling thread + persistent pool workers).
+  /// `body` must be zero-capture (use `for_each_index_ctx` to pass shared read-only state).
+  pub fn for_each_index(
+    n: usize,
+    max_workers: usize,
+    grain: usize,
+    body: usize -> Unit ! e,
+  ) -> Unit ! e {
+    if n == 0 {
+      return
+    }
+    let g = if grain == 0 { 1 } else { grain }
+    let nw = par_plan_workers(n, max_workers, g)
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      for i in 0..n { body(i) }
+      return
+    }
+    var next_idx: [u64; 1] = [0]
+    var desc: [u64; 3] = [n as u64, g as u64, slice_mut_ptr(&next_idx[..])]
+    par_dispatch(
+      nw,
+      (dp: u64) => {
+        let len = raw_load_u64(dp) as usize
+        let step = raw_load_u64(dp +% 8) as usize
+        let np = raw_load_u64(dp +% 16)
+        for _ in 0..len {
+          let lo = atomic_fetch_add_u64(np, step as u64) as usize
+          if lo >= len {
+            break
+          }
+          let hi = if step > len - lo { len } else { lo + step }
+          for i in lo..hi { body(i) }
+        }
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_idx[0] +% desc[0]
+  }
+
+  /// Execute `body(ctx[0], i)` for every `i in 0..n` with shared read-only context `ctx`.
+  pub fn for_each_index_ctx<c>(
+    ctx: Slice<c>,
+    n: usize,
+    max_workers: usize,
+    grain: usize,
+    body: c -> usize -> Unit ! e,
+  )[Share<c>] -> Unit ! {Alloc | e}
+    requires has_ctx: ctx.len >= 1
+  {
+    if n == 0 {
+      return
+    }
+    let g = if grain == 0 { 1 } else { grain }
+    let nw = par_plan_workers(n, max_workers, g)
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      for i in 0..n { body(ctx[0], i) }
+      return
+    }
+    var next_idx: [u64; 1] = [0]
+    var desc: [u64; 4] = [slice_ptr(ctx), n as u64, g as u64, slice_mut_ptr(&next_idx[..])]
+    par_dispatch(
+      nw,
+      (dp: u64) => {
+        let cp = raw_load_u64(dp)
+        let len = raw_load_u64(dp +% 8) as usize
+        let step = raw_load_u64(dp +% 16) as usize
+        let np = raw_load_u64(dp +% 24)
+        let cv: Vec<c> = vec_from_raw(cp, 1, 1)
+        for _ in 0..len {
+          let lo = atomic_fetch_add_u64(np, step as u64) as usize
+          if lo >= len {
+            break
+          }
+          let hi = if step > len - lo { len } else { lo + step }
+          if not cv.is_empty {
+            for i in lo..hi { body(cv[0], i) }
+          }
+        }
+        let _ = vec_into_raw(cv)
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_idx[0] +% desc[0]
+  }
+
+  /// Parallel work-stealing loop over `0..n` with two zero-copy borrowed read-only slices `xs`
+  /// and `ys`.
+  pub fn for_each_index_with2<a, b>(
+    xs: Slice<a>,
+    ys: Slice<b>,
+    n: usize,
+    max_workers: usize,
+    grain: usize,
+    body: Slice<a> -> Slice<b> -> usize -> Unit ! e,
+  )[Share<a>][Share<b>] -> Unit ! {Alloc | e} {
+    if n == 0 {
+      return
+    }
+    let g = if grain == 0 { 1 } else { grain }
+    let nw = par_plan_workers(n, max_workers, g)
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      for i in 0..n { body(xs, ys, i) }
+      return
+    }
+    var next_idx: [u64; 1] = [0]
+    var desc: [u64; 7] = [
+      slice_ptr(xs),
+      xs.len as u64,
+      slice_ptr(ys),
+      ys.len as u64,
+      n as u64,
+      g as u64,
+      slice_mut_ptr(&next_idx[..]),
+    ]
+    par_dispatch(
+      nw,
+      (dp: u64) => {
+        let xp = raw_load_u64(dp)
+        let xl = raw_load_u64(dp +% 8)
+        let yp = raw_load_u64(dp +% 16)
+        let yl = raw_load_u64(dp +% 24)
+        let len = raw_load_u64(dp +% 32) as usize
+        let step = raw_load_u64(dp +% 40) as usize
+        let np = raw_load_u64(dp +% 48)
+        let xv: Vec<a> = vec_from_raw(xp, xl, xl)
+        let yv: Vec<b> = vec_from_raw(yp, yl, yl)
+        for _ in 0..len {
+          let lo = atomic_fetch_add_u64(np, step as u64) as usize
+          if lo >= len {
+            break
+          }
+          let hi = if step > len - lo { len } else { lo + step }
+          for i in lo..hi { body(xv[..], yv[..], i) }
+        }
+        let _ = vec_into_raw(yv)
+        let _ = vec_into_raw(xv)
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_idx[0] +% desc[0]
+  }
+
+  /// Parallel map over `xs`, returning `Vec<b>` in exact input index order
+  /// (`result.len == xs.len`).
+  pub fn map<a, b>(
+    xs: Slice<a>,
+    max_workers: usize,
+    f: a -> b ! e,
+  )[Share<a>][Send<b>] -> Vec<b> ! {Alloc | e}
+    ensures len_eq: result.len == xs.len
+  {
+    let n = xs.len
+    if n == 0 {
+      return Vec.new()
+    }
+    let nw = par_plan_workers(n, max_workers, 1)
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      var out: Vec<b> = Vec.with_capacity(n)
+      for i in 0..n
+          invariant hlen: out.len == i { out.push(f(xs[i])) }
+      return out
+    }
+    let g = Par.default_grain(n, nw)
+    var slots: Vec<b?> = Vec.with_capacity(n)
+    for _ in 0..n { slots.push(None) }
+    var next_idx: [u64; 1] = [0]
+    var desc: [u64; 5] =
+      [slice_ptr(xs), slice_mut_ptr(&slots[..]), n as u64, g as u64, slice_mut_ptr(&next_idx[..])]
+    par_dispatch(
+      nw,
+      (dp: u64) => {
+        let xp = raw_load_u64(dp)
+        let sp = raw_load_u64(dp +% 8)
+        let len = raw_load_u64(dp +% 16) as usize
+        let step = raw_load_u64(dp +% 24) as usize
+        let np = raw_load_u64(dp +% 32)
+        let xv: Vec<a> = vec_from_raw(xp, len as u64, len as u64)
+        var sv: Vec<b?> = vec_from_raw(sp, len as u64, len as u64)
+        for _ in 0..len {
+          let lo = atomic_fetch_add_u64(np, step as u64) as usize
+          if lo >= len {
+            break
+          }
+          let hi = if step > len - lo { len } else { lo + step }
+          for i in lo..hi {
+            if i < xv.len and i < sv.len {
+              sv[i] = Some(f(xv[i]))
+            }
+          }
+        }
+        let _ = vec_into_raw(sv)
+        let _ = vec_into_raw(xv)
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_idx[0] +% desc[0]
+    var out: Vec<b> = Vec.with_capacity(n)
+    for i in 0..n
+        invariant hlen: out.len == i and slots.len == n {
+      match replace(&slots[i], None) {
+        Some(v) => out.push(v)
+        None => out.push(f(xs[i]))
+      }
+    }
+    out
+  }
+
+  /// Parallel map over `0..n` into a pre-initialized `Vec<b>` (`result.len == n`).
+  pub fn map_index<b>(
+    n: usize,
+    max_workers: usize,
+    grain: usize,
+    init: () -> b ! Alloc,
+    f: usize -> b ! e,
+  )[Send<b>] -> Vec<b> ! {Alloc | e}
+    ensures len_eq: result.len == n
+  {
+    if n == 0 {
+      return Vec.new()
+    }
+    let g = if grain == 0 { 1 } else { grain }
+    let nw = par_plan_workers(n, max_workers, g)
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      var out: Vec<b> = Vec.with_capacity(n)
+      for i in 0..n
+          invariant hlen: out.len == i { out.push(f(i)) }
+      return out
+    }
+    var out: Vec<b> = Vec.with_capacity(n)
+    for _ in 0..n
+        invariant hinit: out.len <= n { out.push(init()) }
+    var next_idx: [u64; 1] = [0]
+    var desc: [u64; 4] = [slice_mut_ptr(&out[..]), n as u64, g as u64, slice_mut_ptr(&next_idx[..])]
+    par_dispatch(
+      nw,
+      (dp: u64) => {
+        let op = raw_load_u64(dp)
+        let len = raw_load_u64(dp +% 8) as usize
+        let step = raw_load_u64(dp +% 16) as usize
+        let np = raw_load_u64(dp +% 24)
+        var ov: Vec<b> = vec_from_raw(op, len as u64, len as u64)
+        for _ in 0..len {
+          let lo = atomic_fetch_add_u64(np, step as u64) as usize
+          if lo >= len {
+            break
+          }
+          let hi = if step > len - lo { len } else { lo + step }
+          for i in lo..hi {
+            if i < ov.len {
+              ov[i] = f(i)
+            }
+          }
+        }
+        let _ = vec_into_raw(ov)
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_idx[0] +% desc[0]
+    out
+  }
+
+  /// Parallel map over `0..n` with shared read-only context `ctx` (`result.len == n`).
+  pub fn map_index_ctx<c, b>(
+    ctx: Slice<c>,
+    n: usize,
+    max_workers: usize,
+    grain: usize,
+    f: c -> usize -> b ! e,
+  )[Share<c>][Send<b>] -> Vec<b> ! {Alloc | e}
+    requires has_ctx: ctx.len >= 1
+    ensures len_eq: result.len == n
+  {
+    if n == 0 {
+      return Vec.new()
+    }
+    let g = if grain == 0 { 1 } else { grain }
+    let nw = par_plan_workers(n, max_workers, g)
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      var out: Vec<b> = Vec.with_capacity(n)
+      for i in 0..n
+          invariant hlen: out.len == i { out.push(f(ctx[0], i)) }
+      return out
+    }
+    var slots: Vec<b?> = Vec.with_capacity(n)
+    for _ in 0..n { slots.push(None) }
+    var next_idx: [u64; 1] = [0]
+    var desc: [u64; 5] =
+      [slice_ptr(ctx), slice_mut_ptr(&slots[..]), n as u64, g as u64, slice_mut_ptr(&next_idx[..])]
+    par_dispatch(
+      nw,
+      (dp: u64) => {
+        let cp = raw_load_u64(dp)
+        let sp = raw_load_u64(dp +% 8)
+        let len = raw_load_u64(dp +% 16) as usize
+        let step = raw_load_u64(dp +% 24) as usize
+        let np = raw_load_u64(dp +% 32)
+        let cv: Vec<c> = vec_from_raw(cp, 1, 1)
+        var sv: Vec<b?> = vec_from_raw(sp, len as u64, len as u64)
+        for _ in 0..len {
+          let lo = atomic_fetch_add_u64(np, step as u64) as usize
+          if lo >= len {
+            break
+          }
+          let hi = if step > len - lo { len } else { lo + step }
+          if not cv.is_empty {
+            for i in lo..hi {
+              if i < sv.len {
+                sv[i] = Some(f(cv[0], i))
+              }
+            }
+          }
+        }
+        let _ = vec_into_raw(sv)
+        let _ = vec_into_raw(cv)
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_idx[0] +% desc[0]
+    var out: Vec<b> = Vec.with_capacity(n)
+    for i in 0..n
+        invariant hlen: out.len == i and slots.len == n {
+      match replace(&slots[i], None) {
+        Some(v) => out.push(v)
+        None => out.push(f(ctx[0], i))
+      }
+    }
+    out
+  }
+
+  /// Parallel map over `xs` with shared read-only context `ctx` (`result.len == xs.len`).
+  pub fn map_ctx<c, a, b>(
+    ctx: Slice<c>,
+    xs: Slice<a>,
+    max_workers: usize,
+    grain: usize,
+    f: c -> a -> b ! e,
+  )[Share<c>][Share<a>][Send<b>] -> Vec<b> ! {Alloc | e}
+    requires has_ctx: ctx.len >= 1
+    ensures len_eq: result.len == xs.len
+  {
+    let n = xs.len
+    if n == 0 {
+      return Vec.new()
+    }
+    let g = if grain == 0 { 1 } else { grain }
+    let nw = par_plan_workers(n, max_workers, g)
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      var out: Vec<b> = Vec.with_capacity(n)
+      for i in 0..n
+          invariant hlen: out.len == i { out.push(f(ctx[0], xs[i])) }
+      return out
+    }
+    var slots: Vec<b?> = Vec.with_capacity(n)
+    for _ in 0..n { slots.push(None) }
+    var next_idx: [u64; 1] = [0]
+    var desc: [u64; 6] = [
+      slice_ptr(ctx),
+      slice_ptr(xs),
+      slice_mut_ptr(&slots[..]),
+      n as u64,
+      g as u64,
+      slice_mut_ptr(&next_idx[..]),
+    ]
+    par_dispatch(
+      nw,
+      (dp: u64) => {
+        let cp = raw_load_u64(dp)
+        let xp = raw_load_u64(dp +% 8)
+        let sp = raw_load_u64(dp +% 16)
+        let len = raw_load_u64(dp +% 24) as usize
+        let step = raw_load_u64(dp +% 32) as usize
+        let np = raw_load_u64(dp +% 40)
+        let cv: Vec<c> = vec_from_raw(cp, 1, 1)
+        let xv: Vec<a> = vec_from_raw(xp, len as u64, len as u64)
+        var sv: Vec<b?> = vec_from_raw(sp, len as u64, len as u64)
+        for _ in 0..len {
+          let lo = atomic_fetch_add_u64(np, step as u64) as usize
+          if lo >= len {
+            break
+          }
+          let hi = if step > len - lo { len } else { lo + step }
+          if not cv.is_empty {
+            for i in lo..hi {
+              if i < xv.len and i < sv.len {
+                sv[i] = Some(f(cv[0], xv[i]))
+              }
+            }
+          }
+        }
+        let _ = vec_into_raw(sv)
+        let _ = vec_into_raw(xv)
+        let _ = vec_into_raw(cv)
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_idx[0] +% desc[0]
+    var out: Vec<b> = Vec.with_capacity(n)
+    for i in 0..n
+        invariant hlen: out.len == i and slots.len == n {
+      match replace(&slots[i], None) {
+        Some(v) => out.push(v)
+        None => out.push(f(ctx[0], xs[i]))
+      }
+    }
+    out
+  }
+
+  /// Parallel work-stealing loop over `0..n` giving each worker its own reusable scratch `s`.
+  pub fn for_each_with_scratch<s>(
+    n: usize,
+    max_workers: usize,
+    grain: usize,
+    mk_scratch: () -> s ! Alloc,
+    step: (mut scratch: s) -> usize -> Unit ! e,
+  ) -> Unit ! {Alloc | e} {
+    if n == 0 {
+      return
+    }
+    let g = if grain == 0 { 1 } else { grain }
+    let nw = par_plan_workers(n, max_workers, g)
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      var scratch = mk_scratch()
+      for i in 0..n { step(&scratch, i) }
+      return
+    }
+    var next_idx: [u64; 1] = [0]
+    var desc: [u64; 3] = [n as u64, g as u64, slice_mut_ptr(&next_idx[..])]
+    par_dispatch(
+      nw,
+      (dp: u64) => {
+        let len = raw_load_u64(dp) as usize
+        let chunk = raw_load_u64(dp +% 8) as usize
+        let np = raw_load_u64(dp +% 16)
+        var scratch = mk_scratch()
+        for _ in 0..len {
+          let lo = atomic_fetch_add_u64(np, chunk as u64) as usize
+          if lo >= len {
+            break
+          }
+          let hi = if chunk > len - lo { len } else { lo + chunk }
+          for i in lo..hi { step(&scratch, i) }
+        }
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_idx[0] +% desc[0]
+  }
+
+  /// Parallel work-stealing loop over `0..n` with shared read-only context `ctx` and
+  /// per-worker reusable scratch `s`.
+  pub fn for_each_with_scratch_ctx<c, s>(
+    ctx: Slice<c>,
+    n: usize,
+    max_workers: usize,
+    grain: usize,
+    mk_scratch: c -> s ! Alloc,
+    step: c -> (mut scratch: s) -> usize -> Unit ! e,
+  )[Share<c>] -> Unit ! {Alloc | e}
+    requires has_ctx: ctx.len >= 1
+  {
+    if n == 0 {
+      return
+    }
+    let g = if grain == 0 { 1 } else { grain }
+    let nw = par_plan_workers(n, max_workers, g)
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      var scratch = mk_scratch(ctx[0])
+      for i in 0..n { step(ctx[0], &scratch, i) }
+      return
+    }
+    var next_idx: [u64; 1] = [0]
+    var desc: [u64; 4] = [slice_ptr(ctx), n as u64, g as u64, slice_mut_ptr(&next_idx[..])]
+    par_dispatch(
+      nw,
+      (dp: u64) => {
+        let cp = raw_load_u64(dp)
+        let len = raw_load_u64(dp +% 8) as usize
+        let chunk = raw_load_u64(dp +% 16) as usize
+        let np = raw_load_u64(dp +% 24)
+        let cv: Vec<c> = vec_from_raw(cp, 1, 1)
+        if not cv.is_empty {
+          var scratch = mk_scratch(cv[0])
+          for _ in 0..len {
+            let lo = atomic_fetch_add_u64(np, chunk as u64) as usize
+            if lo >= len {
+              break
+            }
+            let hi = if chunk > len - lo { len } else { lo + chunk }
+            for i in lo..hi { step(cv[0], &scratch, i) }
+          }
+        }
+        let _ = vec_into_raw(cv)
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_idx[0] +% desc[0]
+  }
+
+  /// Parallel map over `xs` giving each worker its own reusable scratch `s`
+  /// (`result.len == xs.len`).
+  pub fn map_with_scratch<a, b, s>(
+    xs: Slice<a>,
+    max_workers: usize,
+    grain: usize,
+    mk_scratch: () -> s ! Alloc,
+    step: (mut scratch: s) -> a -> b ! e,
+  )[Share<a>][Send<b>] -> Vec<b> ! {Alloc | e}
+    ensures len_eq: result.len == xs.len
+  {
+    let n = xs.len
+    if n == 0 {
+      return Vec.new()
+    }
+    let g = if grain == 0 { 1 } else { grain }
+    let nw = par_plan_workers(n, max_workers, g)
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      var scratch = mk_scratch()
+      var out: Vec<b> = Vec.with_capacity(n)
+      for i in 0..n
+          invariant hlen: out.len == i { out.push(step(&scratch, xs[i])) }
+      return out
+    }
+    var slots: Vec<b?> = Vec.with_capacity(n)
+    for _ in 0..n { slots.push(None) }
+    var next_idx: [u64; 1] = [0]
+    var desc: [u64; 5] =
+      [slice_ptr(xs), slice_mut_ptr(&slots[..]), n as u64, g as u64, slice_mut_ptr(&next_idx[..])]
+    par_dispatch(
+      nw,
+      (dp: u64) => {
+        let xp = raw_load_u64(dp)
+        let sp = raw_load_u64(dp +% 8)
+        let len = raw_load_u64(dp +% 16) as usize
+        let chunk = raw_load_u64(dp +% 24) as usize
+        let np = raw_load_u64(dp +% 32)
+        let xv: Vec<a> = vec_from_raw(xp, len as u64, len as u64)
+        var sv: Vec<b?> = vec_from_raw(sp, len as u64, len as u64)
+        var scratch = mk_scratch()
+        for _ in 0..len {
+          let lo = atomic_fetch_add_u64(np, chunk as u64) as usize
+          if lo >= len {
+            break
+          }
+          let hi = if chunk > len - lo { len } else { lo + chunk }
+          for i in lo..hi {
+            if i < xv.len and i < sv.len {
+              sv[i] = Some(step(&scratch, xv[i]))
+            }
+          }
+        }
+        let _ = vec_into_raw(sv)
+        let _ = vec_into_raw(xv)
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_idx[0] +% desc[0]
+    var out: Vec<b> = Vec.with_capacity(n)
+    for i in 0..n
+        invariant hlen: out.len == i and slots.len == n {
+      match replace(&slots[i], None) {
+        Some(v) => out.push(v)
+        None => {
+          var scratch = mk_scratch()
+          out.push(step(&scratch, xs[i]))
+        }
+      }
+    }
+    out
+  }
+
+  /// Parallel map over `0..n` with shared read-only context `ctx` and per-worker
+  /// reusable scratch `s` (`result.len == n`).
+  pub fn map_index_with_scratch_ctx<c, b, s>(
+    ctx: Slice<c>,
+    n: usize,
+    max_workers: usize,
+    grain: usize,
+    mk_scratch: c -> s ! Alloc,
+    step: c -> (mut scratch: s) -> usize -> b ! e,
+  )[Share<c>][Send<b>] -> Vec<b> ! {Alloc | e}
+    requires has_ctx: ctx.len >= 1
+    ensures len_eq: result.len == n
+  {
+    if n == 0 {
+      return Vec.new()
+    }
+    let g = if grain == 0 { 1 } else { grain }
+    let nw = par_plan_workers(n, max_workers, g)
+    if nw <= 1 or clock_ns() == 0 or par_in_worker() {
+      var scratch = mk_scratch(ctx[0])
+      var out: Vec<b> = Vec.with_capacity(n)
+      for i in 0..n
+          invariant hlen: out.len == i { out.push(step(ctx[0], &scratch, i)) }
+      return out
+    }
+    var slots: Vec<b?> = Vec.with_capacity(n)
+    for _ in 0..n { slots.push(None) }
+    var next_idx: [u64; 1] = [0]
+    var desc: [u64; 5] =
+      [slice_ptr(ctx), slice_mut_ptr(&slots[..]), n as u64, g as u64, slice_mut_ptr(&next_idx[..])]
+    par_dispatch(
+      nw,
+      (dp: u64) => {
+        let cp = raw_load_u64(dp)
+        let sp = raw_load_u64(dp +% 8)
+        let len = raw_load_u64(dp +% 16) as usize
+        let chunk = raw_load_u64(dp +% 24) as usize
+        let np = raw_load_u64(dp +% 32)
+        let cv: Vec<c> = vec_from_raw(cp, 1, 1)
+        var sv: Vec<b?> = vec_from_raw(sp, len as u64, len as u64)
+        if not cv.is_empty {
+          var scratch = mk_scratch(cv[0])
+          for _ in 0..len {
+            let lo = atomic_fetch_add_u64(np, chunk as u64) as usize
+            if lo >= len {
+              break
+            }
+            let hi = if chunk > len - lo { len } else { lo + chunk }
+            for i in lo..hi {
+              if i < sv.len {
+                sv[i] = Some(step(cv[0], &scratch, i))
+              }
+            }
+          }
+        }
+        let _ = vec_into_raw(sv)
+        let _ = vec_into_raw(cv)
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_idx[0] +% desc[0]
+    var out: Vec<b> = Vec.with_capacity(n)
+    for i in 0..n
+        invariant hlen: out.len == i and slots.len == n {
+      match replace(&slots[i], None) {
+        Some(v) => out.push(v)
+        None => {
+          var scratch = mk_scratch(ctx[0])
+          out.push(step(ctx[0], &scratch, i))
+        }
+      }
+    }
+    out
+  }
+
+  /// Execute `f(ctx[0], worker_id)` across `nw` persistent pool workers (`0..nw`) and return
+  /// each worker's result in worker-id order (`result.len == nw`).
+  pub fn map_workers_ctx<c, b>(
+    ctx: Slice<c>,
+    nw: usize,
+    f: c -> usize -> b ! e,
+  )[Share<c>][Send<b>] -> Vec<b> ! {Alloc | e}
+    requires has_ctx: ctx.len >= 1
+    ensures len_eq: result.len == nw
+  {
+    if nw == 0 {
+      return Vec.new()
+    }
+    let cap_w = if nw > PAR_MAX_TOTAL_WORKERS { PAR_MAX_TOTAL_WORKERS } else { nw }
+    if cap_w <= 1 or clock_ns() == 0 or par_in_worker() {
+      var out: Vec<b> = Vec.with_capacity(nw)
+      for w in 0..nw
+          invariant hlen: out.len == w { out.push(f(ctx[0], w)) }
+      return out
+    }
+    var slots: Vec<b?> = Vec.with_capacity(nw)
+    for _ in 0..nw { slots.push(None) }
+    var next_wid: [u64; 1] = [0]
+    var desc: [u64; 4] =
+      [slice_ptr(ctx), slice_mut_ptr(&slots[..]), nw as u64, slice_mut_ptr(&next_wid[..])]
+    par_dispatch(
+      cap_w,
+      (dp: u64) => {
+        let cp = raw_load_u64(dp)
+        let sp = raw_load_u64(dp +% 8)
+        let total = raw_load_u64(dp +% 16) as usize
+        let np = raw_load_u64(dp +% 24)
+        let cv: Vec<c> = vec_from_raw(cp, 1, 1)
+        var sv: Vec<b?> = vec_from_raw(sp, total as u64, total as u64)
+        if not cv.is_empty {
+          for _ in 0..total {
+            let wid = atomic_fetch_add_u64(np, 1) as usize
+            if wid >= total {
+              break
+            }
+            if wid < sv.len {
+              sv[wid] = Some(f(cv[0], wid))
+            }
+          }
+        }
+        let _ = vec_into_raw(sv)
+        let _ = vec_into_raw(cv)
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_wid[0] +% desc[0]
+    var out: Vec<b> = Vec.with_capacity(nw)
+    for w in 0..nw
+        invariant hlen: out.len == w and slots.len == nw {
+      match replace(&slots[w], None) {
+        Some(v) => out.push(v)
+        None => out.push(f(ctx[0], w))
+      }
+    }
+    out
+  }
+
+  /// Execute `f(ctx[0], counter)` across `nw` persistent pool workers sharing one lock-free
+  /// `ParCounter` and return each worker's result (`result.len == nw`).
+  pub fn steal_workers_ctx<c, b>(
+    ctx: Slice<c>,
+    nw: usize,
+    f: c -> ParCounter -> b ! e,
+  )[Share<c>][Send<b>] -> Vec<b> ! {Alloc | e}
+    requires has_ctx: ctx.len >= 1
+    ensures len_eq: result.len == nw
+  {
+    if nw == 0 {
+      return Vec.new()
+    }
+    if tcb_self() == 0 {
+      var out: Vec<b> = Vec.with_capacity(nw)
+      let c0: ParCounter = { addr: 0, local: 0 }
+      out.push(f(ctx[0], c0))
+      let done_c: ParCounter = { addr: 0, local: 0xffffffffffffffff }
+      for w in 1..nw
+          invariant hlen: out.len == w { out.push(f(ctx[0], done_c)) }
+      return out
+    }
+    var shared_idx: [u64; 1] = [0]
+    let ctr: ParCounter = { addr: slice_mut_ptr(&shared_idx[..]), local: 0 }
+    let cap_w = if nw > PAR_MAX_TOTAL_WORKERS { PAR_MAX_TOTAL_WORKERS } else { nw }
+    if cap_w <= 1 or clock_ns() == 0 or par_in_worker() {
+      var out: Vec<b> = Vec.with_capacity(nw)
+      for w in 0..nw
+          invariant hlen: out.len == w { out.push(f(ctx[0], ctr)) }
+      let _ = shared_idx[0]
+      return out
+    }
+    var slots: Vec<b?> = Vec.with_capacity(nw)
+    for _ in 0..nw { slots.push(None) }
+    var next_wid: [u64; 1] = [0]
+    var desc: [u64; 5] =
+      [slice_ptr(ctx), slice_mut_ptr(&slots[..]), nw as u64, slice_mut_ptr(&next_wid[..]), ctr.addr]
+    par_dispatch(
+      cap_w,
+      (dp: u64) => {
+        let cp = raw_load_u64(dp)
+        let sp = raw_load_u64(dp +% 8)
+        let total = raw_load_u64(dp +% 16) as usize
+        let np = raw_load_u64(dp +% 24)
+        let c_addr = raw_load_u64(dp +% 32)
+        let w_ctr: ParCounter = { addr: c_addr, local: 0 }
+        let cv: Vec<c> = vec_from_raw(cp, 1, 1)
+        var sv: Vec<b?> = vec_from_raw(sp, total as u64, total as u64)
+        if not cv.is_empty {
+          for _ in 0..total {
+            let wid = atomic_fetch_add_u64(np, 1) as usize
+            if wid >= total {
+              break
+            }
+            if wid < sv.len {
+              sv[wid] = Some(f(cv[0], w_ctr))
+            }
+          }
+        }
+        let _ = vec_into_raw(sv)
+        let _ = vec_into_raw(cv)
+      },
+      slice_ptr(desc),
+      0,
+    )
+    let _ = next_wid[0] +% desc[0] +% shared_idx[0]
+    var out: Vec<b> = Vec.with_capacity(nw)
+    for w in 0..nw
+        invariant hlen: out.len == w and slots.len == nw {
+      match replace(&slots[w], None) {
+        Some(v) => out.push(v)
+        None => out.push(f(ctx[0], ctr))
+      }
+    }
+    out
+  }
+}
+
+struct ParTestCtx {
+  bias: u64
+  mult: u64
+} deriving(Copy, Eq, Clone)
+
+fn par_test_sq(x: u64) -> Vec<u64> ! Alloc {
+  var v: Vec<u64> = Vec.with_capacity(2)
+  v.push(x)
+  v.push(x *% x)
+  v
+}
+
+fn par_test_nested(x: u64) -> u64 ! Alloc {
+  let inner: [u64; 4] = [x, x +% 1, x +% 2, x +% 3]
+  let ys = Par.map(inner[..], 4, v => v *% 2)
+  var acc: u64 = 0
+  for v in ys {
+    acc = acc +% v
+  }
+  acc
+}
+
+test "Par.default_grain and worker planning bounds" {
+  assert_eq(Par.default_grain(0, 8), 1)
+  assert_eq(Par.default_grain(10, 1), 1)
+  assert_eq(Par.default_grain(32, 8), 1)
+  assert_eq(Par.default_grain(320, 8), 10)
+  assert_eq(par_plan_workers(0, 8, 1), 1)
+  assert_eq(par_plan_workers(1, 8, 1), 1)
+  assert_eq(par_plan_workers(10, 1, 1), 1)
+  assert_eq(par_plan_workers(10, 8, 4), 3)
+  assert_eq(par_plan_workers(1000, 128, 1), PAR_MAX_TOTAL_WORKERS)
+}
+
+test "Par.map preserves exact order across owned results and reuses persistent pool" {
+  let empty: [u64; 0] = []
+  let r0 = Par.map(empty[..], 4, par_test_sq)
+  assert_eq(r0.len, 0)
+  var xs: Vec<u64> = Vec.with_capacity(128)
+  for i in 0u64..128u64 { xs.push(i) }
+  let r1 = Par.map(xs[..], 4, par_test_sq)
+  assert_eq(r1.len, 128)
+  for i in 0..128 {
+    assert_eq(r1[i][0], i as u64)
+    assert_eq(r1[i][1], (i as u64) *% (i as u64))
+  }
+  let w_after_1 = Par.pool_workers()
+  let r2 = Par.map(xs[..], 4, x => x +% 17)
+  assert_eq(r2.len, 128)
+  assert_eq(r2[0], 17)
+  assert_eq(r2[127], 144)
+  assert_eq(Par.pool_workers(), w_after_1)
+}
+
+test "Par.map_index, Par.map_with_scratch, and context combinators" {
+  let mi = Par.map_index(64, 4, 4, () => 0u64, i => (i as u64) *% 3 +% 1)
+  assert_eq(mi.len, 64)
+  assert_eq(mi[0], 1)
+  assert_eq(mi[63], 190)
+  var xs: Vec<u64> = Vec.with_capacity(64)
+  for i in 0u64..64u64 { xs.push(i +% 1) }
+  let ms = Par.map_with_scratch(
+    xs[..],
+    4,
+    4,
+    () => Vec.with_capacity(8),
+    (mut buf: Vec<u64>, x: u64) => {
+      buf.clear()
+      buf.push(x)
+      buf.push(x *% x)
+      buf[0] +% buf[1]
+    },
+  )
+  assert_eq(ms.len, 64)
+  assert_eq(ms[0], 2u64)
+  assert_eq(ms[9], 110u64)
+  let ctx: [ParTestCtx; 1] = [{ bias: 10, mult: 5 }]
+  let mc = Par.map_ctx(ctx[..], xs[..], 4, 4, (c, x) => x *% c.mult +% c.bias)
+  assert_eq(mc.len, 64)
+  assert_eq(mc[0], 15)
+  assert_eq(mc[63], 330)
+  let mic = Par.map_index_with_scratch_ctx(
+    ctx[..],
+    32,
+    4,
+    2,
+    c => c.bias,
+    (c, mut acc: u64, i: usize) => {
+      acc = acc +% 1
+      (i as u64) *% c.mult +% c.bias
+    },
+  )
+  assert_eq(mic.len, 32)
+  assert_eq(mic[0], 10u64)
+  assert_eq(mic[31], 165u64)
+}
+
+test "Nested Par.map inside worker executes inline without deadlock" {
+  var xs: Vec<u64> = Vec.with_capacity(32)
+  for i in 0u64..32u64 { xs.push(i) }
+  let nested = Par.map(xs[..], 4, par_test_nested)
+  assert_eq(nested.len, 32)
+  assert_eq(nested[0], 12)
+  assert_eq(nested[5], 52)
+  let ctx: [ParTestCtx; 1] = [{ bias: 1, mult: 2 }]
+  let stolen = Par.steal_workers_ctx(
+    ctx[..],
+    4,
+    (c, ctr0) => {
+      var ctr = ctr0
+      var cnt: u64 = 0
+      for _ in 0..64 {
+        let idx = ctr.next(1)
+        if idx >= 64 {
+          break
+        }
+        cnt = cnt +% (idx as u64) *% c.mult +% c.bias
+      }
+      cnt
+    },
+  )
+  assert_eq(stolen.len, 4)
+  var sum: u64 = 0
+  for v in stolen {
+    sum = sum +% v
+  }
+  assert_eq(sum, 4096)
+  Par.shutdown()
+  assert_eq(Par.pool_workers(), 0)
+}
+
+test "Par.is_in_worker is true across all indices (including caller w=0) and restored afterward" {
+  assert_eq(Par.is_in_worker(), false)
+  var xs: Vec<u64> = Vec.with_capacity(64)
+  for i in 0u64..64u64 { xs.push(i) }
+  let flags = Par.map(xs[..], 4, _ => if tcb_self() != 0 { Par.is_in_worker() } else { true })
+  assert_eq(flags.len, 64)
+  for f in flags { assert_eq(f, true) }
+  assert_eq(Par.is_in_worker(), false)
+  var scoped_flags: [u64; 4] = [0; 4]
+  let sp = slice_mut_ptr(&scoped_flags[..])
+  par_run_scoped(
+    4,
+    (p: u64) => if tcb_self() != 0 and Par.is_in_worker() { raw_store_u64(p, 1) },
+    sp,
+    8,
+  )
+  if tcb_self() != 0 {
+    for i in 0..4 { assert_eq(scoped_flags[i], 1) }
+  }
+  assert_eq(Par.is_in_worker(), false)
+  Par.run_workers(0, _ => (), 0)
+  Par.run_bg_workers_monitored(0, _ => (), 0, () => ())
+  var strided70: [u64; 70] = [0; 70]
+  Par.run_workers_strided(
+    70,
+    8,
+    slice_mut_ptr(&strided70[..]),
+    p => if tcb_self() != 0 { raw_store_u64(p, 1) },
+  )
+  if tcb_self() != 0 {
+    for i in 0..70 { assert_eq(strided70[i], 1) }
+  }
+  let cres = Par.run_workers_with_caller(4, _ => (), 0, () => 42usize)
+  assert_eq(cres, 42)
+  Par.shutdown()
+}

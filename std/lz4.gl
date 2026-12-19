@@ -1,0 +1,3455 @@
+//! LZ4 Block and Frame compression and bounded decompression.
+//!
+//! Pick `std.lz4` over `std.gzip` or `std.zstd` when latency and raw decode
+//! throughput matter more than compression ratio.
+//!
+//! Three framing layers are provided:
+//! - Raw LZ4 Block (`Lz4.compress_block`, `Lz4.compress_block_slice`,
+//!   `Lz4.decompress_block`): no length prefix or checksum; caller supplies the
+//!   maximum output size.
+//! - Size-prepended Block (`Lz4.compress_prepend_size`,
+//!   `Lz4.decompress_size_prepended`): 4-byte little-endian uncompressed length
+//!   followed by a raw LZ4 block.
+//! - LZ4 Frame (`Lz4.compress_frame`, `Lz4.decompress_frame`): `0x184D2204`
+//!   magic, 64 KiB independent blocks with incompressible passthrough, and
+//!   `XXH3` header and content checksums.
+//!
+//! Every decompressor enforces `out.len <= max_output` during expansion and
+//! runs in `O(src.len + out.len)` time, returning `Err` on truncated,
+//! corrupted, or oversized inputs.
+//!
+//! ```godel
+//! import std.lz4.{Lz4}
+//!
+//! let src = "hello hello hello".as_bytes
+//! let frame = Lz4.compress_frame(src)
+//! let plain = Lz4.decompress_frame(frame, 1024)
+//! assert_eq(plain, Ok(Vec.from_slice(src)))
+//! ```
+module std.lz4
+import std.bits
+import std.checksum.{Checksum}
+import std.list.{List.replicate}
+import std.simd.{Simd}
+import std.slice.*
+import std.vec.*
+import std.wire.{Wire}
+
+/// Pure specification of LZ4 token byte packing matching `Lz4.pack_token`.
+pub spec fn lz4_pack_token_spec(lit_len: usize, ml_code: usize) -> u8 {
+  ((if lit_len >= 15 { 15 } else { lit_len as% u8 }) << 4) |
+    (if ml_code >= 15 { 15 } else { ml_code as% u8 })
+}
+
+/// Pure specification of extracting the 4-bit literal nibble matching `Lz4.token_lit_nib`.
+pub spec fn lz4_token_lit_nib_spec(tok: u8) -> usize = (tok >> 4) as usize
+
+/// Pure specification of extracting the 4-bit match nibble matching `Lz4.token_match_nib`.
+pub spec fn lz4_token_match_nib_spec(tok: u8) -> usize = (tok & 15) as usize
+
+/// Pure 1-byte sequence constructor for single-byte LZ77 match-copy steps.
+pub spec fn lz4_byte1(b: u8) -> Slice<u8> = [b]
+
+/// Empty byte sequence constant.
+pub spec fn lz4_empty() -> Slice<u8> = List.replicate(0, 0)
+
+/// LZ4 extended-length wire chain: `full255` leading `0xFF` bytes followed by terminal byte
+/// `rem < 255`.
+pub struct Lz4ExtChain {
+  full255: Nat
+  rem: Nat
+} deriving(Copy, Eq, Clone)
+
+/// LZ4 wire sequence header fields (token byte, literal extended-length chain,
+/// optional 2-byte LE match offset, and match extended-length chain).
+pub struct Lz4SeqHdr {
+  empty_block: Nat
+  token: Nat
+  lit_ext: Lz4ExtChain
+  has_match: bool
+  off_lo: Nat
+  off_hi: Nat
+  ml_ext: Lz4ExtChain
+} deriving(Copy, Eq, Clone)
+
+/// Pure specification of encoding an LZ4 extended-length byte chain (`255, ..., rem`).
+pub spec fn encode_ext_len_spec(extra: Nat) -> Lz4ExtChain {
+  Lz4ExtChain { full255: extra / 255, rem: extra % 255 }
+}
+
+/// Pure specification of decoding an LZ4 extended-length byte chain.
+pub spec fn decode_ext_len_spec(c: Lz4ExtChain) -> Nat? {
+  if c.rem < 255 { Some(c.full255 * 255 + c.rem) } else { None }
+}
+
+/// Pure specification of LZ77 byte-by-byte match copy appending `mlen` bytes
+/// from back-reference distance `off` (naturally modeling overlapping RLE runs
+/// when `mlen > off`).
+pub spec fn copy_match_spec(hist: Slice<u8>, off: Nat, mlen: Nat) -> Slice<u8>
+  decreases mlen
+{
+  if mlen == 0 or off == 0 or off > hist.len {
+    hist
+  } else {
+    copy_match_spec(hist, off, mlen - 1) ++
+      lz4_byte1(
+        copy_match_spec(hist, off, mlen - 1)[copy_match_spec(hist, off, mlen - 1).len - off],
+      )
+  }
+}
+
+/// Pure helper computing a 4-bit LZ4 token nibble (`min(n, 15)`).
+pub spec fn lz4_nib_spec(n: Nat) -> Nat {
+  if n >= 15 { 15 } else { n }
+}
+
+/// Pure helper computing an optional LZ4 extended-length chain for `n >= 15`.
+pub spec fn lz4_opt_ext_spec(n: Nat) -> Lz4ExtChain {
+  if n >= 15 { encode_ext_len_spec(n - 15) } else { Lz4ExtChain { full255: 0, rem: 0 } }
+}
+
+/// Pure specification of encoding a literal-only final LZ4 sequence.
+pub spec fn encode_literal_seq_spec(lit: Slice<u8>) -> (Lz4SeqHdr, Slice<u8>) {
+  (
+    Lz4SeqHdr {
+      empty_block: if lit.len == 0 { 1 } else { 0 },
+      token: if lit.len == 0 { 0 } else { lz4_nib_spec(lit.len) * 16 },
+      lit_ext: if lit.len == 0 {
+        Lz4ExtChain { full255: 0, rem: 0 }
+      } else {
+        lz4_opt_ext_spec(lit.len)
+      },
+      has_match: false,
+      off_lo: 0,
+      off_hi: 0,
+      ml_ext: Lz4ExtChain { full255: 0, rem: 0 },
+    },
+    lit,
+  )
+}
+
+/// Pure specification of encoding a full LZ4 sequence (literals + 2-byte LE
+/// back-reference offset `1..=65535` + match length `>= 4`).
+pub spec fn encode_seq_spec(lit: Slice<u8>, off: Nat, mlen: Nat) -> (Lz4SeqHdr, Slice<u8>) {
+  (
+    Lz4SeqHdr {
+      empty_block: 0,
+      token: lz4_nib_spec(lit.len) * 16 + lz4_nib_spec(if mlen >= 4 { mlen - 4 } else { 0 }),
+      lit_ext: lz4_opt_ext_spec(lit.len),
+      has_match: true,
+      off_lo: off % 256,
+      off_hi: off / 256 % 256,
+      ml_ext: lz4_opt_ext_spec(if mlen >= 4 { mlen - 4 } else { 0 }),
+    },
+    lit,
+  )
+}
+
+/// Pure helper decoding the literal length from token high nibble and `lit_ext`.
+pub spec fn lz4_decoded_lit_len(hdr: Lz4SeqHdr) -> Nat {
+  if hdr.token / 16 < 15 {
+    hdr.token / 16
+  } else {
+    15 + hdr.lit_ext.full255 * 255 + hdr.lit_ext.rem
+  }
+}
+
+/// Pure helper decoding the match length from token low nibble and `ml_ext`.
+pub spec fn lz4_decoded_match_len(hdr: Lz4SeqHdr) -> Nat {
+  if hdr.token % 16 < 15 {
+    hdr.token % 16 + 4
+  } else {
+    19 + hdr.ml_ext.full255 * 255 + hdr.ml_ext.rem
+  }
+}
+
+/// Pure predicate checking that the literal portion of `hdr` matches `lits_len`.
+pub spec fn lz4_lit_valid(hdr: Lz4SeqHdr, lits_len: Nat) -> bool {
+  hdr.token < 256 and
+    (hdr.token / 16 < 15 or hdr.lit_ext.rem < 255) and lits_len == lz4_decoded_lit_len(hdr)
+}
+
+/// Pure predicate checking that the match offset and length fields of `hdr` are valid in window
+/// `after_len`.
+pub spec fn lz4_match_valid(hdr: Lz4SeqHdr, after_len: Nat) -> bool {
+  hdr.off_lo < 256 and
+    hdr.off_hi < 256 and
+      1 <= hdr.off_lo + hdr.off_hi * 256 and
+        hdr.off_lo + hdr.off_hi * 256 <= after_len and (hdr.token % 16 < 15 or hdr.ml_ext.rem < 255)
+}
+
+/// Pure helper decoding an LZ4 sequence given unpacked header `hdr` and literal slice `lits`.
+pub spec fn decode_seq_parts_spec(hist: Slice<u8>, hdr: Lz4SeqHdr, lits: Slice<u8>) -> Slice<u8>? {
+  if hdr.empty_block == 1 {
+    Some(hist)
+  } else if not lz4_lit_valid(hdr, lits.len) {
+    None
+  } else if not hdr.has_match {
+    Some(if hist.len == 0 { lits } else { hist ++ lits })
+  } else if not lz4_match_valid(hdr, hist.len + lits.len) {
+    None
+  } else {
+    Some(
+      copy_match_spec(
+        if hist.len == 0 { lits } else { hist ++ lits },
+        hdr.off_lo + hdr.off_hi * 256,
+        lz4_decoded_match_len(hdr),
+      ),
+    )
+  }
+}
+
+/// Pure specification of decoding a single LZ4 sequence against output history `hist`.
+/// Returns `None` on malformed tokens/extended lengths, mismatched literal length,
+/// or invalid (`0` / out-of-window) back-reference offsets.
+pub spec fn decode_seq_spec(hist: Slice<u8>, seq: (Lz4SeqHdr, Slice<u8>)) -> Slice<u8>? {
+  decode_seq_parts_spec(hist, seq.0, seq.1)
+}
+
+/// Length and element indexing laws for 1-byte sequences.
+pub theorem thm_lz4_byte1_elem(b: u8)
+  ensures len1: lz4_byte1(b).len == 1
+  ensures e0: lz4_byte1(b)[0] == b
+{
+  let _x = lz4_byte1(b)
+  reveal lz4_byte1
+  ()
+}
+
+/// Length of the empty byte sequence.
+pub theorem thm_lz4_empty_len()
+  ensures len0: lz4_empty().len == 0
+{
+  let _x = lz4_empty()
+  reveal lz4_empty
+  ()
+}
+
+/// Pure sequence step helper: appending a 1-byte slice preserves all prior indices and writes `b`
+/// at `prev.len`.
+pub theorem thm_lz4_append1_elem(prev: Slice<u8>, b: u8, idx: Nat)
+  requires in_bounds: idx <= prev.len
+  ensures len_eq: (prev ++ lz4_byte1(b)).len == prev.len + 1
+  ensures elem_eq: (prev ++ lz4_byte1(b))[idx] == (if idx < prev.len { prev[idx] } else { b })
+{
+  thm_lz4_byte1_elem(b)
+  ()
+}
+
+/// Token byte nibble packing/unpacking bijection (`hi <= 15`, `lo <= 15`).
+pub theorem thm_lz4_token_roundtrip(hi: Nat, lo: Nat)
+  requires valid: hi <= 15 and lo <= 15
+  ensures lt256: hi * 16 + lo < 256
+  ensures hi_eq: (hi * 16 + lo) / 16 == hi
+  ensures lo_eq: (hi * 16 + lo) % 16 == lo
+{ () }
+
+/// 16-bit little-endian match offset encode/decode roundtrip (`off <= 65535`).
+pub theorem thm_lz4_off16_roundtrip(off: Nat)
+  requires valid: off <= 65535
+  ensures lo_lt: off % 256 < 256
+  ensures hi_lt: off / 256 % 256 < 256
+  ensures exact: off % 256 + off / 256 % 256 * 256 == off
+{
+  assert hq: off / 256 < 256
+  assert hm: off / 256 % 256 == off / 256
+  assert hr: off == off / 256 * 256 + off % 256
+  ()
+}
+
+/// Extended-length chain encode/decode roundtrip for arbitrary `extra: Nat`.
+pub theorem thm_lz4_ext_len_roundtrip(extra: Nat)
+  ensures rem_lt: encode_ext_len_spec(extra).rem < 255
+  ensures exact: decode_ext_len_spec(encode_ext_len_spec(extra)) == Some(extra)
+  ensures sum_eq: encode_ext_len_spec(extra).full255 * 255 + encode_ext_len_spec(extra).rem == extra
+{
+  let c = encode_ext_len_spec(extra)
+  reveal encode_ext_len_spec
+  assert hdiv: extra == extra / 255 * 255 + extra % 255 and extra % 255 < 255
+  let _d = decode_ext_len_spec(c)
+  reveal decode_ext_len_spec
+  ()
+}
+
+/// Helper: decoding a literal-only sequence header with empty history returns `Some(lits)`.
+pub theorem thm_lz4_decode_lit_parts(hist: Slice<u8>, hdr: Lz4SeqHdr, lits: Slice<u8>)
+  requires h0: hist.len == 0
+  requires valid: hdr.empty_block == 1 and lits.len == 0 or
+    hdr.empty_block == 0 and lz4_lit_valid(hdr, lits.len) and not hdr.has_match
+  ensures exact: decode_seq_parts_spec(hist, hdr, lits) == Some(lits)
+{
+  let _dp = decode_seq_parts_spec(hist, hdr, lits)
+  reveal decode_seq_parts_spec
+  if hdr.empty_block == 1 {
+    assert hemp: hist == lits
+    ()
+  }
+  ()
+}
+
+/// Helper: literal-only header validity for non-empty `lit`.
+pub theorem thm_lz4_lit_hdr_valid(lit: Slice<u8>)
+  requires non_empty: lit.len > 0
+  ensures not_empty: encode_literal_seq_spec(lit).0.empty_block == 0
+  ensures no_match: not encode_literal_seq_spec(lit).0.has_match
+  ensures lits_eq: encode_literal_seq_spec(lit).1 == lit
+  ensures lit_ok: lz4_lit_valid(encode_literal_seq_spec(lit).0, lit.len)
+{
+  let _n = lz4_nib_spec(lit.len)
+  let _e = lz4_opt_ext_spec(lit.len)
+  reveal lz4_nib_spec
+  reveal lz4_opt_ext_spec
+  let enc = encode_literal_seq_spec(lit)
+  reveal encode_literal_seq_spec
+  let hdr = enc.0
+  if lit.len < 15 {
+    thm_lz4_token_roundtrip(lit.len, 0)
+    let _dl = lz4_decoded_lit_len(hdr)
+    reveal lz4_decoded_lit_len
+    let _lv = lz4_lit_valid(hdr, lit.len)
+    reveal lz4_lit_valid
+    ()
+  } else {
+    thm_lz4_token_roundtrip(15, 0)
+    thm_lz4_ext_len_roundtrip(lit.len - 15)
+    let _dl = lz4_decoded_lit_len(hdr)
+    reveal lz4_decoded_lit_len
+    let _lv = lz4_lit_valid(hdr, lit.len)
+    reveal lz4_lit_valid
+    ()
+  }
+}
+
+/// Literal-only LZ4 sequence roundtrip: encoding any literal byte sequence `lit`
+/// and decoding against empty history recovers `Some(lit)` with exact length `lit.len`.
+pub theorem thm_lz4_literal_seq_roundtrip(lit: Slice<u8>)
+  ensures roundtrip: decode_seq_spec(lz4_empty(), encode_literal_seq_spec(lit)) == Some(lit)
+  ensures exact_len: match decode_seq_spec(lz4_empty(), encode_literal_seq_spec(lit)) {
+    Some(out) => out.len == lit.len
+    None => true
+  }
+{
+  thm_lz4_empty_len()
+  let empty = lz4_empty()
+  let enc = encode_literal_seq_spec(lit)
+  if lit.len == 0 {
+    reveal encode_literal_seq_spec
+    assert h0: enc.0.empty_block == 1 and enc.1 == lit
+    thm_lz4_decode_lit_parts(empty, enc.0, enc.1)
+    let _d = decode_seq_spec(empty, enc)
+    reveal decode_seq_spec
+    ()
+  } else {
+    thm_lz4_lit_hdr_valid(lit)
+    thm_lz4_decode_lit_parts(empty, enc.0, enc.1)
+    let _d = decode_seq_spec(empty, enc)
+    reveal decode_seq_spec
+    ()
+  }
+}
+
+/// Match-copy length and element-wise history-prefix preservation for `1 <= off <= hist.len`.
+pub theorem thm_lz4_match_copy_len_prefix(hist: Slice<u8>, off: Nat, mlen: Nat)
+  requires valid_off: 1 <= off and off <= hist.len
+  ensures len_eq: copy_match_spec(hist, off, mlen).len == hist.len + mlen
+  decreases mlen
+{
+  if mlen == 0 {
+    let _o = copy_match_spec(hist, off, mlen)
+    reveal copy_match_spec
+    ()
+  } else {
+    thm_lz4_match_copy_len_prefix(hist, off, mlen - 1)
+    let prev = copy_match_spec(hist, off, mlen - 1)
+    thm_lz4_byte1_elem(prev[prev.len - off])
+    let _o = copy_match_spec(hist, off, mlen)
+    reveal copy_match_spec
+    ()
+  }
+}
+
+/// History-prefix preservation at any index `i < hist.len`.
+pub theorem thm_lz4_match_copy_prefix_at(hist: Slice<u8>, off: Nat, mlen: Nat, i: Nat)
+  requires valid_off: 1 <= off and off <= hist.len
+  requires valid_i: i < hist.len
+  ensures len_eq: copy_match_spec(hist, off, mlen).len == hist.len + mlen
+  ensures prefix_at: copy_match_spec(hist, off, mlen)[i] == hist[i]
+  decreases mlen
+{
+  thm_lz4_match_copy_len_prefix(hist, off, mlen)
+  if mlen == 0 {
+    let _o = copy_match_spec(hist, off, mlen)
+    reveal copy_match_spec
+    ()
+  } else {
+    thm_lz4_match_copy_prefix_at(hist, off, mlen - 1, i)
+    let prev = copy_match_spec(hist, off, mlen - 1)
+    let b = prev[prev.len - off]
+    thm_lz4_append1_elem(prev, b, i)
+    let _o = copy_match_spec(hist, off, mlen)
+    reveal copy_match_spec
+    ()
+  }
+}
+
+/// Helper: one-step unfolding of `copy_match_spec` for `mlen >= 1`.
+pub theorem thm_lz4_copy_step(hist: Slice<u8>, off: Nat, mlen: Nat)
+  requires valid_off: 1 <= off and off <= hist.len
+  requires pos: mlen >= 1
+  ensures step_eq: copy_match_spec(hist, off, mlen) ==
+    copy_match_spec(hist, off, mlen - 1) ++
+      lz4_byte1(
+        copy_match_spec(hist, off, mlen - 1)[copy_match_spec(hist, off, mlen - 1).len - off],
+      )
+{
+  let _o = copy_match_spec(hist, off, mlen)
+  reveal copy_match_spec
+  ()
+}
+
+/// Exact LZ77 match-copy recurrence: for `1 <= off <= hist.len` and `k < mlen`,
+/// `copy_match_spec(hist, off, mlen)` has length `hist.len + mlen`, preserves prefix
+/// `hist` (`copy_match_spec(hist, off, mlen)[i] == hist[i]` via `thm_lz4_match_copy_prefix_at`),
+/// and satisfies `out[hist.len + k] == out[hist.len + k - off]`
+/// (including overlapping RLE matches where `mlen > off`).
+pub theorem thm_lz4_match_copy_exact(hist: Slice<u8>, off: Nat, mlen: Nat, k: Nat)
+  requires valid_off: 1 <= off and off <= hist.len
+  requires valid_k: k < mlen
+  ensures len_eq: copy_match_spec(hist, off, mlen).len == hist.len + mlen
+  ensures recurrence: copy_match_spec(hist, off, mlen)[hist.len + k] ==
+    copy_match_spec(hist, off, mlen)[hist.len + k - off]
+  decreases mlen
+{
+  thm_lz4_match_copy_len_prefix(hist, off, mlen - 1)
+  thm_lz4_copy_step(hist, off, mlen)
+  let prev = copy_match_spec(hist, off, mlen - 1)
+  let b = prev[prev.len - off]
+  if k == mlen - 1 {
+    thm_lz4_append1_elem(prev, b, prev.len)
+    thm_lz4_append1_elem(prev, b, prev.len - off)
+    ()
+  } else {
+    thm_lz4_match_copy_exact(hist, off, mlen - 1, k)
+    thm_lz4_append1_elem(prev, b, hist.len + k)
+    thm_lz4_append1_elem(prev, b, hist.len + k - off)
+    ()
+  }
+}
+
+/// Helper: token and structural fields of `encode_seq_spec(lit, off, mlen)`.
+pub theorem thm_lz4_seq_enc_fields(lit: Slice<u8>, off: Nat, mlen: Nat)
+  requires valid_mlen: mlen >= 4
+  ensures not_empty: encode_seq_spec(lit, off, mlen).0.empty_block == 0
+  ensures has_match: encode_seq_spec(lit, off, mlen).0.has_match
+  ensures lits_eq: encode_seq_spec(lit, off, mlen).1 == lit
+  ensures tok_lt: encode_seq_spec(lit, off, mlen).0.token < 256
+  ensures tok_hi: encode_seq_spec(lit, off, mlen).0.token / 16 == lz4_nib_spec(lit.len)
+  ensures tok_lo: encode_seq_spec(lit, off, mlen).0.token % 16 == lz4_nib_spec(mlen - 4)
+  ensures lit_ext_eq: encode_seq_spec(lit, off, mlen).0.lit_ext == lz4_opt_ext_spec(lit.len)
+  ensures ml_ext_eq: encode_seq_spec(lit, off, mlen).0.ml_ext == lz4_opt_ext_spec(mlen - 4)
+  ensures off_lo_eq: encode_seq_spec(lit, off, mlen).0.off_lo == off % 256
+  ensures off_hi_eq: encode_seq_spec(lit, off, mlen).0.off_hi == off / 256 % 256
+{
+  let hi = lz4_nib_spec(lit.len)
+  let lo = lz4_nib_spec(mlen - 4)
+  reveal lz4_nib_spec
+  assert hhi: hi <= 15
+  assert hlo: lo <= 15
+  thm_lz4_token_roundtrip(hi, lo)
+  let _e = encode_seq_spec(lit, off, mlen)
+  reveal encode_seq_spec
+  ()
+}
+
+/// Helper: literal-field validity of `encode_seq_spec(lit, off, mlen).0`.
+pub theorem thm_lz4_seq_lit_valid(lit: Slice<u8>, off: Nat, mlen: Nat)
+  requires valid_mlen: mlen >= 4
+  ensures lit_ok: lz4_lit_valid(encode_seq_spec(lit, off, mlen).0, lit.len)
+{
+  thm_lz4_seq_enc_fields(lit, off, mlen)
+  let hdr = encode_seq_spec(lit, off, mlen).0
+  let _n = lz4_nib_spec(lit.len)
+  let _e = lz4_opt_ext_spec(lit.len)
+  reveal lz4_nib_spec
+  reveal lz4_opt_ext_spec
+  if lit.len >= 15 {
+    thm_lz4_ext_len_roundtrip(lit.len - 15)
+    let _dl = lz4_decoded_lit_len(hdr)
+    reveal lz4_decoded_lit_len
+    let _lv = lz4_lit_valid(hdr, lit.len)
+    reveal lz4_lit_valid
+    ()
+  } else {
+    let _dl = lz4_decoded_lit_len(hdr)
+    reveal lz4_decoded_lit_len
+    let _lv = lz4_lit_valid(hdr, lit.len)
+    reveal lz4_lit_valid
+    ()
+  }
+}
+
+/// Helper: match-field validity and decoded match length of `encode_seq_spec(lit, off, mlen).0`.
+pub theorem thm_lz4_seq_match_valid(hist_len: Nat, lit: Slice<u8>, off: Nat, mlen: Nat)
+  requires valid_off: 1 <= off and off <= 65535 and off <= hist_len + lit.len
+  requires valid_mlen: mlen >= 4
+  ensures match_ok: lz4_match_valid(encode_seq_spec(lit, off, mlen).0, hist_len + lit.len)
+  ensures off_eq: encode_seq_spec(lit, off, mlen).0.off_lo +
+    encode_seq_spec(lit, off, mlen).0.off_hi * 256 == off
+  ensures mlen_eq: lz4_decoded_match_len(encode_seq_spec(lit, off, mlen).0) == mlen
+{
+  thm_lz4_seq_enc_fields(lit, off, mlen)
+  thm_lz4_off16_roundtrip(off)
+  let ml_code = mlen - 4
+  let hdr = encode_seq_spec(lit, off, mlen).0
+  let _n = lz4_nib_spec(ml_code)
+  let _e = lz4_opt_ext_spec(ml_code)
+  reveal lz4_nib_spec
+  reveal lz4_opt_ext_spec
+  if ml_code >= 15 {
+    thm_lz4_ext_len_roundtrip(ml_code - 15)
+    let _dm = lz4_decoded_match_len(hdr)
+    reveal lz4_decoded_match_len
+    let _mv = lz4_match_valid(hdr, hist_len + lit.len)
+    reveal lz4_match_valid
+    ()
+  } else {
+    let _dm = lz4_decoded_match_len(hdr)
+    reveal lz4_decoded_match_len
+    let _mv = lz4_match_valid(hdr, hist_len + lit.len)
+    reveal lz4_match_valid
+    ()
+  }
+}
+
+/// Helper: decoding a valid match-carrying sequence header returns `Some(copy_match_spec(...))`
+/// with exact length.
+pub theorem thm_lz4_decode_match_parts(
+  hist: Slice<u8>,
+  hdr: Lz4SeqHdr,
+  lits: Slice<u8>,
+  off: Nat,
+  mlen: Nat,
+)
+  requires ne: hdr.empty_block == 0
+  requires hm: hdr.has_match
+  requires lok: lz4_lit_valid(hdr, lits.len)
+  requires mok: lz4_match_valid(hdr, hist.len + lits.len)
+  requires hoff: hdr.off_lo + hdr.off_hi * 256 == off
+  requires hml: lz4_decoded_match_len(hdr) == mlen
+  requires valid_off: 1 <= off and off <= hist.len + lits.len
+  ensures safe: decode_seq_parts_spec(hist, hdr, lits) != None
+  ensures exact: decode_seq_parts_spec(hist, hdr, lits) ==
+    Some(copy_match_spec(if hist.len == 0 { lits } else { hist ++ lits }, off, mlen))
+  ensures len_eq: copy_match_spec(if hist.len == 0 { lits } else { hist ++ lits }, off, mlen).len ==
+    hist.len + lits.len + mlen
+{
+  let after_lit = if hist.len == 0 { lits } else { hist ++ lits }
+  assert hlen_after: after_lit.len == hist.len + lits.len
+  thm_lz4_match_copy_len_prefix(after_lit, off, mlen)
+  let _dp = decode_seq_parts_spec(hist, hdr, lits)
+  reveal decode_seq_parts_spec
+  ()
+}
+
+/// Valid window back-reference sequences (`1 <= off <= 65535`, `off <= hist.len + lit.len`,
+/// `mlen >= 4`) decode safely (`!= None`) with exact match-copied output and exact length
+/// `hist.len + lit.len + mlen`.
+pub theorem thm_lz4_seq_bounds_and_len(hist: Slice<u8>, lit: Slice<u8>, off: Nat, mlen: Nat)
+  requires valid_off: 1 <= off and off <= 65535 and off <= hist.len + lit.len
+  requires valid_mlen: mlen >= 4
+  ensures safe: decode_seq_spec(hist, encode_seq_spec(lit, off, mlen)) != None
+  ensures exact: decode_seq_spec(hist, encode_seq_spec(lit, off, mlen)) ==
+    Some(copy_match_spec(if hist.len == 0 { lit } else { hist ++ lit }, off, mlen))
+  ensures exact_len: copy_match_spec(if hist.len == 0 { lit } else { hist ++ lit }, off, mlen).len ==
+    hist.len + lit.len + mlen
+{
+  thm_lz4_seq_enc_fields(lit, off, mlen)
+  thm_lz4_seq_lit_valid(lit, off, mlen)
+  thm_lz4_seq_match_valid(hist.len, lit, off, mlen)
+  let enc = encode_seq_spec(lit, off, mlen)
+  thm_lz4_decode_match_parts(hist, enc.0, enc.1, off, mlen)
+  let _d = decode_seq_spec(hist, enc)
+  reveal decode_seq_spec
+  ()
+}
+
+inline const LZ4_MIN_MATCH: usize = 4
+inline const LZ4_MFLIMIT: usize = 12
+inline const LZ4_LAST_LITERALS: usize = 5
+inline const LZ4_MAX_DISTANCE: usize = 65535
+inline const LZ4_HASH_LOG: u32 = 12
+
+/// LZ4 format constant `LZ4_HASH_SIZE` (`4096`).
+pub inline const LZ4_HASH_SIZE: usize = 4096
+inline const LZ4_HASH_PRIME: u32 = 2654435761
+
+/// LZ4 format constant `LZ4_FRAME_MAGIC` (`0x184d2204`).
+pub inline const LZ4_FRAME_MAGIC: u32 = 0x184d2204
+inline const LZ4_FRAME_BLOCK_MAX: usize = 65536
+
+/// Errors returned by LZ4 block and frame compression/decompression.
+///
+/// Covers truncated streams (`Lz4Truncated`), zero or out-of-window match
+/// offsets (`Lz4InvalidOffset`), caller output cap breaches
+/// (`Lz4OutputLimitExceeded`), declared-vs-actual length mismatches
+/// (`Lz4SizeMismatch`), bad frame magic/header/flags/checksums, and unexpected
+/// trailing bytes after a frame end mark (`Lz4TrailingBytes`).
+pub enum Lz4Err {
+  Lz4Truncated
+  Lz4InvalidOffset
+  Lz4OutputLimitExceeded
+  Lz4SizeMismatch
+  Lz4BadMagic
+  Lz4BadFrameHeader
+  Lz4BadHeaderChecksum
+  Lz4BadContentChecksum
+  Lz4UnsupportedFrame
+  Lz4TrailingBytes
+} deriving(Eq, Show)
+
+/// `Lz4` entry points and operations.
+pub struct Lz4 {
+}
+
+impl Lz4 {
+  /// Conservative upper bound on the LZ4 block compressed size for `input_len` bytes.
+  /// Runs in O(1) time; requires `input_len <= 2_113_929_216`.
+  pub fn max_compressed_size(input_len: usize) -> usize
+    requires input_len <= 2113929216
+    ensures ge_input: result >= input_len
+  { input_len + input_len / 255 + 16 }
+
+  /// Bounded chunk length helper (`0 < result <= rem` and `result <= cap`), collapsing branch
+  /// splits.
+  inline fn chunk_len(rem: usize, cap: usize) -> usize
+    requires rem > 0 and cap > 0
+    ensures bounds: result > 0 and result <= rem and result <= cap
+  {
+    if rem < cap { rem } else { cap }
+  }
+
+  /// Hash 4 bytes at `src[pos..pos+4)` into a 12-bit hash table index (`< 4096`).
+  inline fn hash4(src: Slice<u8>, pos: usize) -> usize
+    requires pos + 4 <= src.len
+    ensures lt: result < LZ4_HASH_SIZE
+  {
+    let w = Wire.read_u32_le(src, pos)
+    let h = (w *% LZ4_HASH_PRIME) >> (32 - LZ4_HASH_LOG)
+    h & 4095 as usize
+  }
+
+  /// One binary-search stage for `Lz4.ctz64`.
+  fn ctz_step(x: u64, mask: u64, shift: u64, n: u64, add: u64) -> (u64, u64)
+    requires n <= 64 and add <= 32 and n + add <= 64
+    ensures bound: result.1 <= 64 and result.1 <= n + add
+  {
+    if (x & mask) == 0 { (x >> shift, n + add) } else { (x, n) }
+  }
+
+  /// Proved total 64-bit count-trailing-zeros (`0..=64`), compiled to hardware `rbit + clz`
+  /// (`OpCtz`).
+  pub fn ctz64(x0: u64) -> u64
+    ensures bound: result <= 64
+  {
+    if x0 == 0 {
+      64
+    } else {
+      let (x1, n1) = Lz4.ctz_step(x0, 0xffffffff, 32, 0, 32)
+      let (x2, n2) = Lz4.ctz_step(x1, 0xffff, 16, n1, 16)
+      let (x3, n3) = Lz4.ctz_step(x2, 0xff, 8, n2, 8)
+      let (x4, n4) = Lz4.ctz_step(x3, 0xf, 4, n3, 4)
+      let (x5, n5) = Lz4.ctz_step(x4, 0x3, 2, n4, 2)
+      let (_, n6) = Lz4.ctz_step(x5, 0x1, 1, n5, 1)
+      n6
+    }
+  }
+
+  /// Fast 8-byte `u64` XOR + hardware `rbit+clz` (`ctz64`) match-length scanner.
+  /// Compares `src[a..]` with `src[b..]` up to `limit`, returning the number of equal bytes.
+  fn match_len_u64(src: Slice<u8>, a: usize, b: usize, limit: usize) -> usize
+    requires a < b and b <= limit and limit <= src.len
+    ensures bound: b + result <= limit
+  {
+    var m: usize = 0
+    while b + m + 8 <= limit
+        invariant hm: b + m <= limit and a + m < b + m
+        decreases limit - (b + m) {
+      let wa = Wire.read_u64_le(src, a + m)
+      let wb = Wire.read_u64_le(src, b + m)
+      let diff = wa ^ wb
+      if diff != 0 {
+        let tz = Lz4.ctz64(diff)
+        let extra: usize = if tz < 64 { tz >> 3 as usize } else { 0 }
+        return m + extra
+      }
+      m = m + 8
+    }
+    while b + m < limit and src[a + m] == src[b + m]
+        invariant hm2: b + m <= limit and a + m < b + m
+        decreases limit - (b + m) {
+      m = m + 1
+    }
+    m
+  }
+
+  /// Write an LZ4 extended-length byte chain (`255, 255, ..., rem`) for `len >= 15`.
+  fn push_ext_len(mut out: Vec<u8>, extra: usize) ! Alloc {
+    var rem = extra
+    while rem >= 255
+        decreases rem {
+      out.push(255)
+      rem = rem - 255
+    }
+    out.push(rem as% u8)
+  }
+
+  /// Emit the trailing literal run `src[anchor..src.len)` (final LZ4 sequence has no match).
+  fn emit_last_literals(mut out: Vec<u8>, src: Slice<u8>, anchor: usize) ! Alloc
+    requires anchor <= src.len
+  {
+    let lit_len = src.len - anchor
+    if lit_len == 0 {
+      return ()
+    }
+    if lit_len >= 15 {
+      out.push(0xf0)
+      Lz4.push_ext_len(&out, lit_len - 15)
+    } else {
+      out.push((lit_len as% u8) << 4)
+    }
+    Vec.extend_from_slice(&out, src[anchor..src.len])
+  }
+
+  /// Emit one LZ4 sequence: `lit_len` literals at `src[anchor..ip)`, 2-byte LE `offset`, and
+  /// `match_len >= 4`.
+  fn emit_sequence(
+    mut out: Vec<u8>,
+    src: Slice<u8>,
+    anchor: usize,
+    ip: usize,
+    offset: usize,
+    match_len: usize,
+  ) ! Alloc
+    requires anchor <= ip and ip <= src.len
+    requires 1 <= offset and offset <= LZ4_MAX_DISTANCE
+    requires match_len >= LZ4_MIN_MATCH
+  {
+    let lit_len = ip - anchor
+    let ml_code = match_len - LZ4_MIN_MATCH
+    let hi_nib: u8 = if lit_len >= 15 { 15 } else { lit_len as% u8 }
+    let lo_nib: u8 = if ml_code >= 15 { 15 } else { ml_code as% u8 }
+    out.push((hi_nib << 4) | lo_nib)
+    if lit_len >= 15 { Lz4.push_ext_len(&out, lit_len - 15) }
+    if lit_len > 0 { Vec.extend_from_slice(&out, src[anchor..ip]) }
+    let off16 = offset as% u16
+    out.push(off16 as% u8)
+    out.push(off16 >> 8 as% u8)
+    if ml_code >= 15 { Lz4.push_ext_len(&out, ml_code - 15) }
+  }
+
+  /// Compute the next probe cursor on a hash miss (`ip < result <= n`).
+  fn next_miss_ip(ip: usize, n: usize, miss_step: usize) -> usize
+    requires ip < n
+    ensures adv: ip < result and result <= n
+  {
+    let step = miss_step >> 6
+    let adv = if step > 0 { step } else { 1 }
+    if adv > n - ip { n } else { ip + adv }
+  }
+
+  /// Increment miss-step acceleration counter, capped at 4096.
+  fn next_miss_step(miss_step: usize) -> usize {
+    if miss_step < 4096 { miss_step + 1 } else { miss_step }
+  }
+}
+
+// LZ4 Block compressor
+/// Loop state returned by one step of the LZ4 block compressor.
+struct Lz4Step {
+  anchor: usize
+  ip: usize
+  miss_step: usize
+} deriving(Eq)
+
+impl Lz4Step {
+  fn of(anchor: usize, ip: usize, miss_step: usize) -> Lz4Step
+    ensures exact: result.anchor == anchor and result.ip == ip and result.miss_step == miss_step
+  { { anchor, ip, miss_step } }
+}
+
+impl Lz4 {
+  /// Execute one LZ4 hash-probe / match-emit step (`ip < result.ip <= src.len`).
+  fn compress_step(
+    src: Slice<u8>,
+    mut table: Vec<u32>,
+    mut out: Vec<u8>,
+    anchor: usize,
+    ip: usize,
+    mf_limit: usize,
+    match_limit: usize,
+    miss_step: usize,
+  ) -> Lz4Step ! Alloc
+    requires anchor <= ip and
+      ip <= mf_limit and
+        mf_limit + LZ4_MFLIMIT == src.len and match_limit + LZ4_LAST_LITERALS == src.len
+    requires table.len == LZ4_HASH_SIZE
+    ensures step: result.anchor <= result.ip and
+      ip < result.ip and result.ip <= src.len and table.len == LZ4_HASH_SIZE
+  {
+    let h = Lz4.hash4(src, ip)
+    let cand = table[h] as usize
+    table[h] = ip as% u32
+    if cand < ip and ip - cand <= LZ4_MAX_DISTANCE {
+      if Wire.read_u32_le(src, cand) == Wire.read_u32_le(src, ip) {
+        let mlen = 4 + Lz4.match_len_u64(src, cand + 4, ip + 4, match_limit)
+        let offset = ip - cand
+        Lz4.emit_sequence(&out, src, anchor, ip, offset, mlen)
+        let next_ip = ip + mlen
+        if next_ip <= mf_limit and next_ip >= 2 {
+          let prev_h = Lz4.hash4(src, next_ip - 2)
+          table[prev_h] = next_ip - 2 as% u32
+        }
+        return Lz4Step.of(next_ip, next_ip, 64)
+      }
+    }
+    let next_ip = Lz4.next_miss_ip(ip, src.len, miss_step)
+    let next_miss = Lz4.next_miss_step(miss_step)
+    Lz4Step.of(anchor, next_ip, next_miss)
+  }
+
+  /// Hash a preloaded 4-byte little-endian word into a `< 4096` slot index.
+  pub inline fn hash_u32(w: u32) -> usize
+    ensures lt: result < LZ4_HASH_SIZE
+  {
+    ((w *% LZ4_HASH_PRIME) >> (32 - LZ4_HASH_LOG)) & 4095 as usize
+  }
+
+  /// Write LZ4 extended-length chain (`255, ..., rem`) directly into `dst[op..]`, returning updated
+  /// `op`.
+  fn write_ext_len_slice(mut dst: Slice<u8>, op_in: usize, extra: usize) -> Result<usize, Lz4Err>
+    requires op_in <= dst.len
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: match result {
+      Ok(np) => op_in <= np and np <= dst.len
+      Err(_) => true
+    }
+  {
+    let dlen = dst.len
+    var op = op_in
+    var rem = extra
+    while rem >= 255
+        invariant h: op_in <= op and op <= dlen and dst.len == dlen
+        decreases rem {
+      if op >= dlen {
+        return Err(Lz4OutputLimitExceeded)
+      }
+      dst[op] = 255
+      op = op + 1
+      rem = rem - 255
+    }
+    if op >= dlen {
+      return Err(Lz4OutputLimitExceeded)
+    }
+    dst[op] = rem as% u8
+    Ok(op + 1)
+  }
+
+  /// Fast literal copy into `dst[op..op+lit_len)` using 16B NEON / 8B `u64` / tail copy.
+  fn copy_lits_fast(mut dst: Slice<u8>, op: usize, src: Slice<u8>, anchor: usize, lit_len: usize)
+    requires anchor + lit_len <= src.len and op + lit_len <= dst.len
+    ensures len_eq: dst.len == old(dst).len
+  {
+    let dlen = dst.len
+    if lit_len <= 16 and anchor + 16 <= src.len and op + 16 <= dlen {
+      Simd.store_u8x16(Simd.load_u8x16(src, anchor), &dst, op)
+      return ()
+    }
+    var k: usize = 0
+    while k + 16 <= lit_len
+        invariant h16: k <= lit_len and dst.len == dlen
+        decreases lit_len - k {
+      Simd.store_u8x16(Simd.load_u8x16(src, anchor + k), &dst, op + k)
+      k = k + 16
+    }
+    while k + 8 <= lit_len
+        invariant h8: k <= lit_len and dst.len == dlen
+        decreases lit_len - k {
+      Wire.write_u64_le(&dst, op + k, Wire.read_u64_le(src, anchor + k))
+      k = k + 8
+    }
+    while k < lit_len
+        invariant h1: k <= lit_len and dst.len == dlen
+        decreases lit_len - k {
+      dst[op + k] = src[anchor + k]
+      k = k + 1
+    }
+  }
+
+  /// Write optional extended length if `val >= 15`, returning updated `op`.
+  fn maybe_ext_len(mut dst: Slice<u8>, op: usize, val: usize) -> Result<usize, Lz4Err>
+    requires op <= dst.len
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: match result {
+      Ok(np) => op <= np and np <= dst.len
+      Err(_) => true
+    }
+  {
+    if val >= 15 { Lz4.write_ext_len_slice(&dst, op, val - 15) } else { Ok(op) }
+  }
+
+  /// Pack LZ4 sequence token byte `(min(lit_len, 15) << 4) | min(ml_code, 15)`.
+  inline fn pack_token(lit_len: usize, ml_code: usize) -> u8
+    ensures exact: result == lz4_pack_token_spec(lit_len, ml_code)
+  {
+    let hi: u8 = if lit_len >= 15 { 15 } else { lit_len as% u8 }
+    let lo: u8 = if ml_code >= 15 { 15 } else { ml_code as% u8 }
+    let r = (hi << 4) | lo
+    proof {
+      let _s = lz4_pack_token_spec(lit_len, ml_code)
+      reveal lz4_pack_token_spec
+    }
+    r
+  }
+
+  /// General cold path for emitting an LZ4 sequence into `dst[op_in..]`.
+  fn emit_seq_slow(
+    mut dst: Slice<u8>,
+    op_in: usize,
+    src: Slice<u8>,
+    anchor: usize,
+    ip: usize,
+    offset: usize,
+    match_len: usize,
+  ) -> Result<usize, Lz4Err>
+    requires op_in <= dst.len and
+      anchor <= ip and
+        ip <= src.len and 1 <= offset and offset <= LZ4_MAX_DISTANCE and match_len >= LZ4_MIN_MATCH
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: match result {
+      Ok(np) => op_in <= np and np <= dst.len
+      Err(_) => true
+    }
+  {
+    let dlen = dst.len
+    if op_in >= dlen {
+      return Err(Lz4OutputLimitExceeded)
+    }
+    let lit_len = ip - anchor
+    let ml_code = match_len - LZ4_MIN_MATCH
+    dst[op_in] = Lz4.pack_token(lit_len, ml_code)
+    let op1 = match Lz4.maybe_ext_len(&dst, op_in + 1, lit_len) {
+      Ok(np) => np
+      Err(e) => {
+        return Err(e)
+      }
+    }
+    if lit_len > dlen - op1 {
+      return Err(Lz4OutputLimitExceeded)
+    }
+    if lit_len > 0 {
+      Lz4.copy_lits_fast(&dst, op1, src, anchor, lit_len)
+    }
+    let op2 = op1 + lit_len
+    if dlen - op2 < 2 {
+      return Err(Lz4OutputLimitExceeded)
+    }
+    Wire.write_u16_le(&dst, op2, offset as% u16)
+    Lz4.maybe_ext_len(&dst, op2 + 2, ml_code)
+  }
+
+  /// Emit one LZ4 sequence directly into `dst[op_in..]` with 16B NEON literal wild-copy fast path.
+  fn emit_seq_slice(
+    mut dst: Slice<u8>,
+    op_in: usize,
+    src: Slice<u8>,
+    anchor: usize,
+    ip: usize,
+    offset: usize,
+    match_len: usize,
+  ) -> Result<usize, Lz4Err>
+    requires op_in <= dst.len and
+      anchor <= ip and
+        ip <= src.len and 1 <= offset and offset <= LZ4_MAX_DISTANCE and match_len >= LZ4_MIN_MATCH
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: match result {
+      Ok(np) => op_in <= np and np <= dst.len
+      Err(_) => true
+    }
+  {
+    let dlen = dst.len
+    let lit_len = ip - anchor
+    let ml_code = match_len - LZ4_MIN_MATCH
+    if lit_len < 15 and ml_code < 15 and anchor + 16 <= src.len and op_in + 19 <= dlen {
+      dst[op_in] = Lz4.pack_token(lit_len, ml_code)
+      Simd.store_u8x16(Simd.load_u8x16(src, anchor), &dst, op_in + 1)
+      let off_pos = op_in + 1 + lit_len
+      Wire.write_u16_le(&dst, off_pos, offset as% u16)
+      return Ok(off_pos + 2)
+    }
+    Lz4.emit_seq_slow(&dst, op_in, src, anchor, ip, offset, match_len)
+  }
+
+  /// Emit final trailing literals `src[anchor..]` directly into `dst[op_in..]`.
+  fn emit_last_lits_slice(
+    mut dst: Slice<u8>,
+    op_in: usize,
+    src: Slice<u8>,
+    anchor: usize,
+  ) -> Result<usize, Lz4Err>
+    requires op_in <= dst.len and anchor <= src.len
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: match result {
+      Ok(np) => op_in <= np and np <= dst.len
+      Err(_) => true
+    }
+  {
+    let dlen = dst.len
+    if op_in >= dlen {
+      return Err(Lz4OutputLimitExceeded)
+    }
+    let lit_len = src.len - anchor
+    dst[op_in] = Lz4.pack_token(lit_len, 0)
+    let op1 = match Lz4.maybe_ext_len(&dst, op_in + 1, lit_len) {
+      Ok(np) => np
+      Err(e) => {
+        return Err(e)
+      }
+    }
+    if lit_len > dlen - op1 {
+      return Err(Lz4OutputLimitExceeded)
+    }
+    if lit_len > 0 {
+      Lz4.copy_lits_fast(&dst, op1, src, anchor, lit_len)
+    }
+    Ok(op1 + lit_len)
+  }
+
+  /// Extend a verified match backward while `m_ip > anchor` and `m_cand > 0` and bytes match.
+  fn extend_back(src: Slice<u8>, anchor: usize, ip: usize, cand: usize) -> usize
+    requires anchor <= ip and cand < ip and ip <= src.len
+    ensures bound: anchor <= result and result <= ip
+  {
+    var m_ip = ip
+    var m_cand = cand
+    while m_ip > anchor and m_cand > 0 and src[m_ip - 1] == src[m_cand - 1]
+        invariant hb: anchor <= m_ip and m_ip <= ip and m_cand < m_ip
+        decreases m_ip - anchor {
+      m_ip = m_ip - 1
+      m_cand = m_cand - 1
+    }
+    m_ip
+  }
+}
+
+/// Step result for zero-allocation slice LZ4 compression.
+struct Lz4SliceStep {
+  anchor: usize
+  ip: usize
+  op: usize
+  miss_step: usize
+} deriving(Eq)
+
+impl Lz4SliceStep {
+  fn of(anchor: usize, ip: usize, op: usize, miss_step: usize) -> Lz4SliceStep
+    ensures exact: result.anchor == anchor and
+      result.ip == ip and result.op == op and result.miss_step == miss_step
+  { { anchor, ip, op, miss_step } }
+}
+
+/// Updated `(src_pos, out_op)` cursors returned by block and frame decode steps.
+struct Lz4CursorPair {
+  next_pos: usize
+  next_op: usize
+} deriving(Eq)
+
+impl Lz4CursorPair {
+  fn of(next_pos: usize, next_op: usize) -> Lz4CursorPair
+    ensures exact: result.next_pos == next_pos and result.next_op == next_op
+  { { next_pos, next_op } }
+}
+
+impl Lz4 {
+  /// Tight zero-call hash-miss scanner: advances `ip` across non-matching positions with
+  /// miss-step acceleration until either a verified 4-byte match `Some((ip, cand))` is found or
+  /// `None`.
+  fn scan_next_match(
+    src: Slice<u8>,
+    mut table: Slice<u32>,
+    ip_in: usize,
+    mf_limit: usize,
+  ) -> Lz4CursorPair?
+    requires ip_in <= src.len and mf_limit + LZ4_MFLIMIT == src.len and table.len == LZ4_HASH_SIZE
+    ensures len_eq: table.len == LZ4_HASH_SIZE
+    ensures valid: match result {
+      Some(st) => {
+        ip_in <= st.next_pos and
+          st.next_pos <= mf_limit and
+            st.next_op < st.next_pos and st.next_pos - st.next_op <= LZ4_MAX_DISTANCE
+      }
+      None => true
+    }
+  {
+    let n = src.len
+    var ip = ip_in
+    var miss_step: usize = 64
+    while ip <= mf_limit
+        invariant hp: ip_in <= ip and ip <= n and table.len == LZ4_HASH_SIZE
+        decreases n - ip {
+      let w = Wire.read_u32_le(src, ip)
+      let h = Lz4.hash_u32(w)
+      let cand = Lz4.ht_swap_u32(&table, h, ip)
+      if cand < ip and ip - cand <= LZ4_MAX_DISTANCE and Wire.read_u32_le(src, cand) == w {
+        return Some(Lz4CursorPair.of(ip, cand))
+      }
+      ip = Lz4.next_miss_ip(ip, n, miss_step)
+      miss_step = Lz4.next_miss_step(miss_step)
+    }
+    None
+  }
+
+  /// Record `pos` in the 4096-entry LZ4 hash table.
+  inline fn table_put(mut table: Slice<u32>, src: Slice<u8>, pos: usize)
+    requires table.len == LZ4_HASH_SIZE and pos + 4 <= src.len
+    ensures len_eq: table.len == LZ4_HASH_SIZE
+  {
+    let ph = Lz4.hash_u32(Wire.read_u32_le(src, pos))
+    table[ph] = pos as% u32
+  }
+}
+
+/// Shifted 5-byte LZ4 prime (`889523592379 << 24 = 0xcf1bbcdcbb000000`) used by 64-bit `liblz4`,
+/// eliminating the `lsl #24` instruction on every hash probe (`(w *% prime_shifted) >> 52`).
+inline const LZ4_HASH5_SHIFTED: u64 = 0xcf1bbcdcbb000000
+
+impl Lz4 {
+  /// Hash the low 5 bytes of a preloaded 8-byte little-endian word into a `< 4096` slot
+  /// (`LZ4_hash5`).
+  inline fn hash5_u64(w: u64) -> usize
+    ensures lt: result < LZ4_HASH_SIZE
+  {
+    let h = (w *% LZ4_HASH5_SHIFTED) >> (64 - LZ4_HASH_LOG as u64)
+    h & 4095 as usize
+  }
+
+  /// Fast 4-byte equality check on preloaded 8-byte words (`(a ^ b) as% u32 == 0`).
+  inline fn eq4_u64(a: u64, b: u64) -> bool = a ^ b as% u32 == 0
+
+  /// Exact forward match length (`4..=7`) when `a ^ b != 0` and the low 4 bytes match.
+  inline fn diff_len_4_7(diff: u64) -> usize
+    requires diff != 0
+    ensures bounds: 4 <= result and result <= 7
+  {
+    let tz = Lz4.ctz64(diff)
+    let b = tz >> 3 as usize
+    if b >= 4 and b <= 7 { b } else { 4 }
+  }
+
+  /// Swap `table[h]` with `pos as% u32` and return the previous entry.
+  inline fn ht_swap_u32(mut table: Slice<u32>, h: usize, pos: usize) -> usize
+    requires table.len == LZ4_HASH_SIZE and h < LZ4_HASH_SIZE
+    ensures len_eq: table.len == LZ4_HASH_SIZE
+  {
+    let old_v = table[h] as usize
+    table[h] = pos as% u32
+    old_v
+  }
+
+  /// Write `pos as% u32` into `table[h]`.
+  inline fn ht_put_u32(mut table: Slice<u32>, h: usize, pos: usize)
+    requires table.len == LZ4_HASH_SIZE and h < LZ4_HASH_SIZE
+    ensures len_eq: table.len == LZ4_HASH_SIZE
+  {
+    table[h] = pos as% u32
+  }
+
+  /// Swap `table[h]` with `pos as% u16` and return the previous entry.
+  inline fn ht_swap_u16(mut table: Slice<u16>, h: usize, pos: usize) -> usize
+    requires table.len == LZ4_HASH_SIZE and h < LZ4_HASH_SIZE
+    ensures len_eq: table.len == LZ4_HASH_SIZE
+  {
+    let old_v = table[h] as usize
+    table[h] = pos as% u16
+    old_v
+  }
+
+  /// Write `pos as% u16` into `table[h]`.
+  inline fn ht_put_u16(mut table: Slice<u16>, h: usize, pos: usize)
+    requires table.len == LZ4_HASH_SIZE and h < LZ4_HASH_SIZE
+    ensures len_eq: table.len == LZ4_HASH_SIZE
+  {
+    table[h] = pos as% u16
+  }
+
+  /// Inlined backward match extension for the hot zero-call compressor loop.
+  inline fn comp_extend_back(src: Slice<u8>, anchor: usize, ip: usize, cand: usize) -> usize
+    requires anchor <= ip and cand < ip and ip <= src.len
+    ensures bound: anchor <= result and result <= ip
+  {
+    var m_ip = ip
+    var m_cand = cand
+    while m_ip > anchor and m_cand > 0 and src[m_ip - 1] == src[m_cand - 1]
+        invariant hb: anchor <= m_ip and m_ip <= ip and m_cand < m_ip
+        decreases m_ip - anchor {
+      m_ip = m_ip - 1
+      m_cand = m_cand - 1
+    }
+    m_ip
+  }
+
+  /// Inlined 8-byte `u64` XOR + hardware `rbit+clz` (`trailing_zeros`) forward match-length
+  /// scanner.
+  inline fn comp_match_len_u64(
+    src: Slice<u8>,
+    a_in: usize,
+    b_in: usize,
+    match_limit: usize,
+    match_limit8: usize,
+  ) -> usize
+    requires a_in < b_in and
+      b_in <= match_limit and match_limit <= src.len and match_limit8 + 8 == match_limit
+    ensures bound: b_in + result <= match_limit
+  {
+    var a = a_in
+    var b = b_in
+    while b <= match_limit8
+        invariant hm8: b_in <= b and b <= match_limit and a < b and b - a == b_in - a_in
+        decreases match_limit - b {
+      let diff = Wire.read_u64_le(src, a) ^ Wire.read_u64_le(src, b)
+      if diff != 0 {
+        let tz = Lz4.ctz64(diff)
+        let extra: usize = if tz < 64 { tz >> 3 as usize } else { 0 }
+        return b - b_in + extra
+      }
+      a = a + 8
+      b = b + 8
+    }
+    while b < match_limit and src[a] == src[b]
+        invariant hm1: b_in <= b and b <= match_limit and a < b and b - a == b_in - a_in
+        decreases match_limit - b {
+      a = a + 1
+      b = b + 1
+    }
+    b - b_in
+  }
+
+  /// Encode low byte of `(ml_code - 15)` for branchless match-length extension.
+  inline fn ml_ext_byte(ml_code: usize) -> u8 = ml_code -% 15 as% u8
+
+  /// Pack LZ4 fast-path token byte `((lit_len & 15) << 4) | min(ml_code, 15)`.
+  inline fn pack_fast_token(lit_len: usize, ml_code: usize) -> u8 {
+    let lo: u8 = if ml_code < 15 { ml_code as% u8 } else { 15 }
+    ((lit_len as% u8) << 4) | lo
+  }
+
+  /// Pack LZ4 zero-literal token byte `min(ml_code, 15)`.
+  inline fn pack_lit0_token(ml_code: usize) -> u8 {
+    if ml_code < 15 { ml_code as% u8 } else { 15 }
+  }
+
+  /// Inlined zero-call fast sequence emitter for `lit_len < 15` and `ml_code < 270`
+  /// (`match_len <= 273`).
+  /// Uses 16-byte NEON literal wild-copy (`lit_len > 0` guaranteed by caller) and branchless
+  /// `ml_code` `csel`.
+  inline fn comp_emit_fast(
+    mut dst: Slice<u8>,
+    op: usize,
+    src: Slice<u8>,
+    anchor: usize,
+    lit_len: usize,
+    offset: usize,
+    ml_code: usize,
+  ) -> usize
+    requires lit_len < 15 and ml_code < 270 and 1 <= offset and offset <= LZ4_MAX_DISTANCE
+    requires anchor + 16 <= src.len and op + 32 <= dst.len
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: op < result and result <= dst.len
+  {
+    dst[op] = Lz4.pack_fast_token(lit_len, ml_code)
+    if lit_len > 0 {
+      Simd.store_u8x16(Simd.load_u8x16(src, anchor), &dst, op + 1)
+    }
+    let off_pos = op + 1 + lit_len
+    Wire.write_u16_le(&dst, off_pos, offset as% u16)
+    dst[off_pos + 2] = Lz4.ml_ext_byte(ml_code)
+    let adv: usize = if ml_code < 15 { 2 } else { 3 }
+    off_pos + adv
+  }
+
+  /// Inlined branchless zero-literal sequence emitter (`lit_len == 0`, `ml_code < 270`, 62% of
+  /// matches).
+  inline fn comp_emit_lit0_fast(
+    mut dst: Slice<u8>,
+    op: usize,
+    offset: usize,
+    ml_code: usize,
+  ) -> usize
+    requires ml_code < 270 and 1 <= offset and offset <= LZ4_MAX_DISTANCE and op + 32 <= dst.len
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: op < result and result <= dst.len
+  {
+    dst[op] = Lz4.pack_lit0_token(ml_code)
+    Wire.write_u16_le(&dst, op + 1, offset as% u16)
+    dst[op + 3] = Lz4.ml_ext_byte(ml_code)
+    let adv: usize = if ml_code < 15 { 3 } else { 4 }
+    op + adv
+  }
+
+  /// Cold non-inlined sequence emitter returning `next_op` (`<= dst.len`) or `dst.len + 1` on
+  /// overflow.
+  /// Takes `(lit_len, offset, ml_code)` directly so `m_ip` and `total_ml` die before emission (zero
+  /// spills!).
+  fn comp_emit_cold(
+    mut dst: Slice<u8>,
+    op_in: usize,
+    src: Slice<u8>,
+    anchor: usize,
+    lit_len: usize,
+    offset: usize,
+    ml_code: usize,
+  ) -> usize
+    requires op_in <= dst.len and
+      anchor + lit_len <= src.len and
+        1 <= offset and offset <= LZ4_MAX_DISTANCE and ml_code <= src.len
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: result <= dst.len + 1
+  {
+    let dlen = dst.len
+    match Lz4.emit_seq_slow(
+      &dst,
+      op_in,
+      src,
+      anchor,
+      anchor + lit_len,
+      offset,
+      ml_code + LZ4_MIN_MATCH,
+    ) {
+      Ok(np) => np
+      Err(_) => dlen + 1
+    }
+  }
+
+  /// Fast forward match-end finder starting from preloaded `diff0 = w64 ^ c64`
+  /// (`low 32 bits == 0`).
+  /// Returns `next_ip = ip + fwd_ml` directly (saving 3 arithmetic instructions on the critical
+  /// path).
+  inline fn comp_fwd_end(src: Slice<u8>, cand: usize, ip: usize, diff0: u64) -> usize
+    requires cand < ip and ip + 16 <= src.len
+    ensures bound: ip + 4 <= result and result + LZ4_LAST_LITERALS <= src.len
+  {
+    if diff0 != 0 {
+      return ip + Lz4.diff_len_4_7(diff0)
+    }
+    let n = src.len
+    let match_limit = n - LZ4_LAST_LITERALS
+    let match_limit8 = n - 13
+    let mut_a = cand + 8
+    let mut_b = ip + 8
+    var a = mut_a
+    var b = mut_b
+    while b <= match_limit8 and a <= match_limit8
+        invariant hm8: mut_b <= b and b <= match_limit and a < b and b - a == ip - cand
+        decreases match_limit - b {
+      let diff = Wire.read_u64_le(src, a) ^ Wire.read_u64_le(src, b)
+      if diff != 0 {
+        let tz = Lz4.ctz64(diff)
+        let extra: usize = if tz < 64 { tz >> 3 as usize } else { 0 }
+        return b + extra
+      }
+      a = a + 8
+      b = b + 8
+    }
+    while b < match_limit and a < match_limit and src[a] == src[b]
+        invariant hm1: mut_b <= b and b <= match_limit and a < b and b - a == ip - cand
+        decreases match_limit - b {
+      a = a + 1
+      b = b + 1
+    }
+    b
+  }
+
+  /// Inlined match-extension + emit step for a confirmed 4-byte match (`w64 ^ c64` low 32 bits ==
+  /// 0).
+  /// Keeps the 62% `ip == anchor` zero-literal branchless path straight-line fall-through with 0
+  /// spills.
+  inline fn comp_match_emit(
+    src: Slice<u8>,
+    mut dst: Slice<u8>,
+    anchor: usize,
+    ip: usize,
+    cand: usize,
+    diff0: u64,
+    op: usize,
+  ) -> Lz4CursorPair
+    requires anchor <= ip and cand < ip and ip - cand <= LZ4_MAX_DISTANCE and ip + 16 <= src.len
+    requires dst.len >= 32 and op <= dst.len
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: ip + 4 <= result.next_pos and
+      result.next_pos + LZ4_LAST_LITERALS <= src.len and result.next_op <= dst.len + 1
+  {
+    let offset = ip - cand
+    let next_ip = Lz4.comp_fwd_end(src, cand, ip, diff0)
+    let d_end_32 = dst.len - 32
+    if ip != anchor {
+      let m_ip = Lz4.comp_extend_back(src, anchor, ip, cand)
+      let lit_len = m_ip - anchor
+      let ml_code = next_ip - m_ip - LZ4_MIN_MATCH
+      if lit_len >= 15 or ml_code >= 270 or op > d_end_32 {
+        return Lz4CursorPair.of(
+          next_ip,
+          Lz4.comp_emit_cold(&dst, op, src, anchor, lit_len, offset, ml_code),
+        )
+      }
+      return Lz4CursorPair.of(
+        next_ip,
+        Lz4.comp_emit_fast(&dst, op, src, anchor, lit_len, offset, ml_code),
+      )
+    }
+    let ml_code = next_ip - ip - LZ4_MIN_MATCH
+    if ml_code >= 270 or op > d_end_32 {
+      return Lz4CursorPair.of(
+        next_ip,
+        Lz4.comp_emit_cold(&dst, op, src, anchor, 0, offset, ml_code),
+      )
+    }
+    Lz4CursorPair.of(next_ip, Lz4.comp_emit_lit0_fast(&dst, op, offset, ml_code))
+  }
+
+  /// General fallback compressor for small `dst` (`< 32 B`) or huge `> 2 GiB` slices.
+  fn compress_block_slice_general(src: Slice<u8>, mut dst: Slice<u8>) -> Result<usize, Lz4Err>
+    requires src.len >= LZ4_MFLIMIT
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: match result {
+      Ok(np) => np <= dst.len
+      Err(_) => true
+    }
+  {
+    let n = src.len
+    let dlen = dst.len
+    var table: [u32; 4096] = [0; 4096]
+    let mf_limit = n - LZ4_MFLIMIT
+    let match_limit = n - LZ4_LAST_LITERALS
+    var anchor: usize = 0
+    var ip: usize = 1
+    var op: usize = 0
+    while ip <= mf_limit
+        invariant hip: anchor <= ip and
+          ip <= n and op <= dlen and dst.len == dlen and table.len == LZ4_HASH_SIZE
+        invariant hlim: mf_limit + LZ4_MFLIMIT == n and match_limit + LZ4_LAST_LITERALS == n
+        decreases n - ip {
+      let hit = match Lz4.scan_next_match(src, &table[..], ip, mf_limit) {
+        Some(h) => h
+        None => {
+          return Lz4.emit_last_lits_slice(&dst, op, src, anchor)
+        }
+      }
+      let hip_pos = hit.next_pos
+      let cand = hit.next_op
+      let m_ip = Lz4.extend_back(src, anchor, hip_pos, cand)
+      let fwd_ml = 4 + Lz4.match_len_u64(src, cand + 4, hip_pos + 4, match_limit)
+      let total_ml = fwd_ml + (hip_pos - m_ip)
+      let offset = hip_pos - cand
+      op = match Lz4.emit_seq_slice(&dst, op, src, anchor, m_ip, offset, total_ml) {
+        Ok(np) => np
+        Err(e) => {
+          return Err(e)
+        }
+      }
+      let next_ip = hip_pos + fwd_ml
+      if next_ip <= mf_limit and next_ip >= 2 { Lz4.table_put(&table[..], src, next_ip - 2) }
+      anchor = next_ip
+      ip = next_ip
+    }
+    Lz4.emit_last_lits_slice(&dst, op, src, anchor)
+  }
+
+  /// One probe/match/miss step for the `[u16; 4096]` compressor loop.
+  inline fn comp_step_u16(
+    src: Slice<u8>,
+    mut dst: Slice<u8>,
+    mut table: Slice<u16>,
+    anchor: usize,
+    ip: usize,
+    op: usize,
+    miss_step: usize,
+    mf_limit: usize,
+  ) -> Lz4SliceStep
+    requires src.len >= 17 and
+      src.len < 65536 and dst.len >= 32 and dst.len <= 0x7fffffff and table.len == LZ4_HASH_SIZE
+    requires mf_limit + 16 == src.len and
+      anchor <= ip and ip <= mf_limit and op <= dst.len and 64 <= miss_step and miss_step <= 64 + ip
+    ensures len_eq: dst.len == old(dst).len and table.len == LZ4_HASH_SIZE
+    ensures valid: result.anchor <= src.len and
+      result.anchor <= result.ip and
+        ip < result.ip and
+          result.ip <= 2 * src.len and
+            result.op <= dst.len + 1 and
+              64 <= result.miss_step and result.miss_step <= 64 + result.ip
+  {
+    let dlen = dst.len
+    let w64 = Wire.read_u64_le(src, ip)
+    let h = Lz4.hash_u32(w64 as% u32)
+    let cand = Lz4.ht_swap_u16(&table, h, ip)
+    if cand < ip {
+      let c64 = Wire.read_u64_le(src, cand)
+      if Lz4.eq4_u64(w64, c64) {
+        let st = Lz4.comp_match_emit(src, &dst, anchor, ip, cand, w64 ^ c64, op)
+        let next_ip = st.next_pos
+        let next_op = st.next_op
+        if next_op > dlen {
+          return Lz4SliceStep.of(anchor, next_ip, dlen + 1, 64)
+        }
+        if next_ip <= mf_limit {
+          let p_prev = next_ip - 2
+          Lz4.ht_put_u16(&table, Lz4.hash_u32(Wire.read_u32_le(src, p_prev)), p_prev)
+        }
+        return Lz4SliceStep.of(next_ip, next_ip, next_op, 64)
+      }
+    }
+    Lz4SliceStep.of(anchor, ip + miss_step / 64, op, miss_step + 1)
+  }
+
+  /// Zero-call L1-resident `[u16; 4096]` (8 KiB) LZ4 block compressor core for `< 64 KiB` inputs.
+  /// Taking `ip_in` preserves the entry `ip <= mf_limit` loop guard for full checked-mode BCE.
+  /// Returns `Lz4CursorPair(anchor, op)` (`op == dst.len + 1` on `Lz4OutputLimitExceeded`).
+  fn compress_core_u16(
+    src: Slice<u8>,
+    mut dst: Slice<u8>,
+    mut table: Slice<u16>,
+    ip_in: usize,
+  ) -> Lz4CursorPair
+    requires src.len >= 17 and
+      src.len < 65536 and
+        dst.len >= 32 and dst.len <= 0x7fffffff and table.len == LZ4_HASH_SIZE and ip_in <= src.len
+    ensures len_eq: dst.len == old(dst).len and table.len == LZ4_HASH_SIZE
+    ensures valid: result.next_pos <= src.len and result.next_op <= dst.len + 1
+  {
+    let n = src.len
+    let dlen = dst.len
+    if n < 17 or n >= 65536 or dlen < 32 or dlen > 0x7fffffff or table.len != LZ4_HASH_SIZE {
+      return Lz4CursorPair.of(0, dlen + 1)
+    }
+    let mf_limit = n - 16
+    Lz4.ht_put_u16(&table, Lz4.hash_u32(Wire.read_u32_le(src, 0)), 0)
+    var anchor: usize = 0
+    var ip: usize = ip_in
+    var op: usize = 0
+    var miss_step: usize = 64
+    while ip <= mf_limit
+        invariant hip: anchor <= n and
+          anchor <= ip and
+            ip <= 2 * n and
+              op <= dlen and
+                dst.len == dlen and
+                  64 <= miss_step and miss_step <= 64 + ip and table.len == LZ4_HASH_SIZE
+        decreases 2 * n - ip {
+      let st = Lz4.comp_step_u16(src, &dst, &table, anchor, ip, op, miss_step, mf_limit)
+      if st.op > dlen {
+        return Lz4CursorPair.of(anchor, dlen + 1)
+      }
+      anchor = st.anchor
+      ip = st.ip
+      op = st.op
+      miss_step = st.miss_step
+    }
+    Lz4CursorPair.of(anchor, op)
+  }
+
+  /// Dedicated 8 KiB stack wrapper for `[u16; 4096]` compression (`< 64 KiB` inputs).
+  fn compress_u16_entry(src: Slice<u8>, mut dst: Slice<u8>) -> Result<usize, Lz4Err>
+    requires src.len >= 17 and src.len < 65536 and dst.len >= 32 and dst.len <= 0x7fffffff
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: match result {
+      Ok(np) => np <= dst.len
+      Err(_) => true
+    }
+  {
+    let dlen = dst.len
+    var table16: [u16; 4096] = [0; 4096]
+    let st = Lz4.compress_core_u16(src, &dst, &table16[..], 1)
+    if st.next_op > dlen {
+      return Err(Lz4OutputLimitExceeded)
+    }
+    Lz4.emit_last_lits_slice(&dst, st.next_op, src, st.next_pos)
+  }
+
+  /// One probe/match/miss step for the `[u32; 4096]` compressor loop.
+  inline fn comp_step_u32(
+    src: Slice<u8>,
+    mut dst: Slice<u8>,
+    mut table: Slice<u32>,
+    anchor: usize,
+    ip: usize,
+    op: usize,
+    miss_step: usize,
+    mf_limit: usize,
+  ) -> Lz4SliceStep
+    requires src.len >= 17 and
+      src.len <= 0x7fffffff and
+        dst.len >= 32 and dst.len <= 0x7fffffff and table.len == LZ4_HASH_SIZE
+    requires mf_limit + 16 == src.len and
+      anchor <= ip and ip <= mf_limit and op <= dst.len and 64 <= miss_step and miss_step <= 64 + ip
+    ensures len_eq: dst.len == old(dst).len and table.len == LZ4_HASH_SIZE
+    ensures valid: result.anchor <= src.len and
+      result.anchor <= result.ip and
+        ip < result.ip and
+          result.ip <= 2 * src.len and
+            result.op <= dst.len + 1 and
+              64 <= result.miss_step and result.miss_step <= 64 + result.ip
+  {
+    let dlen = dst.len
+    let w64 = Wire.read_u64_le(src, ip)
+    let h = Lz4.hash5_u64(w64)
+    let cand = Lz4.ht_swap_u32(&table, h, ip)
+    if cand < ip and ip - cand <= LZ4_MAX_DISTANCE {
+      let c64 = Wire.read_u64_le(src, cand)
+      if Lz4.eq4_u64(w64, c64) {
+        let st = Lz4.comp_match_emit(src, &dst, anchor, ip, cand, w64 ^ c64, op)
+        let next_ip = st.next_pos
+        let next_op = st.next_op
+        if next_op > dlen {
+          return Lz4SliceStep.of(anchor, next_ip, dlen + 1, 64)
+        }
+        if next_ip > mf_limit {
+          return Lz4SliceStep.of(next_ip, next_ip, next_op, 64)
+        }
+        let p_prev = next_ip - 2
+        Lz4.ht_put_u32(&table, Lz4.hash5_u64(Wire.read_u64_le(src, p_prev)), p_prev)
+        return Lz4SliceStep.of(next_ip, next_ip, next_op, 64)
+      }
+    }
+    Lz4SliceStep.of(anchor, ip + miss_step / 64, op, miss_step + 1)
+  }
+
+  /// Zero-call L1-resident `[u32; 4096]` (16 KiB) LZ4 block compressor core for `<= 2 GiB` inputs:
+  /// shifted 5-byte hashing (`LZ4_hash5`), hardware `rbit+clz` (`ctz64`), zero-literal fast path, 0
+  /// spills.
+  /// Taking `ip_in` preserves the entry `ip <= mf_limit` loop guard for full checked-mode BCE.
+  /// Returns `Lz4CursorPair(anchor, op)` (`op == dst.len + 1` on `Lz4OutputLimitExceeded`).
+  fn compress_core_u32(
+    src: Slice<u8>,
+    mut dst: Slice<u8>,
+    mut table: Slice<u32>,
+    ip_in: usize,
+  ) -> Lz4CursorPair
+    requires src.len >= 17 and
+      src.len <= 0x7fffffff and
+        dst.len >= 32 and dst.len <= 0x7fffffff and table.len == LZ4_HASH_SIZE and ip_in <= src.len
+    ensures len_eq: dst.len == old(dst).len and table.len == LZ4_HASH_SIZE
+    ensures valid: result.next_pos <= src.len and result.next_op <= dst.len + 1
+  {
+    let n = src.len
+    let dlen = dst.len
+    if n < 17 or n > 0x7fffffff or dlen < 32 or dlen > 0x7fffffff or table.len != LZ4_HASH_SIZE {
+      return Lz4CursorPair.of(0, dlen + 1)
+    }
+    let mf_limit = n - 16
+    Lz4.ht_put_u32(&table, Lz4.hash5_u64(Wire.read_u64_le(src, 0)), 0)
+    var anchor: usize = 0
+    var ip: usize = ip_in
+    var op: usize = 0
+    var miss_step: usize = 64
+    while ip <= mf_limit
+        invariant hip: anchor <= n and
+          anchor <= ip and
+            ip <= 2 * n and
+              op <= dlen and
+                dst.len == dlen and
+                  64 <= miss_step and miss_step <= 64 + ip and table.len == LZ4_HASH_SIZE
+        decreases 2 * n - ip {
+      let st = Lz4.comp_step_u32(src, &dst, &table, anchor, ip, op, miss_step, mf_limit)
+      if st.op > dlen {
+        return Lz4CursorPair.of(anchor, dlen + 1)
+      }
+      anchor = st.anchor
+      ip = st.ip
+      op = st.op
+      miss_step = st.miss_step
+    }
+    Lz4CursorPair.of(anchor, op)
+  }
+
+  /// Dedicated 16 KiB stack wrapper for `[u32; 4096]` compression (keeps `compress_block_slice`
+  /// frame minimal).
+  fn compress_u32_entry(src: Slice<u8>, mut dst: Slice<u8>) -> Result<usize, Lz4Err>
+    requires src.len >= 17 and src.len <= 0x7fffffff and dst.len >= 32 and dst.len <= 0x7fffffff
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: match result {
+      Ok(np) => np <= dst.len
+      Err(_) => true
+    }
+  {
+    let dlen = dst.len
+    var table32: [u32; 4096] = [0; 4096]
+    let st = Lz4.compress_core_u32(src, &dst, &table32[..], 1)
+    if st.next_op > dlen {
+      return Err(Lz4OutputLimitExceeded)
+    }
+    Lz4.emit_last_lits_slice(&dst, st.next_op, src, st.next_pos)
+  }
+
+  /// Compress `src` as a raw LZ4 block directly into caller-provided `dst` with zero heap
+  /// allocation.
+  ///
+  /// Writes unframed LZ4 block bytes and returns the written length `<= dst.len`.
+  /// Returns `Err(Lz4OutputLimitExceeded)` if `dst` is too small (size `dst` with
+  /// `Lz4.max_compressed_size(src.len)` to guarantee success). Runs in O(src.len) time.
+  pub fn compress_block_slice(src: Slice<u8>, mut dst: Slice<u8>) -> Result<usize, Lz4Err>
+    ensures len_eq: dst.len == old(dst).len
+    ensures valid: match result {
+      Ok(np) => np <= dst.len
+      Err(_) => true
+    }
+  {
+    let n = src.len
+    let dlen = dst.len
+    if n == 0 {
+      return Ok(0)
+    }
+    if n < LZ4_MFLIMIT {
+      return Lz4.emit_last_lits_slice(&dst, 0, src, 0)
+    }
+    if n >= 17 and dlen >= 32 and n <= 0x7fffffff and dlen <= 0x7fffffff {
+      if n < 65536 {
+        return Lz4.compress_u16_entry(src, &dst)
+      }
+      return Lz4.compress_u32_entry(src, &dst)
+    }
+    Lz4.compress_block_slice_general(src, &dst)
+  }
+
+  /// Compress `src` into a newly allocated raw LZ4 block (no length prefix or checksum).
+  ///
+  /// Runs in O(src.len) time and O(src.len) memory (`! Alloc`). Empty input produces
+  /// an empty `Vec<u8>`.
+  pub fn compress_block(src: Slice<u8>) -> Vec<u8> ! Alloc {
+    let n = src.len
+    if n == 0 {
+      return Vec.new()
+    }
+    if n < LZ4_MFLIMIT {
+      var out: Vec<u8> = Vec.with_capacity(n + 16)
+      Lz4.emit_last_literals(&out, src, 0)
+      return out
+    }
+    if n >= 16 and n <= 8388608 {
+      let est = if n <= 65536 { Lz4.max_compressed_size(n) } else { n / 3 + 4096 }
+      var out: Vec<u8> = Vec.with_capacity(est)
+      Lz4.grow_zeros_4k(&out, est)
+      match Lz4.compress_block_slice(src, &out[..]) {
+        Ok(written) => {
+          Vec.truncate(&out, written)
+          return out
+        }
+        Err(_) => ()
+      }
+      let full_cap = Lz4.max_compressed_size(n)
+      var out2: Vec<u8> = Vec.with_capacity(full_cap)
+      Lz4.grow_zeros_4k(&out2, full_cap)
+      match Lz4.compress_block_slice(src, &out2[..]) {
+        Ok(written) => {
+          Vec.truncate(&out2, written)
+          return out2
+        }
+        Err(_) => ()
+      }
+    }
+    var out: Vec<u8> = Vec.with_capacity(n / 2 + 64)
+    var table: [u32; 4096] = [0; 4096]
+    let mf_limit = n - LZ4_MFLIMIT
+    let match_limit = n - LZ4_LAST_LITERALS
+    var anchor: usize = 0
+    var ip: usize = 1
+    while ip <= mf_limit
+        invariant hip: anchor <= ip and ip <= n and table.len == LZ4_HASH_SIZE
+        invariant hlim: mf_limit + LZ4_MFLIMIT == n and match_limit + LZ4_LAST_LITERALS == n
+        decreases n - ip {
+      let hit = match Lz4.scan_next_match(src, &table[..], ip, mf_limit) {
+        Some(h) => h
+        None => {
+          Lz4.emit_last_literals(&out, src, anchor)
+          return out
+        }
+      }
+      let hip_pos = hit.next_pos
+      let cand = hit.next_op
+      let m_ip = Lz4.extend_back(src, anchor, hip_pos, cand)
+      let fwd_ml = 4 + Lz4.match_len_u64(src, cand + 4, hip_pos + 4, match_limit)
+      let total_ml = fwd_ml + (hip_pos - m_ip)
+      let offset = hip_pos - cand
+      Lz4.emit_sequence(&out, src, anchor, m_ip, offset, total_ml)
+      let next_ip = hip_pos + fwd_ml
+      if next_ip <= mf_limit and next_ip >= 2 { Lz4.table_put(&table[..], src, next_ip - 2) }
+      anchor = next_ip
+      ip = next_ip
+    }
+    Lz4.emit_last_literals(&out, src, anchor)
+    out
+  }
+}
+
+// LZ4 Block decompressor
+/// Decoded extended length and updated source cursor.
+pub struct Lz4ExtLen {
+  total: usize
+  next_pos: usize
+} deriving(Eq)
+
+impl Lz4ExtLen {
+  /// Construct an `Lz4ExtLen` pairing the accumulated length `total` with cursor `next_pos`.
+  pub fn of(total: usize, next_pos: usize) -> Lz4ExtLen
+    ensures exact: result.total == total and result.next_pos == next_pos
+  { { total, next_pos } }
+}
+
+impl Lz4 {
+  /// Decode an LZ4 extended-length `255`-chain starting at `src[pos..]` without overflow.
+  /// Fast-skips 8-byte `0xFFFFFFFFFFFFFFFF` runs (`+2040` per word) and enforces
+  /// `base + extra <= cap`.
+  fn read_ext_len(
+    src: Slice<u8>,
+    pos_in: usize,
+    base: usize,
+    cap: usize,
+  ) -> Result<Lz4ExtLen, Lz4Err>
+    requires pos_in <= src.len and base <= cap
+    ensures valid: match result {
+      Ok(r) => r.next_pos > pos_in and r.next_pos <= src.len and r.total <= cap
+      Err(_) => true
+    }
+  {
+    let n = src.len
+    var total = base
+    var pos = pos_in
+    while pos + 8 <= n and Wire.read_u64_le(src, pos) == 0xffffffffffffffff
+        invariant hp8: pos_in <= pos and pos <= n and total <= cap
+        decreases n - pos {
+      if 2040 > cap - total {
+        return Err(Lz4OutputLimitExceeded)
+      }
+      total = total + 2040
+      pos = pos + 8
+    }
+    while pos < n
+        invariant hp: pos_in <= pos and pos <= n and total <= cap
+        decreases n - pos {
+      let b = src[pos] as usize
+      let next = pos + 1
+      if b > cap - total {
+        return Err(Lz4OutputLimitExceeded)
+      }
+      total = total + b
+      if b < 255 {
+        return Ok(Lz4ExtLen.of(total, next))
+      }
+      pos = next
+    }
+    Err(Lz4Truncated)
+  }
+
+  /// Extract the 4-bit literal nibble (`0..=15`) from an LZ4 token byte.
+  fn token_lit_nib(token: u8) -> usize
+    ensures le: result <= 15
+    ensures exact: result == lz4_token_lit_nib_spec(token)
+  {
+    let r = token >> 4 as usize
+    proof {
+      let _s = lz4_token_lit_nib_spec(token)
+      reveal lz4_token_lit_nib_spec
+    }
+    r
+  }
+
+  /// Extract the 4-bit match nibble (`0..=15`) from an LZ4 token byte.
+  fn token_match_nib(token: u8) -> usize
+    ensures le: result <= 15
+    ensures exact: result == lz4_token_match_nib_spec(token)
+  {
+    let r = token & 15 as usize
+    proof {
+      let _s = lz4_token_match_nib_spec(token)
+      reveal lz4_token_match_nib_spec
+    }
+    r
+  }
+
+  /// Decode a nibble-plus-optional-extension length (`nib <= 15`) capped by `cap`.
+  pub fn decode_len(
+    src: Slice<u8>,
+    pos: usize,
+    nib: usize,
+    add_const: usize,
+    cap: usize,
+  ) -> Result<Lz4ExtLen, Lz4Err>
+    requires pos <= src.len and nib <= 15 and add_const <= 4
+    ensures valid: match result {
+      Ok(r) => pos <= r.next_pos and r.next_pos <= src.len and r.total <= cap
+      Err(_) => true
+    }
+  {
+    let base = nib + add_const
+    if base > cap {
+      return Err(Lz4OutputLimitExceeded)
+    }
+    if nib < 15 {
+      return Ok(Lz4ExtLen.of(base, pos))
+    }
+    Lz4.read_ext_len(src, pos, base, cap)
+  }
+
+  /// Grow `out` with zero bytes to exact length `target` using 4 KiB `memcpy` chunks.
+  fn grow_zeros_4k(mut out: Vec<u8>, target: usize) ! Alloc
+    requires out.len <= target
+    ensures len_eq: out.len == target
+  {
+    let zeros: [u8; 4096] = [0; 4096]
+    while out.len < target
+        invariant hr: out.len <= target
+        decreases target - out.len {
+      let take = Lz4.chunk_len(target - out.len, 4096)
+      Vec.extend_from_slice(&out, zeros[0..take])
+    }
+  }
+
+  /// Grow `out` with zero bytes to exact length `target` using 64-byte stack chunks (for small
+  /// growths).
+  fn grow_zeros_small(mut out: Vec<u8>, target: usize) ! Alloc
+    requires out.len <= target
+    ensures len_eq: out.len == target
+  {
+    let zeros: [u8; 64] = [0; 64]
+    while out.len < target
+        invariant hr: out.len <= target
+        decreases target - out.len {
+      let take = Lz4.chunk_len(target - out.len, 64)
+      Vec.extend_from_slice(&out, zeros[0..take])
+    }
+  }
+
+  /// Copy `cur` bytes from `tile[0..cur)` to `tile[cur..cur+cur)` using 16-byte NEON + byte tail.
+  fn double_tile(mut tile: Slice<u8>, cur: usize)
+    requires cur > 0 and cur + cur <= tile.len
+    ensures len_eq: tile.len == old(tile).len
+  {
+    let tlen = tile.len
+    var k: usize = 0
+    while k + 16 <= cur
+        invariant hk16: k <= cur and tile.len == tlen
+        decreases cur - k {
+      let v = Simd.load_u8x16(tile, k)
+      Simd.store_u8x16(v, &tile, cur + k)
+      k = k + 16
+    }
+    while k < cur
+        invariant hk1: k <= cur and tile.len == tlen
+        decreases cur - k {
+      let b = tile[k]
+      tile[cur + k] = b
+      k = k + 1
+    }
+  }
+
+  /// Append `tile[0..tlen)` repeatedly until `out.len == target` (single-pass `memcpy`).
+  fn extend_tiled(mut out: Vec<u8>, tile: Slice<u8>, tlen: usize, target: usize) ! Alloc
+    requires tlen > 0 and tlen <= tile.len and out.len <= target
+    ensures len_eq: out.len == target
+  {
+    while out.len < target
+        invariant hr: out.len <= target
+        decreases target - out.len {
+      let take = Lz4.chunk_len(target - out.len, tlen)
+      Vec.extend_from_slice(&out, tile[0..take])
+    }
+  }
+
+  /// Single-pass L1-tiled `memcpy` match emission for long repeating matches when `op == out.len`
+  /// (`1 <= offset <= 1024`): avoids pre-zeroing overhead completely.
+  fn append_match_tiled(
+    mut out: Vec<u8>,
+    op: usize,
+    offset: usize,
+    match_len: usize,
+    max_output: usize,
+  ) ! Alloc
+    requires 1 <= offset and
+      offset <= 1024 and offset <= op and op == out.len and out.len <= max_output
+    requires match_len <= max_output - op
+    ensures ready: out.len == op + match_len and out.len <= max_output
+  {
+    var tile: [u8; 2048] = [0; 2048]
+    Lz4.copy_literals_slice(&tile[..], 0, out, op - offset, offset)
+    var tlen = offset
+    while tlen <= 1024
+        invariant ht: 1 <= tlen and tlen <= 2048
+        decreases 2048 - tlen {
+      Lz4.double_tile(&tile[..], tlen)
+      tlen = tlen + tlen
+    }
+    let target = op + match_len
+    if out.len <= 8192 and match_len > 16384 {
+      let cap_hint = if max_output - target >= 64 { target + 64 } else { max_output }
+      var nb: Vec<u8> = Vec.with_capacity(cap_hint)
+      Vec.extend_from_slice(&nb, out[0..op])
+      Lz4.extend_tiled(&nb, tile, tlen, target)
+      out = nb
+      return ()
+    }
+    Lz4.extend_tiled(&out, tile, tlen, target)
+  }
+
+  /// Compute next output buffer length (`needed <= result <= max_output`) with 16-byte wild-copy
+  /// slack.
+  fn next_out_len(cur: usize, needed: usize, max_output: usize) -> usize
+    requires cur < needed and needed <= max_output
+    ensures bounds: cur < result and needed <= result and result <= max_output
+  {
+    let want = if max_output - needed >= 16 { needed + 16 } else { needed }
+    let dbl = if max_output - cur >= cur { cur + cur } else { max_output }
+    let floor_sz = if max_output < 4096 { max_output } else { 4096 }
+    let base = if dbl > floor_sz { dbl } else { floor_sz }
+    if want > base { want } else { base }
+  }
+
+  /// Ensure `out.len >= needed` (`<= max_output`), preserving `out[0..op]` with one allocation on
+  /// large jumps.
+  fn ensure_out_len(mut out: Vec<u8>, op: usize, needed: usize, max_output: usize) ! Alloc
+    requires op <= out.len and out.len <= max_output and needed <= max_output
+    ensures ready: op <= out.len and needed <= out.len and out.len <= max_output
+  {
+    if needed <= out.len {
+      return ()
+    }
+    let target = Lz4.next_out_len(out.len, needed, max_output)
+    let delta = target - out.len
+    if delta > 8192 {
+      var nb: Vec<u8> = Vec.with_capacity(target)
+      Vec.extend_from_slice(&nb, out[0..op])
+      Lz4.grow_zeros_4k(&nb, target)
+      out = nb
+      return ()
+    }
+    if delta >= 1024 { Lz4.grow_zeros_4k(&out, target) } else { Lz4.grow_zeros_small(&out, target) }
+  }
+
+  /// Fast 64-byte/16-byte NEON + 8-byte `u64` literal copy from `src[pos..pos+lit_len)` into
+  /// `out[op..op+lit_len)`.
+  fn copy_literals_slice(mut out: Slice<u8>, op: usize, src: Slice<u8>, pos: usize, lit_len: usize)
+    requires op + lit_len <= out.len and pos + lit_len <= src.len
+    ensures len_eq: out.len == old(out).len
+  {
+    if lit_len <= 16 and op + 16 <= out.len and pos + 16 <= src.len {
+      let v = Simd.load_u8x16(src, pos)
+      Simd.store_u8x16(v, &out, op)
+      return ()
+    }
+    let olen = out.len
+    var k: usize = 0
+    while k + 64 <= lit_len
+        invariant hk64: k <= lit_len and out.len == olen
+        decreases lit_len - k {
+      let s = pos + k
+      let d = op + k
+      let v0 = Simd.load_u8x16(src, s)
+      let v1 = Simd.load_u8x16(src, s + 16)
+      let v2 = Simd.load_u8x16(src, s + 32)
+      let v3 = Simd.load_u8x16(src, s + 48)
+      Simd.store_u8x16(v0, &out, d)
+      Simd.store_u8x16(v1, &out, d + 16)
+      Simd.store_u8x16(v2, &out, d + 32)
+      Simd.store_u8x16(v3, &out, d + 48)
+      k = k + 64
+    }
+    while k + 16 <= lit_len
+        invariant hk16: k <= lit_len and out.len == olen
+        decreases lit_len - k {
+      let v = Simd.load_u8x16(src, pos + k)
+      Simd.store_u8x16(v, &out, op + k)
+      k = k + 16
+    }
+    if k + 8 <= lit_len {
+      let w = Wire.read_u64_le(src, pos + k)
+      Wire.write_u64_le(&out, op + k, w)
+      k = k + 8
+    }
+    while k < lit_len
+        invariant hk1: k <= lit_len and out.len == olen
+        decreases lit_len - k {
+      out[op + k] = src[pos + k]
+      k = k + 1
+    }
+  }
+
+  /// Fast 64-byte unrolled NEON match copy (`offset >= 64`: every 64-byte block is
+  /// non-overlapping).
+  fn copy_match_64(mut out: Slice<u8>, op: usize, offset: usize, match_len: usize)
+    requires 64 <= offset and offset <= op and op + match_len <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    let olen = out.len
+    let start = op - offset
+    var k: usize = 0
+    while k + 64 <= match_len
+        invariant hk64: k <= match_len and out.len == olen
+        decreases match_len - k {
+      let s = start + k
+      let d = op + k
+      let v0 = Simd.load_u8x16(out, s)
+      let v1 = Simd.load_u8x16(out, s + 16)
+      let v2 = Simd.load_u8x16(out, s + 32)
+      let v3 = Simd.load_u8x16(out, s + 48)
+      Simd.store_u8x16(v0, &out, d)
+      Simd.store_u8x16(v1, &out, d + 16)
+      Simd.store_u8x16(v2, &out, d + 32)
+      Simd.store_u8x16(v3, &out, d + 48)
+      k = k + 64
+    }
+    while k + 16 <= match_len
+        invariant hk16: k <= match_len and out.len == olen
+        decreases match_len - k {
+      let v = Simd.load_u8x16(out, start + k)
+      Simd.store_u8x16(v, &out, op + k)
+      k = k + 16
+    }
+    if k + 8 <= match_len {
+      let w = Wire.read_u64_le(out, start + k)
+      Wire.write_u64_le(&out, op + k, w)
+      k = k + 8
+    }
+    while k < match_len
+        invariant hk1: k <= match_len and out.len == olen
+        decreases match_len - k {
+      let b = out[start + k]
+      out[op + k] = b
+      k = k + 1
+    }
+  }
+
+  /// Fast 16-byte NEON match copy (`offset >= 16`: every 16-byte chunk is non-overlapping).
+  fn copy_match_16(mut out: Slice<u8>, op: usize, offset: usize, match_len: usize)
+    requires 16 <= offset and offset <= op and op + match_len <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    let olen = out.len
+    let start = op - offset
+    var k: usize = 0
+    while k + 16 <= match_len
+        invariant hk16: k <= match_len and out.len == olen
+        decreases match_len - k {
+      let v = Simd.load_u8x16(out, start + k)
+      Simd.store_u8x16(v, &out, op + k)
+      k = k + 16
+    }
+    if k + 8 <= match_len {
+      let w = Wire.read_u64_le(out, start + k)
+      Wire.write_u64_le(&out, op + k, w)
+      k = k + 8
+    }
+    while k < match_len
+        invariant hk1: k <= match_len and out.len == olen
+        decreases match_len - k {
+      let b = out[start + k]
+      out[op + k] = b
+      k = k + 1
+    }
+  }
+
+  /// Fast 8-byte `u64` match copy (`offset >= 8`: every 8-byte chunk is non-overlapping).
+  fn copy_match_8(mut out: Slice<u8>, op: usize, offset: usize, match_len: usize)
+    requires 8 <= offset and offset <= op and op + match_len <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    let olen = out.len
+    let start = op - offset
+    var k: usize = 0
+    while k + 8 <= match_len
+        invariant hk8: k <= match_len and out.len == olen
+        decreases match_len - k {
+      let w = Wire.read_u64_le(out, start + k)
+      Wire.write_u64_le(&out, op + k, w)
+      k = k + 8
+    }
+    while k < match_len
+        invariant hk1: k <= match_len and out.len == olen
+        decreases match_len - k {
+      let b = out[start + k]
+      out[op + k] = b
+      k = k + 1
+    }
+  }
+
+  /// Fast 64-byte/16-byte NEON splat fill for `offset == 1` RLE runs.
+  fn copy_match_rle1(mut out: Slice<u8>, op: usize, match_len: usize)
+    requires 1 <= op and op + match_len <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    let olen = out.len
+    let fill = out[op - 1]
+    let vf: Simd<16, u8> = Simd.splat(fill)
+    var k: usize = 0
+    while k + 64 <= match_len
+        invariant hk64: k <= match_len and out.len == olen
+        decreases match_len - k {
+      let d = op + k
+      Simd.store_u8x16(vf, &out, d)
+      Simd.store_u8x16(vf, &out, d + 16)
+      Simd.store_u8x16(vf, &out, d + 32)
+      Simd.store_u8x16(vf, &out, d + 48)
+      k = k + 64
+    }
+    while k + 16 <= match_len
+        invariant hk16: k <= match_len and out.len == olen
+        decreases match_len - k {
+      Simd.store_u8x16(vf, &out, op + k)
+      k = k + 16
+    }
+    while k < match_len
+        invariant hk1: k <= match_len and out.len == olen
+        decreases match_len - k {
+      out[op + k] = fill
+      k = k + 1
+    }
+  }
+
+  /// Exact byte-by-byte match copy for small overlapping matches (`2 <= offset < 8`).
+  fn copy_match_bytes(mut out: Slice<u8>, op: usize, offset: usize, match_len: usize)
+    requires 1 <= offset and offset <= op and op + match_len <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    let olen = out.len
+    let start = op - offset
+    var k: usize = 0
+    while k < match_len
+        invariant hk: k <= match_len and out.len == olen
+        decreases match_len - k {
+      let b = out[start + k]
+      out[op + k] = b
+      k = k + 1
+    }
+  }
+
+  /// Dispatch match copy to 16-byte wild copy, 64/16-byte NEON, 8-byte `u64`, RLE1 splat, or byte
+  /// fallback.
+  fn copy_match_slice(mut out: Slice<u8>, op: usize, offset: usize, match_len: usize)
+    requires 1 <= offset and offset <= op and op + match_len <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    if offset >= 16 and match_len <= 16 and op + 16 <= out.len {
+      let v = Simd.load_u8x16(out, op - offset)
+      Simd.store_u8x16(v, &out, op)
+      return ()
+    }
+    if offset >= 64 {
+      Lz4.copy_match_64(&out, op, offset, match_len)
+    } else if offset >= 16 {
+      Lz4.copy_match_16(&out, op, offset, match_len)
+    } else if offset >= 8 {
+      Lz4.copy_match_8(&out, op, offset, match_len)
+    } else if offset == 1 {
+      Lz4.copy_match_rle1(&out, op, match_len)
+    } else {
+      Lz4.copy_match_bytes(&out, op, offset, match_len)
+    }
+  }
+
+  /// Write `lit_len` literals from `src[pos..pos+lit_len)` into `out[op..]`, preserving bounds.
+  fn write_literals(
+    mut out: Vec<u8>,
+    op: usize,
+    src: Slice<u8>,
+    pos: usize,
+    lit_len: usize,
+    max_output: usize,
+  ) ! Alloc
+    requires op <= out.len and out.len <= max_output and lit_len <= max_output - op
+    requires pos <= src.len and lit_len <= src.len - pos
+    ensures ready: op + lit_len <= out.len and out.len <= max_output
+  {
+    if lit_len == 0 {
+      return ()
+    }
+    if op == out.len {
+      Vec.extend_from_slice(&out, src[pos..pos + lit_len])
+      return ()
+    }
+    Lz4.ensure_out_len(&out, op, op + lit_len, max_output)
+    Lz4.copy_literals_slice(&out[..], op, src, pos, lit_len)
+  }
+
+  /// Append a short non-overlapping match (`1 <= match_len <= 16`, `match_len <= offset`) when
+  /// `op == out.len`
+  /// without triggering buffer over-allocation.
+  fn append_short_match(
+    mut out: Vec<u8>,
+    op: usize,
+    offset: usize,
+    match_len: usize,
+    max_output: usize,
+  ) ! Alloc
+    requires 1 <= match_len and
+      match_len <= 16 and
+        match_len <= offset and offset <= op and op == out.len and out.len <= max_output
+    requires match_len <= max_output - op
+    ensures len_eq: out.len == op + match_len and out.len <= max_output
+  {
+    var tmp: [u8; 16] = [0; 16]
+    let start = op - offset
+    var k: usize = 0
+    while k < match_len
+        invariant hk: k <= match_len
+        decreases match_len - k {
+      tmp[k] = out[start + k]
+      k = k + 1
+    }
+    Vec.extend_from_slice(&out, tmp[0..match_len])
+  }
+
+  /// Write `match_len` match bytes at `out[op..]` from `out[op - offset..]`, preserving bounds.
+  fn write_match(
+    mut out: Vec<u8>,
+    op: usize,
+    offset: usize,
+    match_len: usize,
+    max_output: usize,
+  ) ! Alloc
+    requires 1 <= offset and offset <= op and op <= out.len and out.len <= max_output
+    requires match_len <= max_output - op
+    ensures ready: op + match_len <= out.len and out.len <= max_output
+  {
+    if op == out.len {
+      if match_len >= 512 and offset <= 1024 {
+        Lz4.append_match_tiled(&out, op, offset, match_len, max_output)
+        return ()
+      }
+      if match_len >= 1 and match_len <= 16 and offset >= match_len {
+        Lz4.append_short_match(&out, op, offset, match_len, max_output)
+        return ()
+      }
+    }
+    Lz4.ensure_out_len(&out, op, op + match_len, max_output)
+    Lz4.copy_match_slice(&out[..], op, offset, match_len)
+  }
+
+  /// Decode and apply the literal run of one LZ4 sequence with a single clean return path.
+  fn apply_literals(
+    src: Slice<u8>,
+    pos_in: usize,
+    hi_nib: usize,
+    mut out: Vec<u8>,
+    op: usize,
+    max_output: usize,
+  ) -> Result<Lz4CursorPair, Lz4Err> ! Alloc
+    requires pos_in <= src.len and hi_nib <= 15 and op <= out.len and out.len <= max_output
+    ensures bounded: out.len <= max_output
+    ensures valid: match result {
+      Ok(st) => {
+        pos_in <= st.next_pos and
+          st.next_pos <= src.len and op <= st.next_op and st.next_op <= out.len
+      }
+      Err(_) => true
+    }
+  {
+    let lit_res = match Lz4.decode_len(src, pos_in, hi_nib, 0, max_output - op) {
+      Ok(r) => r
+      Err(e) => {
+        return Err(e)
+      }
+    }
+    let pos = lit_res.next_pos
+    let lit_len = lit_res.total
+    if lit_len > src.len - pos {
+      return Err(Lz4Truncated)
+    }
+    Lz4.write_literals(&out, op, src, pos, lit_len, max_output)
+    Ok(Lz4CursorPair.of(pos + lit_len, op + lit_len))
+  }
+
+  /// Decode and apply the match run of one LZ4 sequence (`pos_in < src.len`) with a single return
+  /// path.
+  fn apply_match(
+    src: Slice<u8>,
+    pos_in: usize,
+    lo_nib: usize,
+    mut out: Vec<u8>,
+    op: usize,
+    block_start: usize,
+    max_output: usize,
+  ) -> Result<Lz4CursorPair, Lz4Err> ! Alloc
+    requires pos_in < src.len and
+      lo_nib <= 15 and block_start <= op and op <= out.len and out.len <= max_output
+    ensures bounded: out.len <= max_output
+    ensures valid: match result {
+      Ok(st) => {
+        pos_in < st.next_pos and
+          st.next_pos <= src.len and op <= st.next_op and st.next_op <= out.len
+      }
+      Err(_) => true
+    }
+  {
+    if src.len - pos_in < 2 {
+      return Err(Lz4Truncated)
+    }
+    let offset = Wire.read_u16_le(src, pos_in) as usize
+    let pos = pos_in + 2
+    if offset == 0 or offset > op - block_start {
+      return Err(Lz4InvalidOffset)
+    }
+    let m_res = match Lz4.decode_len(src, pos, lo_nib, LZ4_MIN_MATCH, max_output - op) {
+      Ok(r) => r
+      Err(e) => {
+        return Err(e)
+      }
+    }
+    let match_len = m_res.total
+    let next_pos = m_res.next_pos
+    Lz4.write_match(&out, op, offset, match_len, max_output)
+    Ok(Lz4CursorPair.of(next_pos, op + match_len))
+  }
+
+  /// Wrap a proved-bounded output vector in `Ok`.
+  pub fn ok_bounded(own v: Vec<u8>, max_output: usize) -> Result<Vec<u8>, Lz4Err>
+    requires v.len <= max_output
+    ensures bounded: match result {
+      Ok(r) => r.len <= max_output
+      Err(_) => true
+    }
+  { Ok(v) }
+
+  /// Cold-path match decoder for one general LZ4 sequence.
+  fn decompress_slow_match(
+    src: Slice<u8>,
+    pos2: usize,
+    lo_nib: usize,
+    mut out: Slice<u8>,
+    op1: usize,
+    block_start: usize,
+  ) -> Result<Lz4CursorPair, Lz4Err>
+    requires pos2 < src.len and lo_nib <= 15 and block_start <= op1 and op1 <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures valid: match result {
+      Ok(st) => {
+        pos2 < st.next_pos and
+          st.next_pos <= src.len and op1 <= st.next_op and st.next_op <= out.len
+      }
+      Err(_) => true
+    }
+  {
+    let n = src.len
+    let out_len = out.len
+    if n - pos2 < 2 {
+      return Err(Lz4Truncated)
+    }
+    let offset = Wire.read_u16_le(src, pos2) as usize
+    let pos3 = pos2 + 2
+    if offset == 0 or offset > op1 - block_start {
+      return Err(Lz4InvalidOffset)
+    }
+    let mr = match Lz4.decode_len(src, pos3, lo_nib, LZ4_MIN_MATCH, out_len - op1) {
+      Ok(r) => r
+      Err(e) => {
+        return Err(e)
+      }
+    }
+    Lz4.copy_match_slice(&out, op1, offset, mr.total)
+    Ok(Lz4CursorPair.of(mr.next_pos, op1 + mr.total))
+  }
+
+  /// Cold-path decoder for one general LZ4 sequence (extended lengths, overlap offsets, or block
+  /// end).
+  fn decompress_slow_seq(
+    src: Slice<u8>,
+    pos0: usize,
+    hi_nib: usize,
+    lo_nib: usize,
+    mut out: Slice<u8>,
+    op0: usize,
+    block_start: usize,
+  ) -> Result<Lz4CursorPair, Lz4Err>
+    requires pos0 < src.len and
+      hi_nib <= 15 and lo_nib <= 15 and block_start <= op0 and op0 <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures valid: match result {
+      Ok(st) => {
+        pos0 < st.next_pos and
+          st.next_pos <= src.len and op0 <= st.next_op and st.next_op <= out.len
+      }
+      Err(_) => true
+    }
+  {
+    let n = src.len
+    let out_len = out.len
+    let lr = match Lz4.decode_len(src, pos0 + 1, hi_nib, 0, out_len - op0) {
+      Ok(r) => r
+      Err(e) => {
+        return Err(e)
+      }
+    }
+    let pos1 = lr.next_pos
+    let lit_len = lr.total
+    if lit_len > n - pos1 {
+      return Err(Lz4Truncated)
+    }
+    if lit_len > 0 {
+      Lz4.copy_literals_slice(&out, op0, src, pos1, lit_len)
+    }
+    let pos2 = pos1 + lit_len
+    let op1 = op0 + lit_len
+    if pos2 == n {
+      return Ok(Lz4CursorPair.of(pos2, op1))
+    }
+    Lz4.decompress_slow_match(src, pos2, lo_nib, &out, op1, block_start)
+  }
+
+  /// Fast-path single sequence decode (`hi < 15`, `lo < 15`, 16B NEON wild-copy literals & match).
+  inline fn fast_copy_pair(
+    src: Slice<u8>,
+    pos: usize,
+    hi_nib: usize,
+    lo_nib: usize,
+    mut out: Slice<u8>,
+    op: usize,
+    offset: usize,
+  )
+    requires hi_nib < 15 and lo_nib < 15 and pos + 19 <= src.len and op + 34 <= out.len
+    requires 16 <= offset and offset <= op + hi_nib
+    ensures len_eq: out.len == old(out).len
+  {
+    Simd.store_u8x16(Simd.load_u8x16(src, pos + 1), &out, op)
+    let op1 = op + hi_nib
+    let src_m = op1 - offset
+    Simd.store_u8x16(Simd.load_u8x16(out, src_m), &out, op1)
+    if lo_nib > 12 {
+      out[op1 + 16] = out[src_m + 16]
+      out[op1 + 17] = out[src_m + 17]
+    }
+  }
+
+  /// Wild-copy `len` bytes from `src[s_off..]` to `out[d_off..]` in 16-byte NEON steps (may
+  /// overwrite up to 15 trailing slack bytes).
+  inline fn wild_copy16_src(
+    src: Slice<u8>,
+    s_off: usize,
+    mut out: Slice<u8>,
+    d_off: usize,
+    len: usize,
+  )
+    requires s_off + len + 16 <= src.len and d_off + len + 16 <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    let olen = out.len
+    var k: usize = 0
+    while k < len
+        invariant hk: k <= len + 15 and out.len == olen
+        decreases len + 15 - k {
+      Simd.store_u8x16(Simd.load_u8x16(src, s_off + k), &out, d_off + k)
+      k = k + 16
+    }
+  }
+
+  /// Wild-copy `len` match bytes from `out[src_m..]` to `out[d_off..]` in 16-byte NEON steps
+  /// (`d_off - src_m >= 16`).
+  inline fn wild_copy16_self(mut out: Slice<u8>, src_m: usize, d_off: usize, len: usize)
+    requires src_m + 16 <= d_off and d_off + len + 16 <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    let olen = out.len
+    var k: usize = 0
+    while k < len
+        invariant hk: k <= len + 15 and out.len == olen
+        decreases len + 15 - k {
+      Simd.store_u8x16(Simd.load_u8x16(out, src_m + k), &out, d_off + k)
+      k = k + 16
+    }
+  }
+
+  /// Return the 16-byte NEON `tbl` shuffle mask for an overlapping LZ4 match (`1 <= offset < 16`).
+  /// Lane `k` holds `k % offset`, replicating `out[op-offset .. op)` across all 16 lanes.
+  fn ovl_shuf_mask(offset: usize) -> Simd<16, u8> {
+    match offset {
+      1 => Simd.of_array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+      2 => Simd.of_array([0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1])
+      3 => Simd.of_array([0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0])
+      4 => Simd.of_array([0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3])
+      5 => Simd.of_array([0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0])
+      6 => Simd.of_array([0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3])
+      7 => Simd.of_array([0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1])
+      8 => Simd.of_array([0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7])
+      9 => Simd.of_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 2, 3, 4, 5, 6])
+      10 => Simd.of_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5])
+      11 => Simd.of_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1, 2, 3, 4])
+      12 => Simd.of_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3])
+      13 => Simd.of_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2])
+      14 => Simd.of_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 0, 1])
+      _ => Simd.of_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0])
+    }
+  }
+
+  /// Phase-preserving 16-byte wild-store stride (`9 <= result <= 16`) for `1 <= offset < 16`.
+  /// Returns the largest multiple of `offset` that is `<= 16`, so one `Simd.tbl_u8x16` pattern
+  /// vector can be stored repeatedly without reloading from memory.
+  inline fn ovl_step(offset: usize) -> usize
+    requires 1 <= offset and offset < 16
+    ensures bounds: 9 <= result and result <= 16
+  {
+    match offset {
+      1 | 2 | 4 | 8 => 16
+      3 | 5 | 15 => 15
+      6 | 12 => 12
+      7 | 14 => 14
+      9 => 9
+      10 => 10
+      11 => 11
+      13 => 13
+      _ => 16
+    }
+  }
+
+  /// NEON `tbl` overlapping match copy for `1 <= offset < 16` with `op1 + mlen + 16 <= out.len`.
+  fn copy_match_ovl16(mut out: Slice<u8>, op1: usize, offset: usize, mlen: usize)
+    requires 1 <= offset and offset < 16 and offset <= op1 and op1 + mlen + 16 <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    let olen = out.len
+    let out_end_16 = olen - 16
+    let src_m = op1 - offset
+    let raw = Simd.load_u8x16(out, src_m)
+    let mask = Lz4.ovl_shuf_mask(offset)
+    let v_pat = Simd.tbl_u8x16(raw, mask)
+    Simd.store_u8x16(v_pat, &out, op1)
+    if mlen > 16 {
+      let step = Lz4.ovl_step(offset)
+      let d_end = op1 + mlen
+      var d_cur = op1 + step
+      while d_cur < d_end
+          invariant hd: op1 <= d_cur and
+            d_cur <= d_end + 15 and d_end <= out_end_16 and out.len == olen
+          decreases d_end + 15 - d_cur {
+        Simd.store_u8x16(v_pat, &out, d_cur)
+        d_cur = d_cur + step
+      }
+    }
+  }
+
+  /// Wild-copy `len` bytes from `src1[s_off..)` to `out[d_off..)` in 16-byte NEON steps (cold
+  /// long-literal path).
+  fn wild_copy16_src_fast(
+    src1: Slice<u8>,
+    s_off: usize,
+    mut out: Slice<u8>,
+    d_off: usize,
+    len: usize,
+  )
+    requires s_off + len + 16 <= src1.len and d_off + len + 16 <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    let slen = src1.len
+    let olen = out.len
+    let s_end = s_off + len
+    let d_end = d_off + len
+    var sc = s_off
+    var dc = d_off
+    while sc < s_end and dc < d_end
+        invariant hl: s_off <= sc and
+          sc <= s_end + 15 and
+            s_end + 16 <= slen and
+              d_off <= dc and dc <= d_end + 15 and d_end + 16 <= olen and out.len == olen
+        decreases s_end + 15 - sc {
+      Simd.store_u8x16(Simd.load_u8x16(src1, sc), &out, dc)
+      sc = sc + 16
+      dc = dc + 16
+    }
+  }
+
+  /// Wild-copy non-overlapping match (`offset >= 16`, `mlen >= 19`, `op1 + mlen + 16 <= out.len`)
+  /// using 16-byte NEON wild copies: 2 straight-line 16B copies for `19 <= mlen <= 32`, loop for
+  /// `> 32`.
+  inline fn copy_match_wild16(mut out: Slice<u8>, op1: usize, offset: usize, mlen: usize)
+    requires 16 <= offset and offset <= op1 and mlen >= 19 and op1 + mlen + 16 <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    let olen = out.len
+    let src_m = op1 - offset
+    Simd.store_u8x16(Simd.load_u8x16(out, src_m), &out, op1)
+    Simd.store_u8x16(Simd.load_u8x16(out, src_m + 16), &out, op1 + 16)
+    if mlen > 32 {
+      let op_end = op1 + mlen
+      var sc = src_m + 32
+      var dc = op1 + 32
+      while dc < op_end and sc < op_end
+          invariant hm: sc < dc and dc <= op_end + 15 and op_end + 16 <= olen and out.len == olen
+          decreases op_end + 15 - dc {
+        Simd.store_u8x16(Simd.load_u8x16(out, sc), &out, dc)
+        sc = sc + 16
+        dc = dc + 16
+      }
+    }
+  }
+
+  /// Copy a short fast-path match (`lo_nib < 15`, `4 <= mlen <= 18`) using 16B NEON wild copy
+  /// for `offset >= 16` (straight-line fall-through) or NEON `tbl` shuffle for `1 <= offset < 16`.
+  inline fn fast_match_short(mut out: Slice<u8>, op1: usize, offset: usize, lo_nib: usize)
+    requires 1 <= offset and offset <= op1 and lo_nib < 15 and op1 + 34 <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    if offset < 16 {
+      Lz4.copy_match_ovl16(&out, op1, offset, lo_nib + LZ4_MIN_MATCH)
+      return ()
+    }
+    let src_m = op1 - offset
+    Simd.store_u8x16(Simd.load_u8x16(out, src_m), &out, op1)
+    if lo_nib > 12 {
+      out[op1 + 16] = out[src_m + 16]
+      out[op1 + 17] = out[src_m + 17]
+    }
+  }
+
+  /// Decode and copy a long fast-path match (`lo_nib == 15`, `19 <= mlen <= 273`), returning
+  /// `Some(op_end)`.
+  inline fn fast_match_long(
+    src1: Slice<u8>,
+    p1_off: usize,
+    mut out: Slice<u8>,
+    op1: usize,
+    offset: usize,
+    out_end_16: usize,
+  ) -> usize?
+    requires p1_off + 4 <= src1.len and
+      1 <= offset and offset <= op1 and op1 + 34 <= out.len and out_end_16 + 16 == out.len
+    ensures len_eq: out.len == old(out).len
+    ensures valid: match result {
+      Some(op_end) => op1 < op_end and op_end <= out.len
+      None => true
+    }
+  {
+    let b = src1[p1_off + 2] as usize
+    if b == 255 {
+      return None
+    }
+    let mlen = 19 + b
+    let op_end = op1 + mlen
+    if op_end > out_end_16 {
+      return None
+    }
+    if offset < 16 {
+      Lz4.copy_match_ovl16(&out, op1, offset, mlen)
+      return Some(op_end)
+    }
+    Lz4.copy_match_wild16(&out, op1, offset, mlen)
+    Some(op_end)
+  }
+
+  /// Decode and copy the literal run of one fast LZ4 sequence, returning `Some((p1_off, op1))`
+  /// (where `p1_off` is the offset index inside `src1 = src[1..n]`) or `None` to exit to the slow
+  /// tail.
+  inline fn fast_decode_lit(
+    src1: Slice<u8>,
+    pos: usize,
+    hi_nib: usize,
+    mut out: Slice<u8>,
+    op: usize,
+  ) -> Lz4CursorPair?
+    requires hi_nib <= 15 and pos + 24 <= src1.len and op + 64 <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures valid: match result {
+      Some(st) => {
+        pos <= st.next_pos and
+          st.next_pos + 4 <= src1.len and op <= st.next_op and st.next_op + 34 <= out.len
+      }
+      None => true
+    }
+  {
+    if hi_nib == 15 {
+      let b = src1[pos] as usize
+      if b == 255 {
+        return None
+      }
+      let lit_len = 15 + b
+      let p1_lit = pos + 1
+      let src1_end_16 = src1.len - 16
+      let out_end_34 = out.len - 34
+      if lit_len > src1_end_16 - p1_lit or lit_len > out_end_34 - op {
+        return None
+      }
+      Lz4.wild_copy16_src_fast(src1, p1_lit, &out, op, lit_len)
+      return Some(Lz4CursorPair.of(p1_lit + lit_len, op + lit_len))
+    }
+    Simd.store_u8x16(Simd.load_u8x16(src1, pos), &out, op)
+    Some(Lz4CursorPair.of(pos + hi_nib, op + hi_nib))
+  }
+
+  /// Single fast-path decode step for `block_start == 0`.
+  inline fn fast_step_0(
+    src: Slice<u8>,
+    src1: Slice<u8>,
+    pos: usize,
+    mut out: Slice<u8>,
+    op: usize,
+    src1_end_4: usize,
+    out_end_16: usize,
+    out_end_34: usize,
+  ) -> Lz4CursorPair?
+    requires pos + 24 <= src1.len and src1.len + 1 == src.len and src1_end_4 + 4 == src1.len
+    requires op + 64 <= out.len and out_end_16 + 16 == out.len and out_end_34 + 34 == out.len
+    ensures len_eq: out.len == old(out).len
+    ensures valid: match result {
+      Some(st) => {
+        pos < st.next_pos and st.next_pos <= src.len and op <= st.next_op and st.next_op <= out.len
+      }
+      None => true
+    }
+  {
+    let token = src[pos]
+    let hi_nib = Lz4.token_lit_nib(token)
+    let lo_nib = Lz4.token_match_nib(token)
+    let l_st = match Lz4.fast_decode_lit(src1, pos, hi_nib, &out, op) {
+      Some(st) => st
+      None => {
+        return None
+      }
+    }
+    let p1_off = l_st.next_pos
+    let op1 = l_st.next_op
+    if p1_off > src1_end_4 or op1 > out_end_34 {
+      return None
+    }
+    let offset = Wire.read_u16_le(src1, p1_off) as usize
+    if offset == 0 or offset > op1 {
+      return None
+    }
+    if lo_nib == 15 {
+      let op_end = match Lz4.fast_match_long(src1, p1_off, &out, op1, offset, out_end_16) {
+        Some(ne) => ne
+        None => {
+          return None
+        }
+      }
+      return Some(Lz4CursorPair.of(p1_off + 4, op_end))
+    }
+    Lz4.fast_match_short(&out, op1, offset, lo_nib)
+    Some(Lz4CursorPair.of(p1_off + 3, op1 + lo_nib + LZ4_MIN_MATCH))
+  }
+
+  /// Zero-spill fast runner specialized for `block_start == 0` (the 99.9% `decompress_block_slice`
+  /// path).
+  fn decompress_fast_run_0(
+    src: Slice<u8>,
+    pos_in: usize,
+    mut out: Slice<u8>,
+    op_in: usize,
+  ) -> Lz4CursorPair
+    requires pos_in <= src.len and op_in <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures valid: pos_in <= result.next_pos and
+      result.next_pos <= src.len and op_in <= result.next_op and result.next_op <= out.len
+  {
+    let n = src.len
+    let out_len = out.len
+    if n < 32 or out_len < 64 {
+      return Lz4CursorPair.of(pos_in, op_in)
+    }
+    let src1 = src[1..n]
+    let src1_fast_end = src1.len - 24
+    let src1_end_4 = src1.len - 4
+    let out_fast_end = out_len - 64
+    let out_end_16 = out_len - 16
+    let out_end_34 = out_len - 34
+    if src1_fast_end > 0x7fffffff or
+      src1_end_4 > 0x7fffffff or
+        out_fast_end > 0x7fffffff or out_end_16 > 0x7fffffff or out_end_34 > 0x7fffffff {
+      return Lz4CursorPair.of(pos_in, op_in)
+    }
+    var pos = pos_in
+    var op = op_in
+    while pos <= src1_fast_end and op <= out_fast_end
+        invariant hfast0: pos_in <= pos and
+          pos <= n and op_in <= op and op <= out_len and out.len == out_len
+        decreases n - pos {
+      match Lz4.fast_step_0(src, src1, pos, &out, op, src1_end_4, out_end_16, out_end_34) {
+        Some(st) => {
+          pos = st.next_pos
+          op = st.next_op
+        }
+        None => {
+          return Lz4CursorPair.of(pos, op)
+        }
+      }
+    }
+    Lz4CursorPair.of(pos, op)
+  }
+
+  /// Single fast-path decode step for an arbitrary `block_start`.
+  inline fn fast_step_gen(
+    src: Slice<u8>,
+    src1: Slice<u8>,
+    pos: usize,
+    mut out: Slice<u8>,
+    op: usize,
+    block_start: usize,
+    src1_end_4: usize,
+    out_end_16: usize,
+    out_end_34: usize,
+  ) -> Lz4CursorPair?
+    requires pos + 24 <= src1.len and src1.len + 1 == src.len and src1_end_4 + 4 == src1.len
+    requires block_start <= op and
+      op + 64 <= out.len and out_end_16 + 16 == out.len and out_end_34 + 34 == out.len
+    ensures len_eq: out.len == old(out).len
+    ensures valid: match result {
+      Some(st) => {
+        pos < st.next_pos and
+          st.next_pos <= src.len and block_start <= st.next_op and st.next_op <= out.len
+      }
+      None => true
+    }
+  {
+    let token = src[pos]
+    let hi_nib = Lz4.token_lit_nib(token)
+    let lo_nib = Lz4.token_match_nib(token)
+    let l_st = match Lz4.fast_decode_lit(src1, pos, hi_nib, &out, op) {
+      Some(st) => st
+      None => {
+        return None
+      }
+    }
+    let p1_off = l_st.next_pos
+    let op1 = l_st.next_op
+    if p1_off > src1_end_4 or op1 > out_end_34 {
+      return None
+    }
+    let offset = Wire.read_u16_le(src1, p1_off) as usize
+    if offset == 0 or offset > op1 - block_start {
+      return None
+    }
+    if lo_nib == 15 {
+      let op_end = match Lz4.fast_match_long(src1, p1_off, &out, op1, offset, out_end_16) {
+        Some(ne) => ne
+        None => {
+          return None
+        }
+      }
+      return Some(Lz4CursorPair.of(p1_off + 4, op_end))
+    }
+    Lz4.fast_match_short(&out, op1, offset, lo_nib)
+    Some(Lz4CursorPair.of(p1_off + 3, op1 + lo_nib + LZ4_MIN_MATCH))
+  }
+
+  /// Tight zero-call 16-byte NEON wild-copy inner runner: processes short, long, AND overlapping
+  /// (`1 <= offset < 16` via NEON `Simd.tbl_u8x16`) LZ4 sequences with pre-guarded
+  /// `src1_fast_end` / `out_fast_end` invariants and minimal checked overhead.
+  fn decompress_fast_run(
+    src: Slice<u8>,
+    pos_in: usize,
+    mut out: Slice<u8>,
+    op_in: usize,
+    block_start: usize,
+  ) -> Lz4CursorPair
+    requires pos_in <= src.len and block_start <= op_in and op_in <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures valid: pos_in <= result.next_pos and
+      result.next_pos <= src.len and block_start <= result.next_op and result.next_op <= out.len
+  {
+    if block_start == 0 {
+      return Lz4.decompress_fast_run_0(src, pos_in, &out, op_in)
+    }
+    let n = src.len
+    let out_len = out.len
+    if n < 32 or out_len < 64 {
+      return Lz4CursorPair.of(pos_in, op_in)
+    }
+    let src1 = src[1..n]
+    let src1_fast_end = src1.len - 24
+    let src1_end_4 = src1.len - 4
+    let out_fast_end = out_len - 64
+    let out_end_16 = out_len - 16
+    let out_end_34 = out_len - 34
+    if src1_fast_end > 0x7fffffff or
+      src1_end_4 > 0x7fffffff or
+        out_fast_end > 0x7fffffff or out_end_16 > 0x7fffffff or out_end_34 > 0x7fffffff {
+      return Lz4CursorPair.of(pos_in, op_in)
+    }
+    var pos = pos_in
+    var op = op_in
+    while pos <= src1_fast_end and op <= out_fast_end
+        invariant hfast: pos_in <= pos and
+          pos <= n and block_start <= op and op <= out_len and out.len == out_len
+        decreases n - pos {
+      match Lz4.fast_step_gen(
+        src,
+        src1,
+        pos,
+        &out,
+        op,
+        block_start,
+        src1_end_4,
+        out_end_16,
+        out_end_34,
+      ) {
+        Some(st) => {
+          pos = st.next_pos
+          op = st.next_op
+        }
+        None => {
+          return Lz4CursorPair.of(pos, op)
+        }
+      }
+    }
+    Lz4CursorPair.of(pos, op)
+  }
+
+  /// Decode one LZ4 block directly into a pre-sized slice `out[op_in..]` (zero allocations,
+  /// equivalent to `LZ4_decompress_safe`). Runs a tight zero-call inner 16-byte NEON wild-copy
+  /// loop for short sequences and falls back to `Lz4.decompress_slow_seq` only on rare cold paths.
+  pub fn decompress_block_slice_at(
+    src: Slice<u8>,
+    mut out: Slice<u8>,
+    op_in: usize,
+  ) -> Result<usize, Lz4Err>
+    requires op_in <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures valid: match result {
+      Ok(new_op) => op_in <= new_op and new_op <= out.len
+      Err(_) => true
+    }
+  {
+    let n = src.len
+    let out_len = out.len
+    let block_start = op_in
+    var pos: usize = 0
+    var op = op_in
+    while pos < n
+        invariant hp: pos <= n and block_start <= op and op <= out_len and out.len == out_len
+        decreases n - pos {
+      let fast_st = Lz4.decompress_fast_run(src, pos, &out, op, block_start)
+      pos = fast_st.next_pos
+      op = fast_st.next_op
+      if pos >= n {
+        return Ok(op)
+      }
+      let token = src[pos]
+      let hi_nib = Lz4.token_lit_nib(token)
+      let lo_nib = Lz4.token_match_nib(token)
+      let st = match Lz4.decompress_slow_seq(src, pos, hi_nib, lo_nib, &out, op, block_start) {
+        Ok(r) => r
+        Err(e) => {
+          return Err(e)
+        }
+      }
+      pos = st.next_pos
+      op = st.next_op
+    }
+    Ok(op)
+  }
+
+  /// Zero-allocation LZ4 Block decompressor into caller-provided `out` (1:1 equivalent to
+  /// `LZ4_decompress_safe`).
+  pub fn decompress_block_slice(src: Slice<u8>, mut out: Slice<u8>) -> Result<usize, Lz4Err>
+    ensures len_eq: out.len == old(out).len
+    ensures valid: match result {
+      Ok(new_op) => new_op <= out.len
+      Err(_) => true
+    }
+  { Lz4.decompress_block_slice_at(src, &out, 0) }
+
+  /// Decode one LZ4 block directly into `out` starting at cursor `op_in`, enforcing
+  /// independent-block offset safety (`1 <= offset <= op - op_in`) and
+  /// `op <= out.len <= max_output`.
+  fn decompress_block_into(
+    src: Slice<u8>,
+    mut out: Vec<u8>,
+    op_in: usize,
+    max_output: usize,
+  ) -> Result<usize, Lz4Err> ! Alloc
+    requires op_in <= out.len and out.len <= max_output
+    ensures bounded: out.len <= max_output
+    ensures valid: match result {
+      Ok(new_op) => op_in <= new_op and new_op <= out.len and out.len <= max_output
+      Err(_) => true
+    }
+  {
+    if out.len == max_output {
+      return Lz4.decompress_block_slice_at(src, &out[..], op_in)
+    }
+    let n = src.len
+    let block_start = op_in
+    var pos: usize = 0
+    var op = op_in
+    while pos < n
+        invariant hp: pos <= n and block_start <= op and op <= out.len and out.len <= max_output
+        decreases n - pos {
+      let token = src[pos]
+      let hi_nib = Lz4.token_lit_nib(token)
+      let lo_nib = Lz4.token_match_nib(token)
+      let after_lit = match Lz4.apply_literals(src, pos + 1, hi_nib, &out, op, max_output) {
+        Ok(st) => st
+        Err(e) => {
+          return Err(e)
+        }
+      }
+      pos = after_lit.next_pos
+      op = after_lit.next_op
+      if pos == n {
+        return Ok(op)
+      }
+      let after_m = match Lz4.apply_match(src, pos, lo_nib, &out, op, block_start, max_output) {
+        Ok(st) => st
+        Err(e) => {
+          return Err(e)
+        }
+      }
+      pos = after_m.next_pos
+      op = after_m.next_op
+    }
+    Ok(op)
+  }
+
+  /// Decompress a raw LZ4 block (`src`) enforcing `result.len <= max_output`.
+  ///
+  /// Expects an unframed LZ4 block with no length prefix or checksum. Returns
+  /// `Err(Lz4Truncated)` on unexpected EOF, `Err(Lz4InvalidOffset)` on a zero or
+  /// out-of-window match offset, or `Err(Lz4OutputLimitExceeded)` if expansion
+  /// exceeds `max_output`. Runs in O(src.len + out.len) time (`! Alloc`).
+  pub fn decompress_block(src: Slice<u8>, max_output: usize) -> Result<Vec<u8>, Lz4Err> ! Alloc
+    ensures bounded: match result {
+      Ok(v) => v.len <= max_output
+      Err(_) => true
+    }
+  {
+    if max_output <= 8388608 and (max_output <= 65536 or src.len >= max_output / 16) {
+      var out: Vec<u8> = Vec.with_capacity(max_output)
+      Lz4.grow_zeros_4k(&out, max_output)
+      match Lz4.decompress_block_slice_at(src, &out[..], 0) {
+        Ok(op) => {
+          Vec.truncate(&out, op)
+          return Lz4.ok_bounded(out, max_output)
+        }
+        Err(e) => {
+          return Err(e)
+        }
+      }
+    }
+    var out: Vec<u8> = Vec.new()
+    match Lz4.decompress_block_into(src, &out, 0, max_output) {
+      Ok(op) => {
+        Vec.truncate(&out, op)
+        Lz4.ok_bounded(out, max_output)
+      }
+      Err(e) => Err(e)
+    }
+  }
+
+  /// Compress `src` as a 4-byte little-endian uncompressed-size prefix followed by a raw LZ4 block.
+  ///
+  /// Runs in O(src.len) time and O(src.len) memory (`! Alloc`).
+  pub fn compress_prepend_size(src: Slice<u8>) -> Vec<u8> ! Alloc {
+    let blk = Lz4.compress_block(src)
+    var out: Vec<u8> = Vec.with_capacity(4 + blk.len)
+    let sz = src.len as% u32
+    out.push(sz as% u8)
+    out.push(sz >> 8 as% u8)
+    out.push(sz >> 16 as% u8)
+    out.push(sz >> 24 as% u8)
+    Vec.extend_from_slice(&out, blk)
+    out
+  }
+
+  /// Decompress a size-prepended LZ4 block, enforcing `expected_size <= max_output` and exact
+  /// length.
+  ///
+  /// Expects a 4-byte little-endian uncompressed size prefix followed by a raw LZ4 block.
+  /// Returns `Err(Lz4Truncated)` if fewer than 4 bytes or the block is cut short,
+  /// `Err(Lz4OutputLimitExceeded)` if the declared size exceeds `max_output`,
+  /// `Err(Lz4SizeMismatch)` if the decoded length differs from the prefix, or
+  /// `Err(Lz4InvalidOffset)` on corrupt match offsets. Runs in O(src.len + expected) time
+  /// (`! Alloc`).
+  pub fn decompress_size_prepended(
+    src: Slice<u8>,
+    max_output: usize,
+  ) -> Result<Vec<u8>, Lz4Err> ! Alloc
+    ensures bounded: match result {
+      Ok(v) => v.len <= max_output
+      Err(_) => true
+    }
+  {
+    if src.len < 4 {
+      return Err(Lz4Truncated)
+    }
+    let expected = Wire.read_u32_le(src, 0) as usize
+    if expected > max_output {
+      return Err(Lz4OutputLimitExceeded)
+    }
+    match Lz4.decompress_block(src[4..], expected) {
+      Ok(v) => if v.len != expected { Err(Lz4SizeMismatch) } else { Ok(v) }
+      Err(e) => Err(e)
+    }
+  }
+
+  /// Compute the 1-byte LZ4 frame descriptor checksum using `Checksum.xxh3_64`.
+  pub fn frame_header_checksum(flg: u8, bd: u8) -> u8 {
+    let hdr: [u8; 2] = [flg, bd]
+    let h = Checksum.xxh3_64(hdr)
+    (h >> 8) & 0xff as% u8
+  }
+
+  /// Append a 32-bit little-endian integer to `out`.
+  pub fn push_u32_le(mut out: Vec<u8>, v: u32) ! Alloc {
+    out.push(v as% u8)
+    out.push(v >> 8 as% u8)
+    out.push(v >> 16 as% u8)
+    out.push(v >> 24 as% u8)
+  }
+
+  /// Extract uncompressed-block flag from a 32-bit LZ4 frame block header.
+  fn block_is_uncompressed(blk_hdr: u32) -> bool = (blk_hdr & 0x80000000) != 0
+
+  /// Extract payload byte count from a 32-bit LZ4 frame block header.
+  fn block_payload_size(blk_hdr: u32) -> usize = blk_hdr & 0x7fffffff as usize
+
+  /// Validate the 7-byte LZ4 frame header (`magic + FLG + BD + HC`), returning
+  /// `has_content_checksum`.
+  fn validate_frame_header(src: Slice<u8>) -> Result<bool, Lz4Err>
+    requires src.len >= 11
+  {
+    if Wire.read_u32_le(src, 0) != LZ4_FRAME_MAGIC {
+      return Err(Lz4BadMagic)
+    }
+    let flg = src[4]
+    let bd = src[5]
+    let hc = src[6]
+    if (flg >> 6) != 1 {
+      return Err(Lz4BadFrameHeader)
+    }
+    if (flg & 0x02) != 0 or (bd & 0x8f) != 0 {
+      return Err(Lz4BadFrameHeader)
+    }
+    if (flg & 0x19) != 0 {
+      return Err(Lz4UnsupportedFrame)
+    }
+    if hc != Lz4.frame_header_checksum(flg, bd) {
+      return Err(Lz4BadHeaderChecksum)
+    }
+    Ok((flg & 0x04) != 0)
+  }
+
+  /// Compress `src` into an LZ4 Frame (`0x184D2204` magic, 64 KiB independent blocks,
+  /// incompressible passthrough, and `XXH3` header and content checksums).
+  ///
+  /// Runs in O(src.len) time and O(src.len) memory (`! Alloc`).
+  pub fn compress_frame(src: Slice<u8>) -> Vec<u8> ! Alloc {
+    let n = src.len
+    var out: Vec<u8> = Vec.with_capacity(n + 32)
+    Lz4.push_u32_le(&out, LZ4_FRAME_MAGIC)
+    let flg: u8 = 0x64
+    let bd: u8 = 0x40
+    out.push(flg)
+    out.push(bd)
+    out.push(Lz4.frame_header_checksum(flg, bd))
+    var pos: usize = 0
+    while pos < n
+        invariant hp: pos <= n
+        decreases n - pos {
+      let chunk_len = Lz4.chunk_len(n - pos, LZ4_FRAME_BLOCK_MAX)
+      let chunk = src[pos..pos + chunk_len]
+      let comp = Lz4.compress_block(chunk)
+      if comp.len < chunk_len {
+        Lz4.push_u32_le(&out, comp.len as% u32)
+        Vec.extend_from_slice(&out, comp)
+      } else {
+        Lz4.push_u32_le(&out, chunk_len as% u32 | 0x80000000)
+        Vec.extend_from_slice(&out, chunk)
+      }
+      pos = pos + chunk_len
+    }
+    Lz4.push_u32_le(&out, 0)
+    let csum = Checksum.xxh3_64(src) as% u32
+    Lz4.push_u32_le(&out, csum)
+    out
+  }
+
+  /// Decode one non-zero LZ4 frame data block at `src[pos..]` directly into `out[op..]`,
+  /// enforcing `op <= out.len <= max_output` and strict independent-block isolation.
+  fn decode_frame_block(
+    src: Slice<u8>,
+    pos: usize,
+    blk_hdr: u32,
+    op: usize,
+    max_output: usize,
+    mut out: Vec<u8>,
+  ) -> Result<Lz4CursorPair, Lz4Err> ! Alloc
+    requires pos <= src.len and op <= out.len and out.len <= max_output
+    ensures bounded: out.len <= max_output
+    ensures valid: match result {
+      Ok(st) => {
+        pos < st.next_pos and st.next_pos <= src.len and op <= st.next_op and st.next_op <= out.len
+      }
+      Err(_) => true
+    }
+  {
+    let is_uncompressed = Lz4.block_is_uncompressed(blk_hdr)
+    let blk_size = Lz4.block_payload_size(blk_hdr)
+    if blk_size == 0 or blk_size > src.len - pos {
+      return Err(Lz4Truncated)
+    }
+    let blk_slice = src[pos..pos + blk_size]
+    let next_pos = pos + blk_size
+    if is_uncompressed {
+      if blk_size > max_output - op {
+        return Err(Lz4OutputLimitExceeded)
+      }
+      Lz4.ensure_out_len(&out, op, op + blk_size, max_output)
+      Lz4.copy_literals_slice(&out[..], op, blk_slice, 0, blk_size)
+      return Ok(Lz4CursorPair.of(next_pos, op + blk_size))
+    }
+    match Lz4.decompress_block_into(blk_slice, &out, op, max_output) {
+      Ok(new_op) => Ok(Lz4CursorPair.of(next_pos, new_op))
+      Err(e) => Err(e)
+    }
+  }
+
+  /// Decompress and authenticate an LZ4 Frame enforcing `result.len <= max_output`.
+  ///
+  /// Expects `0x184D2204` magic, independent blocks, zero end-mark, and optional
+  /// `XXH3` content checksum. Returns `Err` on truncation (`Lz4Truncated`), invalid
+  /// magic/header/flags (`Lz4BadMagic`, `Lz4BadFrameHeader`, `Lz4UnsupportedFrame`),
+  /// checksum mismatch (`Lz4BadHeaderChecksum`, `Lz4BadContentChecksum`), corrupt
+  /// block data (`Lz4InvalidOffset`), trailing data (`Lz4TrailingBytes`), or output
+  /// exceeding `max_output` (`Lz4OutputLimitExceeded`). Runs in O(src.len + out.len) time
+  /// (`! Alloc`).
+  pub fn decompress_frame(src: Slice<u8>, max_output: usize) -> Result<Vec<u8>, Lz4Err> ! Alloc
+    ensures bounded: match result {
+      Ok(v) => v.len <= max_output
+      Err(_) => true
+    }
+  {
+    let n = src.len
+    if n < 11 {
+      return Err(Lz4Truncated)
+    }
+    let has_content_checksum = match Lz4.validate_frame_header(src) {
+      Ok(b) => b
+      Err(e) => {
+        return Err(e)
+      }
+    }
+    var pos: usize = 7
+    var op: usize = 0
+    var out: Vec<u8> = Vec.new()
+    while pos < n
+        invariant hp: pos <= n and op <= out.len and out.len <= max_output
+        decreases n - pos {
+      if n - pos < 4 {
+        return Err(Lz4Truncated)
+      }
+      let blk_hdr = Wire.read_u32_le(src, pos)
+      pos = pos + 4
+      if blk_hdr == 0 {
+        if has_content_checksum {
+          if n - pos < 4 {
+            return Err(Lz4Truncated)
+          }
+          let want_csum = Wire.read_u32_le(src, pos)
+          pos = pos + 4
+          Vec.truncate(&out, op)
+          let got_csum = Checksum.xxh3_64(out) as% u32
+          if got_csum != want_csum {
+            return Err(Lz4BadContentChecksum)
+          }
+        } else {
+          Vec.truncate(&out, op)
+        }
+        if pos != n {
+          return Err(Lz4TrailingBytes)
+        }
+        return Lz4.ok_bounded(out, max_output)
+      }
+      match Lz4.decode_frame_block(src, pos, blk_hdr, op, max_output, &out) {
+        Ok(st) => {
+          pos = st.next_pos
+          op = st.next_op
+        }
+        Err(e) => {
+          return Err(e)
+        }
+      }
+    }
+    Err(Lz4Truncated)
+  }
+}
+
+// LZ4 Frame format (`0x184D2204` magic + `XXH3` header and content checksums)
+test "lz4 block and frame round-trip empty and single-byte inputs" {
+  let empty: [u8; 0] = []
+  let cb0 = Lz4.compress_block(empty)
+  assert_eq(cb0.len, 0)
+  assert_eq(Lz4.decompress_block(cb0, 64), Ok(Vec.new()))
+  let cp0 = Lz4.compress_prepend_size(empty)
+  assert_eq(Lz4.decompress_size_prepended(cp0, 64), Ok(Vec.new()))
+  let cf0 = Lz4.compress_frame(empty)
+  assert_eq(Lz4.decompress_frame(cf0, 64), Ok(Vec.new()))
+  let one: [u8; 1] = [0x5a]
+  var want1: Vec<u8> = Vec.new()
+  want1.push(0x5a)
+  let cb1 = Lz4.compress_block(one)
+  assert_eq(Lz4.decompress_block(cb1, 64), Ok(want1.clone))
+  let cp1 = Lz4.compress_prepend_size(one)
+  assert_eq(Lz4.decompress_size_prepended(cp1, 64), Ok(want1.clone))
+  let cf1 = Lz4.compress_frame(one)
+  assert_eq(Lz4.decompress_frame(cf1, 64), Ok(want1))
+}
+
+test "lz4 block and frame round-trip repetitive text and shrink payload" {
+  let phrase = "the quick brown fox jumps over the lazy dog 0123456789\n".as_bytes
+  var data: Vec<u8> = Vec.new()
+  var i: usize = 0
+  while i < 80 {
+    Vec.extend_from_slice(&data, phrase)
+    i += 1
+  }
+  let cb = Lz4.compress_block(data)
+  assert cb.len < data.len / 4
+  assert_eq(Lz4.decompress_block(cb, data.len), Ok(data.clone))
+  let cp = Lz4.compress_prepend_size(data)
+  assert_eq(Lz4.decompress_size_prepended(cp, data.len), Ok(data.clone))
+  let cf = Lz4.compress_frame(data)
+  assert cf.len < data.len / 4
+  assert_eq(Lz4.decompress_frame(cf, data.len), Ok(data))
+}
+
+test "lz4 block and frame round-trip binary payload" {
+  var bin: Vec<u8> = Vec.with_capacity(4096)
+  var s: u32 = 0x13579bdf
+  var i: usize = 0
+  while i < 4096 {
+    if (i & 63) < 16 {
+      bin.push(i & 255 as% u8)
+    } else {
+      s = s *% 1664525 +% 1013904223
+      bin.push(s >> 24 as% u8)
+    }
+    i += 1
+  }
+  let cb = Lz4.compress_block(bin)
+  assert_eq(Lz4.decompress_block(cb, bin.len), Ok(bin.clone))
+  let cf = Lz4.compress_frame(bin)
+  assert_eq(Lz4.decompress_frame(cf, bin.len), Ok(bin))
+}
+
+test "lz4 rejects corrupt, truncated, and oversized inputs" {
+  let trunc_blk: [u8; 3] = [0x50, 1, 2]
+  assert_eq(Lz4.decompress_block(trunc_blk, 64), Err(Lz4Truncated))
+  let zero_off: [u8; 4] = [0x10, 0x41, 0x00, 0x00]
+  assert_eq(Lz4.decompress_block(zero_off, 64), Err(Lz4InvalidOffset))
+  let short_pre: [u8; 3] = [1, 0, 0]
+  assert_eq(Lz4.decompress_size_prepended(short_pre, 64), Err(Lz4Truncated))
+  let bad_magic: [u8; 11] = [0, 0, 0, 0, 0x64, 0x40, 0, 0, 0, 0, 0]
+  assert_eq(Lz4.decompress_frame(bad_magic, 64), Err(Lz4BadMagic))
+  let data = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".as_bytes
+  let cf = Lz4.compress_frame(data)
+  assert_eq(Lz4.decompress_frame(cf[0..cf.len - 2], 128), Err(Lz4Truncated))
+  assert_eq(Lz4.decompress_frame(cf, 16), Err(Lz4OutputLimitExceeded))
+  var bad_ck: Vec<u8> = Vec.new()
+  Vec.extend_from_slice(&bad_ck, cf)
+  let last = bad_ck.len - 1
+  bad_ck[last] = bad_ck[last] ^ 0xff
+  assert_eq(Lz4.decompress_frame(bad_ck, 128), Err(Lz4BadContentChecksum))
+  var trailing: Vec<u8> = Vec.new()
+  Vec.extend_from_slice(&trailing, cf)
+  trailing.push(0x99)
+  assert_eq(Lz4.decompress_frame(trailing, 128), Err(Lz4TrailingBytes))
+}

@@ -1,0 +1,3074 @@
+//! Non-blocking HTTP/1.1 server event loop (`Http.Slots`, `PollSet`, `ReadySet`).
+//!
+//! Bridges the pure connection state machine (`std.http.conn`) to `Net` and
+//! readiness-polling effects (`Http.Watch` / `Http.Await`), managing fixed
+//! connection slabs, spare 503 refusal slots, timers, and graceful shutdown.
+module std.http.server
+import std.array
+import std.array_buf.{ArrayBuf}
+import std.bits
+import std.digits.{UInt.digit_count, UInt.format}
+import std.http.access.{Http.Access, Http.Access.time, Http.sink_to}
+import std.http.book
+import std.http.conn.{
+  Broken,
+  Deadline,
+  Error,
+  Evicted,
+  Http.Act,
+  Http.Cause,
+  Http.Conn,
+  Http.Conn.because,
+  Http.Conn.fits,
+  Http.Conn.hist,
+  Http.Conn.mids,
+  Http.Conn.open,
+  Http.Conn.plus,
+  Http.Conn.received,
+  Http.Conn.refuse,
+  Http.Conn.sizes,
+  Http.Conn.stop,
+  Http.Conn.tick,
+  Http.Conn.took,
+  Http.Limits,
+  Http.Limits.default,
+  Http.Phase,
+  Http.Shared,
+  Http.Stamp,
+  Http.Stamp.of,
+  Http.sum,
+  Peer,
+  Refused,
+  SaidClose,
+  Sending,
+}
+import std.http.head
+import std.http.main.{Http.Main.Sizes, Http.Main.heard}
+import std.http.parse.{Http.Request}
+import std.http.response.{Http.Response, Http.no_more}
+import std.http.spec.{Http.Layout}
+import std.http.support.{Http}
+import std.list
+import std.mathlib.trace
+import std.nat
+import std.net.{
+  Net,
+  Wait,
+  accept,
+  close,
+  descriptor_limit,
+  listen,
+  poll,
+  ready_add,
+  ready_change,
+  ready_new,
+  ready_wait,
+  recv,
+  send,
+  shutdown,
+  stop_asked,
+}
+import std.slice.*
+import std.text
+import std.time.{Clock, now_ms, unix_s}
+
+/// Why `Http.serve` returned. `none`: a stop was asked and the connections
+/// have drained. Every other value: it could not run, or could not go on.
+pub enum Http.Failure {
+  None
+  Sizes
+  NoDescriptors
+  PollFailed
+  NoListener
+}
+
+/// What `Http.serve` returns.
+pub struct Http.Stats {
+  accepted: u64
+  by_peer: u64
+  by_close: u64
+  by_deadline: u64
+  by_error: u64
+  by_shutdown: u64
+  by_broken: u64
+  refused: u64
+  evicted: u64
+  accept_full: u64
+  bytes_in: u64
+  bytes_out: u64
+  peak: usize
+  rounds: u64
+  late_ms: u64
+  requests: u64
+  s2xx: u64
+  s3xx: u64
+  s4xx: u64
+  s5xx: u64
+  records: u64
+  records_dropped: u64
+  failed: Http.Failure
+}
+
+impl Http.Stats {
+  /// Zero-initialized `Http.Stats` sentinel value.
+  pub const zero: Http.Stats = {
+    accepted: 0,
+    by_peer: 0,
+    by_close: 0,
+    by_deadline: 0,
+    by_error: 0,
+    by_shutdown: 0,
+    by_broken: 0,
+    refused: 0,
+    evicted: 0,
+    accept_full: 0,
+    bytes_in: 0,
+    bytes_out: 0,
+    peak: 0,
+    rounds: 0,
+    late_ms: 0,
+    requests: 0,
+    s2xx: 0,
+    s3xx: 0,
+    s4xx: 0,
+    s5xx: 0,
+    records: 0,
+    records_dropped: 0,
+    failed: Http.Failure.None,
+  }
+
+  /// Saturating addition of two `u64` counters, with its range stated for per-SCC callers.
+  pub fn sat_add(a: u64, b: u64) -> u64
+    ensures bounded: result <= u64.max
+  {
+    let top: u64 = 18446744073709551615
+    if a > top - b { top } else { a + b }
+  }
+
+  /// Sum all terminal connection counters (`by_peer`, `by_close`, `by_deadline`, `by_error`,
+  /// `by_shutdown`, `by_broken`, `refused`, and `evicted`) with saturating arithmetic.
+  pub fn ended(self) -> u64 {
+    Http.Stats.sat_add(
+      self.by_peer,
+      Http.Stats.sat_add(
+        self.by_close,
+        Http.Stats.sat_add(
+          self.by_deadline,
+          Http.Stats.sat_add(
+            self.by_error,
+            Http.Stats.sat_add(
+              self.by_shutdown,
+              Http.Stats.sat_add(
+                self.by_broken,
+                Http.Stats.sat_add(self.refused, self.evicted),
+              ),
+            ),
+          ),
+        ),
+      ),
+    )
+  }
+
+  /// A connection has ended for the reason `why`.
+  pub fn count(mut self, why: Http.Cause) {
+    match why {
+      Peer => {
+        self.by_peer = Http.Stats.sat_add(self.by_peer, 1)
+      }
+      SaidClose => {
+        self.by_close = Http.Stats.sat_add(self.by_close, 1)
+      }
+      Deadline => {
+        self.by_deadline = Http.Stats.sat_add(self.by_deadline, 1)
+      }
+      Error => {
+        self.by_error = Http.Stats.sat_add(self.by_error, 1)
+      }
+      Refused => {
+        self.refused = Http.Stats.sat_add(self.refused, 1)
+      }
+      Evicted => {
+        self.evicted = Http.Stats.sat_add(self.evicted, 1)
+      }
+      Broken => {
+        self.by_broken = Http.Stats.sat_add(self.by_broken, 1)
+      }
+      _ => {
+        self.by_shutdown = Http.Stats.sat_add(self.by_shutdown, 1)
+      }
+    }
+  }
+}
+
+/// What a server is told beside its sizes. `Http.Config.default` is a
+/// server for the open network; a program changes the fields it means to.
+pub struct Http.Config {
+  limits: Http.Limits
+  log: i32
+  max: u64
+  share: bool
+  stats_ms: u64
+}
+
+impl Http.Config {
+  /// Default HTTP server configuration (`Http.Limits.default`, stderr logging, unlimited requests,
+  /// no `SO_REUSEPORT`).
+  pub const default: Http.Config = {
+    limits: Http.Limits.default,
+    log: 2,
+    max: 0,
+    share: false,
+    stats_ms: 0,
+  }
+}
+
+impl Http {
+  /// Append the bytes of `s` into `log` if space remains.
+  fn buf_push_str(mut log: ArrayBuf<u8, l>, s: str) {
+    let bs = s.as_bytes
+    if log.len <= log.cells.len and bs.len <= log.cells.len - log.len {
+      Slice.copy_from(&log.cells[log.len..log.len + bs.len], bs)
+      log.len = log.len + bs.len
+    }
+  }
+
+  /// Append `x` in decimal into `log` if space remains.
+  fn buf_push_uint(mut log: ArrayBuf<u8, l>, x: u64) {
+    let count = UInt.digit_count(x, 10)
+    if log.len <= log.cells.len and count <= log.cells.len - log.len {
+      let _r = UInt.format(x, 10, &log.cells[log.len..log.len + count])
+      log.len = log.len + count
+    }
+  }
+
+  /// One `name=value` pair of a counters line, with a space before it.
+  pub fn stat(mut log: ArrayBuf<u8, l>, static name: str, x: u64) {
+    let cap = log.cells.len
+    if log.len <= cap and cap - log.len >= 22 + name.len {
+      Http.buf_push_str(&log, " ")
+      Http.buf_push_str(&log, name)
+      Http.buf_push_str(&log, "=")
+      Http.buf_push_uint(&log, x)
+    }
+  }
+}
+
+impl Http.Shared {
+  /// G2: the counters as one line of the log,
+  /// `stats t=SECONDS open=N accepted=N requests=N 2xx=N .. late_ms=N`:
+  /// the connections open now (accepted less ended), and every counter of `Http.Stats` so far, with
+  /// the responses
+  /// by class from the connections' shared counts. False when the log had no room (the line is
+  /// lost; counted
+  /// with the dropped records).
+  pub fn stats_line(mut sh: Http.Shared<b, l, r>, st: Http.Stats, unix: u64) -> bool {
+    let cap = sh.log.cells.len
+    if sh.log.len > cap or cap - sh.log.len < 600 {
+      sh.dropped = Http.sum(sh.dropped, 1)
+      return false
+    }
+    let ended = Http.Stats.ended(st)
+    Http.buf_push_str(&sh.log, "stats")
+    Http.stat(&sh.log, "t", unix)
+    Http.stat(&sh.log, "open", if st.accepted >= ended { st.accepted - ended } else { 0 })
+    Http.stat(&sh.log, "accepted", st.accepted)
+    Http.stat(&sh.log, "requests", sh.requests)
+    Http.stat(&sh.log, "2xx", sh.s2xx)
+    Http.stat(&sh.log, "3xx", sh.s3xx)
+    Http.stat(&sh.log, "4xx", sh.s4xx)
+    Http.stat(&sh.log, "5xx", sh.s5xx)
+    Http.stat(&sh.log, "by_peer", st.by_peer)
+    Http.stat(&sh.log, "by_close", st.by_close)
+    Http.stat(&sh.log, "by_deadline", st.by_deadline)
+    Http.stat(&sh.log, "by_error", st.by_error)
+    Http.stat(&sh.log, "by_broken", st.by_broken)
+    Http.stat(&sh.log, "by_shutdown", st.by_shutdown)
+    Http.stat(&sh.log, "refused", st.refused)
+    Http.stat(&sh.log, "evicted", st.evicted)
+    Http.stat(&sh.log, "accept_full", st.accept_full)
+    Http.stat(&sh.log, "bytes_in", st.bytes_in)
+    Http.stat(&sh.log, "bytes_out", st.bytes_out)
+    Http.stat(&sh.log, "peak", st.peak.to(u64))
+    Http.stat(&sh.log, "records", sh.records)
+    Http.stat(&sh.log, "records_dropped", sh.dropped)
+    Http.stat(&sh.log, "late_ms", st.late_ms)
+    Http.buf_push_str(&sh.log, "\n")
+    true
+  }
+}
+
+impl Http {
+  /// **The listening socket of a server**, by its configuration: `listen` on
+  /// `addr` and `port` with a queue of 128 clients not yet taken, and with
+  /// the port shared when `cfg.share` says so. The answer is `listen`'s: the
+  /// socket, or a code below 0.
+  ///
+  /// Shared-port rules (`SO_REUSEPORT`): every process on the port must request
+  /// sharing and run as the same user, or `listen` returns `Net.gone`; port 0
+  /// assigns each process its own port, so shared ports must be explicit; and
+  /// each listener owns an independent accept queue (closing a listener resets
+  /// connections still queued on it). `Http.serve` closes its listener on stop.
+  pub fn listener(addr: u32, port: u16, cfg: Http.Config = Http.Config.default) -> i32 ! Net
+    ensures codes: -3 <= result
+  { listen(addr, port, 128, cfg.share) }
+}
+
+impl Http.Limits {
+  /// How long a scan of the timer may be late: a quarter of the smallest
+  /// limit, 1 to 1000 ms.
+  pub fn tick(self) -> u64 {
+    var least = min(
+      self.head_ms,
+      min(
+        self.body_ms,
+        min(self.idle_ms, min(self.write_ms, min(self.linger_ms, self.shutdown_ms))),
+      ),
+    )
+    if self.quiet_ms > 0 {
+      least = min(least, self.quiet_ms)
+    }
+    if self.drain_ms > 0 {
+      least = min(least, self.drain_ms)
+    }
+    max(1, min(1000, least / 4))
+  }
+}
+
+impl Http {
+  /// Milliseconds from `since` to `now`; 0 if the clock went back.
+  pub fn serve_age(since: u64, now: u64) -> u64 {
+    if now >= since { now - since } else { 0 }
+  }
+
+  /// How long the loop's one wait may last: until the timer's next scan, and
+  /// never more than a second (promise 3.7 (a): the wait of the server is
+  /// bounded).
+  pub fn wait_ms(next_scan: u64, now: u64) -> u64
+    ensures bounded: result <= 1000
+  {
+    if next_scan > now { min(next_scan - now, 1000) } else { 0 }
+  }
+
+  /// Rounds since the stop was last asked for: one more, up to 64.
+  pub fn unasked1(x: u32) -> u32
+    ensures bounded: result <= 64
+  {
+    if x < 64 { x + 1 } else { 64 }
+  }
+
+  /// The answer of a wait as a count of entries: none for an answer below 0.
+  pub fn entries(ready: i32) -> usize {
+    if ready > 0 { ready as usize } else { 0 }
+  }
+}
+
+/// What a step of the loop may do to the wait set. None of these waits. A
+/// socket is watched under a tag, a number the wait answers it with: the
+/// index of its slot; the listener's is the number of slots.
+pub effect Http.Watch {
+  fn watch_add(sock: i32, want: u64, tag: u32) -> i32
+    ensures codes: -3 <= result and result <= 0
+  fn watch_change(sock: i32, want: u64, tag: u32) -> i32
+    ensures codes: -3 <= result and result <= 0
+  fn watch_forget(tag: u32) -> Unit
+}
+
+/// The one operation of the loop that waits: until a watched socket is
+/// ready for what it is watched for, at most `timeout_ms` milliseconds. One
+/// entry for each such socket is written to the front of `out`, `tag |
+/// answer << 48` (`Http.Wait.tag`, `Http.Wait.answer`): the wanted bits that
+/// hold, and 8 (error), 16 (hung up), 32 (not open) whether wanted or not. A
+/// socket that stays ready is answered again by the next wait; when more are
+/// ready than `out` holds, the ones left out come first in a later one. The
+/// result is the number of entries written; 0 when the time passed or a
+/// signal ended the wait; -1: it could not be made, and the loop must end.
+pub effect Http.Await {
+  fn watch_wait(mut out: Slice<u64>, timeout_ms: i32) -> i32
+    ensures codes: -1 <= result and (result: Int) <= out.len
+}
+
+impl Http {
+  /// The loop's one wait. `told`: what the wait set answered to a change of
+  /// the listener's watch in this round (0: no change, or done). A wait set
+  /// that refused it cannot be waited on: a listener left watched while
+  /// nobody can be taken is answered at every wait (the loop would spin), one
+  /// left unwatched is deaf. The round is then one whose wait failed, without
+  /// a wait: the server ends, every socket closed once.
+  pub fn await(told: i32, mut out: Slice<u64>, timeout_ms: i32) -> i32 ! Http.Await
+    ensures codes: -1 <= result and (result: Int) <= out.len
+  {
+    if told != 0 {
+      return -1
+    }
+    watch_wait(&out, timeout_ms)
+  }
+}
+
+/// Readiness-wait interest set and step helpers for the HTTP server event loop.
+pub struct Http.Wait {
+}
+
+impl Http.Wait {
+  /// The tag of an entry that a wait answered.
+  pub fn tag(e: u64) -> u64 = e & 0xffffffff
+
+  /// The tag as the index of a slot.
+  pub fn slot(e: u64) -> usize = e & 0xffffffff as% usize
+
+  /// What a wait (and `poll`) answered for an entry.
+  pub fn answer(e: u64) -> u64 = e >> 48
+
+  /// An entry that `poll` skips.
+  pub const skip: u64 = 0x80000000
+
+  /// An entry that asks `poll` about `events` (1 readable, 4 writable) on `sock`.
+  pub fn entry(sock: i32, events: u64) -> u64 = sock.trunc(u32).to(u64) | (events << 32)
+}
+
+/// The wait set as the argument of `poll`: entry `t` is the socket watched
+/// under tag `t`, or `Http.Wait.skip`. Allocated once on the heap at startup
+/// so the wait set takes 32 bytes on the stack regardless of slot count.
+struct Http.PollSet<k: usize> {
+  set: Vec<u64>
+  next: usize
+}
+
+impl Http.PollSet {
+  /// Construct a new `Http.PollSet`.
+  pub fn new(static k: usize) -> Http.PollSet<k> ! Alloc {
+    var v: Vec<u64> = Vec.with_capacity(k)
+    var i: usize = 0
+    while i < k
+        decreases k - i {
+      v.push(Http.Wait.skip)
+      i = i + 1
+    }
+    { set: v, next: 0 }
+  }
+
+  /// `watch_add` and `watch_change`: the entry of `tag` asks about `sock`. A
+  /// socket watched for neither is skipped.
+  pub fn put(mut ps: Http.PollSet<k>, sock: i32, want: u64, tag: u32) -> i32
+    ensures codes: -3 <= result and result <= 0
+  {
+    let t: usize = tag as usize
+    if t >= ps.set.len {
+      return -1
+    }
+    if sock < 0 {
+      return -1
+    }
+    ps.set[t] = if want == 0 { Http.Wait.skip } else { Http.Wait.entry(sock, want) }
+    0
+  }
+
+  /// `watch_forget`.
+  pub fn drop(mut ps: Http.PollSet<k>, tag: u32) {
+    let t: usize = tag as usize
+    if t < ps.set.len {
+      ps.set[t] = Http.Wait.skip
+    }
+  }
+}
+
+impl Http.Wait {
+  /// Whether a `poll` entry was not skipped and reported readiness bits.
+  fn is_hit(e: u64) -> bool = (e & 0x80000000) == 0 and Http.Wait.answer(e) != 0
+}
+
+impl Http.PollSet {
+  /// `watch_wait`: one `poll`, then the entries it answered, in the order of
+  /// their tags from `next` on.
+  pub fn wait(mut ps: Http.PollSet<k>, mut out: Slice<u64>, timeout_ms: i32) -> i32 ! Wait
+    ensures codes: -1 <= result and (result: Int) <= out.len
+  {
+    let n: usize = ps.set.len
+    if n == 0 {
+      return 0
+    }
+    let ready = poll(&ps.set[..], timeout_ms)
+    if ready < 0 {
+      return -1
+    }
+    if ready == 0 {
+      return 0
+    }
+    let want: usize = ready as usize
+    let olen: usize = out.len
+    var c: usize = 0
+    var i: usize = if ps.next < n { ps.next } else { 0 }
+    var seen: usize = 0
+    while seen < n and c < olen and c < want
+        invariant hi: i < n
+        invariant hn: n == ps.set.len
+        invariant ho: out.len == olen
+        invariant hc: c <= olen
+        invariant hw: c <= want
+        invariant hseen: seen <= n
+        decreases n - seen {
+      let e = ps.set[i]
+      let hit = Http.Wait.is_hit(e)
+      if hit {
+        out[c] = i.to(u64) | (Http.Wait.answer(e) << 48)
+        c = c + 1
+      }
+      i = if i + 1 < n { i + 1 } else { 0 }
+      seen = seen + 1
+    }
+    ps.next = if c < want { i } else { 0 }
+    c as i32
+  }
+}
+
+impl Http.Watch {
+  /// The loop `body` with its wait set over `poll`, for tags below `k`.
+  pub fn over_poll(
+    static k: usize,
+    body: () -> a ! {Http.Watch, Http.Await | e},
+  ) -> a ! {Wait, Alloc | e} {
+    var ps: Http.PollSet<k> = Http.PollSet.new(k)
+    handle body() {
+      watch_add(sock, want, tag) => resume Http.PollSet.put(&ps, sock, want, tag)
+      watch_change(sock, want, tag) => resume Http.PollSet.put(&ps, sock, want, tag)
+      watch_forget(tag) => resume Http.PollSet.drop(&ps, tag)
+      watch_wait(out, timeout_ms) => resume Http.PollSet.wait(&ps, &out, timeout_ms)
+    }
+  }
+}
+
+/// The wait set as a readiness set of the system (`Net.ready_new`): each
+/// socket is put into it once and the system answers the ones that are
+/// ready, so a wait costs what is ready and not what is watched.
+///
+/// What holds of it, and is the system's to keep (the ledger's rows of
+/// `ready_add`, `ready_change` and `close`): a socket is in the set for
+/// exactly what it was last added or changed to, under that tag, from its
+/// `watch_add` until it is closed. With `Http.Slots.want`, which tells the
+/// set whenever what a connection wants has changed: **a socket is
+/// registered for exactly what its connection wants.**
+struct Http.ReadySet {
+  set: i32
+}
+
+impl Http.ReadySet {
+  /// `watch_add`.
+  pub fn add(rs: Http.ReadySet, sock: i32, want: u64, tag: u32) -> i32 ! Net
+    ensures codes: -3 <= result and result <= 0
+  {
+    ready_add(rs.set, sock, (want & 5).trunc(u32), tag)
+  }
+
+  /// `watch_change`.
+  fn change(rs: Http.ReadySet, sock: i32, want: u64, tag: u32) -> i32 ! Net
+    ensures codes: -3 <= result and result <= 0
+  {
+    ready_change(rs.set, sock, (want & 5).trunc(u32), tag)
+  }
+
+  /// `watch_wait`: the system writes the entries.
+  pub fn wait(rs: Http.ReadySet, mut out: Slice<u64>, timeout_ms: i32) -> i32 ! Wait
+    ensures codes: -1 <= result and (result: Int) <= out.len
+  { ready_wait(rs.set, &out, timeout_ms) }
+}
+
+impl Http.Watch {
+  /// The loop `body` with its wait set in the readiness set `set`. Closing a
+  /// socket takes it out of the set, so `watch_forget` performs nothing.
+  pub fn over_set(set: i32, body: () -> a ! {Http.Watch, Http.Await | e}) -> a ! {Net, Wait | e} {
+    let rs: Http.ReadySet = { set }
+    handle body() {
+      watch_add(sock, want, tag) => resume Http.ReadySet.add(rs, sock, want, tag)
+      watch_change(sock, want, tag) => resume Http.ReadySet.change(rs, sock, want, tag)
+      watch_forget(tag) => resume
+      watch_wait(out, timeout_ms) => resume Http.ReadySet.wait(rs, &out, timeout_ms)
+    }
+  }
+}
+
+/// Heap-backed slot book: identical semantics to `Http.Book`, allocated once at startup
+/// so the book occupies 88 bytes on the stack even for 10,000+ slots.
+struct Http.SlabBook {
+  kind: Vec<u8>
+  free: Vec<usize>
+  nfree: usize
+  serving: usize
+  refusing: usize
+  cap: usize
+  slots: usize
+}
+
+/// Well-formedness invariant for `Http.SlabBook`: slot array lengths match `slots` and
+/// `nfree + serving + refusing == slots`.
+pub spec fn Http.SlabBook.ok(b: Http.SlabBook) -> Prop {
+  b.kind.len == b.slots and
+    b.free.len == b.slots and
+      b.nfree <= b.slots and
+        b.cap <= b.slots and
+          b.serving <= b.cap and
+            b.refusing + b.cap <= b.slots and b.nfree + b.serving + b.refusing == b.slots
+}
+
+impl Http.SlabBook {
+  /// Construct a new `Http.SlabBook`.
+  pub fn new(m: usize, cap: usize) -> Http.SlabBook ! Alloc
+    ensures dims: result.kind.len == m and result.free.len == m and result.slots == m
+    ensures limits: result.cap <= m and
+      result.serving <= result.cap and result.refusing + result.cap <= m
+    ensures conservation: result.nfree + result.serving + result.refusing == m
+    ensures empty: result.nfree == m and result.serving == 0 and result.refusing == 0
+  {
+    var kind: Vec<u8> = Vec.with_capacity(m)
+    var free: Vec<usize> = Vec.with_capacity(m)
+    var i: usize = 0
+    while i < m
+        invariant hi: i <= m and kind.len == i and free.len == i
+        decreases m - i {
+      kind.push(0)
+      free.push(m - 1 - i)
+      i = i + 1
+    }
+    { kind, free, nfree: m, serving: 0, refusing: 0, cap: if cap <= m { cap } else { m }, slots: m }
+  }
+
+  /// Reset all slab-book slots to free and set the active serving capacity to `min(cap, b.slots)`.
+  pub fn reset(mut b: Http.SlabBook, cap: usize)
+    requires b.kind.len == b.slots and b.free.len == b.slots
+    ensures dims: b.kind.len == old(b).slots and
+      b.free.len == old(b).slots and b.slots == old(b).slots
+    ensures limits: b.cap <= b.slots and b.serving <= b.cap and b.refusing + b.cap <= b.slots
+    ensures conservation: b.nfree + b.serving + b.refusing == b.slots
+    ensures empty: b.nfree == b.slots and b.serving == 0 and b.refusing == 0
+  {
+    let m = b.slots
+    var i: usize = 0
+    while i < m and i < b.kind.len and i < b.free.len
+        invariant hi: i <= m and b.kind.len == m and b.free.len == m and b.slots == m
+        decreases m - i {
+      b.kind[i] = 0
+      b.free[i] = m - 1 - i
+      i = i + 1
+    }
+    b.nfree = m
+    b.serving = 0
+    b.refusing = 0
+    b.cap = if cap <= m { cap } else { m }
+  }
+
+  /// Return `true` iff active serving connections have reached the configured capacity `b.cap`.
+  pub fn crowded(b: Http.SlabBook) -> bool
+    ensures eq: result <==> b.serving >= b.cap
+  { b.serving >= b.cap }
+
+  /// Return `true` iff a spare overload-refusal slot is available beyond `b.cap`.
+  pub fn spare(b: Http.SlabBook) -> bool
+    ensures eq: result <==> b.cap < b.slots and b.refusing < b.slots - b.cap
+  {
+    b.cap < b.slots and b.refusing < b.slots - b.cap
+  }
+
+  /// Allocate a free slot from the slab book with kind `v` (`1` serving, `2` refusing) and return
+  /// its index.
+  pub fn take(mut b: Http.SlabBook, v: u8) -> usize
+    requires b.kind.len == b.slots and b.free.len == b.slots
+    requires b.cap <= b.slots and b.serving <= b.cap and b.refusing + b.cap <= b.slots
+    requires b.nfree + b.serving + b.refusing == b.slots
+    requires v == 1 or v == 2
+    requires (v == 1 ==> b.serving < b.cap) and (v != 1 ==> b.refusing + b.cap < b.slots)
+    ensures dims: b.kind.len == old(b).slots and
+      b.free.len == old(b).slots and b.slots == old(b).slots
+    ensures limits: b.cap <= b.slots and b.serving <= b.cap and b.refusing + b.cap <= b.slots
+    ensures conservation: b.nfree + b.serving + b.refusing == b.slots
+    ensures cap: b.cap == old(b).cap
+    ensures slot: result < b.slots and b.kind[result] == v
+    ensures counts: (v == 1 ==>
+      b.serving == old(b).serving + 1 and b.refusing == old(b).refusing) and
+      (v != 1 ==> b.serving == old(b).serving and b.refusing == old(b).refusing + 1)
+  {
+    let top = b.nfree - 1
+    let raw_slot = b.free[top]
+    let slot = if raw_slot < b.slots { raw_slot } else { 0 }
+    let new_serving = if v == 1 { b.serving + 1 } else { b.serving }
+    let new_refusing = if v == 1 { b.refusing } else { b.refusing + 1 }
+    let { kind: kind0, free, nfree: _, serving: _, refusing: _, cap, slots } = b
+    var kind = kind0
+    kind[slot] = v
+    b = { kind, free, nfree: top, serving: new_serving, refusing: new_refusing, cap, slots }
+    slot
+  }
+
+  /// Return occupied slot `i` to the slab book's free list, decrementing `serving` or `refusing`.
+  pub fn give(mut b: Http.SlabBook, i: usize)
+    requires b.kind.len == b.slots and b.free.len == b.slots
+    requires b.cap <= b.slots and b.serving <= b.cap and b.refusing + b.cap <= b.slots
+    requires b.nfree + b.serving + b.refusing == b.slots
+    ensures dims: b.kind.len == old(b).slots and
+      b.free.len == old(b).slots and b.slots == old(b).slots
+    ensures limits: b.cap <= b.slots and b.serving <= b.cap and b.refusing + b.cap <= b.slots
+    ensures conservation: b.nfree + b.serving + b.refusing == b.slots
+    ensures cap: b.cap == old(b).cap
+    ensures cleared: i < b.slots ==> b.kind[i] == 0
+    ensures fewer: i < b.slots and old(b).kind[i] == 1 and old(b).serving > 0 ==> b.serving < b.cap
+  {
+    if i >= b.kind.len {
+      return ()
+    }
+    let was = b.kind[i]
+    let {
+      kind: kind0,
+      free: free0,
+      nfree: nfree0,
+      serving: prev_serving,
+      refusing: prev_refusing,
+      cap,
+      slots,
+    } = b
+    var kind = kind0
+    kind[i] = 0
+    if was == 1 and prev_serving > 0 {
+      var free = free0
+      free[nfree0] = i
+      b = {
+        kind,
+        free,
+        nfree: nfree0 + 1,
+        serving: prev_serving - 1,
+        refusing: prev_refusing,
+        cap,
+        slots,
+      }
+      return ()
+    }
+    if was == 2 and prev_refusing > 0 {
+      var free = free0
+      free[nfree0] = i
+      b = {
+        kind,
+        free,
+        nfree: nfree0 + 1,
+        serving: prev_serving,
+        refusing: prev_refusing - 1,
+        cap,
+        slots,
+      }
+      return ()
+    }
+    b = {
+      kind,
+      free: free0,
+      nfree: nfree0,
+      serving: prev_serving,
+      refusing: prev_refusing,
+      cap,
+      slots,
+    }
+  }
+}
+
+/// Every connection of the server and what the loop knows of each slot.
+/// Allocated once on the heap at startup (`Http.Slots.alloc`) with zero per-request
+/// allocation on the hot path; occupies 160 bytes on the call stack even for 10,000+ slots.
+pub struct Http.Slots<m: usize, r: usize, w: usize> {
+  conns: Vec<Http.Conn<r, w>>
+  socks: Vec<i32>
+  asked: Vec<u64>
+  book: Http.SlabBook
+}
+
+impl Http.Slots {
+  /// Allocate the fixed-size connection slab once at startup (zero hot-path allocations).
+  pub fn alloc(
+    static m: usize,
+    static r: usize,
+    static w: usize,
+    cap: usize,
+  ) -> Http.Slots<m, r, w> ! Alloc
+    ensures ok: result.conns.len == m and
+      result.socks.len == m and result.asked.len == m and result.book.slots == m
+    ensures book: result.book.kind.len == m and
+      result.book.free.len == m and
+        result.book.cap <= m and
+          result.book.serving <= result.book.cap and
+            result.book.refusing + result.book.cap <= m and
+              result.book.nfree + result.book.serving + result.book.refusing == m
+  {
+    var conns: Vec<Http.Conn<r, w>> = Vec.with_capacity(m)
+    var socks: Vec<i32> = Vec.with_capacity(m)
+    var asked: Vec<u64> = Vec.with_capacity(m)
+    var i: usize = 0
+    while i < m
+        invariant hi: i <= m and conns.len == i and socks.len == i and asked.len == i
+        decreases m - i {
+      conns.push({
+        rx: { cells: [0; r], len: 0 },
+        rpos: 0,
+        seen: 0,
+        need: 0,
+        tx: { cells: [0; w], len: 0 },
+        sent: 0,
+        asset_off: 0,
+        asset_len: 0,
+        stream: 0,
+        tag: 0,
+        at: 0,
+        left: 0,
+        load: 0,
+        phase: Http.Phase.Idle,
+        since: 0,
+        served: 0,
+        close: false,
+        interim: false,
+        why: Http.Cause.None,
+        number: 0,
+        began: 0,
+        got: Nil,
+        wire: Nil,
+        made: Nil,
+      })
+      socks.push(-1)
+      asked.push(0)
+      i = i + 1
+    }
+    { conns, socks, asked, book: Http.SlabBook.new(m, cap) }
+  }
+}
+
+impl Http.Shared {
+  /// Allocate one `Http.Shared` on the heap at startup so `Http.loop` holds a 24-byte handle.
+  pub fn alloc(
+    static b: usize,
+    static l: usize,
+    static r: usize,
+    access: bool,
+  ) -> Vec<Http.Shared<b, l, r>> ! Alloc
+    ensures one: result.len == 1
+  {
+    var v: Vec<Http.Shared<b, l, r>> = Vec.with_capacity(1)
+    v.push({
+      stamp: Http.Stamp.of(0),
+      time: [0; 20],
+      out: { cells: [0; b], len: 0 },
+      log: { cells: [0; l], len: 0 },
+      access,
+      requests: 0,
+      s2xx: 0,
+      s3xx: 0,
+      s4xx: 0,
+      s5xx: 0,
+      records: 0,
+      dropped: 0,
+      body: [0; r],
+    })
+    v
+  }
+}
+
+/// What holds of the slots between two steps: every backing slab array and the
+/// slot book has exact capacity `m`.
+pub spec fn Http.Slots.ok(sl: Http.Slots<m, r, w>) -> Prop {
+  sl.conns.len == m and sl.socks.len == m and sl.asked.len == m and sl.book.slots == m
+}
+
+spec fn Http.Slots.past(
+  z: Http.Main.Sizes,
+  Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  block: Slice<u8>,
+  sl: Http.Slots<m, r, w>,
+) -> Prop {
+  forall (i: usize) =>
+    i < m ==> Http.Conn.hist(z, Q, block, sl.conns[i]) and Http.Conn.mids(sl.conns[i])
+}
+
+/// What the loop keeps beside its slots and passes to every step.
+pub struct Http.Run {
+  stats: Http.Stats
+  stalled: bool
+  paused: bool
+  ghost events: List<Net.Event>
+}
+
+impl Http.Phase {
+  /// What a phase wants its socket watched for (no `Http.Conn` stack copy).
+  fn watch(self) -> u64 {
+    match self {
+      Sending => 4
+      _ => 1
+    }
+  }
+}
+
+impl Http.Conn {
+  /// What a connection wants its socket watched for: 4 (writable) in `send`,
+  /// 1 (readable) in every other phase. Never 0: a socket watched for neither
+  /// is not answered when its peer closes.
+  fn watch(c: Http.Conn<r, w>) -> u64
+    ensures eq: result == Http.Phase.watch(c.phase)
+  { Http.Phase.watch(c.phase) }
+}
+
+impl Http.Slots {
+  /// Every slot free; at most `cap` connections will be served at once, and
+  /// the other slots only refuse.
+  pub fn reset(
+    mut sl: Http.Slots<m, r, w>,
+    cap: usize,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+  )
+    requires cap <= sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    let total = sl.book.slots
+    for i in 0..total
+        invariant hoki: sl.conns.len == sl.book.slots and
+          sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots and sl.book.slots == total
+        invariant hbooki: sl.book == old(sl).book {
+      sl.socks[i] = -1
+      sl.asked[i] = 0
+    }
+    Http.SlabBook.reset(&sl.book, cap)
+  }
+
+  fn because(
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    why: Http.Cause,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+  )
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures kind: sl.book.kind[i] == old(sl).book.kind[i]
+    ensures counts: sl.book.serving == old(sl).book.serving and
+      sl.book.refusing == old(sl).book.refusing and sl.book.cap == old(sl).book.cap
+  {
+    Http.Conn.because(&sl.conns[i], why, z, Q, block)
+  }
+
+  /// Open connection slot `i` for a newly accepted client at timestamp `now`.
+  pub fn begin(
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    now: u64,
+    number: u64,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+  )
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures kind: sl.book.kind[i] == old(sl).book.kind[i]
+  {
+    Http.Conn.open(&sl.conns[i], now, number, z, Q, block)
+  }
+
+  /// Initialize slot `i` to immediately send a `503 Service Unavailable` refusal response.
+  pub fn refuse(
+    mut sh: Http.Shared<b, l, r>,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    now: u64,
+    number: u64,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+  )
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures kind: sl.book.kind[i] == old(sl).book.kind[i]
+  {
+    Http.Conn.refuse(&sh, &sl.conns[i], now, number, z, Q, block)
+  }
+
+  /// Forward a `send` completion of `k` bytes to slot `i`'s connection state machine.
+  pub fn took(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    k: i64,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) -> Http.Act ! e where e lacks Net, Wait, Http.Watch, Http.Await
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires (k: Int) <= usize.max
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures kind: sl.book.kind[i] == old(sl).book.kind[i]
+  {
+    Http.Conn.took(app, more, limits, &st, &sh, block, &sl.conns[i], k, now, Q)
+  }
+
+  /// Forward a `recv` completion of `k` bytes to slot `i`'s connection state machine.
+  pub fn received(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    k: i64,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) -> Http.Act ! e where e lacks Net, Wait, Http.Watch, Http.Await
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures kind: sl.book.kind[i] == old(sl).book.kind[i]
+  {
+    Http.Conn.received(app, limits, &st, &sh, block, &sl.conns[i], k, now, Q)
+  }
+
+  /// Run timeout and progress checks on connection slot `i` at timestamp `now`.
+  pub fn tick(
+    limits: Http.Limits,
+    mut sh: Http.Shared<b, l, r>,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+  ) -> Http.Act
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures kind: sl.book.kind[i] == old(sl).book.kind[i]
+  {
+    Http.Conn.tick(limits, &sh, &sl.conns[i], now, Http.Conn.sizes(limits, r, b, w), Q, block)
+  }
+
+  /// Initiate graceful shutdown on connection slot `i` at timestamp `now`.
+  pub fn stop(
+    limits: Http.Limits,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    now: u64,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+  ) -> Http.Act
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures kind: sl.book.kind[i] == old(sl).book.kind[i]
+  {
+    Http.Conn.stop(limits, &sl.conns[i], now, z, Q, block)
+  }
+
+  /// Return the receive-buffer write offset for slot `i` (`0` while lingering, otherwise `rx.len`).
+  pub fn at(sl: Http.Slots<m, r, w>, i: usize) -> usize
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+  {
+    if sl.conns[i].phase == Http.Phase.Linger { 0 } else { sl.conns[i].rx.len }
+  }
+
+  /// What has arrived, into the free part of `rx` of slot `i`: the answer of `recv`.
+  pub fn read(
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+  ) -> i64 ! Net
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures kind: sl.book.kind[i] == old(sl).book.kind[i]
+    ensures codes: -2 <= result
+    ensures socks: sl.socks == old(sl).socks
+  {
+    let s = sl.socks[i]
+    let cap = sl.conns[i].rx.cells.len
+    let at: usize = if sl.conns[i].phase == Http.Phase.Linger { 0 } else { sl.conns[i].rx.len }
+    if at > cap {
+      return -1
+    }
+    recv(s, &sl.conns[i].rx.cells[at..cap])
+  }
+
+  /// Close slot `i`'s socket, deregister it from the poller, tally its close cause, and free the
+  /// slab slot.
+  pub fn release(
+    mut sl: Http.Slots<m, r, w>,
+    mut run: Http.Run,
+    i: usize,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) ! {Net, Http.Watch}
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires sl.book.kind[i] != 0
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures gone: sl.socks[i] < 0
+    ensures fewer: old(sl).book.kind[i] == 1 and old(sl).book.serving > 0 ==>
+      sl.book.serving < sl.book.cap
+    ensures cap: sl.book.cap == old(sl).book.cap
+  {
+    close(sl.socks[i])
+    ghost run.events = run.events ++ Http.Main.heard(log, [Net.Event.close(sl.socks[i], ())])
+    watch_forget(i as% u32)
+    Http.Stats.count(&run.stats, sl.conns[i].why)
+    run.paused = false
+    sl.asked[i] = 0
+    Http.SlabBook.give(&sl.book, i)
+    sl.socks[i] = -1
+  }
+
+  /// Update the poller interest mask for slot `i` to match its connection phase, releasing the slot
+  /// on failure.
+  pub fn want(
+    mut sl: Http.Slots<m, r, w>,
+    mut run: Http.Run,
+    i: usize,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) ! {Net, Http.Watch}
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires sl.book.kind[i] != 0
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures told: sl.socks[i] < 0 or sl.asked[i] == Http.Phase.watch(sl.conns[i].phase)
+  {
+    let w = Http.Phase.watch(sl.conns[i].phase)
+    if sl.asked[i] == w {
+      return ()
+    }
+    let told = watch_change(sl.socks[i], w, i as% u32)
+    if told != 0 {
+      Http.Slots.because(&sl, i, Http.Cause.Error, z, Q, block)
+      Http.Slots.release(&sl, &run, i, z, Q, block, log)
+      return ()
+    }
+    let { conns, socks, asked: asked0, book } = sl
+    var asked = asked0
+    asked[i] = w
+    sl = { conns, socks, asked, book }
+  }
+
+  /// Apply connection action `act` to slot `i` (`End` closes, `Shut` half-closes, otherwise updates
+  /// poller interest).
+  pub fn settle(
+    mut sl: Http.Slots<m, r, w>,
+    mut run: Http.Run,
+    i: usize,
+    act: Http.Act,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) ! {Net, Http.Watch}
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires sl.book.kind[i] != 0
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures told: sl.socks[i] < 0 or sl.asked[i] == Http.Phase.watch(sl.conns[i].phase)
+  {
+    if act == Http.Act.End {
+      Http.Slots.release(&sl, &run, i, z, Q, block, log)
+      return ()
+    }
+    if act == Http.Act.Shut { shutdown(sl.socks[i]) }
+    Http.Slots.want(&sl, &run, i, z, Q, block, log)
+  }
+
+  /// Perform one non-blocking `send` of pending response headers or static asset bytes for slot
+  /// `i`.
+  pub fn push(
+    block: Slice<u8>,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) -> i64 ! Net
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures kind: sl.book.kind[i] == old(sl).book.kind[i]
+    ensures offered: -2 <= result and (result: Int) <= usize.max
+    ensures same: sl == old(sl)
+  {
+    let s = sl.socks[i]
+    let sent = sl.conns[i].sent
+    let end = sl.conns[i].tx.len
+    let cap = sl.conns[i].tx.cells.len
+    if end > w or end > cap {
+      return -1
+    }
+    if sent < end {
+      return send(s, sl.conns[i].tx.cells[sent..end])
+    }
+    let off = sl.conns[i].asset_off
+    let len = sl.conns[i].asset_len
+    if off > block.len {
+      return -1
+    }
+    if len > block.len - off {
+      return -1
+    }
+    send(s, block[off..off + len])
+  }
+
+  /// Compute the next non-blocking socket action (`Http.Act`) for slot `i` and execute its I/O.
+  pub fn offer(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    log: i32,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) -> (Http.Act, i64) ! {Net | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures kind: sl.book.kind[i] == old(sl).book.kind[i]
+  {
+    run.stalled = Http.Shared.room(log, &sh, run.stalled)
+    let k = Http.Slots.push(block, &sl, i, Http.Conn.sizes(limits, r, b, w), Q)
+    ghost run.events = run.events ++
+      Http.Main.heard(
+        log,
+        if sl.conns[i].tx.len > w {
+          Nil
+        } else if sl.conns[i].sent < sl.conns[i].tx.len {
+          [
+            Net.Event.send(
+              sl.socks[i],
+              sl.conns[i].tx.cells[sl.conns[i].sent..sl.conns[i].tx.len],
+              k,
+            ),
+          ]
+        } else if sl.conns[i].asset_off > block.len {
+          Nil
+        } else if sl.conns[i].asset_len > block.len - sl.conns[i].asset_off {
+          Nil
+        } else {
+          [
+            Net.Event.send(
+              sl.socks[i],
+              block[sl.conns[i].asset_off..sl.conns[i].asset_off + sl.conns[i].asset_len],
+              k,
+            ),
+          ]
+        },
+      )
+    if k > 0 {
+      run.stats.bytes_out = Http.sum(run.stats.bytes_out, k as u64)
+    }
+    let act = Http.Slots.took(app, more, limits, &st, &sh, block, &sl, i, k, now, Q)
+    (act, k)
+  }
+
+  /// Perform one non-blocking `recv` on slot `i`, feed bytes to the HTTP state machine, and flush
+  /// any immediate response.
+  pub fn take(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    log: i32,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) -> (Http.Act, i64) ! {Net | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures kind: sl.book.kind[i] == old(sl).book.kind[i]
+  {
+    let lingers = sl.conns[i].phase == Http.Phase.Linger
+    run.stalled = Http.Shared.room(log, &sh, run.stalled)
+    let k = Http.Slots.read(&sl, i, Http.Conn.sizes(limits, r, b, w), Q, block)
+    ghost run.events = run.events ++
+      Http.Main.heard(
+        log,
+        [Net.Event.recv(sl.socks[i], sl.conns[i].rx.cells[Http.Slots.at(sl, i)..r], k)],
+      )
+    if k > 0 and not lingers {
+      run.stats.bytes_in = Http.sum(run.stats.bytes_in, k as u64)
+    }
+    let act = Http.Slots.received(app, limits, &st, &sh, block, &sl, i, k, now, Q)
+    if act == Http.Act.Keep and sl.conns[i].phase == Http.Phase.Sending {
+      let (act2, _k2) =
+        Http.Slots.offer(app, more, limits, &st, &sh, block, log, &run, &sl, i, now, Q)
+      return (act2, k)
+    }
+    (act, k)
+  }
+
+  /// Apply the result `k` of `act` to slot `i`, updating stats, readiness watches, and timeouts.
+  pub fn conclude(
+    mut sl: Http.Slots<m, r, w>,
+    mut run: Http.Run,
+    i: usize,
+    act: Http.Act,
+    k: i64,
+    ans: u64,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) ! {Net, Http.Watch}
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires sl.book.kind[i] != 0
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures told: sl.socks[i] < 0 or sl.asked[i] == Http.Phase.watch(sl.conns[i].phase)
+  {
+    if k == -2 and act == Http.Act.Keep and (ans & 56) != 0 {
+      Http.Slots.because(&sl, i, Http.Cause.Peer, z, Q, block)
+      Http.Slots.settle(&sl, &run, i, Http.Act.End, z, Q, block, log)
+      return ()
+    }
+    Http.Slots.settle(&sl, &run, i, act, z, Q, block, log)
+  }
+
+  fn turn(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    log: i32,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    ans: u64,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) ! {Net, Http.Watch | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires sl.book.kind[i] != 0
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures told: sl.socks[i] < 0 or sl.asked[i] == Http.Phase.watch(sl.conns[i].phase)
+  {
+    if sl.conns[i].phase == Http.Phase.Sending {
+      let (act, k) = Http.Slots.offer(app, more, limits, &st, &sh, block, log, &run, &sl, i, now, Q)
+      Http.Slots.conclude(
+        &sl,
+        &run,
+        i,
+        act,
+        k,
+        ans,
+        Http.Conn.sizes(limits, r, b, w),
+        Q,
+        block,
+        log,
+      )
+      return ()
+    }
+    let (act, k) = Http.Slots.take(app, more, limits, &st, &sh, block, log, &run, &sl, i, now, Q)
+    Http.Slots.conclude(&sl, &run, i, act, k, ans, Http.Conn.sizes(limits, r, b, w), Q, block, log)
+  }
+
+  fn turn_live(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    log: i32,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    ans: u64,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) ! {Net, Http.Watch | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    if sl.book.kind[i] == 0 {
+      return ()
+    }
+    Http.Slots.turn(app, more, limits, &st, &sh, block, log, &run, &sl, i, ans, now, Q)
+  }
+
+  /// Dispatch `count` ready poller events from `out`, returning `true` if the listener socket
+  /// became readable.
+  pub fn turns(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    log: i32,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    mut out: [u64; q],
+    count: usize,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) -> bool ! {Net, Http.Watch | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    let cap = out.len
+    let total = sl.book.slots
+    var heard = false
+    var x: usize = 0
+    while x < count and x < q and x < cap
+        invariant hokx: sl.conns.len == sl.book.slots and
+          sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots and sl.book.slots == total
+        invariant hbookx: sl.book.kind.len == sl.book.slots and
+          sl.book.free.len == sl.book.slots and
+            sl.book.cap <= sl.book.slots and
+              sl.book.serving <= sl.book.cap and
+                sl.book.refusing + sl.book.cap <= sl.book.slots and
+                  sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+        invariant hcap: cap == out.len
+        decreases cap - x {
+      let e = out[x]
+      let i = Http.Wait.slot(e)
+      x = x + 1
+      if i == total {
+        heard = true
+      } else if i < total {
+        Http.Slots.turn_live(
+          app,
+          more,
+          limits,
+          &st,
+          &sh,
+          block,
+          log,
+          &run,
+          &sl,
+          i,
+          Http.Wait.answer(e),
+          now,
+          Q,
+        )
+      }
+    }
+    heard
+  }
+
+  fn halt_one(
+    limits: Http.Limits,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    j: usize,
+    now: u64,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) ! {Net, Http.Watch}
+    requires j < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    if sl.book.kind[j] == 0 {
+      return ()
+    }
+    let act = Http.Slots.stop(limits, &sl, j, now, z, Q, block)
+    Http.Slots.settle(&sl, &run, j, act, z, Q, block, log)
+  }
+
+  fn halt(
+    limits: Http.Limits,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    now: u64,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) ! {Net, Http.Watch}
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    let total = sl.book.slots
+    for j in 0..total
+        invariant hokj: sl.conns.len == sl.book.slots and
+          sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots and sl.book.slots == total
+        invariant hbookj: sl.book.kind.len == sl.book.slots and
+          sl.book.free.len == sl.book.slots and
+            sl.book.cap <= sl.book.slots and
+              sl.book.serving <= sl.book.cap and
+                sl.book.refusing + sl.book.cap <= sl.book.slots and
+                  sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots {
+      Http.Slots.halt_one(limits, &run, &sl, j, now, z, Q, block, log)
+    }
+  }
+
+  /// Whether slot `j` (known to be a serving slot) is quiet long enough to be
+  /// evicted and older than the current candidate.
+  fn can_evict(
+    phase: Http.Phase,
+    rx_len: usize,
+    since: u64,
+    now: u64,
+    quiet_ms: u64,
+    has_victim: bool,
+    oldest: u64,
+  ) -> bool {
+    let quiet = phase == Http.Phase.Idle or phase == Http.Phase.Head and rx_len == 0
+    quiet and Http.serve_age(since, now) >= quiet_ms and (not has_victim or since < oldest)
+  }
+
+  fn victim(
+    limits: Http.Limits,
+    mut sl: Http.Slots<m, r, w>,
+    now: u64,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+  ) -> usize
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures inside: result <= sl.book.slots
+    ensures serves: result < sl.book.slots ==> sl.book.kind[result] == 1 and sl.book.serving > 0
+    ensures none: sl.book.serving < sl.book.cap ==> result == sl.book.slots
+    ensures counts: sl.book.serving == old(sl).book.serving and
+      sl.book.refusing == old(sl).book.refusing and sl.book.cap == old(sl).book.cap
+  {
+    let total = sl.book.slots
+    if sl.book.serving < sl.book.cap or sl.book.serving == 0 {
+      return total
+    }
+    var victim: usize = total
+    var oldest: u64 = 0
+    for j in 0..total
+        invariant hv: victim <= total
+        invariant hvk: victim < total ==> sl.book.kind[victim] == 1 {
+      if sl.book.kind[j] == 1 {
+        let replace = Http.Slots.can_evict(
+          sl.conns[j].phase,
+          sl.conns[j].rx.len,
+          sl.conns[j].since,
+          now,
+          limits.quiet_ms,
+          victim < total,
+          oldest,
+        )
+        if replace {
+          victim = j
+          oldest = sl.conns[j].since
+        }
+      }
+    }
+    victim
+  }
+
+  /// The connection of slot `victim` gives way to a new client: it is closed
+  /// with nothing in flight. Nothing for `victim = sl.book.slots`.
+  fn evict(
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    victim: usize,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) ! {Net, Http.Watch}
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires victim < sl.book.slots ==> sl.book.kind[victim] == 1 and sl.book.serving > 0
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures made: victim < sl.book.slots ==> sl.book.serving < sl.book.cap
+    ensures kept: victim >= sl.book.slots ==>
+      sl.book.serving == old(sl).book.serving and sl.book.refusing == old(sl).book.refusing
+    ensures cap: sl.book.cap == old(sl).book.cap
+  {
+    if victim >= sl.book.slots {
+      return ()
+    }
+    Http.Slots.because(&sl, victim, Http.Cause.Evicted, z, Q, block)
+    Http.Slots.release(&sl, &run, victim, z, Q, block, log)
+  }
+
+  /// Allocate a slab slot of kind `v` (`1` serving, `2` refusing), bind socket descriptor `s` to
+  /// it, and return its index.
+  pub fn place(
+    mut sl: Http.Slots<m, r, w>,
+    s: i32,
+    v: u8,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+  ) -> usize
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires v == 1 or v == 2
+    requires (v == 1 ==> sl.book.serving < sl.book.cap) and
+      (v != 1 ==> sl.book.refusing + sl.book.cap < sl.book.slots)
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures inside: result < sl.book.slots
+    ensures live: result < sl.book.slots ==> sl.book.kind[result] != 0
+  {
+    let slot = Http.SlabBook.take(&sl.book, v)
+    sl.socks[slot] = s
+    slot
+  }
+
+  fn enrol(
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    want: u64,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) ! {Net, Http.Watch}
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires sl.book.kind[i] != 0
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures told: sl.socks[i] < 0 or sl.asked[i] == want
+  {
+    let told = watch_add(sl.socks[i], want, i as% u32)
+    if told < 0 {
+      Http.Slots.because(&sl, i, Http.Cause.Error, z, Q, block)
+      Http.Slots.release(&sl, &run, i, z, Q, block, log)
+      return ()
+    }
+    let { conns, socks, asked: asked0, book } = sl
+    var asked = asked0
+    asked[i] = want
+    sl = { conns, socks, asked, book }
+  }
+
+  fn open_one(
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    now: u64,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) ! {Net, Http.Watch}
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires sl.book.kind[i] != 0
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    Http.Slots.begin(&sl, i, now, run.stats.accepted, z, Q, block)
+    Http.Slots.enrol(&run, &sl, i, 1, z, Q, block, log)
+  }
+
+  fn refuse_one(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    log: i32,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    i: usize,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) ! {Net, Http.Watch | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires i < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires sl.book.kind[i] != 0
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    run.stalled = Http.Shared.room(log, &sh, run.stalled)
+    Http.Slots.refuse(
+      &sh,
+      &sl,
+      i,
+      now,
+      run.stats.accepted,
+      Http.Conn.sizes(limits, r, b, w),
+      Q,
+      block,
+    )
+    let (act, _k) = Http.Slots.offer(app, more, limits, &st, &sh, block, log, &run, &sl, i, now, Q)
+    if act == Http.Act.End {
+      Http.Slots.release(&sl, &run, i, Http.Conn.sizes(limits, r, b, w), Q, block, log)
+      return ()
+    }
+    if act == Http.Act.Shut { shutdown(sl.socks[i]) }
+    Http.Slots.enrol(
+      &run,
+      &sl,
+      i,
+      Http.Phase.watch(sl.conns[i].phase),
+      Http.Conn.sizes(limits, r, b, w),
+      Q,
+      block,
+      log,
+    )
+  }
+}
+
+// The transitions of std/http/conn.gl on the connection of one slot. Each
+// is one call; each keeps `Http.Slots.ok` and `Http.SlabBook.ok`.
+// The steps.
+/// Result of attempting to accept one incoming TCP connection on the listener.
+pub enum Http.Admit {
+  Taken
+  NoneWaits
+  NoRoom
+  Full
+  NoListener
+}
+
+impl Http.Admit {
+  /// What an `accept` that gave no socket means: -2 nobody waits, -3 the
+  /// system has no descriptor, else the listener is not one.
+  pub fn of(s: i32) -> Http.Admit {
+    if s == -2 {
+      Http.Admit.NoneWaits
+    } else if s == -3 {
+      Http.Admit.Full
+    } else {
+      Http.Admit.NoListener
+    }
+  }
+}
+
+impl Http.Slots {
+  /// A client waits and is only refused: it is taken into a spare slot and
+  /// answered 503 (`Http.Slots.refuse_one`). `spare`: such a slot is left.
+  fn admit_refused(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    log: i32,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    listener: i32,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) -> Http.Admit ! {Net, Http.Watch | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires sl.book.refusing + sl.book.cap < sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    let s = accept(listener)
+    ghost run.events = run.events ++ Http.Main.heard(log, [Net.Event.accept(listener, s)])
+    if s < 0 {
+      return Http.Admit.of(s)
+    }
+    run.stats.accepted = Http.sum(run.stats.accepted, 1)
+    let slot = Http.Slots.place(&sl, s, 2, Http.Conn.sizes(limits, r, b, w), Q, block)
+    Http.Slots.refuse_one(app, more, limits, &st, &sh, block, log, &run, &sl, slot, now, Q)
+    if Http.Conn.plus(sl.book.serving, sl.book.refusing) > run.stats.peak {
+      run.stats.peak = Http.Conn.plus(sl.book.serving, sl.book.refusing)
+    }
+    Http.Admit.Taken
+  }
+
+  fn seat(
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    s: i32,
+    now: u64,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) ! {Net, Http.Watch}
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires sl.book.serving < sl.book.cap
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    let slot = Http.Slots.place(&sl, s, 1, z, Q, block)
+    Http.Slots.open_one(&run, &sl, slot, now, z, Q, block, log)
+  }
+
+  fn admit_served(
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    listener: i32,
+    victim: usize,
+    now: u64,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) -> Http.Admit ! {Net, Http.Watch}
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    requires victim < sl.book.slots ==> sl.book.kind[victim] == 1 and sl.book.serving > 0
+    requires victim >= sl.book.slots ==> sl.book.serving < sl.book.cap
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    let s = accept(listener)
+    ghost run.events = run.events ++ Http.Main.heard(log, [Net.Event.accept(listener, s)])
+    if s < 0 {
+      return Http.Admit.of(s)
+    }
+    run.stats.accepted = Http.sum(run.stats.accepted, 1)
+    Http.Slots.evict(&run, &sl, victim, z, Q, block, log)
+    assert served: sl.book.serving < sl.book.cap
+    Http.Slots.seat(&run, &sl, s, now, z, Q, block, log)
+    if Http.Conn.plus(sl.book.serving, sl.book.refusing) > run.stats.peak {
+      run.stats.peak = Http.Conn.plus(sl.book.serving, sl.book.refusing)
+    }
+    Http.Admit.Taken
+  }
+
+  fn admit(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    log: i32,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    listener: i32,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) -> Http.Admit ! {Net, Http.Watch | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    let victim = Http.Slots.victim(limits, &sl, now, Http.Conn.sizes(limits, r, b, w), Q, block)
+    if victim >= sl.book.slots {
+      if sl.book.serving >= sl.book.cap {
+        if not limits.refuse_when_full {
+          return Http.Admit.NoRoom
+        }
+        if sl.book.refusing + sl.book.cap >= sl.book.slots {
+          return Http.Admit.NoRoom
+        }
+        return Http.Slots.admit_refused(
+          app,
+          more,
+          limits,
+          &st,
+          &sh,
+          block,
+          log,
+          &run,
+          &sl,
+          listener,
+          now,
+          Q,
+        )
+      }
+      return Http.Slots.admit_served(
+        &run,
+        &sl,
+        listener,
+        victim,
+        now,
+        Http.Conn.sizes(limits, r, b, w),
+        Q,
+        block,
+        log,
+      )
+    }
+    Http.Slots.admit_served(
+      &run,
+      &sl,
+      listener,
+      victim,
+      now,
+      Http.Conn.sizes(limits, r, b, w),
+      Q,
+      block,
+      log,
+    )
+  }
+
+  fn admit_some(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    log: i32,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    listener: i32,
+    most: usize,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) -> Http.Admit ! {Net, Http.Watch | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    let total = sl.book.slots
+    var tries: usize = most
+    var last = Http.Admit.Taken
+    while tries > 0
+        invariant hokt: sl.conns.len == sl.book.slots and
+          sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots and sl.book.slots == total
+        invariant hbookt: sl.book.kind.len == sl.book.slots and
+          sl.book.free.len == sl.book.slots and
+            sl.book.cap <= sl.book.slots and
+              sl.book.serving <= sl.book.cap and
+                sl.book.refusing + sl.book.cap <= sl.book.slots and
+                  sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+        decreases tries {
+      tries = tries - 1
+      last = Http.Slots.admit(app, more, limits, &st, &sh, block, log, &run, &sl, listener, now, Q)
+      if last != Http.Admit.Taken {
+        tries = 0
+      }
+    }
+    if last == Http.Admit.NoRoom {
+      run.paused = true
+    }
+    if last == Http.Admit.Full {
+      run.stats.accept_full = Http.sum(run.stats.accept_full, 1)
+      run.paused = true
+    }
+    last
+  }
+
+  /// Process every ready client tag returned by the readiness wait in `out[..got]`.
+  pub fn clients(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    log: i32,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    listener: i32,
+    ltag: u32,
+    asked: bool,
+    heard: bool,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) -> Http.Admit ! {Net, Http.Watch | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    if asked {
+      let _last = Http.Slots.admit_some(
+        app,
+        more,
+        limits,
+        &st,
+        &sh,
+        block,
+        log,
+        &run,
+        &sl,
+        listener,
+        128,
+        now,
+        Q,
+      )
+      close(listener)
+      ghost run.events = run.events ++ Http.Main.heard(log, [Net.Event.close(listener, ())])
+      watch_forget(ltag)
+      Http.Slots.halt(limits, &run, &sl, now, Http.Conn.sizes(limits, r, b, w), Q, block, log)
+      return Http.Admit.Taken
+    }
+    if not heard {
+      return Http.Admit.Taken
+    }
+    Http.Slots.admit_some(app, more, limits, &st, &sh, block, log, &run, &sl, listener, 16, now, Q)
+  }
+
+  fn scan_one(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    log: i32,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    j: usize,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) ! {Net, Http.Watch | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires j < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    if sl.book.kind[j] == 0 {
+      return ()
+    }
+    let was_sending = sl.conns[j].phase == Http.Phase.Sending
+    run.stalled = Http.Shared.room(log, &sh, run.stalled)
+    let act = Http.Slots.tick(limits, &sh, &sl, j, now, Q, block)
+    if act == Http.Act.Keep and sl.conns[j].phase == Http.Phase.Sending and not was_sending {
+      let (act2, _k) =
+        Http.Slots.offer(app, more, limits, &st, &sh, block, log, &run, &sl, j, now, Q)
+      Http.Slots.settle(&sl, &run, j, act2, Http.Conn.sizes(limits, r, b, w), Q, block, log)
+      return ()
+    }
+    Http.Slots.settle(&sl, &run, j, act, Http.Conn.sizes(limits, r, b, w), Q, block, log)
+  }
+
+  /// Sweep all active slots on timer ticks to enforce deadlines and advance shutdown draining.
+  pub fn scan(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    limits: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    log: i32,
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    due: bool,
+    now: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  ) ! {Net, Http.Watch | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    if not due {
+      return ()
+    }
+    let total = sl.book.slots
+    for j in 0..total
+        invariant hokj: sl.conns.len == sl.book.slots and
+          sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots and sl.book.slots == total
+        invariant hbookj: sl.book.kind.len == sl.book.slots and
+          sl.book.free.len == sl.book.slots and
+            sl.book.cap <= sl.book.slots and
+              sl.book.serving <= sl.book.cap and
+                sl.book.refusing + sl.book.cap <= sl.book.slots and
+                  sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots {
+      Http.Slots.scan_one(app, more, limits, &st, &sh, block, log, &run, &sl, j, now, Q)
+    }
+    run.paused = false
+  }
+
+  fn finish_one(
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    j: usize,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) ! {Net, Http.Watch}
+    requires j < sl.book.slots
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    if sl.book.kind[j] == 0 {
+      return ()
+    }
+    Http.Slots.because(&sl, j, Http.Cause.Stopped, z, Q, block)
+    Http.Slots.release(&sl, &run, j, z, Q, block, log)
+  }
+
+  /// Release every remaining open connection slot during server teardown.
+  pub fn finish(
+    mut run: Http.Run,
+    mut sl: Http.Slots<m, r, w>,
+    ghost z: Http.Main.Sizes,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost block: Slice<u8>,
+    ghost log: i32,
+  ) ! {Net, Http.Watch}
+    requires sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots
+    requires sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+    ensures ok: sl.conns.len == sl.book.slots and
+      sl.socks.len == sl.book.slots and
+        sl.asked.len == sl.book.slots and sl.book.slots == old(sl).book.slots
+    ensures book: sl.book.kind.len == sl.book.slots and
+      sl.book.free.len == sl.book.slots and
+        sl.book.cap <= sl.book.slots and
+          sl.book.serving <= sl.book.cap and
+            sl.book.refusing + sl.book.cap <= sl.book.slots and
+              sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+  {
+    let total = sl.book.slots
+    for j in 0..total
+        invariant hokj: sl.conns.len == sl.book.slots and
+          sl.socks.len == sl.book.slots and sl.asked.len == sl.book.slots and sl.book.slots == total
+        invariant hbookj: sl.book.kind.len == sl.book.slots and
+          sl.book.free.len == sl.book.slots and
+            sl.book.cap <= sl.book.slots and
+              sl.book.serving <= sl.book.cap and
+                sl.book.refusing + sl.book.cap <= sl.book.slots and
+                  sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots {
+      Http.Slots.finish_one(&run, &sl, j, z, Q, block, log)
+    }
+  }
+}
+
+impl Http.Shared {
+  /// Flush at least `least` bytes from the shared access-log buffer to descriptor `log`.
+  pub fn hand(log: i32, mut sh: Http.Shared<b, l, r>, least: usize, was: bool) -> bool ! Net {
+    var tries: usize = l / 4096 + 1
+    var stalled = was
+    var going = true
+    while going and tries > 0 and sh.log.len > 0 and sh.log.len >= least
+        decreases tries {
+      tries = tries - 1
+      let k = Http.sink_to(log, sh.log.as_slice)
+      if k == 0 {
+        stalled = true
+        going = false
+      } else {
+        stalled = false
+        sh.log.consume(if k > sh.log.len { sh.log.len } else { k })
+      }
+    }
+    stalled
+  }
+
+  /// Flush the shared access log when it reaches half capacity and is not stalled; returns the
+  /// updated stalled flag.
+  pub fn room(log: i32, mut sh: Http.Shared<b, l, r>, stalled: bool) -> bool ! Net {
+    if sh.access and sh.log.len >= l / 2 and not stalled {
+      return Http.Shared.hand(log, &sh, l / 2, stalled)
+    }
+    stalled
+  }
+
+  /// Perform a final flush of the shared access log during shutdown and count any remaining unsent
+  /// log lines as dropped.
+  pub fn last(log: i32, mut sh: Http.Shared<b, l, r>, stalled: bool) ! Net {
+    let _s = Http.Shared.hand(log, &sh, 0, stalled)
+    var lost: u64 = 0
+    let cap = sh.log.cells.len
+    for j in 0..cap {
+      if j < sh.log.len and sh.log.cells[j] == 10 {
+        lost = Http.sum(lost, 1)
+      }
+    }
+    sh.dropped = Http.sum(sh.dropped, lost)
+    sh.log.clear
+  }
+}
+
+impl Http {
+  /// Check whether the server size parameters and `limits` satisfy startup bounds.
+  pub fn startable(
+    limits: Http.Limits,
+    static n: usize = 64,
+    static spare: usize = 4,
+    static r: usize = 4096,
+    static w: usize = 4608,
+    static b: usize = 1024,
+  ) -> Http.Failure ! Net {
+    if not Http.Conn.fits(w, limits.head, max(b, r)) {
+      return Http.Failure.Sizes
+    }
+    if b < 64 {
+      return Http.Failure.Sizes
+    }
+    if n > 1000000 or spare > 1000000 {
+      return Http.Failure.Sizes
+    }
+    if descriptor_limit() < (n + spare + 8).to(u64) {
+      return Http.Failure.NoDescriptors
+    }
+    Http.Failure.None
+  }
+
+  /// Flush buffered access logs before awaiting if the second ticked or buffer is half-full.
+  fn loop_flush_log(
+    log: i32,
+    access: bool,
+    mut sh: Http.Shared<b, l, r>,
+    second: u64,
+    mut wrote: u64,
+    mut stalled: bool,
+  ) ! Net {
+    if access and sh.log.len > 0 and (second != wrote or sh.log.len >= l / 2 and not stalled) {
+      stalled = Http.Shared.hand(log, &sh, 0, stalled)
+      wrote = second
+    }
+  }
+
+  /// Update monotonic clock, late-wakeup watermark, date stamp, and periodic stats line.
+  fn loop_tick_clock(
+    access: bool,
+    cfg: Http.Config,
+    t0: u64,
+    wait: u64,
+    mut sh: Http.Shared<b, l, r>,
+    mut run: Http.Run,
+    mut now: u64,
+    mut second: u64,
+    mut next_stats: u64,
+  ) ! Clock {
+    let before = now
+    now = now_ms()
+    if now > before and now - before > wait and now - before - wait > run.stats.late_ms {
+      run.stats.late_ms = now - before - wait
+    }
+    let passed: u64 = if now >= t0 { (now - t0) / 1000 } else { 0 }
+    if passed != second {
+      second = passed
+      let unix = min(unix_s(), 253402300799)
+      sh.stamp = Http.Stamp.of(unix)
+      Http.Access.time(unix, &sh.time[..])
+      if access and now >= next_stats {
+        let _kept = Http.Shared.stats_line(&sh, run.stats, unix)
+        next_stats = Http.sum(now, cfg.stats_ms)
+      }
+    }
+  }
+
+  /// Poll `stop_asked` when idle or every 64 rounds.
+  fn loop_check_stop(stopping: bool, ready: i32, mut unasked: u32) -> bool ! Wait {
+    if not stopping {
+      unasked = Http.unasked1(unasked)
+      if ready == 0 or unasked >= 64 {
+        unasked = 0
+        return stop_asked()
+      }
+    }
+    false
+  }
+
+  /// Decide whether the event loop should keep running after one round.
+  fn loop_continue(
+    running: bool,
+    stopping: bool,
+    stop_at: u64,
+    now: u64,
+    limits: Http.Limits,
+    max_conns: u64,
+    serving: usize,
+    refusing: usize,
+    stats: Http.Stats,
+  ) -> bool {
+    if not running {
+      return false
+    }
+    if stopping {
+      if serving == 0 and refusing == 0 {
+        return false
+      }
+      if Http.serve_age(stop_at, now) >= limits.shutdown_ms {
+        return false
+      }
+    }
+    if max_conns > 0 and Http.Stats.ended(stats) >= max_conns {
+      return false
+    }
+    true
+  }
+
+  fn loop(
+    static n: usize,
+    static m: usize,
+    static r: usize,
+    static w: usize,
+    static l: usize,
+    static q: usize,
+    cfg: Http.Config,
+    listener: i32,
+    block: Slice<u8>,
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    mut st: s,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+    ghost ev0: List<Net.Event>,
+  ) -> Http.Stats ! {Net, Wait, Clock, Http.Watch, Http.Await, Alloc | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires 144 <= w
+    requires 64 <= b
+    requires 0 < r
+    requires n <= m
+  {
+    let limits = cfg.limits
+    let log = cfg.log
+    let access = log >= 0
+    var run: Http.Run = { stats: Http.Stats.zero, stalled: false, paused: false, events: ev0 }
+    if not Http.Conn.fits(w, limits.head, b) or m > 2000000 or q == 0 {
+      close(listener)
+      ghost run.events = run.events ++ Http.Main.heard(log, [Net.Event.close(listener, ())])
+      run.stats.failed = Http.Failure.Sizes
+      return run.stats
+    }
+    if descriptor_limit() < (m + 8).to(u64) {
+      close(listener)
+      ghost run.events = run.events ++ Http.Main.heard(log, [Net.Event.close(listener, ())])
+      run.stats.failed = Http.Failure.NoDescriptors
+      return run.stats
+    }
+    if stop_asked() {
+      close(listener)
+      ghost run.events = run.events ++ Http.Main.heard(log, [Net.Event.close(listener, ())])
+      return run.stats
+    }
+    var sl: Http.Slots<m, r, w> = Http.Slots.alloc(m, r, w, n)
+    var out: [u64; q] = [0; q]
+    let ltag: u32 = m as% u32
+    var stopping = false
+    var stop_at: u64 = 0
+    var listening = true
+    if watch_add(listener, 1, ltag) < 0 {
+      close(listener)
+      ghost run.events = run.events ++ Http.Main.heard(log, [Net.Event.close(listener, ())])
+      run.stats.failed = Http.Failure.PollFailed
+      return run.stats
+    }
+    var heeded = true
+    var unasked: u32 = 0
+    var sh_box: Vec<Http.Shared<b, l, r>> = Http.Shared.alloc(b, l, r, access)
+    let tick = Http.Limits.tick(limits)
+    var now = now_ms()
+    var next_scan = Http.sum(now, tick)
+    let t0 = now
+    var second: u64 = u64.max
+    var wrote: u64 = 0
+    var next_stats: u64 = if cfg.stats_ms > 0 { Http.sum(now, cfg.stats_ms) } else { u64.max }
+    var running = true
+    var rounds_left: u64 = u64.max
+    while running and rounds_left > 0
+        invariant hokr: sl.conns.len == m and
+          sl.socks.len == m and sl.asked.len == m and sl.book.slots == m
+        invariant hbookr: sl.book.kind.len == sl.book.slots and
+          sl.book.free.len == sl.book.slots and
+            sl.book.cap <= sl.book.slots and
+              sl.book.serving <= sl.book.cap and
+                sl.book.refusing + sl.book.cap <= sl.book.slots and
+                  sl.book.nfree + sl.book.serving + sl.book.refusing == sl.book.slots
+        invariant hshr: sh_box.len == 1
+        decreases rounds_left {
+      rounds_left = rounds_left - 1
+      let heed = listening and not stopping and not run.paused
+      var told: i32 = 0
+      if listening and heed != heeded {
+        told = watch_change(listener, if heed { 1 } else { 0 }, ltag)
+        heeded = heed
+      }
+      let wait: u64 = Http.wait_ms(next_scan, now)
+      Http.loop_flush_log(log, access, &sh_box[0], second, &wrote, &run.stalled)
+      assert bounded: wait <= 1000
+      let ready = Http.await(told, &out[..], wait as i32)
+      run.stats.rounds = Http.sum(run.stats.rounds, 1)
+      var asked = false
+      if ready >= 0 {
+        Http.loop_tick_clock(access, cfg, t0, wait, &sh_box[0], &run, &now, &second, &next_stats)
+        asked = Http.loop_check_stop(stopping, ready, &unasked)
+      } else {
+        run.stats.failed = Http.Failure.PollFailed
+        running = false
+      }
+      let count: usize = Http.entries(ready)
+      let heard = Http.Slots.turns(
+        app,
+        more,
+        limits,
+        &st,
+        &sh_box[0],
+        block,
+        log,
+        &run,
+        &sl,
+        &out,
+        count,
+        now,
+        Q,
+      )
+      let came = Http.Slots.clients(
+        app,
+        more,
+        limits,
+        &st,
+        &sh_box[0],
+        block,
+        log,
+        &run,
+        &sl,
+        listener,
+        ltag,
+        asked,
+        heard and not stopping,
+        now,
+        Q,
+      )
+      if asked {
+        stopping = true
+        stop_at = now
+        listening = false
+      }
+      if came == Http.Admit.NoListener {
+        run.stats.failed = Http.Failure.NoListener
+        running = false
+      }
+      let due = running and now >= next_scan
+      Http.Slots.scan(app, more, limits, &st, &sh_box[0], block, log, &run, &sl, due, now, Q)
+      if due {
+        next_scan = Http.sum(now, tick)
+      }
+      running = Http.loop_continue(
+        running,
+        stopping,
+        stop_at,
+        now,
+        limits,
+        cfg.max,
+        sl.book.serving,
+        sl.book.refusing,
+        run.stats,
+      )
+    }
+    Http.Slots.finish(&run, &sl, Http.Conn.sizes(limits, r, b, w), Q, block, log)
+    if access {
+      Http.Shared.last(log, &sh_box[0], run.stalled)
+    }
+    if listening {
+      close(listener)
+      ghost run.events = run.events ++ Http.Main.heard(log, [Net.Event.close(listener, ())])
+      watch_forget(ltag)
+    }
+    run.stats.requests = sh_box[0].requests
+    run.stats.s2xx = sh_box[0].s2xx
+    run.stats.s3xx = sh_box[0].s3xx
+    run.stats.s4xx = sh_box[0].s4xx
+    run.stats.s5xx = sh_box[0].s5xx
+    run.stats.records = sh_box[0].records
+    run.stats.records_dropped = sh_box[0].dropped
+    run.stats
+  }
+
+  /// Run the non-blocking HTTP/1.1 event-loop server on `listener` until shutdown, returning
+  /// aggregate `Http.Stats`.
+  pub fn serve(
+    listener: i32,
+    block: Slice<u8>,
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    mut st: s,
+    cfg: Http.Config = Http.Config.default,
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e} = Http.no_more,
+    static n: usize = 64,
+    static spare: usize = 4,
+    static r: usize = 4096,
+    static w: usize = 4608,
+    static l: usize = 16384,
+    static q: usize = 256,
+    static registered: bool = false,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost ev0: List<Net.Event> = Nil,
+  ) -> Http.Stats ! {Net, Wait, Clock, Alloc | e} where e lacks Net, Wait, Http.Watch, Http.Await
+    requires 144 <= w
+    requires 64 <= b
+    requires 0 < r
+  {
+    if n > 1000000 or spare > 1000000 {
+      close(listener)
+      var stats = Http.Stats.zero
+      stats.failed = Http.Failure.Sizes
+      return stats
+    }
+    if static registered {
+      let set = ready_new()
+      if set < 0 {
+        return Http.Watch.over_poll(
+          n + spare + 1,
+          () => {
+            Http.loop(n, n + spare, r, w, l, q, cfg, listener, block, app, more, &st, Q, ev0)
+          },
+        )
+      }
+      let ghost ev1 = ev0 ++ Http.Main.heard(cfg.log, [Net.Event.ready_new((), set)])
+      let stats = Http.Watch.over_set(
+        set,
+        () => {
+          Http.loop(n, n + spare, r, w, l, q, cfg, listener, block, app, more, &st, Q, ev1)
+        },
+      )
+      close(set)
+      stats
+    } else {
+      Http.Watch.over_poll(
+        n + spare + 1,
+        () => {
+          Http.loop(n, n + spare, r, w, l, q, cfg, listener, block, app, more, &st, Q, ev0)
+        },
+      )
+    }
+  }
+}
+
+test "std.http.server SlabBook capacity invariants and wait_ms clamping" {
+  let book = Http.SlabBook.new(12, 8)
+  assert_eq(book.slots, 12 as usize)
+  assert_eq(book.cap, 8 as usize)
+  assert_eq(book.serving, 0 as usize)
+  assert_eq(book.refusing, 0 as usize)
+  assert_eq(Http.wait_ms(100, 150), 0 as u64)
+  assert_eq(Http.wait_ms(250, 100), 150 as u64)
+  assert_eq(Http.wait_ms(5000, 100), 1000 as u64)
+}

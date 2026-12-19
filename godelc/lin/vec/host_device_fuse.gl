@@ -1,0 +1,1618 @@
+//! Producer->consumer elementwise GPU kernel fusion and dead host allocation elimination.
+//!
+//! Combines consecutive grid-identical 1D elementwise GPU kernel launches
+//! `K1(..., mut tmp)` followed by `K2(..., tmp, ..., mut out)` into a single
+//! fused kernel `<K1>_fused_<K2>` that passes `tmp[gid]` in a scalar GPU
+//! register, propagates `prog.proved` fail-closed only when both kernels are
+//! proved-clean, and eliminates dead host `tmp` allocations and views.
+module godelc.lin.vec.host_device_fuse
+import std.bitset.{BitSet}
+import std.classes
+import std.format.{format}
+import std.idx.{Id, IndexVec}
+import std.slice.*
+import std.vec.*
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.linir.{
+  ALit,
+  AVar,
+  ArgMut,
+  ArgOwn,
+  ArgRead,
+  OAtom,
+  OMut,
+  OpBox,
+  OpLitBytes,
+  OpVecNew,
+  OpVecWithCapacity,
+  PDeref,
+  PField,
+  PIndex,
+  PRange,
+  PatBool,
+  PatCtor,
+  PatInt,
+  RArray,
+  RCall,
+  RCtor,
+  RExt,
+  RLit,
+  RMove,
+  RPrim,
+  RRead,
+  RRepeat,
+  RStatic,
+  RStruct,
+  RTuple,
+  SDrop,
+  SFor,
+  SJoin,
+  SLet,
+  SStore,
+  SVar,
+  TCase,
+  TContinue,
+  TF32,
+  TF64,
+  TJump,
+  TLoop,
+  TRet,
+  TTrap,
+  TYield,
+  TyBool,
+  TyFloat,
+  TyInt,
+}
+import godelc.lin.ir.util as U
+import godelc.lin.vec.host_device_elem as E
+import godelc.lin.vec.host_device_spec as S
+import godelc.lin.vec.simt as SIMT
+
+struct FusionRemapCtx {
+  is_producer: bool
+  tmp_vi: usize
+  tmp_reg: L.VarId
+  tmp_len_mode: u8
+  tmp_len_const: u64
+  tmp_len_var: L.VarId
+  stage2_lbl: L.LabelId
+} deriving(Copy, Eq, Clone)
+
+fn zero_lit_for_ty(ty: L.Ty) -> L.Lit {
+  match ty {
+    TyFloat(TF32) => L.Lit.LitFloat(L.FloatTy.TF32, 0u64)
+    TyFloat(TF64) => L.Lit.LitFloat(L.FloatTy.TF64, 0u64)
+    TyBool => L.Lit.LitBool(false)
+    TyInt(it) => L.Lit.LitInt(it, L.Z.zero())
+    _ => L.Lit.LitInt(L.IntTy.TU32, L.Z.zero())
+  }
+}
+
+fn remap_var(
+  vmap: Vec<L.VarId>,
+  v: L.VarId,
+  removed_vi: usize,
+) -> Result<L.VarId, Vec<u8>> ! Alloc {
+  let vi = U.lin_var_idx(v)
+  if vi == removed_vi {
+    return Err(b"fusion-reject: unhandled reference to removed tmp parameter".to_vec())
+  }
+  if vi < vmap.len { Ok(vmap[vi]) } else { Ok(v) }
+}
+
+fn remap_lbl(lmap: Vec<L.LabelId>, l: L.LabelId) -> L.LabelId {
+  let li = U.lin_lbl_idx(l)
+  if li < lmap.len { lmap[li] } else { l }
+}
+
+fn remap_atom(vmap: Vec<L.VarId>, a: L.Atom, removed_vi: usize) -> Result<L.Atom, Vec<u8>> ! Alloc {
+  match a {
+    AVar(v) => Ok(L.Atom.AVar(remap_var(vmap, v, removed_vi)?))
+    ALit(l) => Ok(L.Atom.ALit(l.clone()))
+  }
+}
+
+fn remap_atoms(
+  vmap: Vec<L.VarId>,
+  xs: Vec<L.Atom>,
+  removed_vi: usize,
+) -> Result<Vec<L.Atom>, Vec<u8>> ! Alloc {
+  var out: Vec<L.Atom> = Vec.with_capacity(xs.len)
+  for elem in xs {
+    out.push(remap_atom(vmap, elem, removed_vi)?)
+  }
+  Ok(out)
+}
+
+fn remap_place(
+  vmap: Vec<L.VarId>,
+  pl: L.Place,
+  removed_vi: usize,
+) -> Result<L.Place, Vec<u8>> ! Alloc {
+  var nps: Vec<L.Proj> = Vec.with_capacity(pl.projs.len)
+  for i in 0..pl.projs.len {
+    match pl.projs[i] {
+      PField(k) => nps.push(L.Proj.PField(k))
+      PIndex(a, _u) => nps.push(L.Proj.PIndex(remap_atom(vmap, a, removed_vi)?, _u))
+      PRange(a, b, _) => {
+        nps.push(
+          L.Proj.PRange(remap_atom(vmap, a, removed_vi)?, remap_atom(vmap, b, removed_vi)?, false),
+        )
+      }
+      PDeref => nps.push(L.Proj.PDeref)
+    }
+  }
+  Ok({ root: remap_var(vmap, pl.root, removed_vi)?, projs: nps })
+}
+
+fn remap_args(
+  vmap: Vec<L.VarId>,
+  args: Vec<L.Arg>,
+  removed_vi: usize,
+) -> Result<Vec<L.Arg>, Vec<u8>> ! Alloc {
+  var nargs: Vec<L.Arg> = Vec.with_capacity(args.len)
+  for arg in args {
+    match arg {
+      ArgRead(a) => nargs.push(L.Arg.ArgRead(remap_atom(vmap, a, removed_vi)?))
+      ArgOwn(a) => nargs.push(L.Arg.ArgOwn(remap_atom(vmap, a, removed_vi)?))
+      ArgMut(pl) => nargs.push(L.Arg.ArgMut(remap_place(vmap, pl, removed_vi)?))
+    }
+  }
+  Ok(nargs)
+}
+
+fn remap_jparams(
+  vmap: Vec<L.VarId>,
+  ps: Vec<L.JoinParam>,
+  removed_vi: usize,
+) -> Result<Vec<L.JoinParam>, Vec<u8>> ! Alloc {
+  var nps: Vec<L.JoinParam> = Vec.with_capacity(ps.len)
+  for elem in ps {
+    nps.push({ v: remap_var(vmap, elem.v, removed_vi)?, read: elem.read })
+  }
+  Ok(nps)
+}
+
+fn remap_rhs(
+  vmap: Vec<L.VarId>,
+  rhs: L.Rhs,
+  ctx: FusionRemapCtx,
+) -> Result<L.Rhs, Vec<u8>> ! Alloc {
+  match rhs {
+    RRead(pl) => {
+      if not ctx.is_producer and
+        U.lin_var_idx(pl.root) == ctx.tmp_vi and pl.projs.len == 1 and pl.projs[0] is PIndex(_, _) {
+        return Ok(L.Rhs.RRead({ root: ctx.tmp_reg, projs: Vec.new() }))
+      }
+      Ok(L.Rhs.RRead(remap_place(vmap, pl, ctx.tmp_vi)?))
+    }
+    RMove(pl) => {
+      if not ctx.is_producer and
+        U.lin_var_idx(pl.root) == ctx.tmp_vi and pl.projs.len == 1 and pl.projs[0] is PIndex(_, _) {
+        return Ok(L.Rhs.RRead({ root: ctx.tmp_reg, projs: Vec.new() }))
+      }
+      Ok(L.Rhs.RMove(remap_place(vmap, pl, ctx.tmp_vi)?))
+    }
+    RLit(l) => Ok(L.Rhs.RLit(l.clone()))
+    RPrim(op, xs) => {
+      if op == L.PrimOp.OpLen and xs.len == 1 {
+        if let OAtom(AVar(sv)) = xs[0] {
+          if U.lin_var_idx(sv) == ctx.tmp_vi {
+            if ctx.tmp_len_mode == 1u8 {
+              return Ok(L.Rhs.RLit(L.Lit.LitInt(L.IntTy.TUsize, L.Z.of(ctx.tmp_len_const))))
+            } else if ctx.tmp_len_mode == 2u8 {
+              return Ok(L.Rhs.RRead({ root: ctx.tmp_len_var, projs: Vec.new() }))
+            } else {
+              return Err(b"fusion-reject: OpLen(tmp) without known host tmp_len".to_vec())
+            }
+          }
+        }
+      }
+      var nxs: Vec<L.Operand> = Vec.with_capacity(xs.len)
+      for i in 0..xs.len {
+        match xs[i] {
+          OAtom(a) => nxs.push(L.Operand.OAtom(remap_atom(vmap, a, ctx.tmp_vi)?))
+          OMut(pl) => nxs.push(L.Operand.OMut(remap_place(vmap, pl, ctx.tmp_vi)?))
+        }
+      }
+      Ok(L.Rhs.RPrim(op, nxs))
+    }
+    RCall(fid, args) => Ok(L.Rhs.RCall(fid, remap_args(vmap, args, ctx.tmp_vi)?))
+    RExt(eop, args) => Ok(L.Rhs.RExt(eop, remap_args(vmap, args, ctx.tmp_vi)?))
+    RTuple(xs) => Ok(L.Rhs.RTuple(remap_atoms(vmap, xs, ctx.tmp_vi)?))
+    RArray(xs) => Ok(L.Rhs.RArray(remap_atoms(vmap, xs, ctx.tmp_vi)?))
+    RRepeat(a, n) => Ok(L.Rhs.RRepeat(remap_atom(vmap, a, ctx.tmp_vi)?, n))
+    RStruct(id, xs) => Ok(L.Rhs.RStruct(id, remap_atoms(vmap, xs, ctx.tmp_vi)?))
+    RCtor(id, c, xs) => Ok(L.Rhs.RCtor(id, c, remap_atoms(vmap, xs, ctx.tmp_vi)?))
+    RStatic(id) => Ok(L.Rhs.RStatic(id))
+  }
+}
+
+fn remap_pat(vmap: Vec<L.VarId>, pat: L.Pat, removed_vi: usize) -> Result<L.Pat, Vec<u8>> ! Alloc {
+  match pat {
+    PatCtor(c, bs) => {
+      var nbs: Vec<L.VarId> = Vec.with_capacity(bs.len)
+      for bi in 0..bs.len {
+        nbs.push(remap_var(vmap, bs[bi], removed_vi)?)
+      }
+      Ok(L.Pat.PatCtor(c, nbs))
+    }
+    PatBool(bv) => Ok(L.Pat.PatBool(bv))
+    PatInt(z) => Ok(L.Pat.PatInt({ neg: z.neg, mag: z.mag }))
+  }
+}
+
+fn remap_fusion_block(
+  b: L.Block,
+  vmap: Vec<L.VarId>,
+  lmap: Vec<L.LabelId>,
+  ctx: FusionRemapCtx,
+) -> Result<L.Block, Vec<u8>> ! Alloc
+  decreases b.size
+{
+  var nstmts: Vec<L.Stmt> = Vec.with_capacity(b.stmts.len)
+  for i in 0..b.stmts.len {
+    match b.stmts[i] {
+      SLet(dst_opt, rhs, pos) => {
+        let ndst = match dst_opt {
+          Some(dv) => Some(remap_var(vmap, dv, ctx.tmp_vi)?)
+          None => None
+        }
+        nstmts.push(L.Stmt.SLet(ndst, remap_rhs(vmap, rhs, ctx)?, pos))
+      }
+      SVar(v, rhs, pos) => {
+        nstmts.push(L.Stmt.SVar(remap_var(vmap, v, ctx.tmp_vi)?, remap_rhs(vmap, rhs, ctx)?, pos))
+      }
+      SStore(pl, val_a, pos) => {
+        let nval = remap_atom(vmap, val_a, ctx.tmp_vi)?
+        if ctx.is_producer and U.lin_var_idx(pl.root) == ctx.tmp_vi and pl.projs.len == 1 {
+          nstmts.push(L.Stmt.SStore({ root: ctx.tmp_reg, projs: Vec.new() }, nval, pos))
+        } else {
+          nstmts.push(L.Stmt.SStore(remap_place(vmap, pl, ctx.tmp_vi)?, nval, pos))
+        }
+      }
+      SDrop(pl) => nstmts.push(L.Stmt.SDrop(remap_place(vmap, pl, ctx.tmp_vi)?))
+      SJoin(lbl, ps, jb) => {
+        let nps = remap_jparams(vmap, ps, ctx.tmp_vi)?
+        let njb = remap_fusion_block(jb, vmap, lmap, ctx)?
+        nstmts.push(L.Stmt.SJoin(remap_lbl(lmap, lbl), nps, njb))
+      }
+      SFor(iv, lo, hi, step, args, fb) => {
+        var nargs: Vec<L.ForArg> = Vec.with_capacity(args.len)
+        for k in 0..args.len {
+          nargs.push({
+            param: { v: remap_var(vmap, args[k].param.v, ctx.tmp_vi)?, read: args[k].param.read },
+            init: remap_atom(vmap, args[k].init, ctx.tmp_vi)?,
+            out: remap_var(vmap, args[k].out, ctx.tmp_vi)?,
+          })
+        }
+        let nfb = remap_fusion_block(fb, vmap, lmap, ctx)?
+        nstmts.push(
+          L.Stmt.SFor(
+            remap_var(vmap, iv, ctx.tmp_vi)?,
+            remap_atom(vmap, lo, ctx.tmp_vi)?,
+            remap_atom(vmap, hi, ctx.tmp_vi)?,
+            remap_atom(vmap, step, ctx.tmp_vi)?,
+            nargs,
+            nfb,
+          ),
+        )
+      }
+    }
+  }
+  let nterm = match b.term {
+    TRet(a) => {
+      if ctx.is_producer {
+        L.Term.TJump(ctx.stage2_lbl, Vec.new())
+      } else {
+        L.Term.TRet(remap_atom(vmap, a, ctx.tmp_vi)?)
+      }
+    }
+    TJump(lbl, args) => L.Term.TJump(remap_lbl(lmap, lbl), remap_atoms(vmap, args, ctx.tmp_vi)?)
+    TContinue(lbl, args) => {
+      L.Term.TContinue(remap_lbl(lmap, lbl), remap_atoms(vmap, args, ctx.tmp_vi)?)
+    }
+    TYield(args) => L.Term.TYield(remap_atoms(vmap, args, ctx.tmp_vi)?)
+    TCase(sc, arms, def_) => {
+      var narms: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for k in 0..arms.len {
+        let npat = remap_pat(vmap, arms[k].pat, ctx.tmp_vi)?
+        let nb = remap_fusion_block(arms[k].body, vmap, lmap, ctx)?
+        narms.push({ pat: npat, body: nb })
+      }
+      let ndef = match def_ {
+        Some(db) => Some(remap_fusion_block(db, vmap, lmap, ctx)?)
+        None => None
+      }
+      L.Term.TCase(remap_atom(vmap, sc, ctx.tmp_vi)?, narms, ndef)
+    }
+    TLoop(lbl, ps, inits, lb) => {
+      let nps = remap_jparams(vmap, ps, ctx.tmp_vi)?
+      let ninits = remap_atoms(vmap, inits, ctx.tmp_vi)?
+      let nlb = remap_fusion_block(lb, vmap, lmap, ctx)?
+      L.Term.TLoop(remap_lbl(lmap, lbl), nps, ninits, nlb)
+    }
+    TTrap(msg, pos) => L.Term.TTrap(Vec.from_slice(msg), pos)
+  }
+  Ok({ stmts: nstmts, term: nterm })
+}
+
+@[allow(loop_clone)]
+fn append_kernel_vars_and_params(
+  k: L.Function,
+  args: Vec<L.Arg>,
+  skip_param_idx: usize,
+  skip_vi: usize,
+  prefix: str,
+  mut nvars: IndexVec<L.VarTag, L.VarDecl>,
+  mut nparams: Vec<L.Param>,
+  mut fused_args: Vec<L.Arg>,
+) -> Result<Vec<L.VarId>, Vec<u8>> ! Alloc {
+  var vmap: Vec<L.VarId> = Vec.with_capacity(k.vars.elems.len)
+  var src = k.vars.elems.clone()
+  src.reverse()
+  let n = src.len
+  for vi in 0..n {
+    if let Some(vd) = src.pop() {
+      if vi == skip_vi {
+        vmap.push(Id.of(999999))
+      } else {
+        let nid: L.VarId = Id.of(nvars.elems.len)
+        nvars.elems.push({ name: format(f"{prefix}{vd.name}"), ty: vd.ty })
+        vmap.push(nid)
+      }
+    }
+  }
+  for pi in 0..k.params.len {
+    if pi != skip_param_idx and pi < args.len {
+      let nvid = remap_var(vmap, k.params[pi].v, skip_vi)?
+      nparams.push({ v: nvid, mode: k.params[pi].mode })
+      fused_args.push(args[pi].clone())
+    }
+  }
+  Ok(vmap)
+}
+
+fn append_kernel_labels(
+  labels: Vec<Vec<u8>>,
+  prefix: str,
+  mut nlabels: Vec<Vec<u8>>,
+) -> Vec<L.LabelId> ! Alloc {
+  var lmap: Vec<L.LabelId> = Vec.with_capacity(labels.len)
+  for li in 0..labels.len {
+    lmap.push(Id.of(nlabels.len))
+    nlabels.push(format(f"{prefix}{labels[li]}"))
+  }
+  lmap
+}
+
+fn build_fused_kernel(
+  k1: L.Function,
+  k2: L.Function,
+  args1: Vec<L.Arg>,
+  args2: Vec<L.Arg>,
+  p1_tmp_idx: usize,
+  p2_tmp_idx: usize,
+  tmp_elem_ty: L.Ty,
+  tmp_region: E.HdSliceRegion,
+  need_tmp_len: bool,
+) -> Result<(L.Function, Vec<L.Arg>), Vec<u8>> ! Alloc {
+  var nvars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  var nparams: Vec<L.Param> = Vec.new()
+  var nlabels: Vec<Vec<u8>> = Vec.new()
+  var fused_args: Vec<L.Arg> = Vec.new()
+  let p1_tmp_vi = if p1_tmp_idx < k1.params.len {
+    U.lin_var_idx(k1.params[p1_tmp_idx].v)
+  } else {
+    999999
+  }
+  let p2_tmp_vi = if p2_tmp_idx < k2.params.len {
+    U.lin_var_idx(k2.params[p2_tmp_idx].v)
+  } else {
+    999999
+  }
+  let vmap1 = append_kernel_vars_and_params(
+    k1,
+    args1,
+    p1_tmp_idx,
+    p1_tmp_vi,
+    "k1_",
+    &nvars,
+    &nparams,
+    &fused_args,
+  )?
+  let vmap2 = append_kernel_vars_and_params(
+    k2,
+    args2,
+    p2_tmp_idx,
+    p2_tmp_vi,
+    "k2_",
+    &nvars,
+    &nparams,
+    &fused_args,
+  )?
+  var tmp_len_mode = 0u8
+  var tmp_len_const = 0u64
+  var tmp_len_var: L.VarId = Id.of(0)
+  if need_tmp_len {
+    if tmp_region.len_kind == 1u8 {
+      tmp_len_mode = 1u8
+      tmp_len_const = tmp_region.slice_len
+    } else if tmp_region.len_kind == 2u8 {
+      tmp_len_mode = 2u8
+      tmp_len_var = Id.of(nvars.elems.len)
+      nvars.elems.push({ name: b"fused_tmp_len".to_vec(), ty: L.Ty.TyInt(L.IntTy.TUsize) })
+      nparams.push({ v: tmp_len_var, mode: L.Mode.MRead })
+      fused_args.push(L.Arg.ArgRead(L.Atom.AVar(Id.of(tmp_region.slice_len as usize))))
+    } else {
+      return Err(b"fusion-reject: OpLen(tmp) requires exact host tmp slice length".to_vec())
+    }
+  }
+  let tmp_reg: L.VarId = Id.of(nvars.elems.len)
+  nvars.elems.push({ name: b"fused_tmp_reg".to_vec(), ty: tmp_elem_ty.clone() })
+  let lmap1 = append_kernel_labels(k1.labels, "k1_", &nlabels)
+  let lmap2 = append_kernel_labels(k2.labels, "k2_", &nlabels)
+  let stage2_lbl: L.LabelId = Id.of(nlabels.len)
+  nlabels.push(b"fused_stage2".to_vec())
+  let ctx1: FusionRemapCtx = {
+    is_producer: true,
+    tmp_vi: p1_tmp_vi,
+    tmp_reg,
+    tmp_len_mode,
+    tmp_len_const,
+    tmp_len_var,
+    stage2_lbl,
+  }
+  let ctx2: FusionRemapCtx = {
+    is_producer: false,
+    tmp_vi: p2_tmp_vi,
+    tmp_reg,
+    tmp_len_mode,
+    tmp_len_const,
+    tmp_len_var,
+    stage2_lbl,
+  }
+  let b1 = remap_fusion_block(k1.body, vmap1, lmap1, ctx1)?
+  let b2 = remap_fusion_block(k2.body, vmap2, lmap2, ctx2)?
+  var b1_stmts = b1.stmts
+  b1_stmts.reverse()
+  let n_b1 = b1_stmts.len
+  var top_stmts: Vec<L.Stmt> = Vec.with_capacity(n_b1 + 2)
+  top_stmts.push(L.Stmt.SVar(tmp_reg, L.Rhs.RLit(zero_lit_for_ty(tmp_elem_ty)), None))
+  top_stmts.push(L.Stmt.SJoin(stage2_lbl, Vec.new(), b2))
+  for _ in 0..n_b1 {
+    if let Some(st) = b1_stmts.pop() { top_stmts.push(st) }
+  }
+  let fname = format(f"{k1.name}_fused_{k2.name}")
+  let ffn: L.Function = {
+    name: fname,
+    params: nparams,
+    ret: L.Ty.TyUnit,
+    vars: nvars,
+    labels: nlabels,
+    body: { stmts: top_stmts, term: b1.term },
+  }
+  Ok((ffn, fused_args))
+}
+
+struct HdHostCallSlot {
+  stmt_idx: usize
+  call_idx: usize
+  kernel_fi: usize
+  args: Vec<L.Arg>
+  has_dst: bool
+  grid_x: u32
+  block_x: u32
+}
+
+fn count_kernel_calls_block(prog: L.Program, b: L.Block, mut cidx: usize)
+  decreases b.size
+{
+  for i in 0..b.stmts.len {
+    match b.stmts[i] {
+      SLet(_, RCall(fid, _), _) | SVar(_, RCall(fid, _), _) => {
+        let kfi = U.lin_fn_idx(fid)
+        if kfi < prog.fns.elems.len and SIMT.simt_fn_uses_simt(prog.fns.elems[kfi]) {
+          cidx = cidx +% 1
+        }
+      }
+      SJoin(_, _, jb) => {
+        let _ = count_kernel_calls_block(prog, jb, &cidx)
+      }
+      SFor(_, _, _, _, _, fb) => {
+        let _ = count_kernel_calls_block(prog, fb, &cidx)
+      }
+      _ => ()
+    }
+  }
+  match b.term {
+    TCase(_, arms, def_) => {
+      for k in 0..arms.len {
+        let _ = count_kernel_calls_block(prog, arms[k].body, &cidx)
+      }
+      if let Some(db) = def_ {
+        let _ = count_kernel_calls_block(prog, db, &cidx)
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let _ = count_kernel_calls_block(prog, lb, &cidx)
+    }
+    _ => ()
+  }
+}
+
+fn push_top_kernel_call(
+  prog: L.Program,
+  hf: L.Function,
+  launches: Vec<S.HostLaunchDesc>,
+  stmt_idx: usize,
+  fid: L.FnId,
+  args: Vec<L.Arg>,
+  has_dst: bool,
+  mut cidx: usize,
+  mut out: Vec<HdHostCallSlot>,
+) ! Alloc {
+  let kfi = U.lin_fn_idx(fid)
+  if kfi >= prog.fns.elems.len or not SIMT.simt_fn_uses_simt(prog.fns.elems[kfi]) {
+    return
+  }
+  let (gx, bx) = match S.find_launch_desc(launches, hf.name, cidx, prog.fns.elems[kfi].name) {
+    Some(d) => (d.grid_x, d.block_x)
+    None => (0u32, 0u32)
+  }
+  out.push({
+    stmt_idx,
+    call_idx: cidx,
+    kernel_fi: kfi,
+    args: args.clone(),
+    has_dst,
+    grid_x: gx,
+    block_x: bx,
+  })
+  cidx = cidx +% 1
+}
+
+fn collect_top_kernel_calls(
+  prog: L.Program,
+  hf: L.Function,
+  launches: Vec<S.HostLaunchDesc>,
+) -> Vec<HdHostCallSlot> ! Alloc {
+  var out: Vec<HdHostCallSlot> = Vec.new()
+  var cidx = 0
+  for i in 0..hf.body.stmts.len {
+    match hf.body.stmts[i] {
+      SLet(dst_opt, RCall(fid, args), _) => {
+        push_top_kernel_call(prog, hf, launches, i, fid, args, dst_opt is Some(_), &cidx, &out)
+      }
+      SVar(_, RCall(fid, args), _) => {
+        push_top_kernel_call(prog, hf, launches, i, fid, args, true, &cidx, &out)
+      }
+      SJoin(_, _, jb) => count_kernel_calls_block(prog, jb, &cidx)
+      SFor(_, _, _, _, _, fb) => count_kernel_calls_block(prog, fb, &cidx)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn arg_root_var(arg: L.Arg) -> usize? {
+  match arg {
+    ArgRead(AVar(v)) | ArgOwn(AVar(v)) => Some(U.lin_var_idx(v))
+    ArgMut(pl) => Some(U.lin_var_idx(pl.root))
+    _ => None
+  }
+}
+
+fn arg_in_family(fam: BitSet, arg: L.Arg) -> bool {
+  if let Some(vi) = arg_root_var(arg) { vi < fam.limit and fam.test(vi) } else { false }
+}
+
+fn place_is_single_range(pl: L.Place) -> bool = pl.projs.len == 1 and pl.projs[0] is PRange(_, _, _)
+
+fn stmt_is_pure_tmp_slice(fam: BitSet, st: L.Stmt, allow_projected_dce: bool) -> bool {
+  match st {
+    SLet(Some(dv), RRead(pl), _) => {
+      let di = U.lin_var_idx(dv)
+      let ri = U.lin_var_idx(pl.root)
+      let proj_ok = pl.projs.len == 0 or place_is_single_range(pl) and allow_projected_dce
+      proj_ok and di < fam.limit and ri < fam.limit and fam.test(di) and fam.test(ri)
+    }
+    SLet(Some(dv), RMove(pl), _) => {
+      let di = U.lin_var_idx(dv)
+      let ri = U.lin_var_idx(pl.root)
+      place_is_single_range(pl) and
+        allow_projected_dce and di < fam.limit and ri < fam.limit and fam.test(di) and fam.test(ri)
+    }
+    _ => false
+  }
+}
+
+fn stmt_is_dead_tmp_def(
+  prog: L.Program,
+  fam: BitSet,
+  st: L.Stmt,
+  allow_projected_dce: bool,
+) -> bool {
+  match st {
+    SLet(Some(dv), rhs, _) | SVar(dv, rhs, _) => {
+      let di = U.lin_var_idx(dv)
+      if di >= fam.limit or not fam.test(di) {
+        return false
+      }
+      match rhs {
+        RRead(pl) | RMove(pl) => {
+          pl.projs.len == 0 or place_is_single_range(pl) and allow_projected_dce
+        }
+        RRepeat(_, _) | RArray(_) => true
+        RPrim(OpVecWithCapacity, _) | RPrim(OpVecNew, _) | RPrim(OpBox, _) |
+        RPrim(OpLitBytes, _) => true
+        RCall(fid, _) => {
+          let fi = U.lin_fn_idx(fid)
+          fi < prog.fns.elems.len and S.is_alloc_fn_name(prog.fns.elems[fi].name)
+        }
+        _ => false
+      }
+    }
+    SDrop(pl) => {
+      let ri = U.lin_var_idx(pl.root)
+      ri < fam.limit and fam.test(ri)
+    }
+    _ => false
+  }
+}
+
+fn rhs_forbids_producer_motion(rhs: L.Rhs, k1_roots: BitSet) -> bool {
+  match rhs {
+    RCall(_, _) | RExt(_, _) => true
+    RPrim(op, xs) => {
+      if op == L.PrimOp.OpVecStore or
+        op == L.PrimOp.OpSimdStore or op == L.PrimOp.OpVecPush or op == L.PrimOp.OpVecPop {
+        return true
+      }
+      for k in 0..xs.len {
+        if xs[k] is OMut(_) {
+          return true
+        }
+      }
+      false
+    }
+    RMove(pl) => {
+      let ri = U.lin_var_idx(pl.root)
+      pl.projs.len == 0 and ri < k1_roots.limit and k1_roots.test(ri)
+    }
+    _ => false
+  }
+}
+
+fn stmt_forbids_producer_motion(st: L.Stmt, k1_roots: BitSet) -> bool {
+  match st {
+    SStore(_, _, _) | SJoin(_, _, _) | SFor(_, _, _, _, _, _) => true
+    SDrop(pl) => {
+      let ri = U.lin_var_idx(pl.root)
+      ri < k1_roots.limit and k1_roots.test(ri)
+    }
+    SLet(dst_opt, rhs, _) => {
+      if let Some(dv) = dst_opt {
+        let di = U.lin_var_idx(dv)
+        if di < k1_roots.limit and k1_roots.test(di) {
+          return true
+        }
+      }
+      rhs_forbids_producer_motion(rhs, k1_roots)
+    }
+    SVar(dv, rhs, _) => {
+      let di = U.lin_var_idx(dv)
+      if di < k1_roots.limit and k1_roots.test(di) {
+        return true
+      }
+      rhs_forbids_producer_motion(rhs, k1_roots)
+    }
+  }
+}
+
+fn arg_provably_disjoint(
+  fam: BitSet,
+  tmp_alloc_root: usize,
+  regions: Vec<E.HdSliceRegion>,
+  const_known: Vec<u8>,
+  const_val: Vec<u64>,
+  arg: L.Arg,
+  is_scalar: bool,
+) -> bool {
+  if arg_in_family(fam, arg) {
+    return false
+  }
+  if is_scalar {
+    return true
+  }
+  let ar = E.eval_arg_region(regions, const_known, const_val, arg)
+  if not ar.has_root {
+    return false
+  }
+  if ar.alloc_root == tmp_alloc_root or ar.alloc_root < fam.limit and fam.test(ar.alloc_root) {
+    return false
+  }
+  ar.root_is_param or ar.root_is_fresh_local
+}
+
+fn rhs_param_only_at_gid(rhs: L.Rhs, pvi: usize, gid_tags: Vec<u8>) -> bool {
+  match rhs {
+    RRead(pl) | RMove(pl) => {
+      if E.place_projs_mention_var(pl, pvi) {
+        return false
+      }
+      if U.lin_var_idx(pl.root) != pvi {
+        return true
+      }
+      if pl.projs.len != 1 {
+        return false
+      }
+      if let PIndex(idx_a, _) = pl.projs[0] { E.tag_of_atom(gid_tags, idx_a) == 5u8 } else { false }
+    }
+    RPrim(pop, xs) => {
+      if pop == L.PrimOp.OpLen and xs.len == 1 {
+        if let OAtom(AVar(sv)) = xs[0] {
+          if U.lin_var_idx(sv) == pvi {
+            return true
+          }
+        }
+      }
+      for k in 0..xs.len {
+        match xs[k] {
+          OAtom(a) => {
+            if E.atom_is_var(a, pvi) {
+              return false
+            }
+          }
+          OMut(pl) => {
+            if E.place_mentions_var(pl, pvi) {
+              return false
+            }
+          }
+        }
+      }
+      true
+    }
+    RCall(_, args) | RExt(_, args) => {
+      for k in 0..args.len {
+        match args[k] {
+          ArgRead(a) | ArgOwn(a) => {
+            if E.atom_is_var(a, pvi) {
+              return false
+            }
+          }
+          ArgMut(pl) => {
+            if E.place_mentions_var(pl, pvi) {
+              return false
+            }
+          }
+        }
+      }
+      true
+    }
+    RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => {
+      for k in 0..xs.len {
+        if E.atom_is_var(xs[k], pvi) {
+          return false
+        }
+      }
+      true
+    }
+    RRepeat(a, _) => not E.atom_is_var(a, pvi)
+    RLit(_) | RStatic(_) => true
+  }
+}
+
+fn param_only_indexed_at_gid(b: L.Block, pvi: usize, gid_tags: Vec<u8>) -> bool
+  decreases b.size
+{
+  for i in 0..b.stmts.len {
+    match b.stmts[i] {
+      SLet(_, rhs, _) | SVar(_, rhs, _) => {
+        if not rhs_param_only_at_gid(rhs, pvi, gid_tags) {
+          return false
+        }
+      }
+      SStore(pl, val_a, _) => {
+        if E.atom_is_var(val_a, pvi) or E.place_projs_mention_var(pl, pvi) {
+          return false
+        }
+        if U.lin_var_idx(pl.root) == pvi {
+          if pl.projs.len != 1 {
+            return false
+          }
+          match pl.projs[0] {
+            PIndex(idx_a, _) => {
+              if E.tag_of_atom(gid_tags, idx_a) != 5u8 {
+                return false
+              }
+            }
+            _ => {
+              return false
+            }
+          }
+        }
+      }
+      SJoin(_, _, jb) => {
+        if not param_only_indexed_at_gid(jb, pvi, gid_tags) {
+          return false
+        }
+      }
+      SFor(_, _, _, _, _, _) => {
+        return false
+      }
+      SDrop(pl) => {
+        if E.place_mentions_var(pl, pvi) {
+          return false
+        }
+      }
+    }
+  }
+  match b.term {
+    TRet(a) => not E.atom_is_var(a, pvi)
+    TJump(_, args) | TContinue(_, args) | TYield(args) => {
+      for k in 0..args.len {
+        if E.atom_is_var(args[k], pvi) {
+          return false
+        }
+      }
+      true
+    }
+    TCase(sc, arms, def_) => {
+      if E.atom_is_var(sc, pvi) {
+        return false
+      }
+      for k in 0..arms.len {
+        if not param_only_indexed_at_gid(arms[k].body, pvi, gid_tags) {
+          return false
+        }
+      }
+      if let Some(db) = def_ {
+        let r = param_only_indexed_at_gid(db, pvi, gid_tags)
+        r
+      } else {
+        true
+      }
+    }
+    TLoop(_, _, _, _) => false
+    TTrap(_, _) => true
+  }
+}
+
+fn check_cross_kernel_aliasing(
+  k1: L.Function,
+  k2: L.Function,
+  c1: HdHostCallSlot,
+  c2: HdHostCallSlot,
+  p1_idx: usize,
+  p2_idx: usize,
+  regs1: Vec<E.HdSliceRegion>,
+  ck1: Vec<u8>,
+  cv1: Vec<u64>,
+  regs2: Vec<E.HdSliceRegion>,
+  ck2: Vec<u8>,
+  cv2: Vec<u64>,
+  gid1: Vec<u8>,
+  gid2: Vec<u8>,
+) -> bool {
+  for a2i in 0..c2.args.len {
+    if a2i != p2_idx and a2i < k2.params.len {
+      let p2vi = U.lin_var_idx(k2.params[a2i].v)
+      let is_sc2 = p2vi < k2.vars.elems.len and S.ty_is_scalar(k2.vars.elems[p2vi].ty)
+      if not is_sc2 {
+        let is_mut2 = c2.args[a2i] is ArgMut(_) or k2.params[a2i].mode == L.Mode.MMut
+        let r2 = E.eval_arg_region(regs2, ck2, cv2, c2.args[a2i])
+        for a1i in 0..c1.args.len {
+          if a1i != p1_idx and a1i < k1.params.len {
+            let p1vi = U.lin_var_idx(k1.params[a1i].v)
+            let is_sc1 = p1vi < k1.vars.elems.len and S.ty_is_scalar(k1.vars.elems[p1vi].ty)
+            if not is_sc1 {
+              let is_mut1 = c1.args[a1i] is ArgMut(_) or k1.params[a1i].mode == L.Mode.MMut
+              if is_mut1 or is_mut2 {
+                let r1 = E.eval_arg_region(regs1, ck1, cv1, c1.args[a1i])
+                if not r1.is_provably_disjoint(r2) {
+                  let same_exact = r1.has_root and
+                    r2.has_root and
+                      r1.alloc_root == r2.alloc_root and
+                        r1.byte_offset == r2.byte_offset and
+                          r1.elem_bytes > 0u64 and r1.elem_bytes == r2.elem_bytes
+                  if not same_exact or
+                    not param_only_indexed_at_gid(k1.body, p1vi, gid1) or
+                      not param_only_indexed_at_gid(k2.body, p2vi, gid2) {
+                    return false
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  true
+}
+
+fn check_and_build_fused(
+  k1: L.Function,
+  k2: L.Function,
+  c1: HdHostCallSlot,
+  c2: HdHostCallSlot,
+  p1_idx: usize,
+  p2_idx: usize,
+  regs1: Vec<E.HdSliceRegion>,
+  ck1: Vec<u8>,
+  cv1: Vec<u64>,
+  regs2: Vec<E.HdSliceRegion>,
+  ck2: Vec<u8>,
+  cv2: Vec<u64>,
+  tmp_reg1: E.HdSliceRegion,
+  tmp_reg2: E.HdSliceRegion,
+) -> Result<(L.Function, Vec<L.Arg>), Vec<u8>> ! Alloc {
+  if p1_idx >= k1.params.len or p2_idx >= k2.params.len {
+    return Err(b"fusion-reject: tmp param index out of bounds".to_vec())
+  }
+  let p1_tvi = U.lin_var_idx(k1.params[p1_idx].v)
+  let p2_tvi = U.lin_var_idx(k2.params[p2_idx].v)
+  let ety1 = if p1_tvi < k1.vars.elems.len {
+    S.slice_elem_ty(k1.vars.elems[p1_tvi].ty)
+  } else {
+    None
+  }
+  let ety2 = if p2_tvi < k2.vars.elems.len {
+    S.slice_elem_ty(k2.vars.elems[p2_tvi].ty)
+  } else {
+    None
+  }
+  let t1 = match (ety1, ety2) {
+    (Some(ta), Some(tb)) => {
+      if ta != tb {
+        return Err(b"fusion-reject: mismatched tmp slice element types".to_vec())
+      } else {
+        ta
+      }
+    }
+    _ => {
+      return Err(b"fusion-reject: non-slice tmp parameter".to_vec())
+    }
+  }
+  let info1 = E.analyze_elemwise_kernel(k1, p1_idx, true, c1.block_x)
+  if not info1.ok {
+    return Err(info1.reject_reason)
+  }
+  let info2 = E.analyze_elemwise_kernel(k2, p2_idx, false, c2.block_x)
+  if not info2.ok {
+    return Err(info2.reject_reason)
+  }
+  if not check_cross_kernel_aliasing(
+    k1,
+    k2,
+    c1,
+    c2,
+    p1_idx,
+    p2_idx,
+    regs1,
+    ck1,
+    cv1,
+    regs2,
+    ck2,
+    cv2,
+    info1.gid_vars,
+    info2.gid_vars,
+  ) {
+    return Err(
+      b"fusion-reject: mutable slice argument aliases cross-kernel slice across CTAs without strict identical-gid indexing".to_vec(),
+    )
+  }
+  var mv1 = BitSet.new(k1.vars.elems.len)
+  E.collect_kernel_mut_vars(k1.body, &mv1)
+  var mv2 = BitSet.new(k2.vars.elems.len)
+  E.collect_kernel_mut_vars(k2.body, &mv2)
+  let wg1 = E.producer_write_guard(k1, k1.body, Vec.new(), p1_tvi, mv1, info1.gid_vars)
+  let rg2 = E.consumer_read_guard(k2, k2.body, Vec.new(), p2_tvi, mv2, info2.gid_vars)
+  let rb1 = E.resolve_write_guard(wg1, c1.args, ck1, cv1, tmp_reg1)
+  let rb2 = E.resolve_write_guard(rg2, c2.args, ck2, cv2, tmp_reg2)
+  let total_threads = (c1.grid_x as u64) *% (c1.block_x as u64)
+  if not rb1.covers(rb2, total_threads) {
+    return Err(
+      b"fusion-reject: producer does not unconditionally write tmp[gid] on every thread covered by consumer".to_vec(),
+    )
+  }
+  build_fused_kernel(
+    k1,
+    k2,
+    c1.args,
+    c2.args,
+    p1_idx,
+    p2_idx,
+    t1,
+    tmp_reg1,
+    info1.uses_tmp_len or info2.uses_tmp_len,
+  )
+}
+
+fn stmt_proj_dce_safe(
+  st: L.Stmt,
+  si: usize,
+  c1_idx: usize,
+  regs1: Vec<E.HdSliceRegion>,
+  regs2: Vec<E.HdSliceRegion>,
+  host_is_proved: bool,
+) -> bool {
+  if host_is_proved {
+    return true
+  }
+  match st {
+    SLet(Some(dv), _, _) | SVar(dv, _, _) => {
+      let di = U.lin_var_idx(dv)
+      if si < c1_idx {
+        di < regs1.len and regs1[di].range_bounds_proved
+      } else {
+        di < regs2.len and regs2[di].range_bounds_proved
+      }
+    }
+    _ => false
+  }
+}
+
+struct TmpPairMatch {
+  p1_idx: usize
+  p2_idx: usize
+  tmp_reg1: E.HdSliceRegion
+  tmp_reg2: E.HdSliceRegion
+  tmp_alloc_root: usize
+}
+
+fn find_tmp_pair(
+  hf: L.Function,
+  c1: HdHostCallSlot,
+  c2: HdHostCallSlot,
+  regs1: Vec<E.HdSliceRegion>,
+  ck1: Vec<u8>,
+  cv1: Vec<u64>,
+  regs2: Vec<E.HdSliceRegion>,
+  ck2: Vec<u8>,
+  cv2: Vec<u64>,
+) -> TmpPairMatch? ! Alloc {
+  var best: TmpPairMatch? = None
+  var matched_fresh = false
+  for a1i in 0..c1.args.len {
+    if not matched_fresh {
+      if let ArgMut(pl1) = c1.args[a1i] {
+        let r1 = E.eval_place_region(regs1, ck1, cv1, pl1)
+        let root1 = if r1.has_root { r1.alloc_root } else { U.lin_var_idx(pl1.root) }
+        let fam1 = E.collect_tmp_family_full(hf, root1)
+        for a2i in 0..c2.args.len {
+          if not matched_fresh {
+            match c2.args[a2i] {
+              ArgRead(AVar(v2)) | ArgOwn(AVar(v2)) => {
+                let r2 = E.eval_arg_region(regs2, ck2, cv2, c2.args[a2i])
+                let v2i = U.lin_var_idx(v2)
+                let same_root = r1.has_root and r2.has_root and r1.alloc_root == r2.alloc_root or
+                  v2i < fam1.limit and fam1.test(v2i)
+                if same_root {
+                  let is_fresh = r1.has_root and
+                    r2.has_root and r1.root_is_fresh_local and r2.root_is_fresh_local
+                  if best is None or is_fresh {
+                    matched_fresh = is_fresh
+                    best = Some({
+                      p1_idx: a1i,
+                      p2_idx: a2i,
+                      tmp_reg1: r1,
+                      tmp_reg2: r2,
+                      tmp_alloc_root: root1,
+                    })
+                  }
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+      }
+    }
+  }
+  best
+}
+
+fn check_args_disjoint(
+  fam: BitSet,
+  tmp_alloc_root: usize,
+  k: L.Function,
+  args: Vec<L.Arg>,
+  skip_idx: usize,
+  regs: Vec<E.HdSliceRegion>,
+  ck: Vec<u8>,
+  cv: Vec<u64>,
+) -> bool {
+  for ai in 0..args.len {
+    if ai != skip_idx and ai < k.params.len {
+      let pvi = U.lin_var_idx(k.params[ai].v)
+      let is_sc = pvi < k.vars.elems.len and S.ty_is_scalar(k.vars.elems[pvi].ty)
+      if not arg_provably_disjoint(fam, tmp_alloc_root, regs, ck, cv, args[ai], is_sc) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn collect_k1_roots(
+  nv: usize,
+  args: Vec<L.Arg>,
+  regs: Vec<E.HdSliceRegion>,
+  ck: Vec<u8>,
+  cv: Vec<u64>,
+) -> BitSet ! Alloc {
+  var roots = BitSet.new(nv)
+  for arg in args {
+    if let Some(vi) = arg_root_var(arg) { S.bs_set_checked(&roots, vi) }
+    let ar = E.eval_arg_region(regs, ck, cv, arg)
+    if ar.has_root { S.bs_set_checked(&roots, ar.alloc_root) }
+  }
+  roots
+}
+
+fn audit_before_stmts(
+  prog: L.Program,
+  hf: L.Function,
+  fam: BitSet,
+  c1_idx: usize,
+  regs1: Vec<E.HdSliceRegion>,
+  regs2: Vec<E.HdSliceRegion>,
+  host_is_proved: bool,
+) -> (bool, bool) ! Alloc {
+  let nv = hf.vars.elems.len
+  var before_used = BitSet.new(nv)
+  var escape_bad = false
+  let lim = if c1_idx <= hf.body.stmts.len { c1_idx } else { hf.body.stmts.len }
+  for bi in 0..lim {
+    let st = hf.body.stmts[bi]
+    let proj_ok = stmt_proj_dce_safe(st, bi, c1_idx, regs1, regs2, host_is_proved)
+    if not stmt_is_dead_tmp_def(prog, fam, st, proj_ok) {
+      var st_used = BitSet.new(nv)
+      E.bs_mark_stmt(&st_used, st, true)
+      if S.bitset_intersects(fam, st_used) {
+        E.bs_mark_stmt(&before_used, st, true)
+        match st {
+          SStore(pl, _, _) => {
+            let ri = U.lin_var_idx(pl.root)
+            if ri >= fam.limit or not fam.test(ri) {
+              escape_bad = true
+            }
+          }
+          SLet(Some(dv), RRead(pl), _) | SLet(Some(dv), RMove(pl), _) | SVar(dv, RRead(pl), _) |
+          SVar(dv, RMove(pl), _) => {
+            let di = U.lin_var_idx(dv)
+            let ri = U.lin_var_idx(pl.root)
+            if di >= fam.limit or ri >= fam.limit or not fam.test(di) or not fam.test(ri) {
+              escape_bad = true
+            }
+          }
+          _ => {
+            escape_bad = true
+          }
+        }
+      }
+    }
+  }
+  (escape_bad, not S.bitset_intersects(fam, before_used))
+}
+
+fn audit_host_window(
+  prog: L.Program,
+  hf: L.Function,
+  fam: BitSet,
+  c1: HdHostCallSlot,
+  c2: HdHostCallSlot,
+  regs1: Vec<E.HdSliceRegion>,
+  ck1: Vec<u8>,
+  cv1: Vec<u64>,
+  regs2: Vec<E.HdSliceRegion>,
+  host_is_proved: bool,
+) -> (bool, bool, bool) ! Alloc {
+  let nv = hf.vars.elems.len
+  let k1_roots = collect_k1_roots(nv, c1.args, regs1, ck1, cv1)
+  var escape_bad = false
+  var motion_bad = false
+  for mid_i in 0..hf.body.stmts.len {
+    if mid_i > c1.stmt_idx and mid_i < c2.stmt_idx {
+      let st = hf.body.stmts[mid_i]
+      let proj_ok = stmt_proj_dce_safe(st, mid_i, c1.stmt_idx, regs1, regs2, host_is_proved)
+      if not stmt_is_pure_tmp_slice(fam, st, proj_ok) {
+        var used = BitSet.new(nv)
+        E.bs_mark_stmt(&used, st, false)
+        if S.bitset_intersects(fam, used) {
+          escape_bad = true
+        }
+        if stmt_forbids_producer_motion(st, k1_roots) {
+          motion_bad = true
+        }
+      }
+    }
+  }
+  var after_used = BitSet.new(nv)
+  for aft_i in 0..hf.body.stmts.len {
+    if aft_i > c2.stmt_idx {
+      E.bs_mark_stmt(&after_used, hf.body.stmts[aft_i], true)
+    }
+  }
+  let tail_blk: L.Block = { stmts: Vec.new(), term: hf.body.term.clone() }
+  E.bs_mark_block(&after_used, tail_blk, false)
+  if S.bitset_intersects(fam, after_used) {
+    escape_bad = true
+  }
+  let (before_esc, can_dce) =
+    audit_before_stmts(prog, hf, fam, c1.stmt_idx, regs1, regs2, host_is_proved)
+  (escape_bad or before_esc, motion_bad, can_dce)
+}
+
+@[allow(loop_clone)]
+fn rewrite_host_with_fused(
+  prog: L.Program,
+  hf: L.Function,
+  fam: BitSet,
+  c1: HdHostCallSlot,
+  c2: HdHostCallSlot,
+  fused_fid: L.FnId,
+  fused_args: Vec<L.Arg>,
+  regs1: Vec<E.HdSliceRegion>,
+  regs2: Vec<E.HdSliceRegion>,
+  host_is_proved: bool,
+  can_dce_tmp: bool,
+) -> (L.Function, u32) ! Alloc {
+  var new_stmts: Vec<L.Stmt> = Vec.with_capacity(hf.body.stmts.len)
+  var dead_removed = 0u32
+  for si in 0..hf.body.stmts.len {
+    let st = hf.body.stmts[si]
+    let proj_ok = stmt_proj_dce_safe(st, si, c1.stmt_idx, regs1, regs2, host_is_proved)
+    if si == c1.stmt_idx {
+      ()
+    } else if si == c2.stmt_idx {
+      new_stmts.push(L.Stmt.SLet(None, L.Rhs.RCall(fused_fid, fused_args.clone()), None))
+    } else if can_dce_tmp and stmt_is_dead_tmp_def(prog, fam, st, proj_ok) {
+      dead_removed = dead_removed +% 1u32
+    } else {
+      new_stmts.push(st.clone())
+    }
+  }
+  var new_hf = hf.clone()
+  new_hf.body = { stmts: new_stmts, term: hf.body.term.clone() }
+  (new_hf, dead_removed)
+}
+
+fn regions_match_fresh(r1: E.HdSliceRegion, r2: E.HdSliceRegion) -> bool {
+  r1.has_root and
+    r2.has_root and
+      r1.root_is_fresh_local and
+        r2.root_is_fresh_local and
+          r1.alloc_root == r2.alloc_root and
+            r1.elem_bytes > 0u64 and
+              r1.elem_bytes == r2.elem_bytes and
+                r1.byte_offset == r2.byte_offset and
+                  r1.len_kind != 0u8 and r1.len_kind == r2.len_kind and r1.slice_len == r2.slice_len
+}
+
+fn try_fuse_candidate_pair(
+  prog: L.Program,
+  hf: L.Function,
+  c1: HdHostCallSlot,
+  c2: HdHostCallSlot,
+  k1: L.Function,
+  k2: L.Function,
+  existing_fns: Vec<L.Function>,
+  next_fn_id: usize,
+  host_is_proved: bool,
+  mut reports: Vec<S.FusionReport>,
+) -> (L.Function, L.Function, bool?, u32)? ! Alloc {
+  let (regs1, ck1, cv1) = E.compute_host_regions_at(prog, hf, c1.stmt_idx)
+  let (regs2, ck2, cv2) = E.compute_host_regions_at(prog, hf, c2.stmt_idx)
+  let Some(pm) = find_tmp_pair(hf, c1, c2, regs1, ck1, cv1, regs2, ck2, cv2) else {
+    return None
+  }
+  if c1.has_dst or
+    c2.has_dst or
+      k1.ret != L.Ty.TyUnit or
+        k2.ret != L.Ty.TyUnit or c1.args.len != k1.params.len or c2.args.len != k2.params.len {
+    reports.push(
+      S.FusionReport.reject(
+        hf.name,
+        k1.name,
+        k2.name,
+        b"fusion-reject: non-unit kernel return or argument arity mismatch",
+      ),
+    )
+    return None
+  }
+  if c1.grid_x == 0u32 or
+    c1.block_x == 0u32 or
+      c2.grid_x == 0u32 or
+        c2.block_x == 0u32 or c1.grid_x != c2.grid_x or c1.block_x != c2.block_x {
+    reports.push(
+      S.FusionReport.reject(
+        hf.name,
+        k1.name,
+        k2.name,
+        b"fusion-reject: missing, zero, or mismatched grid_dim/block_dim between producer and consumer",
+      ),
+    )
+    return None
+  }
+  if not regions_match_fresh(pm.tmp_reg1, pm.tmp_reg2) {
+    reports.push(
+      S.FusionReport.reject(
+        hf.name,
+        k1.name,
+        k2.name,
+        b"fusion-reject: producer output and consumer input do not denote the exact same fresh (alloc_root, byte_offset, slice_len) region",
+      ),
+    )
+    return None
+  }
+  if not host_is_proved and
+    (not pm.tmp_reg1.range_bounds_proved or not pm.tmp_reg2.range_bounds_proved) {
+    reports.push(
+      S.FusionReport.reject(
+        hf.name,
+        k1.name,
+        k2.name,
+        b"fusion-reject: unproved host tmp PRange bounds check cannot be safely elided",
+      ),
+    )
+    return None
+  }
+  let fam = E.collect_tmp_family_full(hf, pm.tmp_alloc_root)
+  if not check_args_disjoint(fam, pm.tmp_alloc_root, k1, c1.args, pm.p1_idx, regs1, ck1, cv1) or
+    not check_args_disjoint(fam, pm.tmp_alloc_root, k2, c2.args, pm.p2_idx, regs2, ck2, cv2) {
+    reports.push(
+      S.FusionReport.reject(
+        hf.name,
+        k1.name,
+        k2.name,
+        b"fusion-reject: tmp aliases another kernel argument or sibling view",
+      ),
+    )
+    return None
+  }
+  let (escape_bad, motion_bad, can_dce) =
+    audit_host_window(prog, hf, fam, c1, c2, regs1, ck1, cv1, regs2, host_is_proved)
+  if escape_bad {
+    reports.push(
+      S.FusionReport.reject(
+        hf.name,
+        k1.name,
+        k2.name,
+        b"fusion-reject: tmp escapes or is read/used on host",
+      ),
+    )
+    return None
+  }
+  if motion_bad {
+    reports.push(
+      S.FusionReport.reject(
+        hf.name,
+        k1.name,
+        k2.name,
+        b"fusion-reject: intervening statement writes/mutates/calls across producer motion boundary",
+      ),
+    )
+    return None
+  }
+  let (Some(tr1), Some(tr2)) = (
+    S.proved_traps_of(prog.proved, k1.name),
+    S.proved_traps_of(prog.proved, k2.name),
+  ) else {
+    reports.push(
+      S.FusionReport.reject(
+        hf.name,
+        k1.name,
+        k2.name,
+        b"fusion-reject: both producer and consumer kernels must be proved-clean before fusion",
+      ),
+    )
+    return None
+  }
+  match check_and_build_fused(
+    k1,
+    k2,
+    c1,
+    c2,
+    pm.p1_idx,
+    pm.p2_idx,
+    regs1,
+    ck1,
+    cv1,
+    regs2,
+    ck2,
+    cv2,
+    pm.tmp_reg1,
+    pm.tmp_reg2,
+  ) {
+    Err(msg) => {
+      reports.push(S.FusionReport.reject(hf.name, k1.name, k2.name, msg))
+      None
+    }
+    Ok((fused_fn0, fused_args)) => {
+      var fused_fn = fused_fn0
+      fused_fn.name = S.unique_fn_name(existing_fns, fused_fn.name)
+      let fused_fid: L.FnId = Id.of(next_fn_id)
+      let (new_hf, dead_removed) = rewrite_host_with_fused(
+        prog,
+        hf,
+        fam,
+        c1,
+        c2,
+        fused_fid,
+        fused_args,
+        regs1,
+        regs2,
+        host_is_proved,
+        can_dce,
+      )
+      reports.push({
+        host_fn_name: Vec.from_slice(hf.name),
+        producer_name: Vec.from_slice(k1.name),
+        consumer_name: Vec.from_slice(k2.name),
+        fused_name: Vec.from_slice(fused_fn.name),
+        producer_call_index: c1.call_idx,
+        fused: true,
+        dead_allocs_removed: dead_removed,
+        reason: b"ok: fused producer+consumer elementwise kernels in register".to_vec(),
+      })
+      Some((new_hf, fused_fn, Some(tr1 or tr2), dead_removed))
+    }
+  }
+}
+
+fn try_fuse_in_host(
+  prog: L.Program,
+  hf: L.Function,
+  launches: Vec<S.HostLaunchDesc>,
+  existing_fns: Vec<L.Function>,
+  next_fn_id: usize,
+) -> (L.Function, L.Function?, bool?, Vec<S.FusionReport>, u32) ! Alloc {
+  var reports: Vec<S.FusionReport> = Vec.new()
+  let host_is_proved = S.proved_traps_of(prog.proved, hf.name) == Some(false)
+  let calls = collect_top_kernel_calls(prog, hf, launches)
+  if calls.len < 2 {
+    return (hf.clone(), None, None, reports, 0u32)
+  }
+  for ci in 0..calls.len - 1 {
+    let c1 = calls[ci]
+    let c2 = calls[ci + 1]
+    if c1.kernel_fi < prog.fns.elems.len and
+      c2.kernel_fi < prog.fns.elems.len and
+        c1.stmt_idx < hf.body.stmts.len and c2.stmt_idx < hf.body.stmts.len {
+      let k1 = prog.fns.elems[c1.kernel_fi]
+      let k2 = prog.fns.elems[c2.kernel_fi]
+      if let Some((new_hf, fused_fn, fused_proved, dead_removed)) = try_fuse_candidate_pair(
+        prog,
+        hf,
+        c1,
+        c2,
+        k1,
+        k2,
+        existing_fns,
+        next_fn_id,
+        host_is_proved,
+        &reports,
+      ) {
+        return (new_hf, Some(fused_fn), fused_proved, reports, dead_removed)
+      }
+    }
+  }
+  (hf.clone(), None, None, reports, 0u32)
+}
+
+/// Producer->consumer elementwise GPU kernel fusion + dead host allocation elimination pass.
+pub fn lin_host_device_fuse(
+  own prog0: L.Program,
+  launches: Vec<S.HostLaunchDesc>,
+) -> S.HostDeviceOptResult ! Alloc {
+  var fns_out: IndexVec<L.FnTag, L.Function> = { elems: prog0.fns.elems.clone() }
+  var proved_out = prog0.proved.clone()
+  var all_reports: Vec<S.FusionReport> = Vec.new()
+  var fused_cnt = 0u32
+  var total_dce = 0u32
+  let orig_n_fns = prog0.fns.elems.len
+  for fi in 0..orig_n_fns
+      invariant fns_out.elems.len >= orig_n_fns {
+    let hf = prog0.fns.elems[fi]
+    if not SIMT.simt_fn_uses_simt(hf) {
+      let (new_hf, opt_fused, opt_traps, reps0, dce_n) =
+        try_fuse_in_host(prog0, hf, launches, fns_out.elems, fns_out.elems.len)
+      var reps = reps0
+      reps.reverse()
+      let nr = reps.len
+      for _ in 0..nr {
+        if let Some(r) = reps.pop() { all_reports.push(r) }
+      }
+      fns_out.elems[fi] = new_hf
+      if let Some(ffn) = opt_fused {
+        let fname = Vec.from_slice(ffn.name)
+        fns_out.elems.push(ffn)
+        fused_cnt = fused_cnt +% 1u32
+        total_dce = total_dce +% dce_n
+        if let Some(tr) = opt_traps { S.proved_push_fn(&proved_out, fname, tr) }
+      }
+    }
+  }
+  let out_prog: L.Program = {
+    files: prog0.files,
+    types: prog0.types,
+    statics: prog0.statics,
+    fns: fns_out,
+    proved: proved_out,
+  }
+  {
+    program: out_prog,
+    specs: Vec.new(),
+    fusions: all_reports,
+    specialized_count: 0u32,
+    fused_count: fused_cnt,
+    dead_allocs_removed: total_dce,
+  }
+}
+
+test "remap_var rejects removed tmp variable and remaps live variables" {
+  var vmap: Vec<L.VarId> = Vec.new()
+  vmap.push(Id.of(10))
+  vmap.push(Id.of(999999))
+  vmap.push(Id.of(11))
+  let r0 = remap_var(vmap, Id.of(0), 1)
+  assert_ok(r0)
+  if let Ok(v0) = r0 { assert_eq(U.lin_var_idx(v0), 10) }
+  let r2 = remap_var(vmap, Id.of(2), 1)
+  assert_ok(r2)
+  if let Ok(v2) = r2 { assert_eq(U.lin_var_idx(v2), 11) }
+  assert_err(remap_var(vmap, Id.of(1), 1))
+}
+
+test "regions_match_fresh enforces identical fresh local region" {
+  let r1 = E.HdSliceRegion {
+    has_root: true,
+    alloc_root: 3,
+    root_is_fresh_local: true,
+    byte_offset: 0u64,
+    len_kind: 1u8,
+    slice_len: 64u64,
+    elem_bytes: 4u64,
+    range_bounds_proved: true,
+    ..
+  }
+  let r2 = E.HdSliceRegion {
+    has_root: true,
+    alloc_root: 3,
+    root_is_fresh_local: true,
+    byte_offset: 0u64,
+    len_kind: 1u8,
+    slice_len: 64u64,
+    elem_bytes: 4u64,
+    range_bounds_proved: true,
+    ..
+  }
+  let r_param = E.HdSliceRegion {
+    has_root: true,
+    alloc_root: 3,
+    root_is_param: true,
+    byte_offset: 0u64,
+    len_kind: 1u8,
+    slice_len: 64u64,
+    elem_bytes: 4u64,
+    range_bounds_proved: true,
+    ..
+  }
+  let r_off = E.HdSliceRegion {
+    has_root: true,
+    alloc_root: 3,
+    root_is_fresh_local: true,
+    byte_offset: 16u64,
+    len_kind: 1u8,
+    slice_len: 64u64,
+    elem_bytes: 4u64,
+    range_bounds_proved: true,
+    ..
+  }
+  assert_eq(regions_match_fresh(r1, r2), true)
+  assert_eq(regions_match_fresh(r1, r_param), false)
+  assert_eq(regions_match_fresh(r1, r_off), false)
+}

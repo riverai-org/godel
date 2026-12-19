@@ -1,0 +1,1751 @@
+//! Unified Cargo-style `target/` directory resolver, POSIX `environ` parser,
+//! hardened `GODEL_SYSROOT_CACHE` resolver (salted by `std/` + `rt.gl` tree digest),
+//! and manifest-root discovery for `godelc.elab.load.gmeta`.
+//!
+//! Resolution order for `target/`:
+//! 1. `GODEL_TARGET_DIR` when set and non-empty (shared multi-worktree caches).
+//! 2. Enclosing `build.gl` (excluding library modules like `std/build.gl` and
+//!    `godelc/codegen/build.gl`) or legacy `Godel.toml`/`godel.toml`, preferring
+//!    an enclosing workspace root (`<ws_root>/target/`).
+//! 3. Outside any workspace: `$XDG_CACHE_HOME/godel/target/` ->
+//!    `$HOME/.cache/godel/target/` -> `/tmp/godel-target-<uid>/` so standalone
+//!    runs never litter `$PWD` with `target/`.
+module godelc.elab.load.gmeta_paths
+import std.env.{Env}
+import std.format.{format}
+import std.fs.{Fs}
+import std.io.{IO, dir_list, file_size_b, read_file_b}
+import std.path.{Path}
+import std.slice.*
+import std.sort
+import std.sync.{
+  atomic_load_u64,
+  atomic_store_u64,
+  clock_ns,
+  linux_syscall6,
+  raw_load_u8,
+  slice_mut_ptr,
+  slice_ptr,
+}
+import std.sys.{
+  ArchAarch64,
+  ArchUnsupported,
+  ArchX86_64,
+  SYS_AT_FDCWD,
+  SYS_DARWIN_GETCWD,
+  SYS_DARWIN_GETENV,
+  SYS_DARWIN_GETEUID,
+  SYS_DARWIN_STAT,
+  SYS_ENOSYS,
+  SYS_O_CLOEXEC,
+  SYS_O_CREAT,
+  SYS_O_EXCL,
+  SYS_O_RDONLY,
+  SYS_O_WRONLY,
+  Sys,
+  sys_close,
+  sys_gettid,
+  sys_mkdirat,
+  sys_openat,
+  sys_read,
+  sys_renameat,
+  sys_unlinkat,
+  sys_write,
+}
+import std.text
+import godelc.elab.load.xsha.{bw_new, bw_u64, fp128_slice}
+import godelc.front.parse_decl_dsl.{is_build_manifest_header}
+import godelc.front.target.{
+  PROC_SLOT_HYGIENE,
+  PROC_SLOT_JOBS,
+  PROC_SLOT_PF_REUSE_CAP,
+  PROC_SLOT_PF_REUSE_MAGIC,
+  PROC_SLOT_PF_REUSE_PTR,
+  PROC_SLOT_STD_TREE_H0,
+  PROC_SLOT_STD_TREE_H1,
+  compiler_jobs,
+  compiler_jobs_proc_slot_ensure,
+  enforce_pub_enabled,
+  set_hygiene_flags,
+  strict_imports_enabled,
+}
+
+/// Parse NUL-delimited POSIX `environ` bytes for `name=VALUE`, returning `Some(VALUE)`
+/// when present and non-empty.
+pub fn gmeta_parse_environ(env: Slice<u8>, name: Slice<u8>) -> Vec<u8>? ! Alloc {
+  let v = Env.parse_environ_var(env, name)?
+  if v.is_empty { None } else { Some(Vec.from_slice(v)) }
+}
+
+/// Read an environment variable via `std.env.Env` (portable across Linux and macOS Darwin).
+/// Returns `None` when unset, empty, or unavailable.
+pub fn gmeta_getenv(name: Slice<u8>) -> Vec<u8>? ! {IO, Alloc} {
+  let v = Env.get_var_bytes(name)?
+  if v.is_empty { None } else { Some(v) }
+}
+
+/// Ensure a non-empty directory path ends with `'/'`.
+pub fn gmeta_ensure_slash(p: Slice<u8>) -> Vec<u8> ! Alloc {
+  if p.is_empty {
+    return Vec.new()
+  }
+  if p[p.len - 1] == b'/' {
+    return Vec.from_slice(p)
+  }
+  format(f"{p}/")
+}
+
+/// Strip trailing `'/'` characters from a path (preserving `"/"`).
+pub fn gmeta_strip_slash(p: Slice<u8>) -> Vec<u8> ! Alloc {
+  var end = p.len
+  while end > 1 and p[end - 1] == b'/'
+      invariant h_e: end <= p.len
+      decreases end {
+    end -= 1
+  }
+  Vec.from_slice(p[0..end])
+}
+
+/// Read up to `max_bytes` from `path` using portable native syscalls (`! Alloc`, Linux/Darwin).
+pub fn gm_sys_read_file(path: Slice<u8>, max_bytes: usize) -> Vec<u8>? ! Alloc {
+  if not (Sys.is_linux_native() or Sys.is_darwin()) or path.is_empty or max_bytes == 0 {
+    return None
+  }
+  var cpath: Vec<u8> = Vec.with_capacity(path.len + 1)
+  cpath.extend_from_slice(path)
+  cpath.push(0)
+  let fd = sys_openat(SYS_AT_FDCWD, slice_ptr(cpath), SYS_O_RDONLY, 0)
+  if fd < 0 {
+    return None
+  }
+  defer {
+    let _ = sys_close(fd as% u64)
+  }
+  var out: Vec<u8> = Vec.new()
+  var chunk: Vec<u8> = Vec.filled(4096, 0)
+  var rem: usize = max_bytes
+  var iters: usize = max_bytes / 4096 + 2
+  while rem > 0 and iters > 0
+      invariant h_rem: rem <= max_bytes
+      decreases iters {
+    iters -= 1
+    let want = if rem < chunk.len { rem } else { chunk.len }
+    if want == 0 {
+      rem = 0
+    } else {
+      let got = sys_read(fd as% u64, slice_ptr(chunk), want as u64)
+      if got <= 0 {
+        rem = 0
+      } else {
+        let gn = got as usize
+        let take = if gn <= want { gn } else { want }
+        out.extend_from_slice(chunk[0..take])
+        rem -= take
+      }
+    }
+  }
+  if out.is_empty { None } else { Some(out) }
+}
+
+fn gm_sys_is_file(path: Slice<u8>) -> bool ! Alloc {
+  let is_darwin = Sys.is_darwin()
+  let arch = Sys.arch()
+  if not is_darwin and arch is ArchUnsupported or path.is_empty {
+    return false
+  }
+  var cpath: Vec<u8> = Vec.with_capacity(path.len + 1)
+  cpath.extend_from_slice(path)
+  cpath.push(0)
+  let fd = sys_openat(SYS_AT_FDCWD, slice_ptr(cpath), SYS_O_RDONLY, 0)
+  if fd < 0 {
+    return false
+  }
+  let _ = sys_close(fd as% u64)
+  let o_dir = if is_darwin { 0x4000u64 } else { Sys.o_directory(arch) }
+  let dfd = sys_openat(SYS_AT_FDCWD, slice_ptr(cpath), SYS_O_RDONLY | o_dir, 0)
+  if dfd >= 0 {
+    let _ = sys_close(dfd as% u64)
+    return false
+  }
+  true
+}
+
+fn gm_sys_getenv(name: Slice<u8>) -> Vec<u8>? ! Alloc {
+  if name.is_empty {
+    return None
+  }
+  if Sys.is_darwin() {
+    var cnm: Vec<u8> = Vec.with_capacity(name.len +% 1)
+    for b in name {
+      if b == 0 or b == b'=' {
+        return None
+      }
+      cnm.push(b)
+    }
+    cnm.push(0)
+    let p = linux_syscall6(SYS_DARWIN_GETENV, slice_ptr(cnm), 0, 0, 0, 0, 0)
+    if p <= 0 {
+      return None
+    }
+    let up = p as% u64
+    var out: Vec<u8> = Vec.new()
+    var k: usize = 0
+    while k < 65536
+        decreases 65536 - k {
+      let b = raw_load_u8(up +% (k as u64))
+      if b == 0 {
+        break
+      }
+      out.push(b)
+      k += 1
+    }
+    return if out.is_empty { None } else { Some(out) }
+  }
+  let raw = gm_sys_read_file(b"/proc/self/environ", 262144)?
+  gmeta_parse_environ(raw, name)
+}
+
+fn gm_getcwd() -> Vec<u8>? ! Alloc {
+  if Sys.is_darwin() {
+    var dbuf: Vec<u8> = Vec.filled(4096, 0)
+    let rc = linux_syscall6(SYS_DARWIN_GETCWD, slice_mut_ptr(&dbuf[..]), 4096, 0, 0, 0, 0)
+    if rc <= 0 {
+      return None
+    }
+    return match dbuf.index_of(0) {
+      Some(n) => if n == 0 or n > dbuf.len { None } else { Some(Vec.from_slice(dbuf[0..n])) }
+      None => if dbuf.is_empty { None } else { Some(Vec.from_slice(dbuf)) }
+    }
+  }
+  let nr: u64 = match Sys.arch() {
+    ArchAarch64 => 17
+    ArchX86_64 => 79
+    ArchUnsupported => 0
+  }
+  if nr == 0 {
+    return None
+  }
+  var buf: Vec<u8> = Vec.filled(4096, 0)
+  let rc = linux_syscall6(nr, slice_ptr(buf), 4096, 0, 0, 0, 0)
+  if rc <= 0 {
+    return None
+  }
+  match buf.index_of(0) {
+    Some(n) => if n == 0 or n > buf.len { None } else { Some(Vec.from_slice(buf[0..n])) }
+    None => if buf.is_empty { None } else { Some(Vec.from_slice(buf)) }
+  }
+}
+
+fn gm_getuid() -> u64 {
+  if Sys.is_darwin() {
+    let rc = linux_syscall6(SYS_DARWIN_GETEUID, 0, 0, 0, 0, 0, 0)
+    return if rc < 0 { 0 } else { rc as u64 }
+  }
+  let nr: u64 = match Sys.arch() {
+    ArchAarch64 => 174
+    ArchX86_64 => 102
+    ArchUnsupported => 0
+  }
+  if nr == 0 {
+    return 0
+  }
+  let rc = linux_syscall6(nr, 0, 0, 0, 0, 0, 0)
+  if rc < 0 { 0 } else { rc as u64 }
+}
+
+fn gm_geteuid() -> u64 {
+  if Sys.is_darwin() {
+    let rc = linux_syscall6(SYS_DARWIN_GETEUID, 0, 0, 0, 0, 0, 0)
+    return if rc < 0 { 0 } else { rc as u64 }
+  }
+  let nr: u64 = match Sys.arch() {
+    ArchAarch64 => 175
+    ArchX86_64 => 107
+    ArchUnsupported => 0
+  }
+  if nr == 0 {
+    return gm_getuid()
+  }
+  let rc = linux_syscall6(nr, 0, 0, 0, 0, 0, 0)
+  if rc < 0 { 0 } else { rc as u64 }
+}
+
+fn gm_u16_le(buf: Slice<u8>, off: usize) -> u16
+  requires h_b: off + 2 <= buf.len
+{
+  buf[off] as u16 | ((buf[off + 1] as u16) << 8)
+}
+
+fn gm_u32_le(buf: Slice<u8>, off: usize) -> u32
+  requires h_b: off + 4 <= buf.len
+{
+  buf[off] as u32 | ((buf[off + 1] as u32) << 8) | ((buf[off + 2] as u32) << 16) |
+    ((buf[off + 3] as u32) << 24)
+}
+
+fn gm_u64_le(buf: Slice<u8>, off: usize) -> u64
+  requires h_b: off + 8 <= buf.len
+{
+  gm_u32_le(buf, off) as u64 | ((gm_u32_le(buf, off + 4) as u64) << 32)
+}
+
+fn gm_sys_statx_raw(path: Slice<u8>, flags: u64, mut stbuf: Slice<u8>) -> i64 ! Alloc {
+  if path.is_empty or stbuf.len < 256 {
+    return -22i64
+  }
+  let nr: u64 = match Sys.arch() {
+    ArchAarch64 => 291
+    ArchX86_64 => 332
+    ArchUnsupported => 0
+  }
+  if nr == 0 {
+    return SYS_ENOSYS
+  }
+  var cpath: Vec<u8> = Vec.with_capacity(path.len + 1)
+  cpath.extend_from_slice(path)
+  cpath.push(0u8)
+  linux_syscall6(nr, SYS_AT_FDCWD, slice_ptr(cpath), flags, 0x07ffu64, slice_mut_ptr(&stbuf[..]), 0)
+}
+
+/// Pure security predicate for `/tmp` / `$TMPDIR` sysroot fallback directories:
+/// must be a real directory (`S_IFDIR`, not a symlink), owned by `euid`, and mode `0700`
+/// (`(mode & 0o077) == 0`).
+fn gmeta_tmp_dir_mode_uid_ok(mode: u16, uid: u32, euid: u32) -> bool {
+  (mode & 0xf000u16) == 0x4000u16 and uid == euid and (mode & 0x003fu16) == 0u16
+}
+
+fn gm_ensure_safe_tmp_sysroot(dir: Slice<u8>) -> bool ! Alloc {
+  if dir.is_empty {
+    return false
+  }
+  let clean = gmeta_strip_slash(dir)
+  if clean.is_empty {
+    return false
+  }
+  if not (Sys.is_linux_native() or Sys.is_darwin()) {
+    return false
+  }
+  var cpath: Vec<u8> = Vec.with_capacity(clean.len + 1)
+  cpath.extend_from_slice(clean)
+  cpath.push(0u8)
+  let _ = sys_mkdirat(SYS_AT_FDCWD, slice_ptr(cpath), 0x1c0u64)
+  var stbuf: Vec<u8> = Vec.filled(256, 0u8)
+  if stbuf.len < 256 {
+    return false
+  }
+  let euid = gm_geteuid() as% u32
+  if Sys.is_darwin() {
+    let fd = sys_openat(SYS_AT_FDCWD, slice_ptr(cpath), 0x8c000u64, 0)
+    if fd < 0 {
+      return false
+    }
+    let _ = sys_close(fd as u64)
+    if linux_syscall6(
+      SYS_DARWIN_STAT,
+      slice_ptr(cpath),
+      slice_mut_ptr(&stbuf[..]),
+      0,
+      0,
+      0,
+      0,
+    ) != 0 {
+      return false
+    }
+    return gmeta_tmp_dir_mode_uid_ok(gm_u16_le(stbuf, 4), gm_u32_le(stbuf, 16), euid)
+  }
+  let rc = gm_sys_statx_raw(clean, 0x100u64, &stbuf[..])
+  if rc != 0 {
+    return false
+  }
+  let uid = gm_u32_le(stbuf, 20)
+  let mode = gm_u16_le(stbuf, 28)
+  gmeta_tmp_dir_mode_uid_ok(mode, uid, euid)
+}
+
+fn gm_parent_dir(p: Slice<u8>) -> Vec<u8> ! Alloc
+  ensures bounded: result.len <= p.len
+{
+  if p.len <= 1 {
+    return Vec.from_slice(p)
+  }
+  let Some(idx) = p.rindex_of(b'/') else {
+    return Vec.new()
+  }
+  if idx == 0 {
+    Vec.from_slice(p[0..1])
+  } else if idx <= p.len {
+    Vec.from_slice(p[0..idx])
+  } else {
+    Vec.from_slice(p)
+  }
+}
+
+fn gm_is_cwd_rel(base_dir: Slice<u8>) -> bool
+  ensures empty_true: base_dir.len == 0 ==> result
+{
+  base_dir.len == 0 or base_dir.eq(b".") or base_dir.eq(b"./")
+}
+
+fn gm_resolve_start_dir(base_dir: Slice<u8>, cwd: Slice<u8>) -> Vec<u8> ! Alloc {
+  if gm_is_cwd_rel(base_dir) {
+    return gmeta_strip_slash(cwd)
+  }
+  if base_dir[0] == b'/' {
+    return gmeta_strip_slash(base_dir)
+  }
+  if not cwd.is_empty {
+    let joined = Path.join(cwd, base_dir)
+    return gmeta_strip_slash(joined)
+  }
+  gmeta_strip_slash(base_dir)
+}
+
+fn gm_is_regular_file_io(path: Slice<u8>) -> bool ! {IO, Alloc} {
+  if file_size_b(path) < 0 {
+    return false
+  }
+  var probe: Vec<u8> = Vec.filled(1, 0)
+  dir_list(path, &probe[..]) < 0
+}
+
+fn gm_is_build_manifest_bytes(src: Slice<u8>) -> bool = is_build_manifest_header(src)
+
+fn gm_build_manifest_is_workspace(src: Slice<u8>) -> bool {
+  src.contains_bytes(b"members(") or src.contains_bytes(b"workspace_name(")
+}
+
+fn gm_read_prefix_io(path: Slice<u8>, max_bytes: usize) -> Vec<u8>? ! {IO, Alloc} {
+  let sz = file_size_b(path)
+  if sz <= 0 or not gm_is_regular_file_io(path) {
+    return None
+  }
+  let sz_u = sz as usize
+  let want = if sz_u < max_bytes { sz_u } else { max_bytes }
+  if want == 0 {
+    return None
+  }
+  var buf: Vec<u8> = Vec.filled(want, 0)
+  if buf.len < want {
+    return None
+  }
+  let got = read_file_b(path, &buf[0..want])
+  if got == 0 {
+    return None
+  }
+  let take = if got <= buf.len { got } else { buf.len }
+  Some(Vec.from_slice(buf[0..take]))
+}
+
+fn gm_manifest_kind_in_dir_io(dir: Slice<u8>) -> u8 ! {IO, Alloc} {
+  let bgl = Path.join(dir, b"build.gl")
+  if let Some(src) = gm_read_prefix_io(bgl, 4096) {
+    if gm_is_build_manifest_bytes(src) {
+      return if gm_build_manifest_is_workspace(src) { 2 } else { 1 }
+    }
+  }
+  let upper = Path.join(dir, b"Godel.toml")
+  if gm_is_regular_file_io(upper) {
+    let is_ws = if let Some(tsrc) = gm_read_prefix_io(upper, 4096) {
+      tsrc.contains_bytes(b"[workspace]")
+    } else {
+      false
+    }
+    return if is_ws { 2 } else { 1 }
+  }
+  let lower = Path.join(dir, b"godel.toml")
+  if gm_is_regular_file_io(lower) {
+    let is_ws = if let Some(tsrc) = gm_read_prefix_io(lower, 4096) {
+      tsrc.contains_bytes(b"[workspace]")
+    } else {
+      false
+    }
+    return if is_ws { 2 } else { 1 }
+  }
+  0
+}
+
+fn gm_manifest_kind_in_dir_sys(dir: Slice<u8>) -> u8 ! Alloc {
+  let bgl = Path.join(dir, b"build.gl")
+  if gm_sys_is_file(bgl) {
+    if let Some(src) = gm_sys_read_file(bgl, 4096) {
+      if gm_is_build_manifest_bytes(src) {
+        return if gm_build_manifest_is_workspace(src) { 2 } else { 1 }
+      }
+    }
+  }
+  let upper = Path.join(dir, b"Godel.toml")
+  if gm_sys_is_file(upper) {
+    let is_ws = if let Some(tsrc) = gm_sys_read_file(upper, 4096) {
+      tsrc.contains_bytes(b"[workspace]")
+    } else {
+      false
+    }
+    return if is_ws { 2 } else { 1 }
+  }
+  let lower = Path.join(dir, b"godel.toml")
+  if gm_sys_is_file(lower) {
+    let is_ws = if let Some(tsrc) = gm_sys_read_file(lower, 4096) {
+      tsrc.contains_bytes(b"[workspace]")
+    } else {
+      false
+    }
+    return if is_ws { 2 } else { 1 }
+  }
+  0
+}
+
+fn gm_find_manifest_dir_io(base_dir: Slice<u8>) -> Vec<u8>? ! {IO, Alloc} {
+  let cwd = gm_getcwd() ?: gmeta_getenv(b"PWD") ?: Vec.new()
+  var cur = gm_resolve_start_dir(base_dir, cwd)
+  if cur.is_empty {
+    return if gm_manifest_kind_in_dir_io(b"") > 0 { Some(Vec.new()) } else { None }
+  }
+  var first_pkg: Vec<u8>? = None
+  for _ in 0..32 {
+    let mk = gm_manifest_kind_in_dir_io(cur)
+    if mk == 2 {
+      return Some(cur)
+    }
+    if mk == 1 and first_pkg is None {
+      first_pkg = Some(Vec.from_slice(cur))
+    }
+    let parent = gm_parent_dir(cur)
+    if parent.is_empty or parent.eq(cur) {
+      return first_pkg
+    }
+    cur = parent
+  }
+  first_pkg
+}
+
+fn gm_find_manifest_dir_sys(base_dir: Slice<u8>) -> Vec<u8>? ! Alloc {
+  let cwd = gm_getcwd() ?: gm_sys_getenv(b"PWD") ?: Vec.new()
+  var cur = gm_resolve_start_dir(base_dir, cwd)
+  if cur.is_empty {
+    return if gm_manifest_kind_in_dir_sys(b"") > 0 { Some(Vec.new()) } else { None }
+  }
+  var first_pkg: Vec<u8>? = None
+  for _ in 0..32 {
+    let mk = gm_manifest_kind_in_dir_sys(cur)
+    if mk == 2 {
+      return Some(cur)
+    }
+    if mk == 1 and first_pkg is None {
+      first_pkg = Some(Vec.from_slice(cur))
+    }
+    let parent = gm_parent_dir(cur)
+    if parent.is_empty or parent.eq(cur) {
+      return first_pkg
+    }
+    cur = parent
+  }
+  first_pkg
+}
+
+/// Pure specification model of target-root selection mode:
+/// `0` = `GODEL_TARGET_DIR`, `1` = workspace-local `<ws>/target/`,
+/// `2` = `$XDG_CACHE_HOME/godel/target/`, `3` = `$HOME/.cache/godel/target/`,
+/// `4` = `/tmp/godel-target-<uid>/`.
+pub spec fn gmeta_target_root_mode_spec(
+  has_env_target: bool,
+  has_manifest: bool,
+  has_xdg: bool,
+  has_home: bool,
+) -> Int {
+  if has_env_target {
+    0
+  } else if has_manifest {
+    1
+  } else if has_xdg {
+    2
+  } else if has_home {
+    3
+  } else {
+    4
+  }
+}
+
+/// Executable classification of target-root selection mode, proved equivalent to
+/// `gmeta_target_root_mode_spec`.
+pub fn gmeta_target_root_mode(
+  has_env_target: bool,
+  has_manifest: bool,
+  has_xdg: bool,
+  has_home: bool,
+) -> u8
+  ensures eq_spec: (result: Int) ==
+    gmeta_target_root_mode_spec(has_env_target, has_manifest, has_xdg, has_home)
+  ensures env_wins: has_env_target ==> result == 0
+  ensures ws_wins: not has_env_target and has_manifest ==> result == 1
+  ensures xdg_wins: not has_env_target and not has_manifest and has_xdg ==> result == 2
+  ensures home_wins: not has_env_target and not has_manifest and not has_xdg and has_home ==>
+    result == 3
+  ensures tmp_fallback: not has_env_target and not has_manifest and not has_xdg and not has_home ==>
+    result == 4
+{
+  proof {
+    reveal gmeta_target_root_mode_spec
+  }
+  if has_env_target {
+    0
+  } else if has_manifest {
+    1
+  } else if has_xdg {
+    2
+  } else if has_home {
+    3
+  } else {
+    4
+  }
+}
+
+/// Zero-litter target-root precedence: outside any workspace (`not has_manifest`)
+/// and without `GODEL_TARGET_DIR`, resolution never selects local `target/` (`mode != 1`).
+pub theorem theorem_gmeta_target_root_no_litter(has_xdg: bool, has_home: bool)
+  ensures never_local: gmeta_target_root_mode_spec(false, false, has_xdg, has_home) != 1
+  ensures valid_fallback: gmeta_target_root_mode_spec(false, false, has_xdg, has_home) >= 2 and
+    gmeta_target_root_mode_spec(false, false, has_xdg, has_home) <= 4
+{
+  reveal gmeta_target_root_mode_spec
+}
+
+/// Pure target-root path builder (always returns a non-empty path ending in `'/'`).
+pub fn gmeta_select_target_root(
+  env_target: Slice<u8>,
+  has_manifest: bool,
+  manifest_dir: Slice<u8>,
+  base_dir: Slice<u8>,
+  xdg_cache: Slice<u8>,
+  home_dir: Slice<u8>,
+  uid: u64,
+) -> Vec<u8> ! Alloc {
+  if not env_target.is_empty {
+    return gmeta_ensure_slash(env_target)
+  }
+  if has_manifest {
+    if gm_is_cwd_rel(base_dir) and manifest_dir.is_empty {
+      return b"target/".to_vec()
+    }
+    let root = if not manifest_dir.is_empty {
+      gmeta_ensure_slash(manifest_dir)
+    } else {
+      gmeta_ensure_slash(base_dir)
+    }
+    return format(f"{root}target/")
+  }
+  if not xdg_cache.is_empty {
+    let base = gmeta_ensure_slash(xdg_cache)
+    return format(f"{base}godel/target/")
+  }
+  if not home_dir.is_empty {
+    let base = gmeta_ensure_slash(home_dir)
+    return format(f"{base}.cache/godel/target/")
+  }
+  format(f"/tmp/godel-target-{uid}/")
+}
+
+/// Resolve the unified Cargo-style `target/` root directory (always trailing `'/'`).
+pub fn gmeta_target_root(base_dir: Slice<u8>) -> Vec<u8> ! {IO, Alloc} {
+  let env_dir = gmeta_getenv(b"GODEL_TARGET_DIR") ?: Vec.new()
+  if env_dir.len > 0 {
+    return gmeta_ensure_slash(env_dir)
+  }
+  let cwd_is_base = gm_is_cwd_rel(base_dir)
+  if let Some(mdir) = gm_find_manifest_dir_io(base_dir) {
+    if cwd_is_base {
+      let cwd_raw = gm_getcwd() ?: gmeta_getenv(b"PWD") ?: Vec.new()
+      let cwd_clean = gmeta_strip_slash(cwd_raw)
+      if mdir.len == 0 or mdir.eq(cwd_clean) {
+        return b"target/".to_vec()
+      }
+    }
+    return gmeta_select_target_root(b"", true, mdir, base_dir, b"", b"", 0)
+  }
+  let xdg = gmeta_getenv(b"XDG_CACHE_HOME") ?: Vec.new()
+  let home = gmeta_getenv(b"HOME") ?: Vec.new()
+  gmeta_select_target_root(b"", false, b"", base_dir, xdg, home, gm_getuid())
+}
+
+/// Pure syscall variant of `gmeta_target_root` (zero `! IO` effect; works natively on Linux and
+/// macOS Darwin, returns empty under the interpreter).
+pub fn gmeta_target_root_sys(base_dir: Slice<u8>) -> Vec<u8> ! Alloc {
+  if not (Sys.is_linux_native() or Sys.is_darwin()) {
+    return Vec.new()
+  }
+  let env_dir = gm_sys_getenv(b"GODEL_TARGET_DIR") ?: Vec.new()
+  if env_dir.len > 0 {
+    return gmeta_ensure_slash(env_dir)
+  }
+  let cwd_is_base = gm_is_cwd_rel(base_dir)
+  if let Some(mdir) = gm_find_manifest_dir_sys(base_dir) {
+    if cwd_is_base {
+      let cwd_raw = gm_getcwd() ?: gm_sys_getenv(b"PWD") ?: Vec.new()
+      let cwd_clean = gmeta_strip_slash(cwd_raw)
+      if mdir.len == 0 or mdir.eq(cwd_clean) {
+        return b"target/".to_vec()
+      }
+    }
+    return gmeta_select_target_root(b"", true, mdir, base_dir, b"", b"", 0)
+  }
+  let xdg = gm_sys_getenv(b"XDG_CACHE_HOME") ?: Vec.new()
+  let home = gm_sys_getenv(b"HOME") ?: Vec.new()
+  gmeta_select_target_root(b"", false, b"", base_dir, xdg, home, gm_getuid())
+}
+
+/// Pure syscall variant of `gmeta_cache_dir` (zero `! IO` effect; returns empty on
+/// non-Linux/interp).
+pub fn gmeta_cache_dir_sys(base_dir: Slice<u8>, subdir: Slice<u8>) -> Vec<u8> ! Alloc {
+  let root = gmeta_target_root_sys(base_dir)
+  if root.is_empty {
+    return Vec.new()
+  }
+  let joined = format(f"{root}cache/{subdir}")
+  gmeta_ensure_slash(joined)
+}
+
+/// Resolve a unified cache subdirectory `<target_root>/cache/<subdir>/`.
+pub fn gmeta_cache_dir(base_dir: Slice<u8>, subdir: Slice<u8>) -> Vec<u8> ! {IO, Alloc} {
+  let root = gmeta_target_root(base_dir)
+  let joined = format(f"{root}cache/{subdir}")
+  gmeta_ensure_slash(joined)
+}
+
+/// Resolve a profile artifact directory `<target_root>/<profile>` (e.g. `target/debug` or
+/// `target/release`).
+pub fn gmeta_profile_dir(base_dir: Slice<u8>, profile: Slice<u8>) -> Vec<u8> ! {IO, Alloc} {
+  let root = gmeta_target_root(base_dir)
+  let joined = format(f"{root}{profile}")
+  gmeta_strip_slash(joined)
+}
+
+/// True iff `v` explicitly disables `GODEL_SYSROOT_CACHE` (`"0"`, `"off"`, or `"none"`).
+fn gmeta_sysroot_env_disabled(v: Slice<u8>) -> bool = v.eq(b"0") or v.eq(b"off") or v.eq(b"none")
+
+/// Pure specification model of shared user-level stdlib sysroot cache selection:
+/// `0` = disabled, `1` = `GODEL_SYSROOT_CACHE`, `2` = `$XDG_CACHE_HOME/godel/sysroot/`,
+/// `3` = `$HOME/.cache/godel/sysroot/`, `4` = `/tmp/godel-sysroot-<uid>/`.
+pub spec fn gmeta_sysroot_mode_spec(
+  has_env: bool,
+  env_disabled: bool,
+  has_xdg: bool,
+  has_home: bool,
+) -> Int {
+  if has_env {
+    if env_disabled { 0 } else { 1 }
+  } else if has_xdg {
+    2
+  } else if has_home {
+    3
+  } else {
+    4
+  }
+}
+
+/// Executable classification of sysroot cache selection mode, proved equivalent to
+/// `gmeta_sysroot_mode_spec`.
+fn gmeta_sysroot_mode(has_env: bool, env_disabled: bool, has_xdg: bool, has_home: bool) -> u8
+  ensures eq_spec: (result: Int) ==
+    gmeta_sysroot_mode_spec(has_env, env_disabled, has_xdg, has_home)
+  ensures disabled_wins: has_env and env_disabled ==> result == 0
+  ensures env_wins: has_env and not env_disabled ==> result == 1
+  ensures xdg_wins: not has_env and has_xdg ==> result == 2
+  ensures home_wins: not has_env and not has_xdg and has_home ==> result == 3
+  ensures tmp_fallback: not has_env and not has_xdg and not has_home ==> result == 4
+{
+  proof {
+    reveal gmeta_sysroot_mode_spec
+  }
+  if has_env {
+    if env_disabled { 0 } else { 1 }
+  } else if has_xdg {
+    2
+  } else if has_home {
+    3
+  } else {
+    4
+  }
+}
+
+/// Pure shared sysroot cache root path builder with `$TMPDIR` before `/tmp` fallback
+/// (empty iff explicitly disabled, otherwise trailing `'/'`).
+fn gmeta_select_sysroot_root_ex(
+  env_sysroot: Slice<u8>,
+  xdg_cache: Slice<u8>,
+  home_dir: Slice<u8>,
+  tmp_dir: Slice<u8>,
+  uid: u64,
+) -> Vec<u8> ! Alloc {
+  if not env_sysroot.is_empty {
+    if gmeta_sysroot_env_disabled(env_sysroot) {
+      return Vec.new()
+    }
+    return gmeta_ensure_slash(env_sysroot)
+  }
+  if not xdg_cache.is_empty {
+    let base = gmeta_ensure_slash(xdg_cache)
+    return format(f"{base}godel/sysroot/")
+  }
+  if not home_dir.is_empty {
+    let base = gmeta_ensure_slash(home_dir)
+    return format(f"{base}.cache/godel/sysroot/")
+  }
+  let tbase = if not tmp_dir.is_empty { gmeta_ensure_slash(tmp_dir) } else { b"/tmp/".to_vec() }
+  format(f"{tbase}godel-sysroot-{uid}/")
+}
+
+/// Pure shared sysroot cache root path builder (empty iff explicitly disabled, otherwise trailing
+/// `'/'`).
+fn gmeta_select_sysroot_root(
+  env_sysroot: Slice<u8>,
+  xdg_cache: Slice<u8>,
+  home_dir: Slice<u8>,
+  uid: u64,
+) -> Vec<u8> ! Alloc = gmeta_select_sysroot_root_ex(env_sysroot, xdg_cache, home_dir, b"", uid)
+
+/// Resolve the shared user-level stdlib cache root (`GODEL_SYSROOT_CACHE` -> XDG -> HOME ->
+/// `$TMPDIR`/`/tmp` hardened `0700`).
+pub fn gmeta_sysroot_cache_root() -> Vec<u8> ! {IO, Alloc} {
+  let env_dir = gmeta_getenv(b"GODEL_SYSROOT_CACHE") ?: Vec.new()
+  if env_dir.len > 0 {
+    return if gmeta_sysroot_env_disabled(env_dir) { Vec.new() } else { gmeta_ensure_slash(env_dir) }
+  }
+  let xdg = gmeta_getenv(b"XDG_CACHE_HOME") ?: Vec.new()
+  if xdg.len > 0 {
+    return gmeta_select_sysroot_root_ex(b"", xdg, b"", b"", 0)
+  }
+  let home = gmeta_getenv(b"HOME") ?: Vec.new()
+  if home.len > 0 {
+    return gmeta_select_sysroot_root_ex(b"", b"", home, b"", 0)
+  }
+  let tmp = gmeta_getenv(b"TMPDIR") ?: Vec.new()
+  let cand = gmeta_select_sysroot_root_ex(b"", b"", b"", tmp, gm_geteuid())
+  if gm_ensure_safe_tmp_sysroot(cand) { cand } else { Vec.new() }
+}
+
+/// Pure syscall variant of `gmeta_sysroot_cache_root` (zero `! IO` effect; works natively on Linux
+/// and macOS Darwin, empty under interpreter or when disabled/unsafe).
+pub fn gmeta_sysroot_cache_root_sys() -> Vec<u8> ! Alloc {
+  if not (Sys.is_linux_native() or Sys.is_darwin()) {
+    return Vec.new()
+  }
+  let env_dir = gm_sys_getenv(b"GODEL_SYSROOT_CACHE") ?: Vec.new()
+  if env_dir.len > 0 {
+    return if gmeta_sysroot_env_disabled(env_dir) { Vec.new() } else { gmeta_ensure_slash(env_dir) }
+  }
+  let xdg = gm_sys_getenv(b"XDG_CACHE_HOME") ?: Vec.new()
+  if xdg.len > 0 {
+    return gmeta_select_sysroot_root_ex(b"", xdg, b"", b"", 0)
+  }
+  let home = gm_sys_getenv(b"HOME") ?: Vec.new()
+  if home.len > 0 {
+    return gmeta_select_sysroot_root_ex(b"", b"", home, b"", 0)
+  }
+  let tmp = gm_sys_getenv(b"TMPDIR") ?: Vec.new()
+  let cand = gmeta_select_sysroot_root_ex(b"", b"", b"", tmp, gm_geteuid())
+  if gm_ensure_safe_tmp_sysroot(cand) { cand } else { Vec.new() }
+}
+
+/// True iff Linux `/proc/self/cmdline` (up to 64 KiB) contains `--no-cache`.
+pub fn gm_sys_cmdline_has_no_cache() -> bool ! Alloc {
+  if not Sys.is_linux_native() {
+    return false
+  }
+  let Some(raw) = gm_sys_read_file(b"/proc/self/cmdline", 65536) else {
+    return false
+  }
+  let n = raw.len
+  var pos: usize = 0
+  while pos < n
+      invariant h_p: pos <= n
+      decreases n - pos {
+    var end_i = pos
+    while end_i < n and raw[end_i] != 0u8
+        invariant h_e: pos <= end_i and end_i <= n
+        decreases n - end_i {
+      end_i += 1
+    }
+    if raw[pos..end_i].eq(b"--no-cache") {
+      return true
+    }
+    pos = if end_i < n { end_i + 1 } else { n }
+  }
+  false
+}
+
+fn gm_sys_cmdline_flag(flag: Slice<u8>, eq_pfx: Slice<u8>) -> Vec<u8>? ! Alloc {
+  let raw = gm_sys_read_file(b"/proc/self/cmdline", 65536)?
+  let n = raw.len
+  var pos: usize = 0
+  var take_next = false
+  var found: Vec<u8>? = None
+  while pos < n
+      invariant h_p: pos <= n
+      decreases n - pos {
+    var end_i = pos
+    while end_i < n and raw[end_i] != 0u8
+        invariant h_e: pos <= end_i and end_i <= n
+        decreases n - end_i {
+      end_i += 1
+    }
+    let arg = raw[pos..end_i]
+    if take_next {
+      if arg.len > 0 {
+        found = Some(Vec.from_slice(arg))
+      }
+      take_next = false
+    } else if arg.eq(flag) {
+      take_next = true
+    } else if let Some(rest) = arg.strip_prefix(eq_pfx) {
+      if rest.len > 0 {
+        found = Some(Vec.from_slice(rest))
+      }
+    }
+    pos = if end_i < n { end_i + 1 } else { n }
+  }
+  found
+}
+
+fn gm_sys_readlink_self_exe() -> Vec<u8>? ! Alloc {
+  let nr: u64 = match Sys.arch() {
+    ArchAarch64 => 78
+    ArchX86_64 => 267
+    ArchUnsupported => 0
+  }
+  if nr == 0 {
+    return None
+  }
+  var cpath: Vec<u8> = b"/proc/self/exe\x00".to_vec()
+  var buf: Vec<u8> = Vec.filled(4096, 0u8)
+  if buf.len < 4096 {
+    return None
+  }
+  let rc = linux_syscall6(nr, SYS_AT_FDCWD, slice_ptr(cpath), slice_mut_ptr(&buf[..]), 4096, 0, 0)
+  if rc <= 0 or rc as usize > buf.len {
+    return None
+  }
+  Some(Vec.from_slice(buf[0..rc as usize]))
+}
+
+fn gm_probe_sysroot_root_sys(cand: Slice<u8>) -> bool ! Alloc {
+  if cand.is_empty {
+    return false
+  }
+  let base = gmeta_ensure_slash(cand)
+  let prel = format(f"{base}std/prelude.gl")
+  let rt = format(f"{base}godelc/codegen/rt.gl")
+  gm_sys_is_file(prel) and gm_sys_is_file(rt)
+}
+
+fn gm_discover_std_and_rt_sys() -> (Vec<u8>, Vec<u8>)? ! Alloc {
+  var root_opt: Vec<u8>? = None
+  if let Some(rf) = gm_sys_cmdline_flag(b"--root", b"--root=") {
+    if gm_probe_sysroot_root_sys(rf) {
+      root_opt = Some(gmeta_ensure_slash(rf))
+    }
+  }
+  if root_opt is None {
+    if let Some(sf) = gm_sys_cmdline_flag(b"--sysroot", b"--sysroot=") {
+      if gm_probe_sysroot_root_sys(sf) {
+        root_opt = Some(gmeta_ensure_slash(sf))
+      }
+    }
+  }
+  if root_opt is None {
+    if let Some(gr) = gm_sys_getenv(b"GODEL_ROOT") {
+      if gm_probe_sysroot_root_sys(gr) {
+        root_opt = Some(gmeta_ensure_slash(gr))
+      }
+    }
+  }
+  if root_opt is None {
+    if let Some(cwd0) = gm_getcwd() {
+      var cur = gmeta_strip_slash(cwd0)
+      for _ in 0..16 {
+        if gm_probe_sysroot_root_sys(cur) {
+          root_opt = Some(gmeta_ensure_slash(cur))
+          break
+        }
+        let par = gm_parent_dir(cur)
+        if par.is_empty or par.eq(cur) {
+          break
+        }
+        cur = par
+      }
+    }
+  }
+  if root_opt is None {
+    if let Some(exe) = gm_sys_readlink_self_exe() {
+      let p1 = gm_parent_dir(exe)
+      if gm_probe_sysroot_root_sys(p1) {
+        root_opt = Some(gmeta_ensure_slash(p1))
+      } else {
+        let p2 = gm_parent_dir(p1)
+        if gm_probe_sysroot_root_sys(p2) {
+          root_opt = Some(gmeta_ensure_slash(p2))
+        }
+      }
+    }
+  }
+  let root = root_opt?
+  var std_dir = format(f"{root}std/")
+  if let Some(sd) = gm_sys_cmdline_flag(b"--std-dir", b"--std-dir=") {
+    let sde = gmeta_ensure_slash(sd)
+    let prel = format(f"{sde}prelude.gl")
+    if gm_sys_is_file(prel) {
+      std_dir = sde
+    }
+  }
+  let rt_path = format(f"{root}godelc/codegen/rt.gl")
+  Some((std_dir, rt_path))
+}
+
+fn gm_sys_getdents64(fd: u64, mut buf: Slice<u8>) -> i64 {
+  let nr: u64 = match Sys.arch() {
+    ArchAarch64 => 61
+    ArchX86_64 => 217
+    ArchUnsupported => 0
+  }
+  if nr == 0 or buf.is_empty {
+    return -38i64
+  }
+  linux_syscall6(nr, fd, slice_mut_ptr(&buf[..]), buf.len as u64, 0, 0, 0)
+}
+
+fn gm_record_dirent_entry(
+  nm: Slice<u8>,
+  dtype: u8,
+  base_dir: Slice<u8>,
+  rel_prefix: Slice<u8>,
+  mut out: Vec<Vec<u8>>,
+  mut subdirs: Vec<Vec<u8>>,
+) ! Alloc {
+  if nm.is_empty or nm.eq(b".") or nm.eq(b"..") {
+    return ()
+  }
+  let rel = if rel_prefix.is_empty { Vec.from_slice(nm) } else { format(f"{rel_prefix}{nm}") }
+  if dtype == 4u8 {
+    subdirs.push(format(f"{rel}/"))
+  } else if nm.ends_with(b".gl") {
+    out.push(rel)
+  } else if dtype == 0u8 {
+    var stbuf: Vec<u8> = Vec.filled(256, 0u8)
+    let probe = format(f"{base_dir}{rel}")
+    if gm_sys_statx_raw(probe, 0u64, &stbuf[..]) == 0 and
+      stbuf.len >= 32 and (gm_u16_le(stbuf, 28) & 0xf000u16) == 0x4000u16 {
+      subdirs.push(format(f"{rel}/"))
+    }
+  }
+}
+
+fn gm_parse_dirent_chunk(
+  dbuf: Slice<u8>,
+  lim: usize,
+  base_dir: Slice<u8>,
+  rel_prefix: Slice<u8>,
+  mut out: Vec<Vec<u8>>,
+  mut subdirs: Vec<Vec<u8>>,
+) ! Alloc
+  requires h_lim: lim <= dbuf.len
+{
+  var off: usize = 0
+  while off <= lim and lim - off >= 20
+      invariant ho: off <= lim
+      decreases lim - off {
+    let reclen = gm_u16_le(dbuf, off + 16) as usize
+    if reclen < 20 or reclen > lim - off {
+      off = lim
+    } else {
+      let dtype = dbuf[off + 18]
+      let name_start = off + 19
+      let name_max = off + reclen
+      var nend = name_start
+      while nend < name_max and dbuf[nend] != 0u8
+          invariant hn: name_start <= nend and nend <= name_max
+          decreases name_max - nend {
+        nend += 1
+      }
+      gm_record_dirent_entry(dbuf[name_start..nend], dtype, base_dir, rel_prefix, &out, &subdirs)
+      off = off + reclen
+    }
+  }
+}
+
+fn gm_sys_collect_gl_files(
+  base_dir: Slice<u8>,
+  rel_prefix: Slice<u8>,
+  mut out: Vec<Vec<u8>>,
+  depth: usize,
+) ! Alloc
+  decreases depth
+{
+  if depth == 0 or not Sys.is_linux_native() {
+    return ()
+  }
+  let full_dir = if rel_prefix.len == 0 {
+    Vec.from_slice(base_dir)
+  } else {
+    format(f"{base_dir}{rel_prefix}")
+  }
+  var cpath: Vec<u8> = Vec.with_capacity(full_dir.len + 1)
+  cpath.extend_from_slice(full_dir)
+  cpath.push(0u8)
+  let arch = Sys.arch()
+  let fd = sys_openat(SYS_AT_FDCWD, slice_ptr(cpath), SYS_O_RDONLY | Sys.o_directory(arch), 0)
+  if fd < 0 {
+    return ()
+  }
+  defer {
+    let _ = sys_close(fd as% u64)
+  }
+  var dbuf: Vec<u8> = Vec.filled(16384, 0u8)
+  var subdirs: Vec<Vec<u8>> = Vec.new()
+  var reading = true
+  for _ in 0..256 {
+    if reading {
+      let nread = gm_sys_getdents64(fd as% u64, &dbuf[..])
+      if nread <= 0 {
+        reading = false
+      } else {
+        let lim: usize = if nread > 16384i64 {
+          dbuf.len
+        } else {
+          let nr = nread as usize
+          if nr <= dbuf.len { nr } else { dbuf.len }
+        }
+        gm_parse_dirent_chunk(dbuf, lim, base_dir, rel_prefix, &out, &subdirs)
+      }
+    }
+  }
+  for sd in subdirs {
+    gm_sys_collect_gl_files(base_dir, sd, &out, depth - 1)
+  }
+}
+
+fn gm_norm_tree_digest(th0: u64, th1: u64) -> (u64, u64)
+  ensures nz: result.0 != 0u64
+{ (if th0 == 0u64 { 1u64 } else { th0 }, th1) }
+
+/// Pure deterministic 128-bit digest over sorted `(rel_path, raw_bytes)` tree entries.
+fn gmeta_hash_tree_pairs(entries: Slice<(Vec<u8>, Vec<u8>)>) -> (u64, u64) ! Alloc
+  ensures nz: result.0 != 0u64
+{
+  var w = bw_new(entries.len *% 32 +% 64)
+  w.buf.extend_from_slice(b"GM_STD_TREE_V1\n")
+  bw_u64(&w, entries.len as u64)
+  for e in entries {
+    let (h0, h1) = fp128_slice(e.1, 0, e.1.len)
+    bw_u64(&w, e.0.len as u64)
+    w.buf.extend_from_slice(e.0)
+    bw_u64(&w, e.1.len as u64)
+    bw_u64(&w, h0)
+    bw_u64(&w, h1)
+  }
+  let (th0, th1) = fp128_slice(w.buf, 0, w.buf.len)
+  gm_norm_tree_digest(th0, th1)
+}
+
+fn gm_append_stat_sig(
+  mut sw: Vec<u8>,
+  rel: Slice<u8>,
+  full: Slice<u8>,
+  mut stbuf: Slice<u8>,
+) -> bool ! Alloc {
+  if stbuf.len < 256 or gm_sys_statx_raw(full, 0u64, &stbuf[..]) != 0 {
+    return false
+  }
+  let ino = gm_u64_le(stbuf, 32)
+  let sz = gm_u64_le(stbuf, 40)
+  let msec = gm_u64_le(stbuf, 112)
+  let mnsec = gm_u32_le(stbuf, 120) as u64
+  var tmp = bw_new(rel.len +% 48)
+  bw_u64(&tmp, rel.len as u64)
+  tmp.buf.extend_from_slice(rel)
+  bw_u64(&tmp, ino)
+  bw_u64(&tmp, sz)
+  bw_u64(&tmp, msec)
+  bw_u64(&tmp, mnsec)
+  sw.extend_from_slice(tmp.buf)
+  true
+}
+
+fn gm_push_u64_le(mut out: Vec<u8>, v: u64) ! Alloc {
+  for k in 0usize..8usize {
+    out.push(((v >> ((k as u64) * 8u64)) & 0xffu64) as% u8)
+  }
+}
+
+fn gm_stat_cache_encode(sf0: u64, sf1: u64, th0: u64, th1: u64) -> Vec<u8> ! Alloc {
+  var out = Vec.with_capacity(40)
+  gm_push_u64_le(&out, 0x5354445452454531u64)
+  gm_push_u64_le(&out, sf0)
+  gm_push_u64_le(&out, sf1)
+  gm_push_u64_le(&out, th0)
+  gm_push_u64_le(&out, th1)
+  out
+}
+
+fn gm_stat_cache_decode(raw: Slice<u8>, sf0: u64, sf1: u64) -> (u64, u64)? {
+  if raw.len != 40 {
+    return None
+  }
+  let magic = gm_u64_le(raw, 0)
+  let r0 = gm_u64_le(raw, 8)
+  let r1 = gm_u64_le(raw, 16)
+  let h0 = gm_u64_le(raw, 24)
+  let h1 = gm_u64_le(raw, 32)
+  if magic != 0x5354445452454531u64 or r0 != sf0 or r1 != sf1 or h0 == 0u64 {
+    return None
+  }
+  Some((h0, h1))
+}
+
+fn gm_stat_cache_lookup(base_sysroot: Slice<u8>, sf0: u64, sf1: u64) -> (u64, u64)? ! Alloc {
+  var fname = Vec.with_capacity(64)
+  fname.extend_from_slice(b".std_tree_stat_")
+  gm_push_hex_u64(&fname, sf0)
+  gm_push_hex_u64(&fname, sf1)
+  fname.extend_from_slice(b".v1")
+  let full = format(f"{base_sysroot}{fname}")
+  let raw = gm_sys_read_file(full, 64)?
+  gm_stat_cache_decode(raw, sf0, sf1)
+}
+
+fn gm_stat_cache_store(base_sysroot: Slice<u8>, sf0: u64, sf1: u64, th0: u64, th1: u64) ! Alloc {
+  var fname = Vec.with_capacity(64)
+  fname.extend_from_slice(b".std_tree_stat_")
+  gm_push_hex_u64(&fname, sf0)
+  gm_push_hex_u64(&fname, sf1)
+  fname.extend_from_slice(b".v1")
+  let enc = gm_stat_cache_encode(sf0, sf1, th0, th1)
+  let _ = gm_sys_write_atomic(base_sysroot, fname, enc)
+}
+
+fn gm_hash_std_tree_contents_sys(
+  std_dir: Slice<u8>,
+  rt_path: Slice<u8>,
+  rels: Slice<Vec<u8>>,
+) -> (u64, u64)? ! Alloc {
+  var w = bw_new(rels.len *% 48 +% 128)
+  w.buf.extend_from_slice(b"GM_STD_TREE_V1\n")
+  bw_u64(&w, rels.len +% 1 as u64)
+  for rel in rels {
+    let full = format(f"{std_dir}{rel}")
+    let bytes = gm_sys_read_file(full, 16777216)?
+    let (h0, h1) = fp128_slice(bytes, 0, bytes.len)
+    bw_u64(&w, rel.len as u64)
+    w.buf.extend_from_slice(rel)
+    bw_u64(&w, bytes.len as u64)
+    bw_u64(&w, h0)
+    bw_u64(&w, h1)
+  }
+  let rt_bytes = gm_sys_read_file(rt_path, 16777216)?
+  let (rh0, rh1) = fp128_slice(rt_bytes, 0, rt_bytes.len)
+  bw_u64(&w, 5u64)
+  w.buf.extend_from_slice(b"rt.gl")
+  bw_u64(&w, rt_bytes.len as u64)
+  bw_u64(&w, rh0)
+  bw_u64(&w, rh1)
+  let (th0, th1) = fp128_slice(w.buf, 0, w.buf.len)
+  Some(gm_norm_tree_digest(th0, th1))
+}
+
+fn gm_slot_store_std_tree(slot: u64, th0: u64, th1: u64) {
+  if slot >= 4096 {
+    let (h0, h1) = gm_norm_tree_digest(th0, th1)
+    atomic_store_u64(slot +% PROC_SLOT_STD_TREE_H1, h1)
+    atomic_store_u64(slot +% PROC_SLOT_STD_TREE_H0, h0)
+  }
+}
+
+fn gm_compute_std_tree_digest_sys(base_sysroot: Slice<u8>) -> (u64, u64)? ! Alloc {
+  let slot = compiler_jobs_proc_slot_ensure(compiler_jobs() as u64)
+  if slot >= 4096 {
+    let th0 = atomic_load_u64(slot +% PROC_SLOT_STD_TREE_H0)
+    let th1 = atomic_load_u64(slot +% PROC_SLOT_STD_TREE_H1)
+    if th0 != 0u64 {
+      return Some((th0, th1))
+    }
+    if th1 == 1u64 {
+      return None
+    }
+  }
+  let Some((std_dir, rt_path)) = gm_discover_std_and_rt_sys() else {
+    if slot >= 4096 {
+      atomic_store_u64(slot +% PROC_SLOT_STD_TREE_H1, 1u64)
+    }
+    return None
+  }
+  var rels: Vec<Vec<u8>> = Vec.with_capacity(256)
+  gm_sys_collect_gl_files(std_dir, b"", &rels, 8)
+  if rels.is_empty {
+    return None
+  }
+  rels.sort()
+  var stbuf: Vec<u8> = Vec.filled(256, 0u8)
+  var sw: Vec<u8> = Vec.with_capacity(rels.len *% 64 +% 256)
+  sw.extend_from_slice(b"GM_STD_STAT_V1\n")
+  sw.extend_from_slice(std_dir)
+  sw.push(0u8)
+  sw.extend_from_slice(rt_path)
+  sw.push(0u8)
+  var stat_ok = true
+  for rel in rels {
+    let full = format(f"{std_dir}{rel}")
+    if not gm_append_stat_sig(&sw, rel, full, &stbuf[..]) {
+      stat_ok = false
+      break
+    }
+  }
+  if stat_ok and not gm_append_stat_sig(&sw, b"rt.gl", rt_path, &stbuf[..]) {
+    stat_ok = false
+  }
+  if stat_ok {
+    let (sf0, sf1) = fp128_slice(sw, 0, sw.len)
+    if let Some((h0, h1)) = gm_stat_cache_lookup(base_sysroot, sf0, sf1) {
+      gm_slot_store_std_tree(slot, h0, h1)
+      return Some((h0, h1))
+    }
+    let Some((th0, th1)) = gm_hash_std_tree_contents_sys(std_dir, rt_path, rels) else {
+      return None
+    }
+    gm_stat_cache_store(base_sysroot, sf0, sf1, th0, th1)
+    gm_slot_store_std_tree(slot, th0, th1)
+    return Some((th0, th1))
+  }
+  let Some((th0, th1)) = gm_hash_std_tree_contents_sys(std_dir, rt_path, rels) else {
+    return None
+  }
+  gm_slot_store_std_tree(slot, th0, th1)
+  Some((th0, th1))
+}
+
+fn gm_format_tree_subdir(
+  root: Slice<u8>,
+  th0: u64,
+  th1: u64,
+  subdir: Slice<u8>,
+) -> Vec<u8> ! Alloc {
+  var out = Vec.with_capacity(root.len +% subdir.len +% 40)
+  out.extend_from_slice(root)
+  out.extend_from_slice(b"t_")
+  gm_push_hex_u64(&out, th0)
+  gm_push_hex_u64(&out, th1)
+  out.push(b'/')
+  out.extend_from_slice(subdir)
+  gmeta_ensure_slash(out)
+}
+
+/// Resolve a shared sysroot cache subdirectory `<sysroot_root>/t_<std_tree_hex>/<subdir>/` (empty
+/// if disabled or tree unavailable).
+pub fn gmeta_sysroot_cache_dir(subdir: Slice<u8>) -> Vec<u8> ! {IO, Alloc} {
+  let root = gmeta_sysroot_cache_root()
+  if root.is_empty {
+    return Vec.new()
+  }
+  if Sys.is_linux_native() {
+    let Some((th0, th1)) = gm_compute_std_tree_digest_sys(root) else {
+      return Vec.new()
+    }
+    return gm_format_tree_subdir(root, th0, th1, subdir)
+  }
+  Vec.new()
+}
+
+/// Pure syscall variant of `gmeta_sysroot_cache_dir` (zero `! IO` effect; empty if disabled,
+/// non-Linux, or tree unavailable).
+pub fn gmeta_sysroot_cache_dir_sys(subdir: Slice<u8>) -> Vec<u8> ! Alloc {
+  let root = gmeta_sysroot_cache_root_sys()
+  if root.is_empty {
+    return Vec.new()
+  }
+  let Some((th0, th1)) = gm_compute_std_tree_digest_sys(root) else {
+    return Vec.new()
+  }
+  gm_format_tree_subdir(root, th0, th1, subdir)
+}
+
+/// True iff source/module label `label` identifies a standard-library or runtime unit eligible for
+/// `GODEL_SYSROOT_CACHE`.
+pub fn gmeta_is_std_label(label: Slice<u8>) -> bool {
+  label.starts_with(b"std/") or
+    label.contains_bytes(b"/std/") or
+      label.starts_with(b"std.") or
+        label.eq(b"godel.rt") or
+          label.eq(b"<rt>") or
+            label.eq(b"<godel runtime>") or label.eq(b"rt.gl") or label.ends_with(b"/rt.gl")
+}
+
+fn gm_sibling_dir_from_prove_dir(prove_dir: Slice<u8>, sibling: Slice<u8>) -> Vec<u8> ! Alloc {
+  let norm = gmeta_ensure_slash(prove_dir)
+  if norm.ends_with(b"cache/prove/") {
+    if let Some(prefix) = norm.strip_suffix(b"prove/") {
+      return format(f"{prefix}{sibling}")
+    }
+  }
+  format(f"{norm}{sibling}")
+}
+
+/// Map a prove cache dir to its sibling `meta/` directory (`.../cache/prove/` ->
+/// `.../cache/meta/`).
+pub fn gmeta_meta_dir_from_prove_dir(prove_dir: Slice<u8>) -> Vec<u8> ! Alloc {
+  gm_sibling_dir_from_prove_dir(prove_dir, b"meta/")
+}
+
+/// Map a prove cache dir to its sibling `ast/` directory (`.../cache/prove/` -> `.../cache/ast/`).
+pub fn gmeta_ast_dir_from_prove_dir(prove_dir: Slice<u8>) -> Vec<u8> ! Alloc {
+  gm_sibling_dir_from_prove_dir(prove_dir, b"ast/")
+}
+
+/// Read an entire file into a `Vec<u8>`, returning `None` if missing or short-read.
+pub fn gm_read_file(path: Slice<u8>) -> Vec<u8>? ! {IO, Alloc} {
+  let sz = file_size_b(path)
+  if sz < 0 {
+    return None
+  }
+  let n = sz as usize
+  var buf: Vec<u8> = Vec.filled(n, 0)
+  if buf.len < n {
+    return None
+  }
+  let got = read_file_b(path, &buf[0..n])
+  if got < n { None } else { Some(buf) }
+}
+
+/// Append 16 lowercase ASCII hex digits for `v` to `out`.
+pub fn gm_push_hex_u64(mut out: Vec<u8>, v: u64) ! Alloc {
+  for k in 0usize..16usize {
+    let sh: u64 = (15 - k as u64) * 4
+    let nib: u8 = (v >> sh) & 15u64 as% u8
+    out.push(if nib < 10u8 { b'0' +% nib } else { b'a' +% (nib - 10u8) })
+  }
+}
+
+/// Create `dir` and all missing parent components via native `mkdirat`/`mkdir` (`! Alloc`).
+pub fn gm_sys_mkdir_p(dir: Slice<u8>) ! Alloc {
+  if not (Sys.is_linux_native() or Sys.is_darwin()) or dir.is_empty {
+    return ()
+  }
+  for i in 1usize..dir.len {
+    if dir[i] == b'/' {
+      var cpath: Vec<u8> = Vec.with_capacity(i + 1)
+      cpath.extend_from_slice(dir[0..i])
+      cpath.push(0u8)
+      let _ = sys_mkdirat(SYS_AT_FDCWD, slice_ptr(cpath), 0x1ed)
+    }
+  }
+  if dir[dir.len - 1] != b'/' {
+    var cpath: Vec<u8> = Vec.with_capacity(dir.len + 1)
+    cpath.extend_from_slice(dir)
+    cpath.push(0u8)
+    let _ = sys_mkdirat(SYS_AT_FDCWD, slice_ptr(cpath), 0x1ed)
+  }
+}
+
+fn gm_build_tmp_cpath(
+  dir: Slice<u8>,
+  fname: Slice<u8>,
+  tid: u64,
+  ns: u64,
+  attempt: u64,
+) -> Vec<u8> ! Alloc {
+  var tmp: Vec<u8> = Vec.with_capacity(dir.len +% fname.len +% 48)
+  tmp.extend_from_slice(dir)
+  tmp.extend_from_slice(b".tmp_")
+  gm_push_hex_u64(&tmp, tid)
+  tmp.push(b'_')
+  gm_push_hex_u64(&tmp, ns +% attempt)
+  tmp.push(b'_')
+  tmp.extend_from_slice(fname)
+  tmp.push(0u8)
+  tmp
+}
+
+/// Lock-free atomic native write via `O_CREAT | O_EXCL` per-thread/timestamp temp file + `renameat` (`! Alloc`).
+pub fn gm_sys_write_atomic(dir: Slice<u8>, fname: Slice<u8>, data: Slice<u8>) -> bool ! Alloc {
+  if not (Sys.is_linux_native() or Sys.is_darwin()) or dir.is_empty or fname.is_empty {
+    return false
+  }
+  let tid_i = sys_gettid()
+  let tid: u64 = if tid_i >= 0 { tid_i as u64 } else { 0u64 }
+  let ns = clock_ns()
+  let flags = SYS_O_WRONLY | SYS_O_CREAT | SYS_O_EXCL | SYS_O_CLOEXEC
+  var tmp: Vec<u8> = Vec.new()
+  var fd: i64 = -1
+  var made_dir = false
+  for attempt in 0u64..8u64 {
+    tmp = gm_build_tmp_cpath(dir, fname, tid, ns, attempt)
+    fd = sys_openat(SYS_AT_FDCWD, slice_ptr(tmp), flags, 0x1a4)
+    if fd >= 0 {
+      break
+    }
+    if fd == -2 and not made_dir {
+      gm_sys_mkdir_p(dir)
+      made_dir = true
+      fd = sys_openat(SYS_AT_FDCWD, slice_ptr(tmp), flags, 0x1a4)
+      if fd >= 0 {
+        break
+      }
+    }
+    if fd != -17 {
+      return false
+    }
+  }
+  if fd < 0 {
+    return false
+  }
+  let src = slice_ptr(data)
+  let n = data.len
+  var sent: usize = 0
+  var iters: usize = n / 4096 + 8
+  while sent < n and iters > 0
+      invariant h_s: sent <= n
+      decreases iters {
+    iters -= 1
+    let rem = n - sent
+    let rc = sys_write(fd as% u64, src +% (sent as u64), rem as u64)
+    if rc <= 0 {
+      iters = 0
+    } else {
+      let w = rc as usize
+      sent = if w <= rem { sent + w } else { n }
+    }
+  }
+  let _ = sys_close(fd as% u64)
+  if sent != n {
+    let _ = sys_unlinkat(SYS_AT_FDCWD, slice_ptr(tmp), 0)
+    return false
+  }
+  var dst: Vec<u8> = Vec.with_capacity(dir.len + fname.len + 1)
+  dst.extend_from_slice(dir)
+  dst.extend_from_slice(fname)
+  dst.push(0u8)
+  let rc = sys_renameat(SYS_AT_FDCWD, slice_ptr(tmp), SYS_AT_FDCWD, slice_ptr(dst))
+  if rc < 0 {
+    let _ = sys_unlinkat(SYS_AT_FDCWD, slice_ptr(tmp), 0)
+    return false
+  }
+  true
+}
+
+/// Atomically write `data` to `<dir><fname>` via `O_EXCL`+`renameat` on Linux/Darwin or
+/// `Fs.write_atomic`
+/// elsewhere.
+pub fn gm_write_file(dir: Slice<u8>, fname: Slice<u8>, mut data: Vec<u8>) ! {IO, Alloc} {
+  if Sys.is_linux_native() or Sys.is_darwin() {
+    let _ = gm_sys_write_atomic(dir, fname, data)
+    return ()
+  }
+  let full = format(f"{dir}{fname}")
+  Result.ignore(Fs.write_atomic(full, data))
+}
+
+test "gmeta_parse_environ handles NUL entries, empty values, and final entry" {
+  let env = b"FOO=bar\x00EMPTY=\x00GODEL_TARGET_DIR=/shared/cache\x00TAIL=ok"
+  let foo = gmeta_parse_environ(env, b"FOO") ?: Vec.new()
+  assert_eq(foo.eq(b"bar"), true)
+  assert_eq(gmeta_parse_environ(env, b"EMPTY") is None, true)
+  let tdir = gmeta_parse_environ(env, b"GODEL_TARGET_DIR") ?: Vec.new()
+  assert_eq(tdir.eq(b"/shared/cache"), true)
+  let tail = gmeta_parse_environ(env, b"TAIL") ?: Vec.new()
+  assert_eq(tail.eq(b"ok"), true)
+  assert_eq(gmeta_parse_environ(env, b"GODEL") is None, true)
+  assert_eq(gmeta_parse_environ(env, b"") is None, true)
+}
+
+test "slash normalization, parent_dir, and sibling prove dirs" {
+  assert_eq(gmeta_ensure_slash(b"").eq(b""), true)
+  assert_eq(gmeta_ensure_slash(b"foo").eq(b"foo/"), true)
+  assert_eq(gmeta_ensure_slash(b"foo/").eq(b"foo/"), true)
+  assert_eq(gmeta_strip_slash(b"/").eq(b"/"), true)
+  assert_eq(gmeta_strip_slash(b"a/b///").eq(b"a/b"), true)
+  assert_eq(gm_parent_dir(b"/a/b").eq(b"/a"), true)
+  assert_eq(gm_parent_dir(b"/a").eq(b"/"), true)
+  assert_eq(gm_parent_dir(b"/").eq(b"/"), true)
+  assert_eq(gm_parent_dir(b"ab").eq(b""), true)
+  assert_eq(
+    gmeta_meta_dir_from_prove_dir(b"/ws/target/cache/prove").eq(b"/ws/target/cache/meta/"),
+    true,
+  )
+  assert_eq(
+    gmeta_ast_dir_from_prove_dir(b"/ws/target/cache/prove/").eq(b"/ws/target/cache/ast/"),
+    true,
+  )
+  assert_eq(gmeta_meta_dir_from_prove_dir(b"/custom/dir").eq(b"/custom/dir/meta/"), true)
+}
+
+test "build manifest header classification excludes library modules" {
+  assert_eq(
+    gm_is_build_manifest_bytes(
+      b"// header\n/* nested /* c */ */\n@[context_dsl]\nimport std.build\n",
+    ),
+    true,
+  )
+  assert_eq(gm_is_build_manifest_bytes(b"module build\npub fn build() {}\n"), true)
+  assert_eq(gm_is_build_manifest_bytes(b"module std.build\n"), false)
+  assert_eq(gm_is_build_manifest_bytes(b"module godelc.codegen.pipeline\n"), false)
+  assert_eq(gm_is_build_manifest_bytes(b"module build_extra\n"), false)
+  assert_eq(
+    gm_is_build_manifest_bytes(b"//! Pkg manifest.\n\nlib(\"demo\", { srcs: [\"a.gl\"] })\n"),
+    true,
+  )
+  assert_eq(gm_build_manifest_is_workspace(b"workspace_name(\"godel\")\n"), true)
+  assert_eq(gm_build_manifest_is_workspace(b"name(\"pkg\")\n"), false)
+}
+
+test "sysroot cache root precedence and std label detection" {
+  assert_eq(gmeta_sysroot_mode(true, true, true, true), 0)
+  assert_eq(gmeta_sysroot_mode(true, false, true, true), 1)
+  assert_eq(gmeta_sysroot_mode(false, false, true, true), 2)
+  assert_eq(gmeta_sysroot_mode(false, false, false, true), 3)
+  assert_eq(gmeta_sysroot_mode(false, false, false, false), 4)
+  assert_eq(gmeta_select_sysroot_root(b"0", b"/xdg", b"/home/u", 1000).len, 0)
+  assert_eq(gmeta_select_sysroot_root(b"off", b"/xdg", b"/home/u", 1000).len, 0)
+  assert_eq(
+    gmeta_select_sysroot_root(b"/shared/sysroot", b"/xdg", b"/home/u", 1000).eq(
+      b"/shared/sysroot/",
+    ),
+    true,
+  )
+  assert_eq(
+    gmeta_select_sysroot_root(b"", b"/xdg", b"/home/u", 1000).eq(b"/xdg/godel/sysroot/"),
+    true,
+  )
+  assert_eq(
+    gmeta_select_sysroot_root(b"", b"", b"/home/u", 1000).eq(b"/home/u/.cache/godel/sysroot/"),
+    true,
+  )
+  assert_eq(gmeta_select_sysroot_root(b"", b"", b"", 1042).eq(b"/tmp/godel-sysroot-1042/"), true)
+  assert_eq(
+    gmeta_select_sysroot_root_ex(b"", b"", b"", b"/var/tmp/u", 1042).eq(
+      b"/var/tmp/u/godel-sysroot-1042/",
+    ),
+    true,
+  )
+  assert_eq(gmeta_tmp_dir_mode_uid_ok(0x41c0u16, 1000u32, 1000u32), true)
+  assert_eq(gmeta_tmp_dir_mode_uid_ok(0x41edu16, 1000u32, 1000u32), false)
+  assert_eq(gmeta_tmp_dir_mode_uid_ok(0xa1ffu16, 1000u32, 1000u32), false)
+  assert_eq(gmeta_tmp_dir_mode_uid_ok(0x41c0u16, 0u32, 1000u32), false)
+  let t1 = Vec.new()
+    .push((b"bytes.gl".to_vec(), b"fn bar() = 1".to_vec()))
+    .push((b"rt.gl".to_vec(), b"fn rt() = 0".to_vec()))
+  let t2 = Vec.new()
+    .push((b"bytes.gl".to_vec(), b"fn bar() = 2".to_vec()))
+    .push((b"rt.gl".to_vec(), b"fn rt() = 0".to_vec()))
+  assert_ne(gmeta_hash_tree_pairs(t1), gmeta_hash_tree_pairs(t2))
+  let sc = gm_stat_cache_encode(
+    0x1122334455667788u64,
+    0x99aabbccddeeff00u64,
+    0xdeadbeefcafebabeu64,
+    0x0123456789abcdefu64,
+  )
+  assert_eq(sc.len, 40usize)
+  assert_eq(
+    gm_stat_cache_decode(sc, 0x1122334455667788u64, 0x99aabbccddeeff00u64),
+    Some((0xdeadbeefcafebabeu64, 0x0123456789abcdefu64)),
+  )
+  assert_eq(gm_stat_cache_decode(sc, 0x1122334455667788u64, 0u64), None)
+  assert_eq(gmeta_is_std_label(b"std/json.gl"), true)
+  assert_eq(gmeta_is_std_label(b"/repo/std/hashmap.gl"), true)
+  assert_eq(gmeta_is_std_label(b"<rt>"), true)
+  assert_eq(gmeta_is_std_label(b"app.gl"), false)
+}
+
+test "target root precedence across all five modes" {
+  assert_eq(gmeta_target_root_mode(true, true, true, true), 0)
+  assert_eq(gmeta_target_root_mode(false, true, true, true), 1)
+  assert_eq(gmeta_target_root_mode(false, false, true, true), 2)
+  assert_eq(gmeta_target_root_mode(false, false, false, true), 3)
+  assert_eq(gmeta_target_root_mode(false, false, false, false), 4)
+  assert_eq(
+    gmeta_select_target_root(b"/shared/tgt", false, b"", b"/dir", b"/xdg", b"/home/u", 1000).eq(
+      b"/shared/tgt/",
+    ),
+    true,
+  )
+  assert_eq(
+    gmeta_select_target_root(b"", true, b"", b"", b"/xdg", b"/home/u", 1000).eq(b"target/"),
+    true,
+  )
+  assert_eq(
+    gmeta_select_target_root(b"", true, b"/proj", b"/proj/src", b"/xdg", b"/home/u", 1000).eq(
+      b"/proj/target/",
+    ),
+    true,
+  )
+  assert_eq(
+    gmeta_select_target_root(b"", false, b"", b"/x", b"/xdg", b"/home/u", 1000).eq(
+      b"/xdg/godel/target/",
+    ),
+    true,
+  )
+  assert_eq(
+    gmeta_select_target_root(b"", false, b"", b"/x", b"", b"/home/u", 1000).eq(
+      b"/home/u/.cache/godel/target/",
+    ),
+    true,
+  )
+  assert_eq(
+    gmeta_select_target_root(b"", false, b"", b"/x", b"", b"", 1042).eq(b"/tmp/godel-target-1042/"),
+    true,
+  )
+}
+
+test "process slot keeps jobs, pf_spec_reuse, hygiene, and std tree digest disjoint" {
+  assert_eq(gm_norm_tree_digest(0u64, 0u64), (1u64, 0u64))
+  assert_eq(gm_norm_tree_digest(0u64, 1u64), (1u64, 1u64))
+  assert_eq(gm_norm_tree_digest(7u64, 9u64), (7u64, 9u64))
+  let bad_sc = gm_stat_cache_encode(1u64, 2u64, 0u64, 99u64)
+  assert_eq(gm_stat_cache_decode(bad_sc, 1u64, 2u64), None)
+  let slot = compiler_jobs_proc_slot_ensure(compiler_jobs() as u64)
+  if slot >= 4096 {
+    let orig_jobs = atomic_load_u64(slot +% PROC_SLOT_JOBS)
+    let orig_p8 = atomic_load_u64(slot +% PROC_SLOT_PF_REUSE_MAGIC)
+    let orig_p16 = atomic_load_u64(slot +% PROC_SLOT_PF_REUSE_PTR)
+    let orig_p24 = atomic_load_u64(slot +% PROC_SLOT_PF_REUSE_CAP)
+    let orig_h0 = atomic_load_u64(slot +% PROC_SLOT_STD_TREE_H0)
+    let orig_h1 = atomic_load_u64(slot +% PROC_SLOT_STD_TREE_H1)
+    let orig_pub = enforce_pub_enabled()
+    let orig_strict = strict_imports_enabled()
+    let s_magic: u64 = 0x5046524555534531u64
+    let s_ptr: u64 = 0x1020304050607080u64
+    let s_cap: u64 = 0x0000000000000040u64
+    atomic_store_u64(slot +% PROC_SLOT_PF_REUSE_MAGIC, s_magic)
+    atomic_store_u64(slot +% PROC_SLOT_PF_REUSE_PTR, s_ptr)
+    atomic_store_u64(slot +% PROC_SLOT_PF_REUSE_CAP, s_cap)
+    atomic_store_u64(slot +% PROC_SLOT_STD_TREE_H0, 0u64)
+    atomic_store_u64(slot +% PROC_SLOT_STD_TREE_H1, 0u64)
+    set_hygiene_flags(false, true)
+    let d1 = gm_compute_std_tree_digest_sys(b"")
+    let _ = gmeta_sysroot_cache_dir(b"meta/")
+    assert_eq(atomic_load_u64(slot +% PROC_SLOT_JOBS), orig_jobs)
+    assert_eq(atomic_load_u64(slot +% PROC_SLOT_PF_REUSE_MAGIC), s_magic)
+    assert_eq(atomic_load_u64(slot +% PROC_SLOT_PF_REUSE_PTR), s_ptr)
+    assert_eq(atomic_load_u64(slot +% PROC_SLOT_PF_REUSE_CAP), s_cap)
+    assert_eq(enforce_pub_enabled(), false)
+    assert_eq(strict_imports_enabled(), true)
+    assert_ne(atomic_load_u64(slot +% PROC_SLOT_HYGIENE) & 4u64, 0u64)
+    set_hygiene_flags(true, false)
+    let d2 = gm_compute_std_tree_digest_sys(b"")
+    assert_eq(d1, d2)
+    assert_eq(atomic_load_u64(slot +% PROC_SLOT_PF_REUSE_MAGIC), s_magic)
+    assert_eq(atomic_load_u64(slot +% PROC_SLOT_PF_REUSE_PTR), s_ptr)
+    assert_eq(atomic_load_u64(slot +% PROC_SLOT_PF_REUSE_CAP), s_cap)
+    assert_eq(enforce_pub_enabled(), true)
+    assert_eq(strict_imports_enabled(), false)
+    if let Some((th0, th1)) = d1 {
+      assert_ne(th0, 0u64)
+      assert_eq(atomic_load_u64(slot +% PROC_SLOT_STD_TREE_H0), th0)
+      assert_eq(atomic_load_u64(slot +% PROC_SLOT_STD_TREE_H1), th1)
+    }
+    atomic_store_u64(slot +% PROC_SLOT_STD_TREE_H0, 0u64)
+    atomic_store_u64(slot +% PROC_SLOT_STD_TREE_H1, 1u64)
+    assert_eq(gm_compute_std_tree_digest_sys(b"") is None, true)
+    assert_eq(atomic_load_u64(slot +% PROC_SLOT_PF_REUSE_MAGIC), s_magic)
+    atomic_store_u64(slot +% PROC_SLOT_PF_REUSE_MAGIC, orig_p8)
+    atomic_store_u64(slot +% PROC_SLOT_PF_REUSE_PTR, orig_p16)
+    atomic_store_u64(slot +% PROC_SLOT_PF_REUSE_CAP, orig_p24)
+    atomic_store_u64(slot +% PROC_SLOT_STD_TREE_H1, orig_h1)
+    atomic_store_u64(slot +% PROC_SLOT_STD_TREE_H0, orig_h0)
+    set_hygiene_flags(orig_pub, orig_strict)
+  }
+}

@@ -1,0 +1,836 @@
+//! Deterministic in-process mutation fuzzer for `godel fuzz FILE.gl`.
+//!
+//! Compiles a single-parameter `fuzz_target` (`Slice<u8>`, `Vec<u8>`, or `str`)
+//! to Lin IR and drives deterministic edge-case seeds plus `std.rand.Rng`
+//! coverage-guided mutations (bit/byte flips, interesting bytes, arithmetic,
+//! insertion, deletion, internal copy, crossover splice). On any trap,
+//! non-zero exit, step/depth exhaustion, or `false` return, shrinks the crash
+//! via binary-chop delta debugging plus byte minimization and writes a
+//! content-addressed binary reproducer with `std.fs.Fs.write`.
+module godelc.cli.fuzz
+import std.format.{Vec.write, format}
+import std.fs.{Fs}
+import std.idx.{Id, IndexVec}
+import std.io.{IO, eprint_bytes, print_bytes}
+import std.rand.{Rng}
+import std.seq
+import std.sha256.{Sha256}
+import std.slice.*
+import std.string.*
+import std.time.{Clock, now_ms}
+import std.vec.*
+import godelc.cli.diag_render.{ansi_bytes, ansi_dim, dr_tag_fail, dr_tag_ok, render_cli_error}
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.linir.{TU8, TyBool, TyInt, TySlice, TyStr, TyVec}
+import godelc.lin.ir.linrun as LR
+import godelc.lin.ir.linrun.{
+  StExit,
+  StFatal,
+  StInternal,
+  StOverflow,
+  StSimtYield,
+  StStepLimit,
+  StTrap,
+  VBool,
+  host_dir_list,
+  host_file_size,
+  host_read,
+  host_read_file,
+}
+
+const MAX_SHRINK_PROBES: usize = 400
+const EVAL_STEP_LIMIT: u64 = 2000000
+const SHRINK_STEP_LIMIT: u64 = 500000
+const MAX_CORPUS_LEN: usize = 64
+
+/// Supported single-parameter input ABI for a fuzz target function.
+enum ParamKind {
+  SliceU8
+  VecU8
+  Str
+} deriving(Copy, Eq, Clone, Show)
+
+impl ParamKind {
+  fn from_ty(ty: L.Ty) -> ParamKind? {
+    match ty {
+      TySlice(TyInt(TU8)) => Some(ParamKind.SliceU8)
+      TyVec(TyInt(TU8)) => Some(ParamKind.VecU8)
+      TyStr => Some(ParamKind.Str)
+      _ => None
+    }
+  }
+}
+
+/// Outcome of running a fuzz target on one candidate input.
+enum FuzzOutcome {
+  Passed(steps: u64)
+  Crashed(reason: String)
+} deriving(Eq, Clone, Show)
+
+/// Minimized crashing input and metadata produced by delta-debugging shrink.
+struct ShrinkResult {
+  input: Vec<u8>
+  reason: String
+  probes: usize
+} deriving(Eq, Clone, Show)
+
+/// Diagnostic payload when a fuzz target cannot be resolved or has an invalid signature.
+struct ResolveError {
+  message: String
+  help: String?
+} deriving(Eq, Clone, Show)
+
+/// Resolved Lin IR fuzz target function and its validated calling convention.
+struct FuzzTarget {
+  fid: L.FnId
+  pkind: ParamKind
+  ret_is_bool: bool
+} deriving(Copy, Eq, Clone)
+
+fn min_usize(a: usize, b: usize) -> usize
+  ensures le_a: result <= a
+  ensures le_b: result <= b
+  ensures exact: result == a or result == b
+{
+  if a < b { a } else { b }
+}
+
+fn rng_index(mut rng: Rng, bound: usize) -> usize
+  requires 0 < bound
+  ensures lt: result < bound
+{
+  let r = rng.next_range(bound as u64) as usize
+  if r < bound { r } else { 0 }
+}
+
+/// Format up to `cap` bytes as space-separated lowercase hex, appending `" ..."` if truncated.
+fn format_hex(data: Slice<u8>, cap: usize) -> String ! Alloc {
+  let n = min_usize(data.len, cap)
+  var out: Vec<u8> = Vec.with_capacity(n * 3 + 4)
+  data[0..n]
+    .enumerate()
+    .for_each(pair => {
+      let (i, b) = pair
+      if i > 0 { Vec.write(&out, f" {b:02x}") } else { Vec.write(&out, f"{b:02x}") }
+    })
+  if data.len > cap { Vec.write(&out, f" ...") }
+  String { bytes: out }
+}
+
+/// Format up to `cap` bytes as a quoted ASCII string with C/Gödel escapes.
+fn format_ascii(data: Slice<u8>, cap: usize) -> String ! Alloc {
+  let n = min_usize(data.len, cap)
+  var out: Vec<u8> = Vec.with_capacity(n * 2 + 6)
+  out.push(b'"')
+  data[0..n].for_each(b => {
+    if b == b'\\' {
+      Vec.write(&out, f"\\\\")
+    } else if b == b'"' {
+      Vec.write(&out, f"\\\"")
+    } else if b == b'\n' {
+      Vec.write(&out, f"\\n")
+    } else if b == b'\r' {
+      Vec.write(&out, f"\\r")
+    } else if b == b'\t' {
+      Vec.write(&out, f"\\t")
+    } else if b >= 32 and b <= 126 {
+      out.push(b)
+    } else {
+      Vec.write(&out, f"\\x{b:02x}")
+    }
+  })
+  if data.len > cap { Vec.write(&out, f"...") }
+  out.push(b'"')
+  String { bytes: out }
+}
+
+fn interesting_byte(idx: usize) -> u8 {
+  let table: [u8; 16] =
+    [0x00, 0x01, 0x09, 0x0a, 0x0d, 0x20, 0x22, 0x2f, 0x30, 0x5c, 0x7e, 0x7f, 0x80, 0x81, 0xfe, 0xff]
+  table[idx % 16]
+}
+
+/// Replace `.` separators with `_` to match mangled Lin IR symbol names.
+fn normalize_target_name(name: Slice<u8>) -> Vec<u8> ! Alloc {
+  Vec.from_slice(name).into_map(b => if b == b'.' { b'_' } else { b })
+}
+
+/// Look up `target_name` by exact name, normalized name, or module-prefixed `_<name>` suffix.
+fn find_target(prog: L.Program, target_name: Slice<u8>) -> L.FnId? ! Alloc {
+  if let Some(fid) = prog.find_fn(Vec.from_slice(target_name)) {
+    return Some(fid)
+  }
+  let req = normalize_target_name(target_name)
+  match (0..prog.fns.elems.len).find(i => {
+    let nm = prog.fns.elems[i].name
+    nm.eq(req) or
+      nm.len > req.len and
+        nm[nm.len - req.len - 1] == b'_' and nm[nm.len - req.len..nm.len].eq(req)
+  }) {
+    Some(i) => Some(Id.of(i as u32))
+    None => None
+  }
+}
+
+/// Remove the clamped half-open byte range `[start, end)` from `xs`.
+fn remove_range(xs: Slice<u8>, start: usize, end: usize) -> Vec<u8> ! Alloc {
+  let hi = min_usize(end, xs.len)
+  let lo = min_usize(start, hi)
+  var out: Vec<u8> = Vec.with_capacity(xs.len - (hi - lo))
+  out.extend_from_slice(xs[0..lo])
+  out.extend_from_slice(xs[hi..xs.len])
+  out
+}
+
+fn insert_byte(xs: Slice<u8>, pos: usize, b: u8) -> Vec<u8> ! Alloc
+  requires pos <= xs.len
+  requires xs.len < usize.max
+{
+  var out: Vec<u8> = Vec.with_capacity(xs.len + 1)
+  out.extend_from_slice(xs[0..pos])
+  out.push(b)
+  out.extend_from_slice(xs[pos..xs.len])
+  out
+}
+
+fn push_clamped_seed(mut corpus: Vec<Vec<u8>>, bytes: Slice<u8>, max_len: usize) ! Alloc {
+  let n = min_usize(bytes.len, max_len)
+  corpus.push(Vec.from_slice(bytes[0..n]))
+}
+
+/// Deterministic edge-case seed corpus clamped to `max_len` bytes per entry.
+fn seed_corpus(max_len: usize) -> Vec<Vec<u8>> ! Alloc {
+  var out: Vec<Vec<u8>> = Vec.with_capacity(22)
+  out.push(Vec.new())
+  let singles: [u8; 6] = [0x00, 0x01, 0x20, 0x7f, 0x80, 0xff]
+  singles.for_each(b => if max_len > 0 { out.push(Vec.filled(1, b)) } else { out.push(Vec.new()) })
+  let text_seeds: [str; 10] =
+    ["0", "-1", "{}", "[]", "\"\"", "\r\n\r\n", "null", "true", "false", "GET / HTTP/1.1\r\n\r\n"]
+  text_seeds.for_each(s => push_clamped_seed(&out, s.as_bytes, max_len))
+  let edge4: [u8; 4] = [0x00, 0xff, 0x80, 0x7f]
+  push_clamped_seed(&out, edge4, max_len)
+  out.push(Vec.filled(min_usize(8, max_len), 0xff as u8))
+  out.push(Vec.zeros(min_usize(16, max_len)))
+  out.push(Vec.tabulate(min_usize(32, max_len), i => i as% u8))
+  out.push(Vec.filled(min_usize(64, max_len), b'A'))
+  out
+}
+
+fn splice_capped(a: Slice<u8>, b: Slice<u8>, max_len: usize) -> Vec<u8> ! Alloc {
+  let na = min_usize(a.len, max_len)
+  let nb = min_usize(b.len, max_len - na)
+  var out: Vec<u8> = Vec.with_capacity(na + nb)
+  out.extend_from_slice(a[0..na])
+  out.extend_from_slice(b[0..nb])
+  out
+}
+
+fn dup_chunk_capped(
+  buf: Slice<u8>,
+  src_p: usize,
+  chunk_len: usize,
+  dst_p: usize,
+  max_len: usize,
+) -> Vec<u8> ! Alloc
+  requires src_p + chunk_len <= buf.len
+  requires dst_p <= buf.len
+{
+  let n1 = min_usize(dst_p, max_len)
+  let n2 = min_usize(chunk_len, max_len - n1)
+  let n3 = min_usize(buf.len - dst_p, max_len - n1 - n2)
+  var out: Vec<u8> = Vec.with_capacity(n1 + n2 + n3)
+  out.extend_from_slice(buf[0..n1])
+  out.extend_from_slice(buf[src_p..src_p + n2])
+  out.extend_from_slice(buf[dst_p..dst_p + n3])
+  out
+}
+
+fn random_fresh_input(mut rng: Rng, max_len: usize) -> Vec<u8> ! Alloc
+  ensures len_le: result.len <= max_len
+{
+  let cap = min_usize(max_len, 48)
+  let ln = rng_index(&rng, cap + 1)
+  var next: Vec<u8> = Vec.with_capacity(ln)
+  for i in 0..ln
+      invariant h: next.len == i {
+    let r = rng.next_u64
+    if (r & 3) == 0 {
+      next.push(interesting_byte(r >> 2 as usize))
+    } else {
+      next.push((r >> 2) & 255 as% u8)
+    }
+  }
+  next
+}
+
+/// Apply one deterministic mutation operator capped at `max_len`.
+fn mutate_step(
+  mut rng: Rng,
+  corpus: Vec<Vec<u8>>,
+  own buf_in: Vec<u8>,
+  max_len: usize,
+) -> Vec<u8> ! Alloc {
+  var buf = buf_in
+  match rng_index(&rng, 9) {
+    0 => {
+      if buf.is_empty {
+        random_fresh_input(&rng, max_len)
+      } else {
+        let pos = rng_index(&rng, buf.len)
+        let bit: u8 = 1 << (rng_index(&rng, 8) as% u8)
+        buf[pos] = buf[pos] ^ bit
+        buf
+      }
+    }
+    1 => {
+      if buf.is_empty {
+        random_fresh_input(&rng, max_len)
+      } else {
+        let pos = rng_index(&rng, buf.len)
+        buf[pos] = buf[pos] ^ 0xff
+        buf
+      }
+    }
+    2 => {
+      if buf.is_empty {
+        random_fresh_input(&rng, max_len)
+      } else {
+        let pos = rng_index(&rng, buf.len)
+        buf[pos] = interesting_byte(rng_index(&rng, 16))
+        buf
+      }
+    }
+    3 => {
+      if buf.is_empty {
+        random_fresh_input(&rng, max_len)
+      } else {
+        let pos = rng_index(&rng, buf.len)
+        let d = rng.next_u64 & 31
+        let delta: u8 = 1 + (d >> 1) as% u8
+        buf[pos] = if (d & 1) == 0 { buf[pos] +% delta } else { buf[pos] -% delta }
+        buf
+      }
+    }
+    4 => {
+      if buf.len >= max_len {
+        random_fresh_input(&rng, max_len)
+      } else {
+        let pos = rng_index(&rng, buf.len + 1)
+        let b: u8 = if (rng.next_u64 & 1) == 0 {
+          interesting_byte(rng_index(&rng, 16))
+        } else {
+          rng.next_u64 & 255 as% u8
+        }
+        insert_byte(buf, pos, b)
+      }
+    }
+    5 => {
+      if buf.is_empty {
+        random_fresh_input(&rng, max_len)
+      } else {
+        let lim = min_usize(buf.len, 8)
+        let actual = min_usize(1 + rng_index(&rng, lim), buf.len)
+        let pos = rng_index(&rng, buf.len - actual + 1)
+        remove_range(buf, pos, pos + actual)
+      }
+    }
+    6 => {
+      if buf.is_empty or buf.len >= max_len {
+        random_fresh_input(&rng, max_len)
+      } else {
+        let lim = min_usize(buf.len, 8)
+        let actual = min_usize(1 + rng_index(&rng, lim), buf.len)
+        let src_p = rng_index(&rng, buf.len - actual + 1)
+        let dst_p = rng_index(&rng, buf.len + 1)
+        dup_chunk_capped(buf, src_p, actual, dst_p, max_len)
+      }
+    }
+    7 => {
+      if corpus.len <= 1 {
+        random_fresh_input(&rng, max_len)
+      } else {
+        let other = corpus[rng_index(&rng, corpus.len)]
+        let cut_a = rng_index(&rng, buf.len + 1)
+        let cut_b = rng_index(&rng, other.len + 1)
+        splice_capped(buf[0..cut_a], other[cut_b..other.len], max_len)
+      }
+    }
+    _ => random_fresh_input(&rng, max_len)
+  }
+}
+
+/// Select a random corpus entry and apply 1..=4 stacked mutations capped at `max_len`.
+fn mutate(mut rng: Rng, corpus: Vec<Vec<u8>>, max_len: usize) -> Vec<u8> ! Alloc {
+  if corpus.is_empty {
+    return Vec.new()
+  }
+  let base = corpus[rng_index(&rng, corpus.len)]
+  let n = min_usize(base.len, max_len)
+  var buf = Vec.from_slice(base[0..n])
+  let n_ops = 1 + rng_index(&rng, 4)
+  for _ in 0..n_ops {
+    buf = mutate_step(&rng, corpus, buf, max_len)
+  }
+  buf
+}
+
+fn bytes_to_lin_vals(data: Slice<u8>) -> Vec<LR.Val> ! Alloc {
+  data.map(b => LR.Val.VInt(L.Z.of(b as u64))).to_vec()
+}
+
+fn format_trap_reason(msg: Vec<u8>, pos_opt: L.Pos??) -> String ! Alloc {
+  if let Some(Some(p)) = pos_opt {
+    String { bytes: format(f"trap: {msg} (line {p.line})") }
+  } else {
+    String { bytes: format(f"trap: {msg}") }
+  }
+}
+
+impl FuzzTarget {
+  fn resolve(
+    prog: L.Program,
+    file_label: Slice<u8>,
+    target_name: Slice<u8>,
+  ) -> Result<FuzzTarget, ResolveError> ! Alloc {
+    let Some(fid) = find_target(prog, target_name) else {
+      return Err(ResolveError {
+        message: String {
+          bytes: format(f"fuzz target '{target_name}' not found in '{file_label}'"),
+        },
+        help: Some(
+          "define `fn fuzz_target(data: Slice<u8>) ...` or pass `--target NAME`".to_string(),
+        ),
+      })
+    }
+    let fidx = fid.index
+    if fidx < 0 or fidx >= prog.fns.elems.len {
+      return Err(ResolveError {
+        message: String {
+          bytes: format(f"fuzz target '{target_name}' has invalid function index"),
+        },
+        help: None,
+      })
+    }
+    let lfn = prog.fns.elems[fidx]
+    if lfn.params.len != 1 {
+      return Err(ResolveError {
+        message: String {
+          bytes: format(
+            f"fuzz target '{target_name}' must take exactly 1 parameter (`data: Slice<u8>`)",
+          ),
+        },
+        help: None,
+      })
+    }
+    let pvid = lfn.params[0].v.raw as usize
+    if pvid >= lfn.vars.elems.len {
+      return Err(ResolveError {
+        message: String {
+          bytes: format(f"fuzz target '{target_name}' has invalid parameter variable"),
+        },
+        help: None,
+      })
+    }
+    let Some(pkind) = ParamKind.from_ty(lfn.vars.elems[pvid].ty) else {
+      return Err(ResolveError {
+        message: String {
+          bytes: format(
+            f"fuzz target '{target_name}' must take `Slice<u8>`, `Vec<u8>`, or `str`",
+          ),
+        },
+        help: None,
+      })
+    }
+    Ok(FuzzTarget { fid, pkind, ret_is_bool: lfn.ret is TyBool })
+  }
+
+  fn eval_one(self, prog: L.Program, data: Slice<u8>, max_steps: u64) -> FuzzOutcome ! Alloc {
+    let lims: LR.Limits = { ...LR.Limits.default(), max_steps: Some(max_steps), max_depth: 4096 }
+    var st = LR.Interp.new(prog, Vec.new(), lims)
+    let arg_v: LR.Val = match self.pkind {
+      SliceU8 => {
+        let h = st.alloc(LR.Obj.OVec(bytes_to_lin_vals(data)))
+        LR.Val.VView({ seq: LR.Seq.SeqHeap(h), off: 0, len: data.len as u64 })
+      }
+      VecU8 => {
+        let h = st.alloc(LR.Obj.OVec(bytes_to_lin_vals(data)))
+        LR.Val.VVec(h)
+      }
+      Str => {
+        let h = st.alloc(LR.Obj.OStr(Vec.from_slice(data)))
+        LR.Val.VStr(h)
+      }
+    }
+    var args: Vec<LR.ArgVal> = Vec.with_capacity(1)
+    args.push(LR.ArgVal.AvVal(arg_v))
+    let res = handle st.call(prog, self.fid, args) {
+      host_read(_) => resume Vec.new()
+      host_file_size(_) => resume (-1)
+      host_read_file(_, _) => resume Vec.new()
+      host_dir_list(_) => resume None
+    }
+    match res {
+      Ok(VBool(false)) => {
+        if self.ret_is_bool {
+          FuzzOutcome.Crashed("fuzz_target returned false (invariant violation)".to_string())
+        } else {
+          FuzzOutcome.Passed(st.steps)
+        }
+      }
+      Ok(_) => FuzzOutcome.Passed(st.steps)
+      Err(StTrap(msg, pos_opt)) => FuzzOutcome.Crashed(format_trap_reason(msg, pos_opt))
+      Err(StExit(code)) => {
+        if code == 0 {
+          FuzzOutcome.Passed(st.steps)
+        } else {
+          FuzzOutcome.Crashed(String { bytes: format(f"exited with non-zero status {code}") })
+        }
+      }
+      Err(StFatal(msg)) => FuzzOutcome.Crashed(String { bytes: format(f"fatal: {msg}") })
+      Err(StSimtYield) => {
+        FuzzOutcome.Crashed("unexpected SIMT collective yield in CPU fuzz target".to_string())
+      }
+      Err(StOverflow(_)) => {
+        FuzzOutcome.Crashed("stack overflow (recursion depth limit exceeded)".to_string())
+      }
+      Err(StStepLimit) => {
+        FuzzOutcome.Crashed("step limit exceeded (possible infinite loop)".to_string())
+      }
+      Err(StInternal(msg)) => FuzzOutcome.Crashed(String { bytes: format(f"internal: {msg}") })
+    }
+  }
+
+  fn crash_reason(self, prog: L.Program, cand: Slice<u8>) -> String? ! Alloc {
+    match self.eval_one(prog, cand, SHRINK_STEP_LIMIT) {
+      Crashed(msg) => Some(msg)
+      Passed(_) => None
+    }
+  }
+
+  fn shrink_bytes(
+    self,
+    prog: L.Program,
+    own init: Vec<u8>,
+    own init_reason: String,
+    init_probes: usize,
+  ) -> ShrinkResult ! Alloc {
+    var best = init
+    var best_reason = init_reason
+    var probes = init_probes
+    let blen = best.len
+    for idx in 0..blen {
+      if probes < MAX_SHRINK_PROBES and idx < best.len {
+        let orig = best[idx]
+        var cands: Vec<u8> = Vec.with_capacity(4)
+        if orig != 0 { cands.push(0) }
+        if orig > b'a' { cands.push(b'a') }
+        if orig > 1 { cands.push(orig / 2) }
+        if orig > 1 { cands.push(orig - 1) }
+        var improved = false
+        for elem in cands {
+          if not improved and probes < MAX_SHRINK_PROBES {
+            var cand = Vec.from_slice(best)
+            if idx < cand.len {
+              cand[idx] = elem
+              probes = probes + 1
+              if let Some(r) = self.crash_reason(prog, cand) {
+                best = cand
+                best_reason = r
+                improved = true
+              }
+            }
+          }
+        }
+      }
+    }
+    ShrinkResult { input: best, reason: best_reason, probes }
+  }
+
+  fn shrink(
+    self,
+    prog: L.Program,
+    init: Slice<u8>,
+    own init_reason: String,
+  ) -> ShrinkResult ! Alloc {
+    var best = Vec.from_slice(init)
+    var best_reason = init_reason
+    var probes: usize = 0
+    if not best.is_empty {
+      probes = probes + 1
+      let empty: [u8; 0] = []
+      if let Some(r) = self.crash_reason(prog, empty) {
+        return ShrinkResult { input: Vec.new(), reason: r, probes }
+      }
+    }
+    var chunk: usize = if best.len >= 2 { best.len / 2 } else { 1 }
+    var outer_fuel: usize = MAX_SHRINK_PROBES + 128
+    while outer_fuel > 0 and chunk >= 1 and best.len > 1 and probes < MAX_SHRINK_PROBES
+        decreases outer_fuel {
+      outer_fuel = outer_fuel - 1
+      var shrunk_any = false
+      var pos: usize = 0
+      var inner_fuel: usize = MAX_SHRINK_PROBES + 2
+      while inner_fuel > 0 and pos < best.len and probes < MAX_SHRINK_PROBES
+          decreases inner_fuel {
+        inner_fuel = inner_fuel - 1
+        let end_p = if chunk <= best.len - pos { pos + chunk } else { best.len }
+        if end_p > pos and end_p - pos < best.len {
+          let cand = remove_range(best, pos, end_p)
+          probes = probes + 1
+          if let Some(r) = self.crash_reason(prog, cand) {
+            best = cand
+            best_reason = r
+            shrunk_any = true
+          } else {
+            pos = end_p
+          }
+        } else {
+          pos = best.len
+        }
+      }
+      if not shrunk_any {
+        chunk = if chunk == 1 { 0 } else { chunk / 2 }
+      } else if chunk > best.len / 2 and best.len >= 2 {
+        chunk = best.len / 2
+      }
+    }
+    self.shrink_bytes(prog, best, best_reason, probes)
+  }
+}
+
+fn render_crash_report(
+  target_name: Slice<u8>,
+  run_idx: usize,
+  seed: u64,
+  dt_ms: u64,
+  orig_len: usize,
+  shrunk: ShrinkResult,
+  repro_path: String,
+  digest: Slice<u8>,
+  wrote_ok: bool,
+  color: bool,
+) -> Vec<u8> ! Alloc
+  requires digest.len >= 16
+{
+  var rep: Vec<u8> = Vec.with_capacity(512)
+  rep = dr_tag_fail(rep, color)
+  rep.push(b' ')
+  rep = ansi_bytes(rep, color, "1", target_name)
+  Vec.write(&rep, f" crashed on run #{run_idx + 1}")
+  let fmeta = format(f"  (seed {seed}, {dt_ms} ms)")
+  rep = ansi_bytes(rep, color, "2", fmeta)
+  Vec.write(&rep, f"\n  ")
+  rep = ansi_dim(rep, color, "reason  ")
+  rep.extend_from_slice(shrunk.reason.as_bytes)
+  Vec.write(&rep, f"\n  ")
+  rep = ansi_dim(rep, color, "shrunk  ")
+  Vec.write(&rep, f"{orig_len} B -> {shrunk.input.len} B ({shrunk.probes} probes)\n  ")
+  rep = ansi_dim(rep, color, "hex     ")
+  rep.extend_from_slice(format_hex(shrunk.input, 32).as_bytes)
+  Vec.write(&rep, f"\n  ")
+  rep = ansi_dim(rep, color, "ascii   ")
+  rep.extend_from_slice(format_ascii(shrunk.input, 48).as_bytes)
+  Vec.write(&rep, f"\n  ")
+  rep = ansi_dim(rep, color, "repro   ")
+  if wrote_ok {
+    rep.extend_from_slice(repro_path.as_bytes)
+    Vec.write(&rep, f"  ")
+    let smeta = format(f"(sha256:{digest[0..16]})")
+    rep = ansi_bytes(rep, color, "2", smeta)
+    rep.push(b'\n')
+  } else {
+    Vec.write(&rep, f"(could not write reproducer file)\n")
+  }
+  rep
+}
+
+fn render_ok_report(
+  target_name: Slice<u8>,
+  total_runs: usize,
+  corpus_len: usize,
+  seed: u64,
+  dt_ms: u64,
+  color: bool,
+) -> Vec<u8> ! Alloc {
+  let denom: u64 = if dt_ms == 0 { 1 } else { dt_ms }
+  let rate: u64 = (total_runs as u64) *% 1000 / denom
+  var out: Vec<u8> = Vec.with_capacity(256)
+  out = dr_tag_ok(out, color)
+  out.push(b' ')
+  out = ansi_bytes(out, color, "1", target_name)
+  let meta = format(
+    f"  {total_runs} runs, 0 crashes  (corpus {corpus_len}, seed {seed}, {dt_ms} ms, {rate} exec/s)",
+  )
+  out = ansi_bytes(out, color, "2", meta)
+  out.push(b'\n')
+  out
+}
+
+/// Run the deterministic in-process mutation fuzzer for `godel fuzz` and return an exit status (`0`
+/// on pass, `1` on crash or target error).
+pub fn run_cli_fuzz(
+  prog: L.Program,
+  file_label: Vec<u8>,
+  target_name: Vec<u8>,
+  runs: usize,
+  seed: u64,
+  max_len: usize,
+  out_path_opt: Vec<u8>?,
+  color: bool,
+) -> i32 ! {IO, Alloc, Clock} {
+  let target = match FuzzTarget.resolve(prog, file_label, target_name) {
+    Ok(t) => t
+    Err(err) => {
+      let help_bytes = match err.help {
+        Some(h) => Some(h.into_bytes)
+        None => None
+      }
+      let em = render_cli_error(err.message.into_bytes, help_bytes, None, color)
+      eprint_bytes(em)
+      return 1
+    }
+  }
+  let t0 = now_ms()
+  var rng = Rng.from_seed(seed)
+  let seeds = seed_corpus(max_len)
+  var corpus: Vec<Vec<u8>> = Vec.new()
+  var seen_buckets: Vec<u64> = Vec.new()
+  let total_runs = if runs == 0 { 1 } else { runs }
+  for run_i in 0..total_runs {
+    let inp: Vec<u8> = if run_i < seeds.len {
+      Vec.from_slice(seeds[run_i])
+    } else {
+      mutate(&rng, corpus, max_len)
+    }
+    match target.eval_one(prog, inp, EVAL_STEP_LIMIT) {
+      Passed(steps) => {
+        let bucket = steps / 4
+        if corpus.len < MAX_CORPUS_LEN and (corpus.len < 16 or not seen_buckets.contains(bucket)) {
+          seen_buckets.push(bucket)
+          corpus.push(inp)
+        }
+      }
+      Crashed(reason) => {
+        let shrunk = target.shrink(prog, inp, reason)
+        let dt_ms = now_ms() -% t0
+        let digest = Sha256.hash_hex_bytes(shrunk.input)
+        let repro_path = match out_path_opt {
+          Some(p) => String.from_bytes(p)
+          None => String { bytes: format(f"fuzz-crash-{digest[0..12]}.bin") }
+        }
+        let wrote_ok = Fs.write(repro_path.as_bytes, shrunk.input) is Ok(_)
+        let rep = render_crash_report(
+          target_name,
+          run_i,
+          seed,
+          dt_ms,
+          inp.len,
+          shrunk,
+          repro_path,
+          digest,
+          wrote_ok,
+          color,
+        )
+        eprint_bytes(rep)
+        return 1
+      }
+    }
+  }
+  let dt_ms = now_ms() -% t0
+  let ok_rep = render_ok_report(target_name, total_runs, corpus.len, seed, dt_ms, color)
+  print_bytes(ok_rep)
+  0
+}
+
+test "format_hex and format_ascii handle empty, escapes, and truncation" {
+  let empty: [u8; 0] = []
+  assert_eq(format_hex(empty, 8), "".to_string())
+  assert_eq(format_ascii(empty, 8), "\"\"".to_string())
+  let sample: [u8; 6] = [0x00, b'A', b'\n', b'"', b'\\', 0xff]
+  assert_eq(format_hex(sample, 6), "00 41 0a 22 5c ff".to_string())
+  assert_eq(format_hex(sample, 2), "00 41 ...".to_string())
+  assert_eq(format_ascii(sample, 6), "\"\\x00A\\n\\\"\\\\\\xff\"".to_string())
+  assert_eq(format_ascii(sample, 2), "\"\\x00A...\"".to_string())
+}
+
+test "normalize_target_name, remove_range, and insert_byte preserve boundaries" {
+  let norm = normalize_target_name("app.fuzz_target".as_bytes)
+  assert_eq(norm.eq("app_fuzz_target".as_bytes), true)
+  let src = "abcdef".as_bytes
+  assert_eq(remove_range(src, 2, 4).eq("abef".as_bytes), true)
+  assert_eq(remove_range(src, 0, 6).eq("".as_bytes), true)
+  assert_eq(remove_range(src, 4, 2).eq("abcdef".as_bytes), true)
+  assert_eq(remove_range(src, 3, 99).eq("abc".as_bytes), true)
+  assert_eq(insert_byte("ac".as_bytes, 1, b'b').eq("abc".as_bytes), true)
+}
+
+test "ParamKind.from_ty classifies supported and rejected types" {
+  assert_eq(ParamKind.from_ty(L.Ty.TySlice(L.Ty.TyInt(L.IntTy.TU8))), Some(ParamKind.SliceU8))
+  assert_eq(ParamKind.from_ty(L.Ty.TyVec(L.Ty.TyInt(L.IntTy.TU8))), Some(ParamKind.VecU8))
+  assert_eq(ParamKind.from_ty(L.Ty.TyStr), Some(ParamKind.Str))
+  assert_eq(ParamKind.from_ty(L.Ty.TyBool), None)
+  assert_eq(ParamKind.from_ty(L.Ty.TySlice(L.Ty.TyInt(L.IntTy.TU32))), None)
+}
+
+test "seed_corpus and mutate are deterministic and respect max_len" {
+  let empty_seeds = seed_corpus(0)
+  assert empty_seeds.all(s => s.len == 0)
+  let seeds = seed_corpus(12)
+  assert seeds.len > 10 and seeds.all(s => s.len <= 12)
+  var rng1 = Rng.from_seed(42)
+  var rng2 = Rng.from_seed(42)
+  let m1 = mutate(&rng1, seeds, 12)
+  let m2 = mutate(&rng2, seeds, 12)
+  assert_eq(m1.eq(m2), true)
+  assert m1.len <= 12
+  let no_corpus: Vec<Vec<u8>> = Vec.new()
+  assert_eq(mutate(&rng1, no_corpus, 12).len, 0)
+}
+
+test "FuzzTarget.resolve, eval_one, and shrink handle valid, crashing, and invalid targets" {
+  let mk = (name: str, pty: L.Ty, ret: L.Ty, lit: L.Lit) => {
+    var vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+    vars.elems.push({ name: b"arg".to_vec(), ty: pty })
+    var params: Vec<L.Param> = Vec.new()
+    params.push({ v: Id.of(0), mode: L.Mode.MRead })
+    let body: L.Block = { stmts: Vec.new(), term: L.Term.TRet(L.Atom.ALit(lit)) }
+    let f: L.Function =
+      { name: Vec.from_slice(name.as_bytes), params, ret, vars, labels: Vec.new(), body }
+    f
+  }
+  var fns: IndexVec<L.FnTag, L.Function> = { elems: Vec.new() }
+  fns
+    .elems
+    .push(
+      mk(
+        "demo_fuzz_target",
+        L.Ty.TySlice(L.Ty.TyInt(L.IntTy.TU8)),
+        L.Ty.TyBool,
+        L.Lit.LitBool(true),
+      ),
+    )
+  fns.elems.push(mk("always_fail", L.Ty.TyStr, L.Ty.TyBool, L.Lit.LitBool(false)))
+  fns.elems.push(mk("bad_ty", L.Ty.TyInt(L.IntTy.TU64), L.Ty.TyUnit, L.Lit.LitUnit))
+  let prog: L.Program = {
+    files: Vec.new(),
+    types: { elems: Vec.new() },
+    statics: { elems: Vec.new() },
+    fns,
+    proved: None,
+  }
+  assert_ok(FuzzTarget.resolve(prog, "demo.gl".as_bytes, "fuzz_target".as_bytes))
+  assert_ok(FuzzTarget.resolve(prog, "demo.gl".as_bytes, "demo.fuzz_target".as_bytes))
+  assert_err(FuzzTarget.resolve(prog, "demo.gl".as_bytes, "missing".as_bytes))
+  assert_err(FuzzTarget.resolve(prog, "demo.gl".as_bytes, "bad_ty".as_bytes))
+  if let Ok(t_ok) = FuzzTarget.resolve(prog, "demo.gl".as_bytes, "fuzz_target".as_bytes) {
+    assert t_ok.eval_one(prog, "abc".as_bytes, 1000) is Passed(_)
+  } else {
+    assert false
+  }
+  if let Ok(t_fail) = FuzzTarget.resolve(prog, "demo.gl".as_bytes, "always_fail".as_bytes) {
+    let shr = t_fail.shrink(prog, "hello".as_bytes, "init".to_string())
+    assert_eq(shr.input.len, 0)
+  } else {
+    assert false
+  }
+}

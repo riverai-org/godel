@@ -1,0 +1,1445 @@
+//! Persistent in-memory workspace state, configuration enums, O(1) file/action
+//!
+//! caches, and execution summaries for `gmk`.
+//!
+//! `BzlServerState` stores `statx`-memoized file digests in `HashMap<String, FileMeta>`
+//! and RAM action-cache entries in `HashMap<AcDigestKey, BzlActionResult>`, replacing
+//! O(N) linear scans with O(1) expected lookups across incremental daemon builds.
+module gbuild.state
+import std.env.{Env}
+import std.format.{format}
+import std.gbuild.{Alloc, Env, IO, OptMode, TargetArch, TargetOs}
+import std.hashmap.{HashMap}
+import std.indexmap.{IndexSet}
+import std.io.{IO}
+import std.ord.{Hash.bytes}
+import std.process.{Command}
+import std.seq
+import std.slice.*
+import std.sort.{Vec.sort_by}
+import std.string.*
+import std.sys.{Sys}
+import gbuild.cas.{
+  BzlStagedInput,
+  bzl_hash_bytes,
+  bzl_hex_encode32,
+  bzl_join_path,
+  bzl_join_str,
+  bzl_read_all_file,
+  bzl_write_atomic,
+  get_bytes,
+  has,
+  put_file,
+}
+import gbuild.deps.{bzl_find_substr, bzl_scan_gl_header}
+import gbuild.label.{BzlLabel, LtoMode, bzl_format_label}
+import gbuild.remote_auth.{gmk_client_token_from_env, gmk_load_token_source}
+import gbuild.remote_exec.{gmk_discover_sysroot}
+import gbuild.remote_wire.{
+  BzlActionResult,
+  RemoteErr,
+  gmk_host_platform_name,
+  rem_get_digest,
+  rem_get_string,
+  rem_get_u32,
+  rem_get_u64,
+  rem_get_u8,
+  rem_put_bytes,
+  rem_put_digest,
+  rem_put_u32,
+  rem_put_u64,
+  rem_put_u8,
+  rem_trim_ws,
+}
+import gbuild.scc_graph.{bzl_is_gl_rel}
+import gbuild.target.{BzlPackage, BzlWsCache, bzl_ws_cache_new}
+import gbuild.toolchain.{GmkStatMeta, gmk_stat_meta}
+import godelc.cli.diag_render.{ansi_str, dr_badge_bytes}
+import godelc.cli.doc.{DocCache, doc_cache_new}
+
+/// Local nominal wrapper around 32-byte BLAKE3 action digests for coherent `HashMap` keying.
+pub struct AcDigestKey {
+  bytes: [u8; 32]
+} deriving(Copy, Eq)
+
+/// FxHash over 32-byte BLAKE3 action digests for O(1) `HashMap<AcDigestKey, _>` indexing.
+impl Hash<AcDigestKey> {
+  fn hash_into(h, d) = Hash.bytes(h, d.bytes)
+  fn hash(d) = Hash.bytes(0, d.bytes)
+}
+
+/// Output blob download policy for remote execution (`--remote-download`).
+pub enum RemoteDownloadMode {
+  TopLevel
+  Minimal
+  All
+} deriving(Copy, Eq, Clone, Show)
+
+impl RemoteDownloadMode {
+  /// Parse a `--remote-download=` mode string (`all`, `toplevel`, `minimal`).
+  pub fn parse(val: String) -> Result<RemoteDownloadMode, String> ! Alloc {
+    if val.eq_str("toplevel") {
+      Ok(RemoteDownloadMode.TopLevel)
+    } else if val.eq_str("minimal") {
+      Ok(RemoteDownloadMode.Minimal)
+    } else if val.eq_str("all") {
+      Ok(RemoteDownloadMode.All)
+    } else {
+      Err(String {
+        bytes: format(
+          f"invalid --remote-download value '{val}' (expected toplevel, minimal, or all)",
+        ),
+      })
+    }
+  }
+
+  /// Return `true` if outputs should be downloaded locally for `is_toplevel`.
+  pub fn want_download(self, is_toplevel: bool) -> bool
+    ensures all_dl: self == RemoteDownloadMode.All ==> result
+    ensures min_no_dl: self == RemoteDownloadMode.Minimal ==> not result
+    ensures top_exact: self == RemoteDownloadMode.TopLevel ==> result == is_toplevel
+  {
+    match self {
+      RemoteDownloadMode.All => true
+      RemoteDownloadMode.Minimal => false
+      RemoteDownloadMode.TopLevel => is_toplevel
+    }
+  }
+}
+
+/// Fine-grained module-SCC action scheduling mode (`--scc-actions` / `--no-scc-actions`).
+pub enum SccMode {
+  Auto
+  ForceOn
+  ForceOff
+} deriving(Copy, Eq, Clone, Show)
+
+/// Return the host operating system as a `std.build.TargetOs`.
+pub fn host_target_os() -> TargetOs {
+  if Sys.is_darwin() { TargetOs.MacOs } else { TargetOs.Linux }
+}
+
+/// Convert `TargetOs` to the numeric OS code used by `gmk.graph` `select()` (`0 = Linux`,
+/// `1 = MacOs`).
+pub fn target_os_code(os: TargetOs) -> u32 {
+  match os {
+    TargetOs.Linux => 0
+    TargetOs.MacOs => 1
+  }
+}
+
+/// Return the host CPU architecture as a `std.build.TargetArch`.
+pub fn host_target_arch() -> TargetArch {
+  if Sys.is_x86_64() { TargetArch.X86_64 } else { TargetArch.Aarch64 }
+}
+
+/// Convert `TargetArch` to the numeric architecture code used by `gmk.graph` (`0 = aarch64`,
+/// `1 = x86_64`).
+pub fn target_arch_code(arch: TargetArch) -> u32 {
+  match arch {
+    TargetArch.Aarch64 => 0
+    TargetArch.X86_64 => 1
+  }
+}
+
+/// Convert `OptMode` to the numeric profile code expected by `gmk.graph` (`0 = Debug`, `1 = Fast`,
+/// `2 = Release`).
+pub fn opt_mode_code(mode: OptMode) -> u32 {
+  match mode {
+    OptMode.Debug => 0
+    OptMode.Fast => 1
+    OptMode.Release => 2
+  }
+}
+
+/// Human-readable profile label for the `Finished` summary banner.
+pub fn opt_mode_banner_label(mode: OptMode, check_only: bool) -> str {
+  if check_only {
+    "checked"
+  } else if mode is OptMode.Release {
+    "release [optimized]"
+  } else {
+    "dev [debug]"
+  }
+}
+
+/// Per-wave pipe status line emission mode for SCC actions.
+pub enum WaveEmitKind {
+  Silent
+  Compile
+  Prove
+  Check
+} deriving(Copy, Eq, Clone, Show)
+
+/// Pure target-kind bijection (`0=aarch64-linux`, `1=x86_64-linux`, `2=aarch64-apple-darwin`,
+/// `3=x86_64-apple-darwin`).
+pub spec fn target_id_spec(os: TargetOs, arch: TargetArch) -> Nat {
+  match os {
+    TargetOs.MacOs => {
+      match arch {
+        TargetArch.Aarch64 => 2
+        TargetArch.X86_64 => 3
+      }
+    }
+    TargetOs.Linux => {
+      match arch {
+        TargetArch.Aarch64 => 0
+        TargetArch.X86_64 => 1
+      }
+    }
+  }
+}
+
+/// Darwin cross-targets never alias Linux ELF target IDs (`0` or `1`).
+pub theorem darwin_target_distinct_from_linux(arch: TargetArch)
+  ensures distinct_a64: target_id_spec(TargetOs.MacOs, arch) != 0
+  ensures distinct_x64: target_id_spec(TargetOs.MacOs, arch) != 1
+{
+  let _s = target_id_spec(TargetOs.MacOs, arch)
+  reveal target_id_spec
+  match arch {
+    TargetArch.Aarch64 => ()
+    TargetArch.X86_64 => ()
+  }
+}
+
+/// Canonical compiler target triple for `(os, arch)`.
+pub fn target_triple(os: TargetOs, arch: TargetArch) -> str {
+  match os {
+    TargetOs.MacOs => {
+      match arch {
+        TargetArch.Aarch64 => "aarch64-apple-darwin"
+        TargetArch.X86_64 => "x86_64-apple-darwin"
+      }
+    }
+    TargetOs.Linux => {
+      match arch {
+        TargetArch.Aarch64 => "aarch64-linux"
+        TargetArch.X86_64 => "x86_64-linux"
+      }
+    }
+  }
+}
+
+/// Build the SCC object cache configuration tag distinguishing debug/release, checked/unchecked,
+/// target, and LTO.
+pub fn scc_obj_cfg_tag(
+  release_mode: bool,
+  unchecked_mode: bool,
+  os: TargetOs,
+  arch: TargetArch,
+  eff_lto: LtoMode,
+) -> String ! Alloc {
+  let prof = if release_mode { "rel" } else { "dbg" }
+  let chk = if unchecked_mode { "unchk" } else { "chk" }
+  let triple = target_triple(os, arch)
+  let lto_suf = if release_mode and eff_lto is LtoMode.Disabled {
+    "_lto_none"
+  } else if not release_mode and eff_lto is LtoMode.Thin {
+    "_lto_thin"
+  } else {
+    ""
+  }
+  String { bytes: format(f"{prof}_{chk}_{triple}{lto_suf}") }
+}
+
+/// Return `true` iff `err` represents a remote transport/DNS/5xx failure eligible for local
+/// fallback.
+pub fn is_remote_network_err(err: String) -> bool ! Alloc {
+  RemoteErr.classify(err.as_bytes).is_retryable()
+}
+
+/// Resolve the effective remote auth token (`--remote-token` CLI flag with `GMK_REMOTE_TOKEN`
+/// fallback).
+pub fn effective_remote_token(cli_token: String) -> String ! {IO, Alloc} {
+  if not cli_token.is_empty {
+    return gmk_load_token_source(cli_token.as_bytes)
+  }
+  gmk_client_token_from_env()
+}
+
+/// Resolve the optional `GBUILD_REMOTE` (fallback `GMK_REMOTE`) environment endpoint.
+pub fn env_remote_endpoint() -> String ! {IO, Alloc} {
+  if let Some(v) = Env.get_var("GBUILD_REMOTE") {
+    let t = rem_trim_ws(v)
+    if t.len > 0 {
+      return String.from_bytes(t)
+    }
+  }
+  if let Some(v) = Env.get_var("GMK_REMOTE") {
+    String.from_bytes(rem_trim_ws(v))
+  } else {
+    String.new()
+  }
+}
+
+/// `statx`-memoized file metadata (including inode) and BLAKE3 digest stored in
+/// `BzlServerState.file_cache`.
+pub struct FileMeta {
+  ino: u64
+  size: u64
+  mtime_sec: i64
+  mtime_nsec: u32
+  is_exec: bool
+  digest: [u8; 32]
+} deriving(Copy, Eq, Clone)
+
+impl FileMeta {
+  fn matches_stat(self, meta: GmkStatMeta, check_exec: bool) -> bool {
+    self.ino == meta.ino and
+      self.size == meta.size and
+        self.mtime_sec == meta.mtime_sec and
+          self.mtime_nsec == meta.mtime_nsec and (not check_exec or self.is_exec == meta.is_exec)
+  }
+}
+
+/// Compiler capability bit: basic SCC actions (`emit-rmeta`, `compile-scc`, `prove-scc`,
+/// `link-objs`).
+@[allow(unused_pub)]
+pub const SCC_CAP_BASIC: u32 = 1
+
+/// Compiler capability bit: combined `compile-scc --emit-rmeta <out.grmeta>` single-invocation
+/// target batching.
+pub const SCC_CAP_COMBINED_RMETA: u32 = 2
+
+/// Compiler capability bit: `emit-rmeta --batch-thin` per-module thin-LTO body retention across
+/// multi-SCC target batches.
+pub const SCC_CAP_EMIT_RMETA_BATCH_THIN: u32 = 4
+
+/// Disk-persisted tool stat entry (`GTCS02`) avoiding re-hashing 18 MB binaries and re-spawning
+/// `--help`.
+pub struct TcStatCacheEntry {
+  path: String
+  ino: u64
+  size: u64
+  mtime_sec: i64
+  mtime_nsec: u32
+  is_exec: bool
+  has_hash: bool
+  digest: [u8; 32]
+  has_scc_probe: bool
+  scc_supported: bool
+  scc_caps: u32
+} deriving(Eq, Clone)
+
+impl TcStatCacheEntry {
+  fn matches(self, path: String, meta: GmkStatMeta) -> bool {
+    self.path.eq(path) and
+      self.ino == meta.ino and
+        self.size == meta.size and
+          self.mtime_sec == meta.mtime_sec and self.mtime_nsec == meta.mtime_nsec
+  }
+}
+
+fn tc_stat_cache_path(cas_root: String) -> String ! {IO, Alloc} {
+  if let Some(gc) = Env.get_var("GODEL_CAS") {
+    if gc.len > 0 {
+      return bzl_join_str(String { bytes: gc }, "tc_stat_cache.bin")
+    }
+  }
+  bzl_join_str(cas_root, "tc_stat_cache.bin")
+}
+
+/// Encode `TcStatCacheEntry` list into `GTCS02` wire bytes.
+fn encode_tc_stat_cache(entries: Vec<TcStatCacheEntry>) -> Vec<u8> ! Alloc {
+  var buf = format(f"GTCS02")
+  rem_put_u32(&buf, entries.len as% u32)
+  for e in entries {
+    rem_put_bytes(&buf, e.path.as_bytes)
+    rem_put_u64(&buf, e.ino)
+    rem_put_u64(&buf, e.size)
+    rem_put_u64(&buf, e.mtime_sec as% u64)
+    rem_put_u32(&buf, e.mtime_nsec)
+    let fl: u8 = (if e.is_exec { 1 } else { 0 }) | (if e.has_hash { 2 } else { 0 }) |
+      (if e.has_scc_probe { 4 } else { 0 }) | (if e.scc_supported { 8 } else { 0 })
+    rem_put_u8(&buf, fl)
+    rem_put_digest(&buf, e.digest)
+    rem_put_u32(&buf, e.scc_caps)
+  }
+  buf
+}
+
+/// Decode `GTCS02` disk cache bytes back into `TcStatCacheEntry` records.
+fn decode_tc_stat_cache(raw: Slice<u8>) -> Vec<TcStatCacheEntry>? ! Alloc {
+  if not raw.starts_with("GTCS02".as_bytes) {
+    return None
+  }
+  var pos: usize = 6
+  let n = rem_get_u32(raw, &pos)? as usize
+  if n > 2048 {
+    return None
+  }
+  var out: Vec<TcStatCacheEntry> = Vec.with_capacity(n)
+  for _ in 0..n {
+    let path = rem_get_string(raw, &pos)?
+    let ino = rem_get_u64(raw, &pos)?
+    let size = rem_get_u64(raw, &pos)?
+    let msec_u = rem_get_u64(raw, &pos)?
+    let mnsec = rem_get_u32(raw, &pos)?
+    let fl = rem_get_u8(raw, &pos)?
+    let digest = rem_get_digest(raw, &pos)?
+    let scc_caps = rem_get_u32(raw, &pos)?
+    out.push(TcStatCacheEntry {
+      path,
+      ino,
+      size,
+      mtime_sec: msec_u as% i64,
+      mtime_nsec: mnsec,
+      is_exec: (fl & 1) != 0,
+      has_hash: (fl & 2) != 0,
+      digest,
+      has_scc_probe: (fl & 4) != 0,
+      scc_supported: (fl & 8) != 0,
+      scc_caps,
+    })
+  }
+  Some(out)
+}
+
+/// Persistent in-memory workspace state shared across incremental daemon requests.
+pub struct BzlServerState {
+  doc_cache: DocCache
+  ws_cache: BzlWsCache
+  pkg_cache: Vec<BzlPackage>
+  file_cache: HashMap<String, FileMeta>
+  ac_cache: HashMap<AcDigestKey, BzlActionResult>
+  req_seq: u64 = 0
+  scc_probe_path: String
+  scc_probe_ino: u64 = 0
+  scc_probe_size: u64 = 0
+  scc_probe_msec: i64 = 0
+  scc_probe_mnsec: u32 = 0
+  scc_probe_supported: bool = false
+  scc_probe_caps: u32 = 0
+  tc_disk_loaded: bool = false
+  tc_disk_path: String
+  tc_disk_entries: Vec<TcStatCacheEntry>
+  sysroot_dir: String
+  sysroot_cas_root: String
+  sysroot_digest: [u8; 32]
+  sysroot_inputs: Vec<BzlStagedInput>
+  sysroot_ready: bool = false
+}
+
+impl BzlServerState {
+  /// Create an empty persistent workspace server state.
+  pub fn new() -> BzlServerState ! {IO, Alloc} {
+    BzlServerState {
+      doc_cache: doc_cache_new(),
+      ws_cache: bzl_ws_cache_new(),
+      pkg_cache: Vec.new(),
+      file_cache: HashMap.new(),
+      ac_cache: HashMap.new(),
+      scc_probe_path: String.new(),
+      tc_disk_path: String.new(),
+      tc_disk_entries: Vec.new(),
+      sysroot_dir: String.new(),
+      sysroot_cas_root: String.new(),
+      sysroot_digest: [0; 32],
+      sysroot_inputs: Vec.new(),
+      ..
+    }
+  }
+
+  @[allow(loop_clone)]
+  fn ensure_tc_disk_loaded(mut self, cas_root: String) ! {IO, Alloc} {
+    if cas_root.is_empty {
+      return ()
+    }
+    let cp = tc_stat_cache_path(cas_root)
+    if self.tc_disk_loaded and self.tc_disk_path.eq(cp) {
+      return ()
+    }
+    self.tc_disk_path = cp.clone()
+    self.tc_disk_loaded = true
+    self.tc_disk_entries = Vec.new()
+    if let Some(raw) = bzl_read_all_file(cp) {
+      if let Some(es) = decode_tc_stat_cache(raw) {
+        self.tc_disk_entries = es
+        for e in self.tc_disk_entries {
+          if e.has_hash {
+            let fm = FileMeta {
+              ino: e.ino,
+              size: e.size,
+              mtime_sec: e.mtime_sec,
+              mtime_nsec: e.mtime_nsec,
+              is_exec: e.is_exec,
+              digest: e.digest,
+            }
+            let _ = self.file_cache.insert(e.path.clone(), fm)
+          }
+        }
+      }
+    }
+  }
+
+  @[allow(loop_clone)]
+  fn upsert_tc_disk_entry(mut self, cas_root: String, own entry: TcStatCacheEntry) ! {IO, Alloc} {
+    if cas_root.is_empty {
+      return ()
+    }
+    self.ensure_tc_disk_loaded(cas_root)
+    var updated = false
+    for i in 0..self.tc_disk_entries.len {
+      if self.tc_disk_entries[i].path.eq(entry.path) {
+        let prev = self.tc_disk_entries[i]
+        let same_stat = prev.ino == entry.ino and
+          prev.size == entry.size and
+            prev.mtime_sec == entry.mtime_sec and prev.mtime_nsec == entry.mtime_nsec
+        let merged = TcStatCacheEntry {
+          path: entry.path.clone(),
+          ino: entry.ino,
+          size: entry.size,
+          mtime_sec: entry.mtime_sec,
+          mtime_nsec: entry.mtime_nsec,
+          is_exec: entry.is_exec,
+          has_hash: entry.has_hash or same_stat and prev.has_hash,
+          digest: if entry.has_hash {
+            entry.digest
+          } else if same_stat {
+            prev.digest
+          } else {
+            [0; 32]
+          },
+          has_scc_probe: entry.has_scc_probe or same_stat and prev.has_scc_probe,
+          scc_supported: if entry.has_scc_probe {
+            entry.scc_supported
+          } else if same_stat {
+            prev.scc_supported
+          } else {
+            false
+          },
+          scc_caps: if entry.has_scc_probe {
+            entry.scc_caps
+          } else if same_stat {
+            prev.scc_caps
+          } else {
+            0
+          },
+        }
+        self.tc_disk_entries[i] = merged
+        updated = true
+        break
+      }
+    }
+    if not updated {
+      if self.tc_disk_entries.len >= 512 {
+        self.tc_disk_entries = Vec.new()
+      }
+      self.tc_disk_entries.push(entry)
+    }
+    let enc = encode_tc_stat_cache(self.tc_disk_entries)
+    let _ = bzl_write_atomic(self.tc_disk_path, enc, false)
+  }
+
+  /// Format a concise one-line status summary for `gmk daemon status`.
+  pub fn format_daemon_status(self) -> String ! Alloc {
+    let np = self.pkg_cache.len
+    let nf = self.file_cache.len
+    let na = self.ac_cache.len
+    String { bytes: format(f"running  packages={np}  files_in_ram={nf}  actions_in_ram={na}") }
+  }
+
+  /// Probe compiler SCC support and capability bits (`SCC_CAP_BASIC`, `SCC_CAP_COMBINED_RMETA`),
+  /// backed by both RAM and `$GODEL_CAS/tc_stat_cache.bin`.
+  @[allow(loop_clone)]
+  pub fn probe_godel_scc_support_ex(
+    mut self,
+    cas_root: String,
+    godel_bin: String,
+    scc_mode: SccMode,
+  ) -> (bool, u32) ! {IO, Alloc} {
+    if let SccMode.ForceOff = scc_mode {
+      return (false, 0)
+    }
+    if not scc_mode is SccMode.ForceOn {
+      let env_scc = match Env.get_var("GBUILD_SCC_ACTIONS") {
+        Some(v) => if v.len > 0 { Some(v) } else { Env.get_var("GMK_SCC_ACTIONS") }
+        None => Env.get_var("GMK_SCC_ACTIONS")
+      }
+      if let Some(v) = env_scc {
+        if v.eq("0".as_bytes) or v.eq("false".as_bytes) {
+          return (false, 0)
+        }
+      }
+    }
+    let env_scc2 = match Env.get_var("GBUILD_SCC_ACTIONS") {
+      Some(v) => if v.len > 0 { Some(v) } else { Env.get_var("GMK_SCC_ACTIONS") }
+      None => Env.get_var("GMK_SCC_ACTIONS")
+    }
+    let force_on = scc_mode is SccMode.ForceOn or
+      (match env_scc2 {
+        Some(v) => v.eq("1".as_bytes) or v.eq("true".as_bytes)
+        None => false
+      })
+    if godel_bin.is_empty {
+      return (force_on, if force_on { SCC_CAP_BASIC } else { 0 })
+    }
+    let Some(meta) = gmk_stat_meta(godel_bin.as_bytes) else {
+      return (force_on, if force_on { SCC_CAP_BASIC } else { 0 })
+    }
+    if self.scc_probe_path.eq(godel_bin) and
+      self.scc_probe_ino == meta.ino and
+        self.scc_probe_size == meta.size and
+          self.scc_probe_msec == meta.mtime_sec and self.scc_probe_mnsec == meta.mtime_nsec {
+      return (force_on or self.scc_probe_supported, self.scc_probe_caps)
+    }
+    self.ensure_tc_disk_loaded(cas_root)
+    for e in self.tc_disk_entries {
+      if e.has_scc_probe and e.matches(godel_bin, meta) {
+        self.scc_probe_path = godel_bin.clone()
+        self.scc_probe_ino = meta.ino
+        self.scc_probe_size = meta.size
+        self.scc_probe_msec = meta.mtime_sec
+        self.scc_probe_mnsec = meta.mtime_nsec
+        self.scc_probe_supported = e.scc_supported
+        self.scc_probe_caps = e.scc_caps
+        return (force_on or e.scc_supported, e.scc_caps)
+      }
+    }
+    var supported = false
+    var caps: u32 = 0
+    if let Ok(po) = Command.new_bytes(godel_bin.as_bytes).arg("--help").output {
+      var comb = po.stdout
+      comb.extend_from_slice(po.stderr)
+      let reqs = ["emit-rmeta", "compile-scc", "prove-scc", "link-objs"]
+      supported = reqs.all(sub => bzl_find_substr(comb, sub.as_bytes) != None)
+    }
+    if supported {
+      caps = caps | SCC_CAP_BASIC
+      if let Ok(po2) = Command.new_bytes(godel_bin.as_bytes)
+        .arg("compile-scc")
+        .arg("--emit-rmeta")
+        .arg("")
+        .output {
+        var comb2 = po2.stdout
+        comb2.extend_from_slice(po2.stderr)
+        if bzl_find_substr(comb2, "missing required <scc.gl...>".as_bytes) != None {
+          caps = caps | SCC_CAP_COMBINED_RMETA
+        }
+      }
+      if let Ok(po3) = Command.new_bytes(godel_bin.as_bytes)
+        .arg("emit-rmeta")
+        .arg("--batch-thin")
+        .output {
+        var comb3 = po3.stdout
+        comb3.extend_from_slice(po3.stderr)
+        if bzl_find_substr(comb3, "missing required <scc.gl...>".as_bytes) != None {
+          caps = caps | SCC_CAP_EMIT_RMETA_BATCH_THIN
+        }
+      }
+    }
+    self.scc_probe_path = godel_bin.clone()
+    self.scc_probe_ino = meta.ino
+    self.scc_probe_size = meta.size
+    self.scc_probe_msec = meta.mtime_sec
+    self.scc_probe_mnsec = meta.mtime_nsec
+    self.scc_probe_supported = supported
+    self.scc_probe_caps = caps
+    self.upsert_tc_disk_entry(
+      cas_root,
+      TcStatCacheEntry {
+        path: godel_bin.clone(),
+        ino: meta.ino,
+        size: meta.size,
+        mtime_sec: meta.mtime_sec,
+        mtime_nsec: meta.mtime_nsec,
+        is_exec: meta.is_exec,
+        has_hash: false,
+        digest: [0; 32],
+        has_scc_probe: true,
+        scc_supported: supported,
+        scc_caps: caps,
+      },
+    )
+    (force_on or supported, caps)
+  }
+
+  /// Probe whether `godel_bin` supports SCC actions
+  /// (`emit-rmeta`/`compile-scc`/`prove-scc`/`link-objs`).
+  fn probe_godel_scc_support(mut self, godel_bin: String, scc_mode: SccMode) -> bool ! {IO, Alloc} {
+    let (ok, _) = self.probe_godel_scc_support_ex(String.new(), godel_bin, scc_mode)
+    ok
+  }
+
+  /// Hash a tool binary (`godel`, `gmk`, `cc`) with both RAM and `$GODEL_CAS/tc_stat_cache.bin`
+  /// caching.
+  @[allow(loop_clone)]
+  pub fn hash_tool_cached(
+    mut self,
+    cas_root: String,
+    full_path: String,
+  ) -> Result<([u8; 32], bool), String> ! {IO, Alloc} {
+    let Some(meta) = gmk_stat_meta(full_path.as_bytes) else {
+      return Err(String { bytes: format(f"missing tool binary {full_path}") })
+    }
+    if let Some(cached) = self.file_cache.get(full_path) {
+      if cached.matches_stat(meta, false) {
+        return Ok((cached.digest, cached.is_exec))
+      }
+    }
+    self.ensure_tc_disk_loaded(cas_root)
+    for e in self.tc_disk_entries {
+      if e.has_hash and e.matches(full_path, meta) {
+        let entry = FileMeta {
+          ino: meta.ino,
+          size: meta.size,
+          mtime_sec: meta.mtime_sec,
+          mtime_nsec: meta.mtime_nsec,
+          is_exec: e.is_exec,
+          digest: e.digest,
+        }
+        let _ = self.file_cache.insert(full_path.clone(), entry)
+        return Ok((e.digest, e.is_exec))
+      }
+    }
+    let Some(bs) = bzl_read_all_file(full_path) else {
+      return Err(String { bytes: format(f"cannot read tool binary {full_path}") })
+    }
+    let dg = bzl_hash_bytes(bs)
+    let entry = FileMeta {
+      ino: meta.ino,
+      size: meta.size,
+      mtime_sec: meta.mtime_sec,
+      mtime_nsec: meta.mtime_nsec,
+      is_exec: meta.is_exec,
+      digest: dg,
+    }
+    let _ = self.file_cache.insert(full_path.clone(), entry)
+    self.upsert_tc_disk_entry(
+      cas_root,
+      TcStatCacheEntry {
+        path: full_path.clone(),
+        ino: meta.ino,
+        size: meta.size,
+        mtime_sec: meta.mtime_sec,
+        mtime_nsec: meta.mtime_nsec,
+        is_exec: meta.is_exec,
+        has_hash: true,
+        digest: dg,
+        has_scc_probe: false,
+        scc_supported: false,
+        scc_caps: 0,
+      },
+    )
+    Ok((dg, meta.is_exec))
+  }
+
+  /// Hash a regular file with stat-validated RAM caching.
+  pub fn hash_file_cached(
+    mut self,
+    full_path: String,
+  ) -> Result<([u8; 32], bool), String> ! {IO, Alloc} {
+    self.hash_tool_cached(String.new(), full_path)
+  }
+
+  /// Ingest `full_path` into local CAS (skipping re-hash on matching `(ino, size, mtime)`).
+  pub fn ingest_file(
+    mut self,
+    cas_root: String,
+    full_path: String,
+  ) -> Result<([u8; 32], bool), String> ! {IO, Alloc} {
+    let Some(meta) = gmk_stat_meta(full_path.as_bytes) else {
+      return Err(String { bytes: format(f"missing input file '{full_path}'") })
+    }
+    if let Some(cached) = self.file_cache.get(full_path) {
+      if cached.matches_stat(meta, true) and has(cas_root, cached.digest) {
+        return Ok((cached.digest, meta.is_exec))
+      }
+    }
+    let (dg, ex) = put_file(cas_root, full_path)?
+    let entry = FileMeta {
+      ino: meta.ino,
+      size: meta.size,
+      mtime_sec: meta.mtime_sec,
+      mtime_nsec: meta.mtime_nsec,
+      is_exec: ex,
+      digest: dg,
+    }
+    let _ = self.file_cache.insert(full_path.clone(), entry)
+    Ok((dg, ex))
+  }
+
+  /// Look up a cached action result in RAM, optionally verifying its output blobs exist in
+  /// `cas_root`.
+  pub fn mem_ac_get(
+    self,
+    key: [u8; 32],
+    cas_root: String,
+    verify_blobs: bool,
+  ) -> BzlActionResult? ! {IO, Alloc} {
+    let Some(r) = self.ac_cache.get_clone(AcDigestKey { bytes: key }) else {
+      return None
+    }
+    if verify_blobs and not r.outputs.all(o => has(cas_root, o.digest)) {
+      return None
+    }
+    Some({ ...r, cached: true })
+  }
+
+  /// Insert a successful action result into the in-memory action cache.
+  pub fn mem_ac_put(mut self, key: [u8; 32], val: BzlActionResult) ! Alloc {
+    if val.status != 0 {
+      return ()
+    }
+    let _ = self.ac_cache.insert(AcDigestKey { bytes: key }, val.clone())
+  }
+
+  /// Discover and ingest the compiler sysroot (`std/` and `rt.gl`) into CAS, returning its staged
+  /// inputs and Merkle digest.
+  pub fn load_sysroot_inputs(
+    mut self,
+    cas_root: String,
+    godel_tc: String,
+    self_godel: String,
+  ) -> (Vec<BzlStagedInput>, [u8; 32], bool) ! {IO, Alloc} {
+    let Some(sys_dir) = gmk_discover_sysroot(godel_tc, self_godel) else {
+      return (Vec.new(), [0; 32], false)
+    }
+    if self.sysroot_ready and
+      self.sysroot_dir.eq(sys_dir) and
+        self.sysroot_cas_root.eq(cas_root) and
+          not self.sysroot_inputs.is_empty and has(cas_root, self.sysroot_inputs[0].digest) {
+      return (clone_staged_inputs(self.sysroot_inputs), self.sysroot_digest, true)
+    }
+    let core_rels = [
+      "std/prelude.gl", "std/classes.gl", "std/ord.gl", "std/option.gl", "std/tactics.gl",
+      "godelc/codegen/rt.gl",
+    ]
+    var ins: Vec<BzlStagedInput> = Vec.with_capacity(core_rels.len)
+    for rel in core_rels {
+      let full = bzl_join_str(sys_dir, rel)
+      if let Ok((dg, _)) = self.ingest_file(cas_root, full) {
+        push_staged_uniq(&ins, { rel_path: rel.to_string(), digest: dg, is_exec: false })
+      }
+    }
+    sort_staged_inputs(&ins)
+    if not inputs_have_full_sysroot(ins) {
+      return (Vec.new(), [0; 32], false)
+    }
+    var h_in = format(f"GSYS02")
+    for item in ins {
+      let rplen = item.rel_path.bytes.len
+      let hex = bzl_hex_encode32(item.digest)
+      h_in.write(f"|{rplen}:{item.rel_path}={hex}")
+    }
+    let sys_dg = bzl_hash_bytes(h_in)
+    self.sysroot_dir = sys_dir
+    self.sysroot_cas_root = cas_root.clone()
+    self.sysroot_digest = sys_dg
+    self.sysroot_inputs = clone_staged_inputs(ins)
+    self.sysroot_ready = true
+    (ins, sys_dg, true)
+  }
+
+  /// Stage any transitively imported `std.*` modules not already present in `all_gl`,
+  /// returning every host path ingested on-demand so callers can persist them in `GPREP02`.
+  @[allow(loop_clone)]
+  pub fn stage_missing_std_deps_tracked(
+    mut self,
+    cas_root: String,
+    mut all_gl: Vec<BzlStagedInput>,
+    tc_sysroot_inputs: Vec<BzlStagedInput>,
+  ) -> Vec<String> ! {IO, Alloc} {
+    var discovered_host_paths: Vec<String> = Vec.new()
+    if self.sysroot_dir.is_empty {
+      return discovered_host_paths
+    }
+    var present: IndexSet<String> = IndexSet.new()
+    @[allow(loop_clone)]
+    for item in all_gl {
+      let _ = present.insert(item.rel_path.clone())
+    }
+    @[allow(loop_clone)]
+    for item in tc_sysroot_inputs {
+      let _ = present.insert(item.rel_path.clone())
+    }
+    var queue: Vec<String> = Vec.new()
+    var q_seen: IndexSet<String> = IndexSet.new()
+    var seed_scans: Vec<BzlStagedInput> = Vec.with_capacity(all_gl.len +% tc_sysroot_inputs.len)
+    @[allow(loop_clone)]
+    for item in all_gl {
+      if bzl_is_gl_rel(item.rel_path) { seed_scans.push(item.clone()) }
+    }
+    @[allow(loop_clone)]
+    for item in tc_sysroot_inputs {
+      if bzl_is_gl_rel(item.rel_path) { seed_scans.push(item.clone()) }
+    }
+    for item in seed_scans {
+      if let Some(bs) = get_bytes(cas_root, item.digest) {
+        let hdr = bzl_scan_gl_header(bs, item.rel_path)
+        for imp in hdr.imports {
+          if imp.starts_with("std.") {
+            let rel_s = std_mod_imp_to_rel(imp)
+            if not present.contains(rel_s) and not q_seen.contains(rel_s) {
+              let _ = q_seen.insert(rel_s.clone())
+              queue.push(rel_s)
+            }
+          }
+        }
+      }
+    }
+    let implicit_seeds = ["std/io.gl", "std/string.gl", "std/result.gl"]
+    for is_s in implicit_seeds {
+      let srel = is_s.to_string()
+      if not present.contains(srel) and not q_seen.contains(srel) {
+        let _ = q_seen.insert(srel.clone())
+        queue.push(srel)
+      }
+    }
+    var head: usize = 0
+    for _ in 0..16384 {
+      let Some(rel_s) = if head < queue.len { Some(queue[head].clone()) } else { None } else {
+        break
+      }
+      head = head +% 1
+      if present.contains(rel_s) {
+        continue
+      }
+      let full = bzl_join_path(self.sysroot_dir, rel_s)
+      if let Ok((dg, _)) = self.ingest_file(cas_root, full) {
+        let _ = present.insert(rel_s.clone())
+        discovered_host_paths.push(full)
+        push_staged_uniq(&all_gl, { rel_path: rel_s.clone(), digest: dg, is_exec: false })
+        if rel_s.eq_str("std/slice.gl") {
+          let extra = ["std/vec.gl", "std/io.gl"]
+          for ex in extra {
+            let ex_s = ex.to_string()
+            if not present.contains(ex_s) and not q_seen.contains(ex_s) {
+              let _ = q_seen.insert(ex_s.clone())
+              queue.push(ex_s)
+            }
+          }
+        }
+        if let Some(bs) = get_bytes(cas_root, dg) {
+          let hdr = bzl_scan_gl_header(bs, rel_s)
+          for imp in hdr.imports {
+            if imp.starts_with("std.") {
+              let next_rel = std_mod_imp_to_rel(imp)
+              if not present.contains(next_rel) and not q_seen.contains(next_rel) {
+                let _ = q_seen.insert(next_rel.clone())
+                queue.push(next_rel)
+              }
+            }
+          }
+        }
+      }
+    }
+    discovered_host_paths
+  }
+
+  /// Stage any transitively imported `std.*` modules not already present in `all_gl`.
+  fn stage_missing_std_deps(
+    mut self,
+    cas_root: String,
+    mut all_gl: Vec<BzlStagedInput>,
+    tc_sysroot_inputs: Vec<BzlStagedInput>,
+  ) ! {IO, Alloc} {
+    let _ = self.stage_missing_std_deps_tracked(cas_root, &all_gl, tc_sysroot_inputs)
+  }
+}
+
+fn std_mod_imp_to_rel(imp: String) -> String ! Alloc {
+  if imp.eq_str("std.build") or imp.eq_str("std.gmk") {
+    return "std/gbuild.gl".to_string()
+  }
+  let ib = imp.as_bytes
+  var out = String.with_capacity(ib.len +% 3)
+  for c in ib {
+    out.push_byte(if c == b'.' { b'/' } else { c })
+  }
+  out.push_str(".gl")
+  out
+}
+
+/// Execution configuration passed to the graph wave scheduler and SCC executor.
+pub struct BzlExecOpts {
+  run_tests: bool = false
+  prove_only: bool = false
+  check_only: bool = false
+  release_mode: bool = false
+  no_cache: bool = false
+  jobs: usize = 8
+  target_os: TargetOs = TargetOs.Linux
+  target_arch: TargetArch = TargetArch.Aarch64
+  remote_ep: String
+  remote_dl_mode: RemoteDownloadMode = RemoteDownloadMode.TopLevel
+  remote_fallback_local: bool = true
+  remote_read_only: bool = false
+  remote_upload_local_results: bool = true
+  remote_token: String
+  scc_mode: SccMode = SccMode.Auto
+  lto_mode: LtoMode = LtoMode.Auto
+  slow_vc_ms: u64 = 500
+  quiet: bool = false
+  verbose: bool = false
+  color: bool = false
+  is_tty: bool = false
+  pipe_mod_lines: bool = false
+  stream_fd: i32 = -2
+}
+
+impl BzlExecOpts {
+  /// Return a deep clone of `self`.
+  pub fn clone_opts(self) -> BzlExecOpts ! Alloc {
+    BzlExecOpts {
+      run_tests: self.run_tests,
+      prove_only: self.prove_only,
+      check_only: self.check_only,
+      release_mode: self.release_mode,
+      no_cache: self.no_cache,
+      jobs: self.jobs,
+      target_os: self.target_os,
+      target_arch: self.target_arch,
+      remote_ep: self.remote_ep.clone(),
+      remote_dl_mode: self.remote_dl_mode,
+      remote_fallback_local: self.remote_fallback_local,
+      remote_read_only: self.remote_read_only,
+      remote_upload_local_results: self.remote_upload_local_results,
+      remote_token: self.remote_token.clone(),
+      scc_mode: self.scc_mode,
+      lto_mode: self.lto_mode,
+      slow_vc_ms: self.slow_vc_ms,
+      quiet: self.quiet,
+      verbose: self.verbose,
+      color: self.color,
+      is_tty: self.is_tty,
+      pipe_mod_lines: self.pipe_mod_lines,
+      stream_fd: self.stream_fd,
+    }
+  }
+
+  /// Return the configured remote auth token string.
+  pub fn remote_auth_token(self) -> String ! Alloc = self.remote_token.clone()
+
+  /// Return the canonical target triple (`<arch>-<os>`) for this build configuration.
+  pub fn target_triple(self) -> str = target_triple(self.target_os, self.target_arch)
+
+  /// Resolve the effective remote execution platform tag (`GBUILD_REMOTE_PLATFORM`,
+  /// `GMK_REMOTE_PLATFORM`, or host/target triple).
+  pub fn effective_remote_platform(self) -> String ! {IO, Alloc} {
+    if let Some(v) = Env.get_var("GBUILD_REMOTE_PLATFORM") {
+      let t = rem_trim_ws(v)
+      if t.len > 0 {
+        return String.from_bytes(t)
+      }
+    }
+    if let Some(v) = Env.get_var("GMK_REMOTE_PLATFORM") {
+      let t = rem_trim_ws(v)
+      if t.len > 0 {
+        return String.from_bytes(t)
+      }
+    }
+    match self.target_os {
+      TargetOs.Linux => {
+        match self.target_arch {
+          TargetArch.X86_64 => "linux-x86_64".to_string()
+          TargetArch.Aarch64 => "linux-arm64".to_string()
+        }
+      }
+      TargetOs.MacOs => gmk_host_platform_name().to_string()
+    }
+  }
+}
+
+/// Aggregated action, cache, test, and output summary produced by graph execution.
+pub struct BzlExecSummary {
+  ok: bool = true
+  built_count: usize = 0
+  cached_count: usize = 0
+  remote_count: usize = 0
+  tested_count: usize = 0
+  test_cached_count: usize = 0
+  primary_out_path: String
+  stdout_buf: Vec<u8>
+  stderr_buf: Vec<u8>
+}
+
+impl BzlExecSummary {
+  /// Total cached build and test actions in this run.
+  pub fn total_cached_actions(self) -> usize = self.cached_count +% self.test_cached_count
+
+  /// Total executed (non-cached) build and test actions in this run.
+  pub fn total_executed_actions(self) -> usize {
+    let test_exec = if self.tested_count >= self.test_cached_count {
+      self.tested_count - self.test_cached_count
+    } else {
+      0
+    }
+    self.built_count +% test_exec
+  }
+
+  /// Total actions (cached + executed) processed in this run.
+  pub fn total_actions(self) -> usize = self.total_cached_actions +% self.total_executed_actions
+
+  /// Format the concise `[gbuild] N actions (...) in Xs` summary line.
+  pub fn format_gmk_summary(self, elapsed_ms: u64) -> String ! Alloc {
+    let cached = self.total_cached_actions
+    let executed = self.total_executed_actions
+    let total = cached +% executed
+    let secs = format_elapsed_secs(elapsed_ms)
+    let noun = if total == 1 { "action" } else { "actions" }
+    String {
+      bytes: format(f"[gbuild] {total} {noun} ({cached} cached, {executed} executed) in {secs}\n"),
+    }
+  }
+
+  /// Format the `Finished <profile> target(s) [...] in Xs` completion banner.
+  pub fn format_finished_banner(
+    self,
+    profile: str,
+    is_test: bool,
+    elapsed_ms: u64,
+    color: bool,
+  ) -> String ! Alloc {
+    var line = dr_badge_bytes(Vec.with_capacity(128), color, "1;32", b"Finished")
+    let secs = format_elapsed_secs(elapsed_ms)
+    if is_test {
+      line.write(
+        f"{profile} target(s) [{self.built_count} built, {self.cached_count} cached, {self.tested_count} tests passed ({self.test_cached_count} cached)] in {secs}\n",
+      )
+    } else {
+      line.write(
+        f"{profile} target(s) [{self.built_count} built, {self.cached_count} cached] in {secs}\n",
+      )
+    }
+    String { bytes: line }
+  }
+
+  /// Format the `Verified target(s) [...] in Xs` proof completion banner.
+  pub fn format_verified_banner(self, elapsed_ms: u64, color: bool) -> String ! Alloc {
+    let tot_v = self.built_count +% self.cached_count
+    var line = dr_badge_bytes(Vec.with_capacity(128), color, "1;32", b"Verified")
+    let secs = format_elapsed_secs(elapsed_ms)
+    line.write(
+      f"{tot_v} target(s) [{self.built_count} built, {self.cached_count} cached] in {secs}\n",
+    )
+    String { bytes: line }
+  }
+}
+
+/// Format milliseconds as fixed two-decimal seconds (`X.XXs`).
+fn format_elapsed_secs(ms: u64) -> String ! Alloc {
+  let secs = ms / 1000
+  let csecs = ms % 1000 / 10
+  String { bytes: format(f"{secs}.{csecs:02}s") }
+}
+
+/// Return the sandbox-relative package directory for `lbl` (`external/<repo>/<pkg>` for external
+/// repos).
+pub fn sbx_pkg_dir(lbl: BzlLabel) -> String ! Alloc {
+  if lbl.repo.is_empty {
+    lbl.pkg.clone()
+  } else {
+    let base = bzl_join_path("external".to_string(), lbl.repo)
+    bzl_join_path(base, lbl.pkg)
+  }
+}
+
+/// Return the sandbox-relative output base path (`out/<pkg>/<name>`) for `lbl`.
+pub fn out_rel_base(lbl: BzlLabel) -> String ! Alloc {
+  let sp = sbx_pkg_dir(lbl)
+  let dir_p = bzl_join_path("out".to_string(), sp)
+  bzl_join_path(dir_p, lbl.name)
+}
+
+/// Append `item` to `ins` only if no entry with the same `rel_path` is already staged.
+pub fn push_staged_if_absent(mut ins: Vec<BzlStagedInput>, own item: BzlStagedInput) ! Alloc {
+  if ins.any(existing => existing.rel_path.eq(item.rel_path)) {
+    return ()
+  }
+  ins.push(item)
+}
+
+/// Insert or replace `item` in `ins` keyed by `rel_path`.
+pub fn push_staged_uniq(mut ins: Vec<BzlStagedInput>, own item: BzlStagedInput) ! Alloc {
+  for i in 0..ins.len {
+    if ins[i].rel_path.eq(item.rel_path) {
+      ins[i] = item
+      return ()
+    }
+  }
+  ins.push(item)
+}
+
+/// Clone a vector of staged inputs into a freshly allocated vector.
+fn clone_staged_inputs(xs: Vec<BzlStagedInput>) -> Vec<BzlStagedInput> ! Alloc {
+  xs.map(x => x.clone()).to_vec
+}
+
+/// Return `true` iff `inputs` contains both `std/prelude.gl` and `godelc/codegen/rt.gl`.
+pub fn inputs_have_full_sysroot(inputs: Vec<BzlStagedInput>) -> bool {
+  let has_std = inputs.any(x => x.rel_path.eq_str("std/prelude.gl"))
+  let has_rt = inputs.any(x => x.rel_path.eq_str("godelc/codegen/rt.gl"))
+  has_std and has_rt
+}
+
+/// Sort staged inputs in place lexicographically by `rel_path` for deterministic action digests.
+pub fn sort_staged_inputs(mut ins: Vec<BzlStagedInput>) ! Alloc {
+  Vec.sort_by((a, b) => a.rel_path < b.rel_path, &ins)
+}
+
+/// POSIX single-quote `s` safely for shell command scripts.
+pub fn sh_quote(s: String) -> String ! Alloc {
+  let bs = s.as_bytes
+  var out = String.with_capacity(bs.len +% 4)
+  out.push_byte(b'\'')
+  for c in bs {
+    if c == b'\'' { out.push_str("'\\''") } else { out.push_byte(c) }
+  }
+  out.push_byte(b'\'')
+  out
+}
+
+/// Append a copy of `item` to `xs` iff no equal `String` is already present.
+pub fn push_uniq_str(mut xs: Vec<String>, item: String) ! Alloc {
+  if xs.any(x => x.eq(item)) {
+    return ()
+  }
+  xs.push(item.clone())
+}
+
+/// Append ANSI bold-green `text` (when `color` is enabled) to `o`.
+pub fn ansi_green(own o: Vec<u8>, color: bool, text: str) -> Vec<u8> ! Alloc {
+  ansi_str(o, color, "1;32", text)
+}
+
+/// Format a per-target status line (`[ok]` / `[pass]` with optional cache/remote suffix).
+pub fn format_target_line(
+  color: bool,
+  lbl: BzlLabel,
+  cached: bool,
+  remote: bool,
+  verb: str,
+) -> String ! Alloc {
+  let badge = if verb.as_bytes.eq("PASS".as_bytes) { "[pass]" } else { "[ok]" }
+  var line = ansi_green(Vec.with_capacity(96), color, badge)
+  let lbl_s = bzl_format_label(lbl)
+  let tag = if cached and remote {
+    "  (remote cached)"
+  } else if cached {
+    "  (cached)"
+  } else if remote {
+    "  (remote)"
+  } else {
+    ""
+  }
+  line.write(f" {lbl_s}{tag}\n")
+  String { bytes: line }
+}
+
+/// Ensure directory path `p` ends with a trailing `'/'`.
+pub fn with_slash(p: String) -> String ! Alloc {
+  var out = p.clone()
+  if not out.ends_with("/") { out.push_byte(b'/') }
+  out
+}
+
+/// Parse a positive base-10 ASCII integer, returning `fallback` on empty, invalid, zero, or
+/// overflowing input.
+pub fn parse_usize_positive(bs: Slice<u8>, fallback: usize) -> usize {
+  match bs.parse_u64() {
+    Some(v) => if v == 0 { fallback } else { v as% usize }
+    None => fallback
+  }
+}
+
+/// Split `bs` on delimiter `sep` (stripping `\r` and outer ASCII whitespace), omitting empty
+/// entries.
+pub fn split_lines_or_commas(bs: Slice<u8>, sep: u8) -> Vec<String> ! Alloc {
+  var out: Vec<String> = Vec.new()
+  bs
+    .split_byte(sep)
+    .fold(
+      (),
+      (_u, raw) => {
+        let trimmed = raw.trim_ascii
+        if not trimmed.is_empty { out.push(String.from_bytes(trimmed)) }
+      },
+    )
+  out
+}
+
+test "RemoteDownloadMode parse and download policy" {
+  assert_eq(RemoteDownloadMode.parse("toplevel".to_string()), Ok(RemoteDownloadMode.TopLevel))
+  assert_eq(RemoteDownloadMode.parse("minimal".to_string()), Ok(RemoteDownloadMode.Minimal))
+  assert_eq(RemoteDownloadMode.parse("all".to_string()), Ok(RemoteDownloadMode.All))
+  assert_err(RemoteDownloadMode.parse("bogus".to_string()))
+  assert_eq(RemoteDownloadMode.All.want_download(false), true)
+  assert_eq(RemoteDownloadMode.Minimal.want_download(true), false)
+  assert_eq(RemoteDownloadMode.TopLevel.want_download(true), true)
+  assert_eq(RemoteDownloadMode.TopLevel.want_download(false), false)
+}
+
+test "TargetOs, TargetArch, and scc_obj_cfg_tag formatting" {
+  assert_eq(target_triple(TargetOs.Linux, TargetArch.Aarch64), "aarch64-linux")
+  assert_eq(target_triple(TargetOs.Linux, TargetArch.X86_64), "x86_64-linux")
+  assert_eq(target_triple(TargetOs.MacOs, TargetArch.Aarch64), "aarch64-apple-darwin")
+  assert_eq(target_triple(TargetOs.MacOs, TargetArch.X86_64), "x86_64-apple-darwin")
+  assert_eq(
+    scc_obj_cfg_tag(true, false, TargetOs.Linux, TargetArch.Aarch64, LtoMode.Disabled),
+    "rel_chk_aarch64-linux_lto_none".to_string(),
+  )
+  assert_eq(
+    scc_obj_cfg_tag(false, true, TargetOs.MacOs, TargetArch.X86_64, LtoMode.Thin),
+    "dbg_unchk_x86_64-apple-darwin_lto_thin".to_string(),
+  )
+  assert_eq(LtoMode.parse("none".to_string()), Ok(LtoMode.Disabled))
+  assert_eq(LtoMode.parse("thin".to_string()), Ok(LtoMode.Thin))
+  assert_eq(LtoMode.parse("full".to_string()), Ok(LtoMode.Full))
+  assert_err(LtoMode.parse("ultra".to_string()))
+  assert_eq(LtoMode.from_wire_u8(LtoMode.Full.to_wire_u8), LtoMode.Full)
+  assert_eq(LtoMode.from_wire_u8(LtoMode.Disabled.to_wire_u8), LtoMode.Disabled)
+}
+
+test "BzlExecSummary timing and cache-hit summary formatting" {
+  let s = BzlExecSummary {
+    built_count: 3,
+    cached_count: 39,
+    primary_out_path: String.new(),
+    stdout_buf: Vec.new(),
+    stderr_buf: Vec.new(),
+    ..
+  }
+  assert_eq(s.total_actions, 42)
+  assert_eq(s.total_cached_actions, 39)
+  assert_eq(s.total_executed_actions, 3)
+  assert_eq(
+    s.format_gmk_summary(1420),
+    "[gbuild] 42 actions (39 cached, 3 executed) in 1.42s\n".to_string(),
+  )
+  let s_one = BzlExecSummary {
+    built_count: 1,
+    primary_out_path: String.new(),
+    stdout_buf: Vec.new(),
+    stderr_buf: Vec.new(),
+    ..
+  }
+  assert_eq(
+    s_one.format_gmk_summary(50),
+    "[gbuild] 1 action (0 cached, 1 executed) in 0.05s\n".to_string(),
+  )
+  let s_test = BzlExecSummary {
+    built_count: 1,
+    cached_count: 2,
+    tested_count: 4,
+    test_cached_count: 3,
+    primary_out_path: String.new(),
+    stdout_buf: Vec.new(),
+    stderr_buf: Vec.new(),
+    ..
+  }
+  assert_eq(s_test.total_actions, 7)
+  assert_eq(s_test.total_cached_actions, 5)
+  assert_eq(s_test.total_executed_actions, 2)
+}
+
+test "BzlServerState O(1) RAM action cache round-trip and filtering" {
+  var st = BzlServerState.new()
+  var k1: [u8; 32] = [0; 32]
+  k1[0] = 0x42
+  var k2: [u8; 32] = [0; 32]
+  k2[0] = 0x99
+  let ok_res: BzlActionResult = {
+    status: 0,
+    cached: false,
+    remote_exec: false,
+    outputs: Vec.new(),
+    stdout: format(f"hi"),
+    stderr: Vec.new(),
+  }
+  let fail_res: BzlActionResult = {
+    status: 1,
+    cached: false,
+    remote_exec: false,
+    outputs: Vec.new(),
+    stdout: Vec.new(),
+    stderr: format(f"boom"),
+  }
+  st.mem_ac_put(k1, ok_res)
+  st.mem_ac_put(k2, fail_res)
+  assert_eq(st.ac_cache.len, 1)
+  let hit = st.mem_ac_get(k1, String.new(), false)
+  assert_some(hit)
+  assert_none(st.mem_ac_get(k2, String.new(), false))
+  if let Some(r) = hit {
+    assert_eq(r.cached, true)
+    assert_eq(r.stdout.eq("hi".as_bytes), true)
+  }
+}
+
+test "sh_quote, is_remote_network_err, parse_usize_positive, and split_lines_or_commas" {
+  assert_eq(sh_quote("abc".to_string()), "'abc'".to_string())
+  assert_eq(sh_quote("a'b".to_string()), "'a'\\''b'".to_string())
+  assert_eq(is_remote_network_err("HTTP 503 service unavailable".to_string()), true)
+  assert_eq(is_remote_network_err("type error in foo.gl".to_string()), false)
+  assert_eq(parse_usize_positive("16".as_bytes, 8), 16)
+  assert_eq(parse_usize_positive("0".as_bytes, 8), 8)
+  assert_eq(parse_usize_positive("abc".as_bytes, 8), 8)
+  assert_eq(parse_usize_positive("18446744073709551616".as_bytes, 8), 8)
+  assert_eq(parse_usize_positive("99999999999999999999999".as_bytes, 8), 8)
+  let parts = split_lines_or_commas(" a , , b\r , c ".as_bytes, b',')
+  assert_eq(parts.len, 3)
+  assert_eq(parts[0], "a".to_string())
+  assert_eq(parts[1], "b".to_string())
+  assert_eq(parts[2], "c".to_string())
+}
+
+test "GTCS02 encode_tc_stat_cache and decode_tc_stat_cache round-trip with inode matching" {
+  var es: Vec<TcStatCacheEntry> = Vec.new()
+  es.push(TcStatCacheEntry {
+    path: "/usr/bin/godel".to_string(),
+    ino: 424242,
+    size: 18432000,
+    mtime_sec: 1700000000,
+    mtime_nsec: 12345,
+    is_exec: true,
+    has_hash: true,
+    digest: [0xab; 32],
+    has_scc_probe: true,
+    scc_supported: true,
+    scc_caps: SCC_CAP_BASIC | SCC_CAP_COMBINED_RMETA,
+  })
+  let enc = encode_tc_stat_cache(es)
+  let dec = decode_tc_stat_cache(enc)
+  assert_some(dec)
+  if let Some(out) = dec {
+    assert_eq(out.len, 1usize)
+    assert_eq(out[0].path, "/usr/bin/godel".to_string())
+    assert_eq(out[0].ino, 424242u64)
+    assert_eq(out[0].size, 18432000u64)
+    assert_eq(out[0].has_hash, true)
+    assert_eq(out[0].has_scc_probe, true)
+    assert_eq(out[0].scc_supported, true)
+    assert_eq(out[0].scc_caps, SCC_CAP_BASIC | SCC_CAP_COMBINED_RMETA)
+    assert_eq(
+      out[0].matches(
+        "/usr/bin/godel".to_string(),
+        GmkStatMeta {
+          ino: 424242,
+          size: 18432000,
+          mtime_sec: 1700000000,
+          mtime_nsec: 12345,
+          is_dir: false,
+          is_exec: true,
+        },
+      ),
+      true,
+    )
+    assert_eq(
+      out[0].matches(
+        "/usr/bin/godel".to_string(),
+        GmkStatMeta {
+          ino: 999999,
+          size: 18432000,
+          mtime_sec: 1700000000,
+          mtime_nsec: 12345,
+          is_dir: false,
+          is_exec: true,
+        },
+      ),
+      false,
+    )
+  }
+  assert_none(decode_tc_stat_cache("BAD".as_bytes))
+}

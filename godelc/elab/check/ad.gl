@@ -1,0 +1,1590 @@
+//! Elaborator bridge for native autograd and Core ANF non-standard interpretation.
+//!
+//! 1. Intercepts `Ad.jvp`, `Ad.vjp`, `Ad.grad`, `Ad.value_and_grad`, `Ad.stop_gradient`,
+//!    `Ad.error_bound`, `Ad.error_bound_eps`, and `Ad.interval` in `ad_intrinsic_def`.
+//! 2. Traces the differentiated function or closure into a standalone Core ANF target
+//!    `__ad_target_N`, emits a call to placeholder `__ad_synth_N`, and queues an
+//!    `AdRequest` on `El.ad_reqs`.
+//! 3. At the end of elaboration (`ad_prepare_peers_and_rules`, `ad_finalize_program`),
+//!    enqueues `Math.sin`/`Math.cos` peers and `@[custom_jvp]`/`@[custom_vjp]` rules,
+//!    validates rule signatures, and invokes `godelc.anf.ad_driver.ad_run_program`.
+module godelc.elab.check.ad
+import std.classes
+import std.format.{format}
+import std.graph.{RefSlice}
+import std.seq
+import std.slice.*
+import std.vec.*
+import godelc.anf.ad_core.{
+  AdCustomRule,
+  AdErrorBound,
+  AdErrorBoundEps,
+  AdGrad,
+  AdInterval,
+  AdJvp,
+  AdKind,
+  AdMathOp,
+  AdRequest,
+  AdValueAndGrad,
+  AdVjp,
+  AmAbs,
+  AmAtan,
+  AmAtan2,
+  AmCos,
+  AmExp,
+  AmExpm1,
+  AmLn,
+  AmMaxNum,
+  AmMinNum,
+  AmNone,
+  AmSin,
+  AmSqrt,
+  AmTanh,
+  ad_is_float_ty,
+  ad_tangent_ty,
+}
+import godelc.anf.ad_driver.{ad_run_program}
+import godelc.anf.anf.{
+  AConst,
+  ALocal,
+  AeUnreach,
+  AnfFn,
+  AnfProgram,
+  Arg,
+  Atom,
+  ConstSlot,
+  GMut,
+  GOwn,
+  GVal,
+  KAgg,
+  KCtor,
+  LocalDecl,
+  LocalId,
+  Param,
+  PjDeref,
+  PjField,
+  PjIndex,
+  PjNamed,
+  PjRange,
+  Place,
+  Pos,
+  Proj,
+  RArray,
+  RCall,
+  RCtor,
+  RExt,
+  RMove,
+  RPrim,
+  RRead,
+  RRepeat,
+  RStatic,
+  RStruct,
+  RTuple,
+  RUse,
+  Rvalue,
+  lid,
+}
+import godelc.elab.check.app.{apply}
+import godelc.elab.check.call.{call_def, copy_arg_src, copy_bound_all, eval_arg, instance_of}
+import godelc.elab.check.class.{abs_value}
+import godelc.elab.check.core.{to_rt, unify_at, zk}
+import godelc.elab.ctx.xcx.{
+  AbPrim,
+  El,
+  FnDecl,
+  PendingCall,
+  StepArena,
+  XArm,
+  XAssign,
+  XBlock,
+  XBreak,
+  XContinue,
+  XDrop,
+  XIf,
+  XLet,
+  XLoop,
+  XLoopParam,
+  XReturn,
+  XStep,
+  XSwitch,
+  XTook,
+  XTrap,
+  XVar,
+  anf_of_steps,
+  block_begin,
+  block_end,
+  copy_sites,
+  el_new,
+  emit,
+  err_atv,
+  fnctx_new,
+  fresh_local,
+  let_tmp,
+  pending_base,
+  pos_of,
+  unit_val,
+  write_out,
+}
+import godelc.elab.ctx.xval.{ArgSrc, AsVal, Env, OVal, Operand, VRt, Val, env_copy, env_new}
+import godelc.elab.load.eload.{DRef, Entry, ItDef, Loaded, eload_empty_loaded, lookup}
+import godelc.elab.spec.emetas.{default_int_literals, default_range_indices}
+import godelc.elab.spec.etypes.{check_runtime_type}
+import godelc.front.syn.{Attr, DkDef, Ident, Span}
+import godelc.front.ty.{
+  TAdt,
+  TArray,
+  TBool,
+  TBox,
+  TChar,
+  TF32,
+  TF64,
+  TFn,
+  TInt,
+  TIntfam,
+  TIntz,
+  TMeta,
+  TNat,
+  TNatlit,
+  TNever,
+  TParam,
+  TProp,
+  TSimd,
+  TSlice,
+  TStr,
+  TTuple,
+  TType,
+  TUnit,
+  TVec,
+  Ty,
+  ty_text,
+}
+
+const AD_STEP_FUEL: usize = 8192usize
+const AD_ATOM_FUEL: usize = 128usize
+const AD_TY_EQ_FUEL: usize = 32usize
+
+/// Scans traced `XStep` IR to collect captured outer locals and detect writes to them.
+struct CapScanner {
+  local_base: u32
+  caps: Vec<u32> = Vec.new()
+  mut_cap: bool = false
+} deriving(Eq, Clone)
+
+impl CapScanner {
+  fn new(local_base: u32) -> CapScanner = CapScanner { local_base, .. }
+
+  fn add_cap(mut self, raw: u32) ! Alloc {
+    if raw < self.local_base and not self.caps.contains(raw) { self.caps.push(raw) }
+  }
+
+  fn scan_atom(mut self, a: Atom) ! Alloc {
+    if let ALocal(l) = a { self.add_cap(l.raw) }
+  }
+
+  fn scan_place(mut self, pl: Place) ! Alloc {
+    self.add_cap(pl.root.raw)
+    for p in pl.projs {
+      match p {
+        PjIndex(a) => self.scan_atom(a)
+        PjRange(a, b) => {
+          self.scan_atom(a)
+          self.scan_atom(b)
+        }
+        _ => ()
+      }
+    }
+  }
+
+  fn scan_args(mut self, xs: Slice<Arg>) ! Alloc {
+    for arg in xs {
+      match arg {
+        GVal(a) | GOwn(a) => self.scan_atom(a)
+        GMut(pl) => {
+          if pl.root.raw < self.local_base {
+            self.mut_cap = true
+          }
+          self.scan_place(pl)
+        }
+      }
+    }
+  }
+
+  fn scan_rv(mut self, rv: Rvalue) ! Alloc {
+    match rv {
+      RUse(a) | RRepeat(a, _) => self.scan_atom(a)
+      RRead(pl) | RMove(pl) => self.scan_place(pl)
+      RPrim(_, xs) | RCall(_, xs) | RExt(_, xs) => self.scan_args(xs)
+      RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => {
+        for a in xs { self.scan_atom(a) }
+      }
+      RStatic(_) => ()
+    }
+  }
+
+  fn scan_steps(mut self, arena: StepArena, rs: RefSlice<XStep>, fuel: usize) ! Alloc
+    decreases fuel
+  {
+    if fuel == 0usize {
+      return
+    }
+    let nf = fuel - 1usize
+    let ss = arena.steps_slice(rs)
+    for st in ss {
+      match st.kind {
+        XLet(_, rv) => self.scan_rv(rv)
+        XVar(_, a) | XReturn(a) => self.scan_atom(a)
+        XAssign(pl, a) => {
+          if pl.root.raw < self.local_base {
+            self.mut_cap = true
+          }
+          self.scan_place(pl)
+          self.scan_atom(a)
+        }
+        XIf(a, t, e) => {
+          self.scan_atom(a)
+          self.scan_steps(arena, t, nf)
+          self.scan_steps(arena, e, nf)
+        }
+        XSwitch(a, arms_rs, dflt) => {
+          self.scan_atom(a)
+          for arm in arena.arms_slice(arms_rs) { self.scan_steps(arena, arm.body, nf) }
+          if let Some(d) = dflt { self.scan_steps(arena, d, nf) }
+        }
+        XBlock(_, _, b) => self.scan_steps(arena, b, nf)
+        XLoop(_, ps, b) => {
+          for p in ps { self.scan_atom(p.init) }
+          self.scan_steps(arena, b, nf)
+        }
+        XBreak(_, oa) => if let Some(a) = oa { self.scan_atom(a) }
+        XContinue(_, xs) => {
+          for a in xs { self.scan_atom(a) }
+        }
+        XDrop(pl) => self.scan_place(pl)
+        XTook(r) => self.add_cap(r.raw)
+        XTrap(_) => ()
+      }
+    }
+  }
+}
+
+fn zonk_atom_f(el: El, a: Atom, fuel: usize) -> Atom ! Alloc
+  decreases fuel
+{
+  if fuel == 0usize {
+    return a.clone()
+  }
+  let nf = fuel - 1usize
+  match a {
+    ALocal(l) => ALocal(l)
+    AConst(c, ct) => {
+      let nc = match c {
+        KAgg(items) => {
+          var out: Vec<Atom> = Vec.with_capacity(items.len)
+          for it in items { out.push(zonk_atom_f(el, it, nf)) }
+          KAgg(out)
+        }
+        KCtor(k, items) => {
+          var out: Vec<Atom> = Vec.with_capacity(items.len)
+          for it in items { out.push(zonk_atom_f(el, it, nf)) }
+          KCtor(k, out)
+        }
+        other => other.clone()
+      }
+      AConst(nc, zk(el, ct))
+    }
+  }
+}
+
+fn zonk_atom(el: El, a: Atom) -> Atom ! Alloc = zonk_atom_f(el, a, AD_ATOM_FUEL)
+
+/// Remaps outer/inner locals and pending calls into a standalone `__ad_target_N` body:
+/// - `local_base` (`ad_x`)       -> `0`
+/// - captured outer `caps[k]`    -> `1 + k`
+/// - inner local `raw > base`    -> `1 + caps.len + (raw - local_base - 1)`
+struct LocalMap {
+  local_base: u32
+  caps: Vec<u32>
+  pend_base: usize = 0usize
+  resolved: Vec<usize> = Vec.new()
+} deriving(Eq, Clone)
+
+impl LocalMap {
+  fn remap_lid(self, l: LocalId) -> LocalId {
+    let r = l.raw
+    if r == self.local_base {
+      lid(0u32)
+    } else if r < self.local_base {
+      if let Some(k) = self.caps.index_of(r) {
+        if k < 1000000usize { lid(1u32 + (k as u32)) } else { lid(0u32) }
+      } else {
+        lid(0u32)
+      }
+    } else {
+      let off = r - self.local_base - 1u32 as usize
+      lid(1usize + self.caps.len + off as u32)
+    }
+  }
+
+  fn remap_atom(self, el: El, a: Atom) -> Atom ! Alloc {
+    match a {
+      ALocal(l) => ALocal(self.remap_lid(l))
+      AConst(_, _) => zonk_atom(el, a)
+    }
+  }
+
+  fn remap_atoms(self, el: El, xs: Slice<Atom>) -> Vec<Atom> ! Alloc {
+    var out: Vec<Atom> = Vec.with_capacity(xs.len)
+    for a in xs { out.push(self.remap_atom(el, a)) }
+    out
+  }
+
+  @[allow(loop_clone)]
+  fn remap_place(self, el: El, pl: Place) -> Place ! Alloc {
+    var projs: Vec<Proj> = Vec.with_capacity(pl.projs.len)
+    for p in pl.projs {
+      let np = match p {
+        PjField(fi) => PjField(fi)
+        PjNamed(n) => PjNamed(n.clone())
+        PjIndex(a) => PjIndex(self.remap_atom(el, a))
+        PjRange(a, b) => PjRange(self.remap_atom(el, a), self.remap_atom(el, b))
+        PjDeref => PjDeref
+      }
+      projs.push(np)
+    }
+    { root: self.remap_lid(pl.root), projs }
+  }
+
+  fn remap_args(self, el: El, xs: Slice<Arg>) -> Vec<Arg> ! Alloc {
+    var out: Vec<Arg> = Vec.with_capacity(xs.len)
+    for arg in xs {
+      let narg = match arg {
+        GVal(a) => GVal(self.remap_atom(el, a))
+        GOwn(a) => GOwn(self.remap_atom(el, a))
+        GMut(pl) => GMut(self.remap_place(el, pl))
+      }
+      out.push(narg)
+    }
+    out
+  }
+
+  fn remap_rv(self, el: El, rv: Rvalue) -> Rvalue ! Alloc {
+    match rv {
+      RUse(a) => RUse(self.remap_atom(el, a))
+      RRepeat(a, n) => RRepeat(self.remap_atom(el, a), n)
+      RRead(pl) => RRead(self.remap_place(el, pl))
+      RMove(pl) => RMove(self.remap_place(el, pl))
+      RPrim(nm, xs) => {
+        let nxs = self.remap_args(el, xs)
+        if nm.eq("conv_widen".as_bytes()) {
+          RPrim(b"conv".to_vec(), nxs)
+        } else {
+          RPrim(nm.clone(), nxs)
+        }
+      }
+      RCall(g, xs) => {
+        let base_p = pending_base +% self.pend_base
+        let g2 = if g >= base_p and g - base_p < self.resolved.len {
+          self.resolved[g - base_p]
+        } else {
+          g
+        }
+        RCall(g2, self.remap_args(el, xs))
+      }
+      RExt(nm, xs) => RExt(nm.clone(), self.remap_args(el, xs))
+      RTuple(xs) => RTuple(self.remap_atoms(el, xs))
+      RArray(xs) => RArray(self.remap_atoms(el, xs))
+      RStruct(t, xs) => RStruct(zk(el, t), self.remap_atoms(el, xs))
+      RCtor(t, ci, xs) => RCtor(zk(el, t), ci, self.remap_atoms(el, xs))
+      RStatic(c) => RStatic(c)
+    }
+  }
+
+  @[allow(loop_clone)]
+  fn remap_steps(
+    self,
+    el: El,
+    rs_off: u32,
+    rs_len: u32,
+    mut out_arena: StepArena,
+    fuel: usize,
+  ) -> RefSlice<XStep> ! Alloc
+    decreases fuel
+  {
+    if fuel == 0usize or rs_len == 0u32 {
+      return RefSlice.empty()
+    }
+    let nf = fuel - 1usize
+    let ss = el.cx.arena.steps_slice(RefSlice.of_raw(rs_off, rs_len))
+    var out: Vec<XStep> = Vec.with_capacity(ss.len)
+    for st in ss {
+      let k = match st.kind {
+        XLet(l, rv) => XLet(self.remap_lid(l), self.remap_rv(el, rv))
+        XVar(l, a) => XVar(self.remap_lid(l), self.remap_atom(el, a))
+        XAssign(pl, a) => XAssign(self.remap_place(el, pl), self.remap_atom(el, a))
+        XIf(a, t, e) => {
+          XIf(
+            self.remap_atom(el, a),
+            self.remap_steps(el, t.off, t.len, &out_arena, nf),
+            self.remap_steps(el, e.off, e.len, &out_arena, nf),
+          )
+        }
+        XSwitch(a, arms_rs, dflt) => {
+          let arms = el.cx.arena.arms_slice(arms_rs)
+          var oarms: Vec<XArm> = Vec.with_capacity(arms.len)
+          for arm in arms {
+            var ob: Vec<LocalId> = Vec.with_capacity(arm.binds.len)
+            for b in arm.binds { ob.push(self.remap_lid(b)) }
+            oarms.push({
+              ctor: arm.ctor,
+              binds: ob,
+              body: self.remap_steps(el, arm.body.off, arm.body.len, &out_arena, nf),
+            })
+          }
+          let od = if let Some(d) = dflt {
+            Some(self.remap_steps(el, d.off, d.len, &out_arena, nf))
+          } else {
+            None
+          }
+          XSwitch(self.remap_atom(el, a), out_arena.push_arms(oarms), od)
+        }
+        XBlock(lb, r, b) => {
+          let nr = if let Some(rl) = r { Some(self.remap_lid(rl)) } else { None }
+          XBlock(lb, nr, self.remap_steps(el, b.off, b.len, &out_arena, nf))
+        }
+        XLoop(lb, ps, b) => {
+          var ops: Vec<XLoopParam> = Vec.with_capacity(ps.len)
+          for p in ps {
+            ops.push({ l: self.remap_lid(p.l), init: self.remap_atom(el, p.init) })
+          }
+          XLoop(lb, ops, self.remap_steps(el, b.off, b.len, &out_arena, nf))
+        }
+        XBreak(lb, oa) => {
+          let noa = if let Some(a) = oa { Some(self.remap_atom(el, a)) } else { None }
+          XBreak(lb, noa)
+        }
+        XContinue(lb, xs) => XContinue(lb, self.remap_atoms(el, xs))
+        XReturn(a) => XReturn(self.remap_atom(el, a))
+        XDrop(pl) => XDrop(self.remap_place(el, pl))
+        XTook(r) => XTook(self.remap_lid(r))
+        XTrap(msg) => XTrap(msg.clone())
+      }
+      out.push({ kind: k, pos: st.pos })
+    }
+    out_arena.push_steps(out)
+  }
+}
+
+fn classify_ad_name(name: Slice<u8>) -> (AdKind, usize)? {
+  if name.eq("Ad.jvp".as_bytes()) {
+    Some((AdJvp, 3usize))
+  } else if name.eq("Ad.vjp".as_bytes()) {
+    Some((AdVjp, 3usize))
+  } else if name.eq("Ad.grad".as_bytes()) {
+    Some((AdGrad, 2usize))
+  } else if name.eq("Ad.value_and_grad".as_bytes()) {
+    Some((AdValueAndGrad, 2usize))
+  } else if name.eq("Ad.error_bound".as_bytes()) {
+    Some((AdErrorBound, 2usize))
+  } else if name.eq("Ad.error_bound_eps".as_bytes()) {
+    Some((AdErrorBoundEps, 3usize))
+  } else if name.eq("Ad.interval".as_bytes()) {
+    Some((AdInterval, 3usize))
+  } else {
+    None
+  }
+}
+
+fn ad_synth_ret_ty(kind: AdKind, out_ty: Ty, tan_in_ty: Ty, tan_out_ty: Ty) -> Ty ! Alloc {
+  match kind {
+    AdJvp => TTuple(Vec.new().push(out_ty.clone()).push(tan_out_ty.clone()))
+    AdVjp | AdValueAndGrad => TTuple(Vec.new().push(out_ty.clone()).push(tan_in_ty.clone()))
+    AdGrad => tan_in_ty.clone()
+    AdErrorBound | AdErrorBoundEps => TTuple(Vec.new().push(out_ty.clone()).push(TF64))
+    AdInterval => TTuple(Vec.new().push(out_ty.clone()).push(out_ty.clone()))
+  }
+}
+
+fn eval_stop_gradient(
+  l: Loaded,
+  mut el: El,
+  own arg: ArgSrc,
+  env: Env,
+  exp: Ty?,
+  sp: Span,
+  xfuel: usize,
+) -> Result<Operand?, Vec<u8>> ! Alloc
+  decreases xfuel
+{
+  if xfuel == 0 {
+    return Err(Vec.from_slice("elaboration recursion limit exceeded".as_bytes()))
+  }
+  let xnf = xfuel - 1
+  if el.par_worker {
+    el.par_need_seq = true
+    return Ok(Some(OVal(unit_val)))
+  }
+  let pos = Some(pos_of(env, sp))
+  let vx = eval_arg(l, &el, arg, exp, xnf)?
+  let (xa, xt0) = to_rt(l, &el, vx, exp, env, sp)?
+  let xt = zk(el, xt0)
+  el.ad_has_stop_grad = true
+  let t = let_tmp(
+    &el,
+    "sg",
+    xt.clone(),
+    RPrim(Vec.from_slice("ad_stop_grad".as_bytes()), Vec.new().push(GVal(xa))),
+    pos,
+  )
+  Ok(Some(OVal(VRt(t, xt))))
+}
+
+fn check_ad_kind_types(
+  l: Loaded,
+  mut el: El,
+  ad_kind: AdKind,
+  name: Slice<u8>,
+  x_ty: Ty,
+  own out_ty: Ty,
+  extra_ty: Ty,
+  tan_in_ty: Ty,
+  env: Env,
+  sp: Span,
+) -> Result<Ty, Vec<u8>> ! Alloc {
+  var out_ty_r = out_ty
+  match ad_kind {
+    AdGrad | AdValueAndGrad => {
+      if out_ty_r is TMeta(_) {
+        let _ = unify_at(l, &el, out_ty_r.clone(), TF64, env, sp)?
+        out_ty_r = zk(el, out_ty_r)
+      }
+      if not ad_is_float_ty(out_ty_r) {
+        let prefix = format(f"`{name}` requires a scalar `f32` or `f64` output, got ")
+        return Err(err_atv(l, el, env, sp, ty_text(prefix, out_ty_r)))
+      }
+    }
+    AdJvp => {
+      let _ = unify_at(l, &el, extra_ty.clone(), tan_in_ty.clone(), env, sp)?
+    }
+    AdVjp => {
+      let _ = unify_at(l, &el, extra_ty.clone(), ad_tangent_ty(out_ty_r), env, sp)?
+    }
+    AdErrorBoundEps => {
+      let _ = unify_at(l, &el, extra_ty.clone(), TF64, env, sp)?
+    }
+    AdInterval => {
+      let _ = unify_at(l, &el, extra_ty.clone(), x_ty.clone(), env, sp)?
+    }
+    AdErrorBound => ()
+  }
+  Ok(out_ty_r)
+}
+
+@[allow(loop_clone)]
+fn resolve_traced_pending(
+  l: Loaded,
+  mut el: El,
+  pend_base: usize,
+  xfuel: usize,
+) -> Result<Vec<usize>, Vec<u8>> ! Alloc
+  decreases xfuel
+{
+  if xfuel == 0 {
+    return Err(Vec.from_slice("elaboration recursion limit exceeded".as_bytes()))
+  }
+  let xnf = xfuel - 1
+  var new_pend: Vec<PendingCall> = Vec.new()
+  for pi in pend_base..el.cx.pending.len {
+    let pc = el.cx.pending[pi]
+    new_pend.push({
+      name: pc.name.clone(),
+      module: pc.module,
+      decl: { module: pc.decl.module, decl: pc.decl.decl },
+      b: copy_bound_all(pc.b),
+      ret: pc.ret.clone(),
+      origin: copy_sites(pc.origin),
+      env: env_copy(pc.env),
+      span: pc.span,
+    })
+  }
+  var pend = replace(&el.cx.pending, Vec.new())
+  pend.truncate(pend_base)
+  el.cx.pending = pend
+  var resolved: Vec<usize> = Vec.with_capacity(new_pend.len)
+  for pc in new_pend {
+    el.inst_origin = Some(copy_sites(pc.origin))
+    let ix = instance_of(l, &el, pc.name, pc.module, pc.decl, pc.b, pc.ret, pc.env, pc.span, xnf)?
+    el.inst_origin = None
+    resolved.push(ix)
+  }
+  Ok(resolved)
+}
+
+@[allow(loop_clone)]
+fn build_ad_target_fn(
+  mut el: El,
+  raw_steps: RefSlice<XStep>,
+  local_base_u: usize,
+  cs_base: usize,
+  lmap: LocalMap,
+  x_ty: Ty,
+  own out_ty: Ty,
+  pos: Pos,
+  target_id: usize,
+) -> AnfFn ! Alloc {
+  let n_inner = if el.cx.locals.len > local_base_u {
+    el.cx.locals.len - local_base_u
+  } else {
+    1usize
+  }
+  var t_locals: Vec<LocalDecl> = Vec.with_capacity(n_inner + lmap.caps.len)
+  t_locals.push({ name: b"ad_x".to_vec(), ty: x_ty.clone(), borrowed: true, lent: None })
+  for c_raw in lmap.caps {
+    let c_ix = c_raw as usize
+    let c_ty = if c_ix < el.cx.locals.len { zk(el, el.cx.locals[c_ix].ty) } else { TUnit }
+    let c_nm = if c_ix < el.cx.locals.len {
+      el.cx.locals[c_ix].name.clone()
+    } else {
+      b"cap".to_vec()
+    }
+    t_locals.push({ name: c_nm, ty: c_ty, borrowed: true, lent: None })
+  }
+  if local_base_u < el.cx.locals.len {
+    for li in local_base_u + 1usize..el.cx.locals.len {
+      let ld = el.cx.locals[li]
+      t_locals.push({
+        name: ld.name.clone(),
+        ty: zk(el, ld.ty),
+        borrowed: ld.borrowed,
+        lent: ld.lent,
+      })
+    }
+  }
+  var t_consts: Vec<ConstSlot> = Vec.new()
+  for csi in cs_base..el.cx.const_slots.len {
+    let cs = el.cx.const_slots[csi]
+    t_consts.push({ c: cs.c, l: lmap.remap_lid(cs.l) })
+  }
+  if el.cx.const_slots.len > cs_base {
+    var cs = replace(&el.cx.const_slots, Vec.new())
+    cs.truncate(cs_base)
+    el.cx.const_slots = cs
+  }
+  var t_params: Vec<Param> = Vec.with_capacity(1usize + lmap.caps.len)
+  t_params.push({ l: lid(0u32), mode: 0u8 })
+  for ci in 0usize..lmap.caps.len {
+    t_params.push({ l: lid(1u32 +% (ci as% u32)), mode: 0u8 })
+  }
+  var out_arena = StepArena.new()
+  let remapped = lmap.remap_steps(el, raw_steps.off, raw_steps.len, &out_arena, AD_STEP_FUEL)
+  let target_body = anf_of_steps(out_arena, remapped)
+  let target_name = format(f"__ad_target_{target_id}")
+  {
+    g: target_id,
+    name: target_name.clone(),
+    display: target_name,
+    params: t_params,
+    ret: out_ty,
+    locals: t_locals,
+    pos,
+    consts: t_consts,
+    body: target_body,
+  }
+}
+
+fn eval_ad_parametric(
+  l: Loaded,
+  mut el: El,
+  ad_kind: AdKind,
+  name: Slice<u8>,
+  own fv: Val,
+  x_ty: Ty,
+  env: Env,
+  sp: Span,
+  xfuel: usize,
+) -> Result<Operand?, Vec<u8>> ! Alloc
+  decreases xfuel
+{
+  if xfuel == 0 {
+    return Err(Vec.from_slice("elaboration recursion limit exceeded".as_bytes()))
+  }
+  let xnf = xfuel - 1
+  let d0 = block_begin(&el)
+  let p_abs = fresh_local(&el, Vec.from_slice("ad_x".as_bytes()), x_ty.clone())
+  let out_v = apply(
+    l,
+    &el,
+    fv,
+    Vec.new().push(AsVal(VRt(ALocal(lid(p_abs)), x_ty.clone()))),
+    env,
+    None,
+    sp,
+    xnf,
+  )?
+  let (_, out_ty0) = to_rt(l, &el, out_v, None, env, sp)?
+  let out_ty = zk(el, out_ty0)
+  let _ = block_end(&el, d0)
+  let rty = ad_synth_ret_ty(ad_kind, out_ty, ad_tangent_ty(x_ty), ad_tangent_ty(out_ty))
+  let av = abs_value(l, &el, AbPrim(Vec.from_slice(name)), rty, Vec.new(), env, sp)?
+  Ok(Some(OVal(av)))
+}
+
+fn ad_eval_extra_arg(
+  l: Loaded,
+  mut el: El,
+  ad_kind: AdKind,
+  need_arity: usize,
+  args: Slice<ArgSrc>,
+  x_ty: Ty,
+  env: Env,
+  sp: Span,
+  xnf: usize,
+) -> Result<(Atom?, Ty), Vec<u8>> ! Alloc
+  decreases xnf
+{
+  if need_arity != 3usize or args.len < 3usize {
+    return Ok((None, TUnit))
+  }
+  let hint3: Ty? = match ad_kind {
+    AdJvp | AdInterval => Some(x_ty.clone())
+    AdErrorBoundEps => Some(TF64)
+    _ => None
+  }
+  let v3 = eval_arg(l, &el, copy_arg_src(args[2]), hint3, xnf)?
+  let (a3, t30) = to_rt(l, &el, v3, hint3, env, sp)?
+  Ok((Some(a3), zk(el, t30)))
+}
+
+fn ad_emit_synth_call(
+  l: Loaded,
+  mut el: El,
+  ad_kind: AdKind,
+  target_id: usize,
+  caps: Slice<u32>,
+  own x_ty: Ty,
+  own out_ty: Ty,
+  own tan_in_ty: Ty,
+  own tan_out_ty: Ty,
+  own xa: Atom,
+  own extra_a: Atom?,
+  env: Env,
+  sp: Span,
+  pos: Pos?,
+) -> Result<Operand?, Vec<u8>> ! Alloc {
+  let n_caps = caps.len
+  let synth_ret_ty = ad_synth_ret_ty(ad_kind, out_ty, tan_in_ty, tan_out_ty)
+  let _ = check_runtime_type(l, &el.ts, synth_ret_ty.clone())?
+  let synth_id = el.fns.len
+  let synth_name = format(f"__ad_synth_{synth_id}")
+  el
+    .fns
+    .push({
+      g: synth_id,
+      name: synth_name.clone(),
+      display: synth_name,
+      params: Vec.new(),
+      ret: synth_ret_ty.clone(),
+      locals: Vec.new(),
+      pos: pos_of(env, sp),
+      consts: Vec.new(),
+      body: AeUnreach,
+    })
+  el
+    .ad_reqs
+    .push({
+      kind: ad_kind,
+      target_fn: target_id,
+      synth_fn: synth_id,
+      n_caps,
+      in_ty: x_ty,
+      out_ty,
+      tan_in_ty,
+      tan_out_ty,
+    })
+  var call_args: Vec<Arg> = Vec.with_capacity(2usize + n_caps)
+  call_args.push(GVal(xa))
+  if let Some(ea) = extra_a { call_args.push(GVal(ea)) }
+  for c_raw in caps { call_args.push(GVal(ALocal(lid(c_raw)))) }
+  let res_a = let_tmp(&el, "ad_r", synth_ret_ty.clone(), RCall(synth_id, call_args), pos)
+  Ok(Some(OVal(VRt(res_a, synth_ret_ty))))
+}
+
+/// Handle `std.ad` intrinsics inside `godelc.elab.check.call.intrinsic_def`.
+pub fn ad_intrinsic_def(
+  l: Loaded,
+  mut el: El,
+  name: Vec<u8>,
+  args: Vec<ArgSrc>,
+  has_recv: bool,
+  env: Env,
+  exp: Ty?,
+  sp: Span,
+  xfuel: usize,
+) -> Result<Operand?, Vec<u8>> ! Alloc
+  decreases xfuel
+{
+  if xfuel == 0 {
+    return Err(Vec.from_slice("elaboration recursion limit exceeded".as_bytes()))
+  }
+  let xnf = xfuel - 1
+  if has_recv {
+    return Ok(None)
+  }
+  if name.eq("Ad.stop_gradient".as_bytes()) and args.len == 1 {
+    return eval_stop_gradient(l, &el, copy_arg_src(args[0]), env, exp, sp, xfuel)
+  }
+  let Some((ad_kind, need_arity)) = classify_ad_name(name) else {
+    return Ok(None)
+  }
+  if args.len != need_arity or args.len < 2 {
+    return Err(err_atv(l, el, env, sp, format(f"`{name}` expects {need_arity} argument(s)")))
+  }
+  if el.par_worker {
+    el.par_need_seq = true
+    return Ok(Some(OVal(unit_val)))
+  }
+  let pos = Some(pos_of(env, sp))
+  let vx = eval_arg(l, &el, copy_arg_src(args[1]), None, xnf)?
+  let (xa0, x_ty0) = to_rt(l, &el, vx, None, env, sp)?
+  let x_ty = zk(el, x_ty0)
+  let (extra_a0, extra_ty) =
+    ad_eval_extra_arg(l, &el, ad_kind, need_arity, args, x_ty, env, sp, xnf)?
+  let fv = eval_arg(l, &el, copy_arg_src(args[0]), None, xnf)?
+  if el.parametric {
+    return eval_ad_parametric(l, &el, ad_kind, name, fv, x_ty, env, sp, xfuel)
+  }
+  let local_base_u = el.cx.locals.len
+  let local_base = local_base_u as u32
+  let pend_base = el.cx.pending.len
+  let cs_base = el.cx.const_slots.len
+  let p_x = fresh_local(&el, Vec.from_slice("ad_x".as_bytes()), x_ty.clone())
+  if local_base_u < el.cx.locals.len {
+    el.cx.locals[local_base_u].borrowed = true
+  }
+  let d0 = block_begin(&el)
+  let out_v = apply(
+    l,
+    &el,
+    fv,
+    Vec.new().push(AsVal(VRt(ALocal(lid(p_x)), x_ty.clone()))),
+    env,
+    None,
+    sp,
+    xnf,
+  )?
+  let (out_a, out_ty0) = to_rt(l, &el, out_v, None, env, sp)?
+  emit(&el, XReturn(out_a), pos)
+  let (raw_steps, _) = block_end(&el, d0)
+  default_range_indices(&el.metas)
+  default_int_literals(&el.metas)
+  let x_ty = zk(el, x_ty0)
+  let extra_ty = zk(el, extra_ty)
+  let xa = write_out(&el, zonk_atom(el, xa0), pos)
+  let extra_a = if let Some(ea) = extra_a0 {
+    Some(write_out(&el, zonk_atom(el, ea), pos))
+  } else {
+    None
+  }
+  let tan_in_ty = ad_tangent_ty(x_ty)
+  let out_ty =
+    check_ad_kind_types(l, &el, ad_kind, name, x_ty, zk(el, out_ty0), extra_ty, tan_in_ty, env, sp)?
+  let tan_out_ty = ad_tangent_ty(out_ty)
+  let resolved = resolve_traced_pending(l, &el, pend_base, xfuel)?
+  var scanner = CapScanner.new(local_base)
+  scanner.scan_steps(el.cx.arena.inner, raw_steps, AD_STEP_FUEL)
+  if scanner.mut_cap {
+    let m = Vec.from_slice(
+      "differentiated function cannot mutate a captured outer variable".as_bytes(),
+    )
+    return Err(err_atv(l, el, env, sp, m))
+  }
+  let lmap = LocalMap { local_base, caps: scanner.caps, pend_base, resolved }
+  let target_id = el.fns.len
+  let target_fn = build_ad_target_fn(
+    &el,
+    raw_steps,
+    local_base_u,
+    cs_base,
+    lmap,
+    x_ty.clone(),
+    out_ty.clone(),
+    pos_of(env, sp),
+    target_id,
+  )
+  el.fns.push(target_fn)
+  ad_emit_synth_call(
+    l,
+    &el,
+    ad_kind,
+    target_id,
+    lmap.caps,
+    x_ty,
+    out_ty,
+    tan_in_ty,
+    tan_out_ty,
+    xa,
+    extra_a,
+    env,
+    sp,
+    pos,
+  )
+}
+
+/// Extract argument `s` from `@[attr_name("s")]` or `@[attr_name(s)]`,
+/// skipping parser punctuation tokens `"("`, `")"`, and `","`.
+@[allow(loop_clone)]
+fn attrs_arg(attrs: Slice<Attr>, attr_name: str) -> Vec<u8>? ! Alloc {
+  let target = attr_name.as_bytes()
+  for attr in attrs {
+    if attr.name.name.eq(target) {
+      for raw in attr.args {
+        if raw.len >= 2usize and raw[0] == b'"' and raw[raw.len - 1usize] == b'"' {
+          return Some(Vec.from_slice(raw[1usize..raw.len - 1usize]))
+        }
+        let s: Slice<u8> = raw
+        if not s.is_empty and
+          not (s.eq("(".as_bytes()) or s.eq(")".as_bytes()) or s.eq(",".as_bytes())) {
+          return Some(raw.clone())
+        }
+      }
+    }
+  }
+  None
+}
+
+/// Classify a `(module_name, decl_name)` pair strictly from `std.math`, `std.float`,
+/// or `std.ad` into a built-in elementary math rule; user functions never match.
+fn classify_stdlib_math(mod_name: Slice<u8>, decl_name: Slice<u8>) -> AdMathOp {
+  if mod_name.eq("std.math".as_bytes()) {
+    if decl_name.eq("Math.exp".as_bytes()) {
+      AmExp
+    } else if decl_name.eq("Math.expm1".as_bytes()) {
+      AmExpm1
+    } else if decl_name.eq("Math.ln".as_bytes()) {
+      AmLn
+    } else if decl_name.eq("Math.sin".as_bytes()) {
+      AmSin
+    } else if decl_name.eq("Math.cos".as_bytes()) {
+      AmCos
+    } else if decl_name.eq("Math.tanh".as_bytes()) {
+      AmTanh
+    } else if decl_name.eq("Math.atan2".as_bytes()) {
+      AmAtan2
+    } else if decl_name.eq("Math.atan".as_bytes()) {
+      AmAtan
+    } else if decl_name.eq("Math.sqrt".as_bytes()) or decl_name.eq("Math.sqrt_nr".as_bytes()) {
+      AmSqrt
+    } else {
+      AmNone
+    }
+  } else if mod_name.eq("std.float".as_bytes()) {
+    if decl_name.eq("Float.abs".as_bytes()) {
+      AmAbs
+    } else if decl_name.eq("Float.min_num".as_bytes()) {
+      AmMinNum
+    } else if decl_name.eq("Float.max_num".as_bytes()) {
+      AmMaxNum
+    } else {
+      AmNone
+    }
+  } else if mod_name.eq("std.ad".as_bytes()) {
+    if decl_name.eq("Ad.abs_f64".as_bytes()) or decl_name.eq("Ad.abs_f32".as_bytes()) {
+      AmAbs
+    } else {
+      AmNone
+    }
+  } else {
+    AmNone
+  }
+}
+
+/// Resolve rule name `fn_name` strictly within `mod_idx` (local defs or imports).
+fn resolve_rule_entry(l: Loaded, mod_idx: usize, fn_name: Vec<u8>) -> Entry? ! Alloc {
+  if mod_idx >= l.modules.len {
+    return None
+  }
+  let decls = l.modules[mod_idx].file.decls
+  for di in 0usize..decls.len {
+    let d = decls[di]
+    if d.kind is DkDef {
+      if let Some(dnm) = d.name {
+        if dnm.eq(fn_name) {
+          return Some({ module: mod_idx, item: ItDef({ module: mod_idx, decl: di }) })
+        }
+      }
+    }
+  }
+  lookup(l, mod_idx, fn_name)
+}
+
+/// Structural equality on monomorphized Core ANF `Ty`.
+fn ty_eq_f(a: Ty, b: Ty, fuel: usize) -> bool
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  let nf = fuel - 1
+  match (a, b) {
+    (TBool, TBool) | (TUnit, TUnit) | (TNever, TNever) | (TStr, TStr) | (TChar, TChar) |
+    (TF32, TF32) | (TF64, TF64) | (TNat, TNat) | (TIntz, TIntz) | (TType, TType) |
+    (TProp, TProp) => true
+    (TInt(x), TInt(y)) => x == y
+    (TNatlit(x), TNatlit(y)) => x == y
+    (TMeta(x), TMeta(y)) => x == y
+    (TFn(x), TFn(y)) => x == y
+    (TParam(x), TParam(y)) => x.eq(y)
+    (TSlice(x), TSlice(y)) | (TVec(x), TVec(y)) | (TBox(x), TBox(y)) => ty_eq_f(x, y, nf)
+    (TArray(x, nx), TArray(y, ny)) | (TSimd(nx, x), TSimd(ny, y)) => {
+      ty_eq_f(x, y, nf) and ty_eq_f(nx, ny, nf)
+    }
+    (TIntfam(sx, wx), TIntfam(sy, wy)) => sx == sy and ty_eq_f(wx, wy, nf)
+    (TTuple(xs), TTuple(ys)) => {
+      xs.len == ys.len and (0usize..xs.len).all(i => ty_eq_f(xs[i], ys[i], nf))
+    }
+    (TAdt(nx, xs), TAdt(ny, ys)) => {
+      nx.eq(ny) and xs.len == ys.len and (0usize..xs.len).all(i => ty_eq_f(xs[i], ys[i], nf))
+    }
+    _ => false
+  }
+}
+
+fn ty_eq(a: Ty, b: Ty) -> bool = ty_eq_f(a, b, AD_TY_EQ_FUEL)
+
+fn fn_params_match(f: AnfFn, want_tys: Slice<Ty>) -> bool {
+  f.params.len == want_tys.len and
+    (0usize..want_tys.len).all(pi => {
+      let lix = f.params[pi].l.ix()
+      lix < f.locals.len and ty_eq(f.locals[lix].ty, want_tys[pi])
+    })
+}
+
+fn find_decl_fn(
+  fns: Slice<AnfFn>,
+  fn_decls: Slice<FnDecl>,
+  target: DRef,
+  want_tys: Slice<Ty>,
+) -> usize?
+  ensures valid: match result {
+    Some(idx) => idx < fns.len
+    None => true
+  }
+{
+  for fd in fn_decls {
+    if fd.decl.module == target.module and fd.decl.decl == target.decl and fd.index < fns.len {
+      if fn_params_match(fns[fd.index], want_tys) {
+        return Some(fd.index)
+      }
+    }
+  }
+  None
+}
+
+@[allow(loop_clone)]
+fn jvp_rule_arg_tys(pf: AnfFn) -> Vec<Ty> ! Alloc {
+  var tys: Vec<Ty> = Vec.with_capacity(pf.params.len * 2usize)
+  for p in pf.params {
+    let lix = p.l.ix()
+    if lix < pf.locals.len { tys.push(pf.locals[lix].ty.clone()) }
+  }
+  for p in pf.params {
+    let lix = p.l.ix()
+    if lix < pf.locals.len { tys.push(ad_tangent_ty(pf.locals[lix].ty)) }
+  }
+  tys
+}
+
+@[allow(loop_clone)]
+fn vjp_rule_arg_tys(pf: AnfFn) -> Vec<Ty> ! Alloc {
+  var tys: Vec<Ty> = Vec.with_capacity(pf.params.len + 1usize)
+  for p in pf.params {
+    let lix = p.l.ix()
+    if lix < pf.locals.len { tys.push(pf.locals[lix].ty.clone()) }
+  }
+  tys.push(ad_tangent_ty(pf.ret))
+  tys
+}
+
+/// Enqueue elaboration of monomorphic function `fn_name` in `mod_idx` for `arg_tys`.
+/// When `strict` is true (custom JVP/VJP rules), errors are recorded in `el.errors`.
+@[allow(loop_clone)]
+fn enqueue_mono_fn(
+  l: Loaded,
+  mut el: El,
+  mod_idx: usize,
+  fn_name: Vec<u8>,
+  arg_tys: Vec<Ty>,
+  strict: bool,
+) ! Alloc {
+  if mod_idx >= l.modules.len {
+    return
+  }
+  let env = env_new(mod_idx, Vec.new())
+  let Some(entry) = resolve_rule_entry(l, mod_idx, fn_name.clone()) else {
+    if strict {
+      el
+        .errors
+        .push(format(f"AD custom rule `{fn_name}` was not found in the primal function's module"))
+    }
+    return
+  }
+  let ItDef(rref) = entry.item else {
+    if strict {
+      el.errors.push(format(f"AD custom rule `{fn_name}` does not refer to a function definition"))
+    }
+    return
+  }
+  if find_decl_fn(el.fns, el.fn_decls, rref, arg_tys) is Some(_) {
+    return
+  }
+  let saved_cx = el.cx
+  el.cx = fnctx_new(mod_idx as u32, TUnit)
+  el
+    .rows
+    .push({
+      named: Vec.new(),
+      open: true,
+      inh: Vec.new(),
+      in_fun: 0u32,
+      free: true,
+      name: b"ad_rule".to_vec(),
+      module: mod_idx,
+    })
+  var cargs: Vec<ArgSrc> = Vec.with_capacity(arg_tys.len)
+  for ty in arg_tys {
+    let dl = fresh_local(&el, b"p".to_vec(), ty.clone())
+    cargs.push(AsVal(VRt(ALocal(lid(dl)), ty.clone())))
+  }
+  let sp = Span { line: 1u32, col: 1u32, .. }
+  match call_def(l, &el, fn_name.clone(), entry, cargs, None, env, None, sp) {
+    Ok(_) => {
+      if el.cx.pending.len > 0usize {
+        let pc = el.cx.pending[0]
+        if let Err(e) = instance_of(
+          l,
+          &el,
+          pc.name,
+          pc.module,
+          pc.decl,
+          pc.b,
+          pc.ret,
+          pc.env,
+          pc.span,
+          4096usize,
+        ) {
+          if strict {
+            el.errors.push(format(f"AD custom rule instantiation failed: {e}"))
+          }
+        }
+      }
+    }
+    Err(e) => {
+      if strict {
+        el.errors.push(format(f"AD custom rule signature error: {e}"))
+      }
+    }
+  }
+  let _ = el.rows.pop()
+  el.cx = saved_cx
+}
+
+/// Enqueue `Math.sin` / `Math.cos` peers and any `@[custom_jvp]` / `@[custom_vjp]` rule
+/// functions so the standard job-drain loop elaborates them and their callees.
+pub fn ad_prepare_peers_and_rules(l: Loaded, mut el: El) ! Alloc {
+  if el.ad_reqs.len == 0usize {
+    return
+  }
+  var has_sin = false
+  var has_cos = false
+  var math_mod: usize? = None
+  for fd in el.fn_decls {
+    if fd.decl.module < l.modules.len and fd.decl.decl < l.modules[fd.decl.module].file.decls.len {
+      let mname = l.modules[fd.decl.module].name
+      if let Some(dnm) = l.modules[fd.decl.module].file.decls[fd.decl.decl].name {
+        match classify_stdlib_math(mname, dnm) {
+          AmSin => {
+            has_sin = true
+            math_mod = Some(fd.decl.module)
+          }
+          AmCos => {
+            has_cos = true
+            math_mod = Some(fd.decl.module)
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  if let Some(mm) = math_mod {
+    if has_sin and not has_cos {
+      enqueue_mono_fn(l, &el, mm, b"Math.cos".to_vec(), Vec.new().push(TF64), false)
+    }
+    if has_cos and not has_sin {
+      enqueue_mono_fn(l, &el, mm, b"Math.sin".to_vec(), Vec.new().push(TF64), false)
+    }
+  }
+  let n_decls = el.fn_decls.len
+  for i in 0usize..n_decls {
+    if i < el.fn_decls.len {
+      let fd = el.fn_decls[i]
+      if fd.index < el.fns.len and
+        fd.decl.module < l.modules.len and fd.decl.decl < l.modules[fd.decl.module].file.decls.len {
+        let decl = l.modules[fd.decl.module].file.decls[fd.decl.decl]
+        let f = el.fns[fd.index]
+        if let Some(rname) = attrs_arg(decl.attrs, "custom_jvp") {
+          enqueue_mono_fn(l, &el, fd.decl.module, rname, jvp_rule_arg_tys(f), true)
+        }
+        if let Some(rname) = attrs_arg(decl.attrs, "custom_vjp") {
+          enqueue_mono_fn(l, &el, fd.decl.module, rname, vjp_rule_arg_tys(f), true)
+        }
+      }
+    }
+  }
+}
+
+fn resolve_custom_jvp(
+  l: Loaded,
+  prog: AnfProgram,
+  fn_decls: Slice<FnDecl>,
+  fd: FnDecl,
+  pf: AnfFn,
+  rname: Vec<u8>,
+) -> Result<AdCustomRule, Vec<u8>> ! Alloc {
+  let Some(entry) = resolve_rule_entry(l, fd.decl.module, rname.clone()) else {
+    return Err(format(f"AD `@[custom_jvp]` rule `{rname}` not found in primal module"))
+  }
+  let ItDef(rref) = entry.item else {
+    return Err(format(f"AD `@[custom_jvp]` rule `{rname}` is not a function"))
+  }
+  let want_tys = jvp_rule_arg_tys(pf)
+  let Some(rf) = find_decl_fn(prog.fns, fn_decls, rref, want_tys) else {
+    return Err(
+      format(
+        f"AD `@[custom_jvp]` rule `{rname}` does not match the primal function's parameter types or arity",
+      ),
+    )
+  }
+  let rfn = prog.fns[rf]
+  let ret_ok = match rfn.ret {
+    TTuple(ts) => {
+      ts.len == 2usize and ty_eq(ts[0], pf.ret) and ty_eq(ts[1], ad_tangent_ty(pf.ret))
+    }
+    _ => false
+  }
+  if not ret_ok {
+    return Err(format(f"AD `@[custom_jvp]` rule `{rname}` must return `(primal_ret, tangent_ret)`"))
+  }
+  Ok({ primal_fn: fd.index, rule_kind: 0u8, rule_fn: rf })
+}
+
+fn resolve_custom_vjp(
+  l: Loaded,
+  prog: AnfProgram,
+  fn_decls: Slice<FnDecl>,
+  fd: FnDecl,
+  pf: AnfFn,
+  rname: Vec<u8>,
+) -> Result<AdCustomRule, Vec<u8>> ! Alloc {
+  let Some(entry) = resolve_rule_entry(l, fd.decl.module, rname.clone()) else {
+    return Err(format(f"AD `@[custom_vjp]` rule `{rname}` not found in primal module"))
+  }
+  let ItDef(rref) = entry.item else {
+    return Err(format(f"AD `@[custom_vjp]` rule `{rname}` is not a function"))
+  }
+  let want_tys = vjp_rule_arg_tys(pf)
+  let Some(rf) = find_decl_fn(prog.fns, fn_decls, rref, want_tys) else {
+    return Err(
+      format(
+        f"AD `@[custom_vjp]` rule `{rname}` does not match the primal function's `(args..., bar_ret)` signature",
+      ),
+    )
+  }
+  let rfn = prog.fns[rf]
+  let ret_ok = if pf.params.len == 1usize {
+    let lix = pf.params[0].l.ix()
+    lix < pf.locals.len and ty_eq(rfn.ret, ad_tangent_ty(pf.locals[lix].ty))
+  } else if pf.params.len > 1usize {
+    match rfn.ret {
+      TTuple(ts) => {
+        ts.len == pf.params.len and
+          (0usize..pf.params.len).all(pi => {
+            let lix = pf.params[pi].l.ix()
+            lix < pf.locals.len and ty_eq(ts[pi], ad_tangent_ty(pf.locals[lix].ty))
+          })
+      }
+      _ => false
+    }
+  } else {
+    true
+  }
+  if not ret_ok {
+    return Err(
+      format(
+        f"AD `@[custom_vjp]` rule `{rname}` return type does not match primal parameter tangent types",
+      ),
+    )
+  }
+  Ok({ primal_fn: fd.index, rule_kind: 1u8, rule_fn: rf })
+}
+
+/// Resolve module-scoped custom JVP/VJP rule indices, build the stdlib math-op
+/// table, and run `ad_driver.ad_run_program` on `prog` before `anf/passes`.
+pub fn ad_finalize_program(
+  l: Loaded,
+  fn_decls: Vec<FnDecl>,
+  ad_reqs: Vec<AdRequest>,
+  ad_has_stop_grad: bool,
+  mut prog: AnfProgram,
+) -> Result<Unit, Vec<Vec<u8>>> ! Alloc {
+  if ad_reqs.is_empty and not ad_has_stop_grad {
+    return Ok()
+  }
+  var math_ops: Vec<AdMathOp> = Vec.filled(prog.fns.len, AmNone)
+  var rules: Vec<AdCustomRule> = Vec.new()
+  for fd in fn_decls {
+    if fd.index < prog.fns.len and
+      fd.decl.module < l.modules.len and fd.decl.decl < l.modules[fd.decl.module].file.decls.len {
+      let mod_name = l.modules[fd.decl.module].name
+      let decl = l.modules[fd.decl.module].file.decls[fd.decl.decl]
+      if let Some(dnm) = decl.name {
+        if fd.index < math_ops.len {
+          math_ops[fd.index] = classify_stdlib_math(mod_name, dnm)
+        }
+      }
+      let pf = prog.fns[fd.index]
+      if let Some(rname) = attrs_arg(decl.attrs, "custom_jvp") {
+        match resolve_custom_jvp(l, prog, fn_decls, fd, pf, rname) {
+          Ok(rule) => rules.push(rule)
+          Err(e) => {
+            return Err(Vec.new().push(e))
+          }
+        }
+      }
+      if let Some(rname) = attrs_arg(decl.attrs, "custom_vjp") {
+        match resolve_custom_vjp(l, prog, fn_decls, fd, pf, rname) {
+          Ok(rule) => rules.push(rule)
+          Err(e) => {
+            return Err(Vec.new().push(e))
+          }
+        }
+      }
+    }
+  }
+  match ad_run_program(&prog, ad_reqs, rules, math_ops) {
+    Ok(_) => Ok()
+    Err(e) => Err(Vec.new().push(e))
+  }
+}
+
+test "classify_ad_name recognizes all Ad intrinsics and rejects non-AD names" {
+  assert_eq(classify_ad_name("Ad.jvp".as_bytes()) is Some((AdJvp, 3usize)), true)
+  assert_eq(classify_ad_name("Ad.vjp".as_bytes()) is Some((AdVjp, 3usize)), true)
+  assert_eq(classify_ad_name("Ad.grad".as_bytes()) is Some((AdGrad, 2usize)), true)
+  assert_eq(
+    classify_ad_name("Ad.value_and_grad".as_bytes()) is Some((AdValueAndGrad, 2usize)),
+    true,
+  )
+  assert_eq(classify_ad_name("Ad.error_bound".as_bytes()) is Some((AdErrorBound, 2usize)), true)
+  assert_eq(
+    classify_ad_name("Ad.error_bound_eps".as_bytes()) is Some((AdErrorBoundEps, 3usize)),
+    true,
+  )
+  assert_eq(classify_ad_name("Ad.interval".as_bytes()) is Some((AdInterval, 3usize)), true)
+  assert_eq(classify_ad_name("Ad.stop_gradient".as_bytes()) is None, true)
+  assert_eq(classify_ad_name("".as_bytes()) is None, true)
+}
+
+test "classify_stdlib_math matches only std.math, std.float, and std.ad" {
+  assert_eq(classify_stdlib_math("std.math".as_bytes(), "Math.exp".as_bytes()) is AmExp, true)
+  assert_eq(classify_stdlib_math("std.math".as_bytes(), "Math.sin".as_bytes()) is AmSin, true)
+  assert_eq(classify_stdlib_math("std.math".as_bytes(), "Math.cos".as_bytes()) is AmCos, true)
+  assert_eq(classify_stdlib_math("std.math".as_bytes(), "Math.sqrt_nr".as_bytes()) is AmSqrt, true)
+  assert_eq(classify_stdlib_math("std.float".as_bytes(), "Float.abs".as_bytes()) is AmAbs, true)
+  assert_eq(
+    classify_stdlib_math("std.float".as_bytes(), "Float.max_num".as_bytes()) is AmMaxNum,
+    true,
+  )
+  assert_eq(classify_stdlib_math("std.ad".as_bytes(), "Ad.abs_f32".as_bytes()) is AmAbs, true)
+  assert_eq(classify_stdlib_math("user.math".as_bytes(), "Math.exp".as_bytes()) is AmNone, true)
+  assert_eq(classify_stdlib_math("std.math".as_bytes(), "Math.unknown".as_bytes()) is AmNone, true)
+}
+
+test "CapScanner collects unique outer captures and detects mutations" {
+  var sc = CapScanner.new(5u32)
+  var arena = StepArena.new()
+  var steps: Vec<XStep> = Vec.new()
+  steps.push({ kind: XLet(lid(6u32), RUse(ALocal(lid(2u32)))), pos: None })
+  steps.push({ kind: XVar(lid(7u32), ALocal(lid(2u32))), pos: None })
+  steps.push({ kind: XReturn(ALocal(lid(4u32))), pos: None })
+  let steps_rs = arena.push_steps(steps)
+  sc.scan_steps(arena, steps_rs, 16usize)
+  assert_eq(sc.caps.len, 2usize)
+  assert_eq(sc.caps[0], 2u32)
+  assert_eq(sc.caps[1], 4u32)
+  assert_eq(sc.mut_cap, false)
+  var mut_steps: Vec<XStep> = Vec.new()
+  mut_steps.push({
+    kind: XAssign({ root: lid(1u32), projs: Vec.new() }, ALocal(lid(5u32))),
+    pos: None,
+  })
+  let mut_rs = arena.push_steps(mut_steps)
+  sc.scan_steps(arena, mut_rs, 16usize)
+  assert_eq(sc.mut_cap, true)
+  assert_eq(sc.caps.len, 3usize)
+  assert_eq(sc.caps[2], 1u32)
+  var sc_arg = CapScanner.new(5u32)
+  var gmut_steps: Vec<XStep> = Vec.new()
+  gmut_steps.push({
+    kind: XLet(
+      lid(6u32),
+      RCall(0usize, Vec.new().push(GMut({ root: lid(3u32), projs: Vec.new() }))),
+    ),
+    pos: None,
+  })
+  let gmut_rs = arena.push_steps(gmut_steps)
+  sc_arg.scan_steps(arena, gmut_rs, 16usize)
+  assert_eq(sc_arg.mut_cap, true)
+  assert_eq(sc_arg.caps.len, 1usize)
+  assert_eq(sc_arg.caps[0], 3u32)
+  var sc_zero = CapScanner.new(5u32)
+  sc_zero.scan_steps(arena, steps_rs, 0usize)
+  assert_eq(sc_zero.caps.len, 0usize)
+  assert_eq(sc_zero.mut_cap, false)
+}
+
+test "LocalMap.remap_lid maps parameter, captures, and inner locals" {
+  var caps: Vec<u32> = Vec.new()
+  caps.push(1u32)
+  caps.push(3u32)
+  let lm = LocalMap { local_base: 5u32, caps, .. }
+  assert_eq(lm.remap_lid(lid(5u32)).raw, 0u32)
+  assert_eq(lm.remap_lid(lid(1u32)).raw, 1u32)
+  assert_eq(lm.remap_lid(lid(3u32)).raw, 2u32)
+  assert_eq(lm.remap_lid(lid(6u32)).raw, 3u32)
+  assert_eq(lm.remap_lid(lid(8u32)).raw, 5u32)
+  assert_eq(lm.remap_lid(lid(2u32)).raw, 0u32)
+}
+
+test "ty_eq checks structural equality across primitives, containers, and ADTs" {
+  assert_eq(ty_eq(TF64, TF64), true)
+  assert_eq(ty_eq(TF32, TF64), false)
+  assert_eq(ty_eq(TVec(TF64), TVec(TF64)), true)
+  assert_eq(ty_eq(TVec(TF64), TSlice(TF64)), false)
+  let tup1 = TTuple(Vec.new().push(TF64).push(TBool))
+  let tup2 = TTuple(Vec.new().push(TF64).push(TBool))
+  let tup3 = TTuple(Vec.new().push(TF64))
+  assert_eq(ty_eq(tup1, tup2), true)
+  assert_eq(ty_eq(tup1, tup3), false)
+  let adt_a = TAdt(b"Pt".to_vec(), Vec.new().push(TF64))
+  let adt_b = TAdt(b"Pt".to_vec(), Vec.new().push(TF64))
+  let adt_c = TAdt(b"Vec2".to_vec(), Vec.new().push(TF64))
+  assert_eq(ty_eq(adt_a, adt_b), true)
+  assert_eq(ty_eq(adt_a, adt_c), false)
+  assert_eq(ty_eq(TParam(b"T".to_vec()), TParam(b"T".to_vec())), true)
+  assert_eq(ty_eq(TParam(b"T".to_vec()), TParam(b"U".to_vec())), false)
+  assert_eq(ty_eq(TArray(TF64, TNatlit(4u64)), TArray(TF64, TNatlit(4u64))), true)
+  assert_eq(ty_eq(TArray(TF64, TNatlit(4u64)), TArray(TF64, TNatlit(8u64))), false)
+  assert_eq(ty_eq_f(TF64, TF64, 0usize), false)
+}
+
+test "attrs_arg extracts quoted and bare arguments while skipping punctuation" {
+  var a1_args: Vec<Vec<u8>> = Vec.new()
+  a1_args.push(b"(".to_vec())
+  a1_args.push(b"\"my_jvp\"".to_vec())
+  a1_args.push(b")".to_vec())
+  var a2_args: Vec<Vec<u8>> = Vec.new()
+  a2_args.push(b"(".to_vec())
+  a2_args.push(b"my_vjp".to_vec())
+  a2_args.push(b")".to_vec())
+  var attrs: Vec<Attr> = Vec.new()
+  attrs.push(Attr { name: Ident { name: b"custom_jvp".to_vec(), .. }, args: a1_args })
+  attrs.push(Attr { name: Ident { name: b"custom_vjp".to_vec(), .. }, args: a2_args })
+  let jvp = attrs_arg(attrs, "custom_jvp")
+  assert_eq(jvp is Some(_), true)
+  if let Some(v) = jvp { assert_eq(v.eq("my_jvp".as_bytes()), true) }
+  let vjp = attrs_arg(attrs, "custom_vjp")
+  assert_eq(vjp is Some(_), true)
+  if let Some(v) = vjp { assert_eq(v.eq("my_vjp".as_bytes()), true) }
+  assert_eq(attrs_arg(attrs, "missing") is None, true)
+}
+
+test "ad_synth_ret_ty and rule argument builders produce expected types" {
+  assert_eq(ty_eq(ad_synth_ret_ty(AdGrad, TF64, TF32, TF64), TF32), true)
+  assert_eq(
+    ty_eq(ad_synth_ret_ty(AdJvp, TF64, TF32, TF64), TTuple(Vec.new().push(TF64).push(TF64))),
+    true,
+  )
+  assert_eq(
+    ty_eq(
+      ad_synth_ret_ty(AdValueAndGrad, TF64, TF32, TF64),
+      TTuple(Vec.new().push(TF64).push(TF32)),
+    ),
+    true,
+  )
+  assert_eq(
+    ty_eq(ad_synth_ret_ty(AdErrorBound, TF32, TF32, TF32), TTuple(Vec.new().push(TF32).push(TF64))),
+    true,
+  )
+  assert_eq(
+    ty_eq(ad_synth_ret_ty(AdInterval, TF32, TF32, TF32), TTuple(Vec.new().push(TF32).push(TF32))),
+    true,
+  )
+  var locals: Vec<LocalDecl> = Vec.new()
+  locals.push({ name: b"x".to_vec(), ty: TF64, borrowed: true, lent: None })
+  var params: Vec<Param> = Vec.new()
+  params.push({ l: lid(0u32), mode: 0u8 })
+  let pf: AnfFn = {
+    g: 0usize,
+    name: Vec.new(),
+    display: Vec.new(),
+    params,
+    ret: TF32,
+    locals,
+    pos: { file: 0u32, line: 1u32, col: 1u32, start: 0u32, end: 0u32, ids: 0u32 },
+    consts: Vec.new(),
+    body: AeUnreach,
+  }
+  let jvp_tys = jvp_rule_arg_tys(pf)
+  assert_eq(jvp_tys.len, 2usize)
+  assert_eq(ty_eq(jvp_tys[0], TF64), true)
+  assert_eq(ty_eq(jvp_tys[1], TF64), true)
+  let vjp_tys = vjp_rule_arg_tys(pf)
+  assert_eq(vjp_tys.len, 2usize)
+  assert_eq(ty_eq(vjp_tys[0], TF64), true)
+  assert_eq(ty_eq(vjp_tys[1], TF32), true)
+  assert_eq(fn_params_match(pf, Vec.new().push(TF64)), true)
+  assert_eq(fn_params_match(pf, Vec.new().push(TF32)), false)
+}
+
+test "ad_intrinsic_def preserves single-step fuel for stop_gradient under par_worker" {
+  let l = eload_empty_loaded()
+  var el = el_new()
+  el.par_worker = true
+  let env = env_new(0usize, Vec.new())
+  let sp = Span { .. }
+  let sg = b"Ad.stop_gradient".to_vec()
+  let r1 = ad_intrinsic_def(
+    l,
+    &el,
+    sg.clone(),
+    Vec.new().push(AsVal(unit_val)),
+    false,
+    env,
+    None,
+    sp,
+    1usize,
+  )
+  assert_eq(r1 is Ok(Some(OVal(_))), true)
+  assert_eq(el.par_need_seq, true)
+  let r0 = ad_intrinsic_def(
+    l,
+    &el,
+    sg,
+    Vec.new().push(AsVal(unit_val)),
+    false,
+    env,
+    None,
+    sp,
+    0usize,
+  )
+  assert_eq(r0 is Err(_), true)
+}

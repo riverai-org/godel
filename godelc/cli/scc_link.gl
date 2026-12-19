@@ -1,0 +1,1232 @@
+//! Native multi-SCC linkers (`link-objs` -> ELF64 / Mach-O 64) for both
+//!
+//! `GSCC01` (AArch64 machine object bundles) and `GLIN01` (x86_64 `LinIR` bundles).
+module godelc.cli.scc_link
+import std.format.{format}
+import std.idx.{Id}
+import std.indexmap.{IndexMap, IndexSet}
+import std.io.{IO}
+import std.seq
+import std.slice.*
+import std.smallstr.{SmallBytes}
+import std.string
+import std.text
+import godelc.cli.scc_bundle.{SccLinBundle, SccObjBundle, SccObjStatic}
+import godelc.cli.scc_core.{scc_stem_of_path, scc_sym_should_replace}
+import godelc.cli.scc_elab.{scc_is_root_wrapper_sym, scc_is_scc_stub_fn, scc_scan_lin_callees}
+import godelc.codegen.a64_enc as A64
+import godelc.codegen.elf64 as ELF
+import godelc.codegen.macho64 as MO64
+import godelc.codegen.obj_cache as OC
+import godelc.codegen.obj_cache.{OdeStatic, OdeStr, OdrStatic, OfrDrop, OfrRt, OfrUser}
+import godelc.codegen.pipeline.{detect_host_x64_isa}
+import godelc.codegen.rt_darwin_a64 as RTD
+import godelc.codegen.x86_64 as X64
+import godelc.elab.load.eload.{eload_self_is_x64}
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.linir.{SvArray, SvCtor, SvLit, SvRepeat, SvStruct, SvTuple, TkData, TkStruct}
+import godelc.mach.ir.mach as M
+import godelc.mach.ir.rt_a64 as RT
+
+fn scc_ends_with_gl(s: Slice<u8>) -> bool = s.ends_with(".gl".as_bytes)
+
+fn scc_path_to_dotted_mod(path: Slice<u8>) -> Vec<u8> ! Alloc {
+  let trimmed = path.strip_suffix(".gl".as_bytes) ?: path
+  trimmed.map(b => if b == b'/' { b'.' } else { b }).to_vec()
+}
+
+/// Return `true` iff a bundle's `entry_mod` matches a `--entry` module name or `.gl` file path.
+fn scc_entry_matches(entry_mod: Slice<u8>, want: Slice<u8>) -> bool ! Alloc {
+  if not scc_ends_with_gl(want) {
+    return entry_mod.eq(want)
+  }
+  if entry_mod.eq(want) {
+    return true
+  }
+  let stem = scc_stem_of_path(want)
+  if entry_mod.eq(stem) {
+    return true
+  }
+  let dotted = scc_path_to_dotted_mod(want)
+  if dotted.len >= entry_mod.len {
+    let off = dotted.len - entry_mod.len
+    if dotted[off..dotted.len].eq(entry_mod) and (off == 0 or dotted[off - 1] == b'.') {
+      return true
+    }
+  }
+  false
+}
+
+fn scc_remap_sval(sv: L.StaticVal, ty_map: Vec<u32>, mut ok: bool) -> L.StaticVal ! Alloc
+  decreases sv
+{
+  match sv {
+    SvLit(l) => L.StaticVal.SvLit(l.clone())
+    SvTuple(vs) => {
+      var out: Vec<L.StaticVal> = Vec.with_capacity(vs.len)
+      for v in vs { out.push(scc_remap_sval(v, ty_map, &ok)) }
+      L.StaticVal.SvTuple(out)
+    }
+    SvArray(vs) => {
+      var out: Vec<L.StaticVal> = Vec.with_capacity(vs.len)
+      for v in vs { out.push(scc_remap_sval(v, ty_map, &ok)) }
+      L.StaticVal.SvArray(out)
+    }
+    SvRepeat(v, n) => L.StaticVal.SvRepeat(scc_remap_sval(v, ty_map, &ok), n)
+    SvStruct(tid, vs) => {
+      let ti = tid.index()
+      let ntid: u32 = if ti < ty_map.len and ty_map[ti] != 0xffffffff {
+        ty_map[ti]
+      } else {
+        ok = false
+        0
+      }
+      var out: Vec<L.StaticVal> = Vec.with_capacity(vs.len)
+      for v in vs { out.push(scc_remap_sval(v, ty_map, &ok)) }
+      L.StaticVal.SvStruct(Id.of(ntid), out)
+    }
+    SvCtor(tid, ci, vs) => {
+      let ti = tid.index()
+      let ntid: u32 = if ti < ty_map.len and ty_map[ti] != 0xffffffff {
+        ty_map[ti]
+      } else {
+        ok = false
+        0
+      }
+      var out: Vec<L.StaticVal> = Vec.with_capacity(vs.len)
+      for v in vs { out.push(scc_remap_sval(v, ty_map, &ok)) }
+      L.StaticVal.SvCtor(Id.of(ntid), ci, out)
+    }
+  }
+}
+
+@[allow(loop_clone)]
+fn scc_remap_typedef(td: L.TypeDef, ty_map: Vec<u32>, mut ok: bool) -> L.TypeDef ! Alloc {
+  match td.kind {
+    TkStruct(fs) => {
+      var nfs: Vec<L.Field> = Vec.with_capacity(fs.len)
+      for f in fs {
+        nfs.push({ name: f.name.clone(), ty: OC.oc_glin_remap_ty_f(f.ty, ty_map, &ok, 4096) })
+      }
+      {
+        name: td.name.clone(),
+        kind: L.TypeKind.TkStruct(nfs),
+        repr_c: td.repr_c,
+        is_packed: td.is_packed,
+        min_align: td.min_align,
+      }
+    }
+    TkData(cs) => {
+      var ncs: Vec<L.Ctor> = Vec.with_capacity(cs.len)
+      for c in cs {
+        var nfs: Vec<L.Ty> = Vec.with_capacity(c.fields.len)
+        for ft in c.fields {
+          nfs.push(OC.oc_glin_remap_ty_f(ft, ty_map, &ok, 4096))
+        }
+        ncs.push({ name: c.name.clone(), fields: nfs })
+      }
+      {
+        name: td.name.clone(),
+        kind: L.TypeKind.TkData(ncs),
+        repr_c: td.repr_c,
+        is_packed: td.is_packed,
+        min_align: td.min_align,
+      }
+    }
+  }
+}
+
+@[allow(loop_clone)]
+fn scc_remap_fn_all(
+  f: L.Function,
+  fn_map: Vec<u32>,
+  ty_map: Vec<u32>,
+  st_map: Vec<u32>,
+  mut ok: bool,
+) -> L.Function ! Alloc {
+  let nret = OC.oc_glin_remap_ty_f(f.ret, ty_map, &ok, 4096)
+  let nparams: Vec<L.Param> = f.params.map(p => { v: p.v, mode: p.mode }).to_vec()
+  var nvars: Vec<L.VarDecl> = Vec.with_capacity(f.vars.elems.len)
+  for vd in f.vars.elems {
+    nvars.push({ name: vd.name.clone(), ty: OC.oc_glin_remap_ty_f(vd.ty, ty_map, &ok, 4096) })
+  }
+  let nbody = OC.oc_glin_remap_blk_f(f.body, fn_map, ty_map, st_map, &ok, 4096)
+  {
+    name: f.name.clone(),
+    params: nparams,
+    ret: nret,
+    vars: { elems: nvars },
+    labels: f.labels.clone(),
+    body: nbody,
+    no_inline: f.no_inline,
+    musttail_pos: f.musttail_pos.clone(),
+  }
+}
+
+@[allow(loop_clone)]
+fn scc_merge_lin_types_and_files(
+  bundles: Vec<SccLinBundle>,
+  mut remap_ok: bool,
+) -> (Vec<(u32, Vec<u8>)>, Vec<L.TypeDef>, Vec<Vec<u32>>, bool) ! Alloc {
+  var g_files: Vec<(u32, Vec<u8>)> = Vec.new()
+  var g_file_seen: IndexSet<SmallBytes> = IndexSet.new()
+  var g_ty_map: IndexMap<SmallBytes, u32> = IndexMap.new()
+  var g_types: Vec<L.TypeDef> = Vec.new()
+  var b_ty_maps: Vec<Vec<u32>> = Vec.with_capacity(bundles.len)
+  var checked = false
+  for b in bundles {
+    if (b.flags & 2) == 0 {
+      checked = true
+    }
+    for fp_pair in b.prog.files {
+      let fp = fp_pair.1
+      if not g_file_seen.contains(fp) {
+        let _ = g_file_seen.insert(SmallBytes.from_slice(fp))
+        g_files.push((g_files.len as u32, fp.clone()))
+      }
+    }
+    var tm: Vec<u32> = Vec.with_capacity(b.prog.types.elems.len)
+    for td in b.prog.types.elems {
+      match g_ty_map.get(td.name) {
+        Some(gid) => tm.push(gid)
+        None => {
+          let gid = g_types.len as u32
+          let _ = g_ty_map.insert(SmallBytes.from_slice(td.name), gid)
+          g_types.push({
+            name: td.name.clone(),
+            kind: L.TypeKind.TkStruct(Vec.new()),
+            repr_c: td.repr_c,
+            is_packed: td.is_packed,
+            min_align: td.min_align,
+          })
+          tm.push(gid)
+        }
+      }
+    }
+    b_ty_maps.push(tm)
+  }
+  var g_ty_filled: Vec<u8> = Vec.filled(g_types.len, 0)
+  for bi in 0..bundles.len {
+    if bi < b_ty_maps.len {
+      let tm = b_ty_maps[bi]
+      let ts = bundles[bi].prog.types.elems
+      for ti in 0..ts.len {
+        if ti < tm.len {
+          let gid = tm[ti] as usize
+          if gid < g_ty_filled.len and gid < g_types.len and g_ty_filled[gid] == 0 {
+            g_types[gid] = scc_remap_typedef(ts[ti], tm, &remap_ok)
+            g_ty_filled[gid] = 1
+          }
+        }
+      }
+    }
+  }
+  (g_files, g_types, b_ty_maps, checked)
+}
+
+@[allow(loop_clone)]
+fn scc_merge_lin_statics(
+  bundles: Vec<SccLinBundle>,
+  b_ty_maps: Vec<Vec<u32>>,
+  mut remap_ok: bool,
+) -> (Vec<L.Static>, Vec<Vec<u32>>) ! Alloc {
+  var g_st_map: IndexMap<SmallBytes, u32> = IndexMap.new()
+  var g_statics: Vec<L.Static> = Vec.new()
+  var b_st_maps: Vec<Vec<u32>> = Vec.with_capacity(bundles.len)
+  for bi in 0..bundles.len {
+    let sts = bundles[bi].prog.statics.elems
+    let tm = if bi < b_ty_maps.len { b_ty_maps[bi].clone() } else { Vec.new() }
+    var sm: Vec<u32> = Vec.with_capacity(sts.len)
+    for st in sts {
+      match g_st_map.get(st.name) {
+        Some(gid) => sm.push(gid)
+        None => {
+          let gid = g_statics.len as u32
+          let _ = g_st_map.insert(SmallBytes.from_slice(st.name), gid)
+          let nty = OC.oc_glin_remap_ty_f(st.ty, tm, &remap_ok, 4096)
+          let nsv = scc_remap_sval(st.value, tm, &remap_ok)
+          g_statics.push({ name: st.name.clone(), ty: nty, value: nsv })
+          sm.push(gid)
+        }
+      }
+    }
+    b_st_maps.push(sm)
+  }
+  (g_statics, b_st_maps)
+}
+
+@[allow(loop_clone)]
+fn scc_merge_lin_fns(
+  bundles: Vec<SccLinBundle>,
+  entry_opt: Vec<u8>?,
+) -> (Vec<Vec<u8>>, Vec<u8>, Vec<(usize, usize)>, Vec<Vec<u32>>, usize?) ! Alloc {
+  var g_fn_map: IndexMap<SmallBytes, u32> = IndexMap.new()
+  var g_fn_names: Vec<Vec<u8>> = Vec.new()
+  var g_fn_state: Vec<u8> = Vec.new()
+  var g_fn_owner: Vec<(usize, usize)> = Vec.new()
+  var b_fn_maps: Vec<Vec<u32>> = Vec.with_capacity(bundles.len)
+  var main_gid_opt: usize? = None
+  for bi in 0..bundles.len {
+    let b = bundles[bi]
+    let use_this_main = b.has_main and
+      (if let Some(want) = entry_opt { scc_entry_matches(b.entry_mod, want) } else { true })
+    let fns = b.prog.fns.elems
+    var fm: Vec<u32> = Vec.with_capacity(fns.len)
+    for fi in 0..fns.len {
+      let f = fns[fi]
+      let is_main_sym = f.name.eq("main".as_bytes)
+      if is_main_sym and not use_this_main or scc_is_root_wrapper_sym(f.name) {
+        fm.push(0xffffffff)
+      } else {
+        let new_state: u8 = if scc_is_scc_stub_fn(f) {
+          0
+        } else if fi < b.is_strong.len and b.is_strong[fi] != 0 {
+          2
+        } else {
+          1
+        }
+        match g_fn_map.get(f.name) {
+          Some(egid) => {
+            fm.push(egid)
+            let eu = egid as usize
+            if eu < g_fn_state.len and eu < g_fn_owner.len and new_state > g_fn_state[eu] {
+              g_fn_state[eu] = new_state
+              g_fn_owner[eu] = (bi, fi)
+            }
+          }
+          None => {
+            let gid = g_fn_names.len as u32
+            let _ = g_fn_map.insert(SmallBytes.from_slice(f.name), gid)
+            if is_main_sym {
+              main_gid_opt = Some(gid as usize)
+            }
+            g_fn_names.push(f.name.clone())
+            g_fn_state.push(new_state)
+            g_fn_owner.push((bi, fi))
+            fm.push(gid)
+          }
+        }
+      }
+    }
+    b_fn_maps.push(fm)
+  }
+  (g_fn_names, g_fn_state, g_fn_owner, b_fn_maps, main_gid_opt)
+}
+
+fn scc_compact_reachable_lin_fns(
+  all_fns: Vec<L.Function>,
+  g_fn_names: Vec<Vec<u8>>,
+  g_fn_state: Vec<u8>,
+  main_gid: usize,
+  n_types: usize,
+  n_statics: usize,
+  thin_lto: bool,
+) -> Result<Vec<L.Function>, Vec<u8>> ! Alloc {
+  let total_gfn = g_fn_names.len
+  if main_gid >= total_gfn or all_fns.len != total_gfn {
+    return Err(b"link-objs: internal GLIN01 function table mismatch".to_vec())
+  }
+  var reach: Vec<u8> = Vec.filled(total_gfn, 0)
+  var queue: Vec<usize> = Vec.new()
+  if thin_lto {
+    reach[main_gid] = 1
+    queue.push(main_gid)
+  } else {
+    for gid in 0..total_gfn
+        invariant hr0: reach.len == total_gfn {
+      if gid < g_fn_state.len and g_fn_state[gid] != 0 {
+        reach[gid] = 1
+        queue.push(gid)
+      }
+    }
+  }
+  var qh: usize = 0
+  var qfuel: usize = total_gfn +% 1
+  while qh < queue.len and qfuel > 0
+      invariant hr: reach.len == total_gfn
+      decreases qfuel {
+    qfuel = qfuel - 1
+    let cur = queue[qh]
+    qh = qh +% 1
+    if cur < total_gfn {
+      if cur < g_fn_state.len and g_fn_state[cur] == 0 {
+        return Err(format(f"link-objs: undefined function symbol: {g_fn_names[cur]}"))
+      }
+      var cs: Vec<usize> = Vec.new()
+      scc_scan_lin_callees(all_fns[cur].body, &cs)
+      for tid in cs {
+        if tid < total_gfn and reach[tid] == 0 {
+          reach[tid] = 1
+          queue.push(tid)
+        }
+      }
+    }
+  }
+  var compact_map: Vec<u32> = Vec.filled(total_gfn, 0xffffffff)
+  var compact_cnt: u32 = 0
+  for gid in 0..total_gfn
+      invariant hcm: compact_map.len == total_gfn {
+    if gid < reach.len and reach[gid] != 0 {
+      compact_map[gid] = compact_cnt
+      compact_cnt = compact_cnt +% 1
+    }
+  }
+  let id_ty: Vec<u32> = scc_id_u32_vec(n_types)
+  let id_st: Vec<u32> = scc_id_u32_vec(n_statics)
+  var final_fns: Vec<L.Function> = Vec.with_capacity(compact_cnt as usize)
+  var comp_ok = true
+  for gid in 0..total_gfn {
+    if gid < reach.len and reach[gid] != 0 and gid < all_fns.len {
+      final_fns.push(scc_remap_fn_all(all_fns[gid], compact_map, id_ty, id_st, &comp_ok))
+    }
+  }
+  if not comp_ok {
+    return Err(b"link-objs: failed to compact GLIN01 reachable functions".to_vec())
+  }
+  Ok(final_fns)
+}
+
+fn scc_id_u32_vec(n: usize) -> Vec<u32> ! Alloc {
+  var out: Vec<u32> = Vec.with_capacity(n)
+  for i in 0..n { out.push(i as u32) }
+  out
+}
+
+@[allow(loop_clone)]
+fn scc_merge_lin_proved(
+  bundles: Vec<SccLinBundle>,
+  final_fns: Vec<L.Function>,
+) -> L.Proved? ! Alloc {
+  var proved_seen: IndexSet<SmallBytes> = IndexSet.new()
+  var proved_rec: Vec<u8> = Vec.new()
+  var vfiles: Vec<Vec<u8>> = Vec.new()
+  for b in bundles {
+    if let Some(pr) = b.prog.proved {
+      if proved_rec.is_empty {
+        proved_rec = pr.record.clone()
+      }
+      for pf in pr.fns {
+        if not pf.traps and not proved_seen.contains(pf.name) {
+          let _ = proved_seen.insert(SmallBytes.from_slice(pf.name))
+        }
+      }
+      for vf in pr.verified_files {
+        if not vfiles.any(x => x.eq(vf)) { vfiles.push(vf.clone()) }
+      }
+    }
+  }
+  let nf = final_fns.len
+  if proved_seen.is_empty or nf == 0 {
+    return None
+  }
+  var cand: Vec<u8> = Vec.filled(nf, 0)
+  for fi in 0..nf
+      invariant cand.len == nf {
+    if proved_seen.contains(final_fns[fi].name) {
+      cand[fi] = 1
+    }
+  }
+  var callees: Vec<Vec<usize>> = Vec.with_capacity(nf)
+  for fi in 0..nf
+      invariant callees.len == fi {
+    var cs: Vec<usize> = Vec.new()
+    scc_scan_lin_callees(final_fns[fi].body, &cs)
+    callees.push(cs)
+  }
+  var changed = true
+  var iters: usize = 0
+  while changed and iters < nf
+      invariant cand.len == nf and callees.len == nf
+      decreases nf - iters {
+    changed = false
+    iters = iters + 1
+    for fi in 0..nf
+        invariant cand.len == nf and callees.len == nf {
+      if cand[fi] != 0 {
+        for tid in callees[fi] {
+          if tid < nf and cand[tid] == 0 {
+            cand[fi] = 0
+            changed = true
+          }
+        }
+      }
+    }
+  }
+  var proved_fns: Vec<L.ProvedFn> = Vec.new()
+  for fi in 0..nf {
+    if cand[fi] != 0 {
+      proved_fns.push({ name: final_fns[fi].name.clone(), traps: false })
+    }
+  }
+  if not proved_fns.is_empty {
+    Some({ record: proved_rec, net: false, fns: proved_fns, verified_files: vfiles })
+  } else {
+    None
+  }
+}
+
+/// Merge `GLIN01` SCC bundles and emit a native x86_64 ELF64 or Mach-O 64 executable.
+pub fn scc_link_lin_bundles_to_x64(
+  bundles: Vec<SccLinBundle>,
+  entry_opt: Vec<u8>?,
+  target_kind: u8,
+  ident: Vec<u8>,
+  release: bool,
+  thin_lto: bool,
+) -> Result<Vec<u8>, Vec<u8>> ! {IO, Alloc} {
+  var remap_ok = true
+  let (g_files, g_types, b_ty_maps, checked) = scc_merge_lin_types_and_files(bundles, &remap_ok)
+  let (g_statics, b_st_maps) = scc_merge_lin_statics(bundles, b_ty_maps, &remap_ok)
+  let (g_fn_names, g_fn_state, g_fn_owner, b_fn_maps, main_gid_opt) =
+    scc_merge_lin_fns(bundles, entry_opt)
+  let Some(main_gid) = main_gid_opt else {
+    return Err(b"link-objs: no `main` entry point found across input objects".to_vec())
+  }
+  let total_gfn = g_fn_names.len
+  if main_gid < 0 or
+    main_gid >= total_gfn or main_gid >= g_fn_state.len or g_fn_state[main_gid] == 0 {
+    return Err(b"link-objs: `main` entry point is undefined".to_vec())
+  }
+  var all_fns: Vec<L.Function> = Vec.with_capacity(total_gfn)
+  for gid in 0..total_gfn {
+    if gid < g_fn_owner.len {
+      let (obi, ofi) = g_fn_owner[gid]
+      if obi >= 0 and
+        obi < bundles.len and
+          ofi >= 0 and
+            ofi < bundles[obi].prog.fns.elems.len and
+              obi < b_fn_maps.len and obi < b_ty_maps.len and obi < b_st_maps.len {
+        all_fns.push(
+          scc_remap_fn_all(
+            bundles[obi].prog.fns.elems[ofi],
+            b_fn_maps[obi],
+            b_ty_maps[obi],
+            b_st_maps[obi],
+            &remap_ok,
+          ),
+        )
+      }
+    }
+  }
+  if not remap_ok or all_fns.len != total_gfn {
+    return Err(b"link-objs: failed to remap GLIN01 function/type/static references".to_vec())
+  }
+  let final_fns = scc_compact_reachable_lin_fns(
+    all_fns,
+    g_fn_names,
+    g_fn_state,
+    main_gid,
+    g_types.len,
+    g_statics.len,
+    thin_lto,
+  )?
+  let merged_proved = scc_merge_lin_proved(bundles, final_fns)
+  let merged: L.Program = {
+    files: g_files,
+    types: { elems: g_types },
+    statics: { elems: g_statics },
+    fns: { elems: final_fns },
+    proved: merged_proved,
+  }
+  let x64_tgt = if target_kind == 3 {
+    X64.X64Target.XtDarwinMacho64
+  } else {
+    X64.X64Target.XtLinuxElf64
+  }
+  let x64_isa: u32 = if eload_self_is_x64() { detect_host_x64_isa() } else { 0 }
+  let mode_flags: u32 = (if release and thin_lto { 1 } else { 0 }) | (if thin_lto { 2 } else { 0 })
+  X64.compile_lin_to_x86_64_ex_isa_mode(merged, checked, mode_flags, x64_tgt, ident, false, x64_isa)
+}
+
+struct SccMergedObjs {
+  fn_names: Vec<Vec<u8>>
+  user_objs: Vec<OC.CachedFuncObj>
+  user_strong: Vec<bool>
+  user_can_grow: Vec<u8>
+  fn_name_map: IndexMap<Vec<u8>, usize>
+  drop_names: Vec<Vec<u8>>
+  drop_objs: Vec<OC.CachedFuncObj>
+  ty_name_map: IndexMap<Vec<u8>, usize>
+  st_blobs: Vec<SccObjStatic>
+  st_name_map: IndexMap<Vec<u8>, usize>
+  main_idx_opt: usize?
+}
+
+@[allow(loop_clone)]
+fn scc_merge_obj_bundles(bundles: Vec<SccObjBundle>, entry_opt: Vec<u8>?) -> SccMergedObjs ! Alloc {
+  var fn_names: Vec<Vec<u8>> = Vec.new()
+  var user_objs: Vec<OC.CachedFuncObj> = Vec.new()
+  var user_strong: Vec<bool> = Vec.new()
+  var user_can_grow: Vec<u8> = Vec.new()
+  var fn_name_map: IndexMap<Vec<u8>, usize> = IndexMap.new()
+  var drop_names: Vec<Vec<u8>> = Vec.new()
+  var drop_objs: Vec<OC.CachedFuncObj> = Vec.new()
+  var ty_name_map: IndexMap<Vec<u8>, usize> = IndexMap.new()
+  var st_blobs: Vec<SccObjStatic> = Vec.new()
+  var st_name_map: IndexMap<Vec<u8>, usize> = IndexMap.new()
+  var main_idx_opt: usize? = None
+  for b in bundles {
+    let use_this_main = b.has_main and
+      (if let Some(want) = entry_opt { scc_entry_matches(b.entry_mod, want) } else { true })
+    for f in b.fns {
+      let is_main_sym = f.name.eq("main".as_bytes)
+      if not (is_main_sym and not use_this_main) {
+        match fn_name_map.get(f.name) {
+          Some(existing) => {
+            if existing < user_strong.len and
+              existing < user_objs.len and
+                existing < user_can_grow.len and
+                  scc_sym_should_replace(user_strong[existing], f.is_strong) {
+              user_objs[existing] = f.obj.clone()
+              user_strong[existing] = f.is_strong
+              user_can_grow[existing] = f.can_grow
+            }
+          }
+          None => {
+            let idx = fn_names.len
+            let _ = fn_name_map.insert(f.name.clone(), idx)
+            if is_main_sym {
+              main_idx_opt = Some(idx)
+            }
+            fn_names.push(f.name.clone())
+            user_objs.push(f.obj.clone())
+            user_strong.push(f.is_strong)
+            user_can_grow.push(f.can_grow)
+          }
+        }
+      }
+    }
+    for d in b.drops {
+      if not ty_name_map.contains(d.type_name) {
+        let _ = ty_name_map.insert(d.type_name.clone(), drop_names.len)
+        drop_names.push(d.type_name.clone())
+        drop_objs.push(d.obj.clone())
+      }
+    }
+    for st in b.statics {
+      if not st_name_map.contains(st.name) {
+        let _ = st_name_map.insert(st.name.clone(), st_blobs.len)
+        st_blobs.push(st.clone())
+      }
+    }
+  }
+  SccMergedObjs {
+    fn_names,
+    user_objs,
+    user_strong,
+    user_can_grow,
+    fn_name_map,
+    drop_names,
+    drop_objs,
+    ty_name_map,
+    st_blobs,
+    st_name_map,
+    main_idx_opt,
+  }
+}
+
+fn scc_make_dummy_lin_prog(fn_names: Vec<Vec<u8>>, drop_names: Vec<Vec<u8>>) -> L.Program ! Alloc {
+  let fns: Vec<L.Function> = fn_names
+    .map(nm => {
+      let blk: L.Block = { stmts: Vec.new(), term: L.Term.TRet(L.Atom.ALit(L.Lit.LitUnit)) }
+      {
+        name: nm.clone(),
+        params: Vec.new(),
+        ret: L.Ty.TyUnit,
+        vars: { elems: Vec.new() },
+        labels: Vec.new(),
+        body: blk,
+      }
+    })
+    .to_vec()
+  let types: Vec<L.TypeDef> = drop_names
+    .map(dn => { name: dn.clone(), kind: L.TypeKind.TkStruct(Vec.new()), repr_c: false })
+    .to_vec()
+  {
+    files: Vec.new(),
+    types: { elems: types },
+    statics: { elems: Vec.new() },
+    fns: { elems: fns },
+    proved: None,
+  }
+}
+
+fn scc_check_obj_fn_syms(
+  obj: OC.CachedFuncObj,
+  fn_name_map: IndexMap<Vec<u8>, usize>,
+  ty_name_map: IndexMap<Vec<u8>, usize>,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  for sym in obj.fn_syms {
+    match sym {
+      OfrUser(nm) => {
+        if not fn_name_map.contains(nm) {
+          return Err(format(f"link-objs: undefined function symbol: {nm}"))
+        }
+      }
+      OfrDrop(tn) => {
+        if not ty_name_map.contains(tn) {
+          return Err(format(f"link-objs: undefined drop symbol for type: {tn}"))
+        }
+      }
+      OfrRt(_) => ()
+    }
+  }
+  Ok()
+}
+
+fn scc_check_reachable_undefs(
+  user_objs: Vec<OC.CachedFuncObj>,
+  drop_objs: Vec<OC.CachedFuncObj>,
+  f_reach: Vec<u8>,
+  fn_name_map: IndexMap<Vec<u8>, usize>,
+  ty_name_map: IndexMap<Vec<u8>, usize>,
+  st_name_map: IndexMap<Vec<u8>, usize>,
+  nf: usize,
+  base_drop: u32,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  let bdu = base_drop as usize
+  for fi in 0..nf {
+    if fi < f_reach.len and f_reach[fi] != 0 and fi < user_objs.len {
+      let obj = user_objs[fi]
+      scc_check_obj_fn_syms(obj, fn_name_map, ty_name_map)?
+      for ds in obj.data_syms {
+        if let OdrStatic(sn) = ds {
+          if not st_name_map.contains(sn) {
+            return Err(format(f"link-objs: undefined static data symbol: {sn}"))
+          }
+        }
+      }
+    }
+  }
+  for di in 0..drop_objs.len {
+    let fi = bdu +% di
+    if fi < f_reach.len and f_reach[fi] != 0 {
+      scc_check_obj_fn_syms(drop_objs[di], fn_name_map, ty_name_map)?
+    }
+  }
+  Ok()
+}
+
+@[allow(loop_clone)]
+fn scc_replay_obj_datas(
+  obj: OC.CachedFuncObj,
+  mut g_datas: Vec<M.MData>,
+  mut g_str_map: IndexMap<Vec<u8>, u32>,
+  st_blobs: Vec<SccObjStatic>,
+  st_name_map: IndexMap<Vec<u8>, usize>,
+  mut g_static_did: Vec<u32?>,
+) ! Alloc {
+  for ev in obj.data_events {
+    match ev {
+      OdeStr(bs) => {
+        let _ = OC.g_intern_str(&g_datas, &g_str_map, bs)
+      }
+      OdeStatic(snm) => {
+        if let Some(sid) = st_name_map.get(snm) {
+          if sid < g_static_did.len and sid < st_blobs.len and g_static_did[sid] == None {
+            let did: u32 = g_datas.len as u32
+            let st = st_blobs[sid]
+            g_datas.push({
+              name: format(f"static.{st.name}"),
+              align: st.align,
+              kind: M.MDataKind.MdRodata(st.bytes.clone()),
+            })
+            g_static_did[sid] = Some(did)
+          }
+        }
+      }
+    }
+  }
+}
+
+/// No-DCE reachability (`--lto=none`): retains every defined user function and all transitively
+/// referenced drops, runtime helpers, strings, and static `.rodata` tables.
+fn scc_compute_no_dce_reachability(
+  user_objs: Vec<OC.CachedFuncObj>,
+  rt_mfuncs: Vec<M.MFunc>,
+  drop_objs: Vec<OC.CachedFuncObj>,
+  fn_name_map: IndexMap<Vec<u8>, usize>,
+  ty_name_map: IndexMap<Vec<u8>, usize>,
+  g_drop_fid: Vec<u32?>,
+  g_str_map: IndexMap<Vec<u8>, u32>,
+  st_name_map: IndexMap<Vec<u8>, usize>,
+  g_static_did: Vec<u32?>,
+  nf: usize,
+  base_drop: u32,
+  total_nf: usize,
+  total_nd: usize,
+  main_fn: u32,
+  rt: RT.RtIds,
+) -> (Vec<u8>, Vec<u8>, Vec<u32>, Vec<u32>, u32, u32) ! Alloc {
+  var f_reach: Vec<u8> = Vec.filled(total_nf, 0)
+  var d_reach: Vec<u8> = Vec.filled(total_nd, 0)
+  var fq: Vec<usize> = Vec.with_capacity(total_nf)
+  for fi in 0..nf {
+    if fi < total_nf and fi < f_reach.len and f_reach[fi] == 0 {
+      f_reach[fi] = 1
+      fq.push(fi)
+    }
+  }
+  let roots: Vec<u32> = Vec.new().push(main_fn).push(rt.fn_start).push(rt.fn_stack).push(rt.fn_trap)
+  for r32 in roots {
+    let r = r32 as usize
+    if r < total_nf and r < f_reach.len and f_reach[r] == 0 {
+      f_reach[r] = 1
+      fq.push(r)
+    }
+  }
+  let bdu = base_drop as usize
+  var qh: usize = 0
+  var q_rem: usize = total_nf
+  while qh < fq.len and q_rem > 0
+      invariant lo: 0 <= qh
+      decreases q_rem {
+    let fi = fq[qh]
+    qh = qh + 1
+    q_rem = q_rem - 1
+    if fi < nf and fi < user_objs.len {
+      OC.cache_visit_obj_reach(
+        user_objs[fi],
+        fn_name_map,
+        ty_name_map,
+        g_drop_fid,
+        g_str_map,
+        st_name_map,
+        g_static_did,
+        nf,
+        total_nf,
+        total_nd,
+        &f_reach,
+        &d_reach,
+        &fq,
+      )
+    } else if fi >= nf and fi < bdu and fi - nf < rt_mfuncs.len {
+      OC.cache_visit_mfunc_reach(rt_mfuncs[fi - nf], total_nf, total_nd, &f_reach, &d_reach, &fq)
+    } else if fi >= bdu and fi - bdu < drop_objs.len {
+      OC.cache_visit_obj_reach(
+        drop_objs[fi - bdu],
+        fn_name_map,
+        ty_name_map,
+        g_drop_fid,
+        g_str_map,
+        st_name_map,
+        g_static_did,
+        nf,
+        total_nf,
+        total_nd,
+        &f_reach,
+        &d_reach,
+        &fq,
+      )
+    }
+  }
+  var fmap: Vec<u32> = Vec.filled(total_nf, 0)
+  var new_nf: u32 = 0
+  for i in 0..total_nf {
+    if i < f_reach.len and f_reach[i] != 0 {
+      if i < fmap.len {
+        fmap[i] = new_nf
+      }
+      new_nf = new_nf +% 1
+    }
+  }
+  var dmap: Vec<u32> = Vec.filled(total_nd, 0)
+  var new_nd: u32 = 0
+  for i in 0..total_nd {
+    if i < d_reach.len and d_reach[i] != 0 {
+      if i < dmap.len {
+        dmap[i] = new_nd
+      }
+      new_nd = new_nd +% 1
+    }
+  }
+  (f_reach, d_reach, fmap, dmap, new_nf, new_nd)
+}
+
+@[allow(loop_clone)]
+fn scc_collect_link_stack_summaries(
+  m: SccMergedObjs,
+  rt_objs: Vec<OC.CachedFuncObj?>,
+  rt_mfuncs: Vec<M.MFunc>,
+  g_drop_fid: Vec<u32?>,
+  f_reach: Vec<u8>,
+  fmap: Vec<u32>,
+  nf: usize,
+  base_drop: u32,
+  total_nf: usize,
+  nfu: usize,
+) -> (Vec<u64>, Vec<Vec<usize>>, Vec<bool>, Vec<Vec<u8>>, Vec<u8>) ! Alloc {
+  var frames: Vec<u64> = Vec.with_capacity(nfu)
+  var callees: Vec<Vec<usize>> = Vec.with_capacity(nfu)
+  var has_ind: Vec<bool> = Vec.with_capacity(nfu)
+  var names: Vec<Vec<u8>> = Vec.with_capacity(nfu)
+  var can_grow: Vec<u8> = Vec.with_capacity(nfu)
+  let bdu = base_drop as usize
+  for old_fi in 0..total_nf {
+    if old_fi < f_reach.len and f_reach[old_fi] != 0 {
+      if old_fi < nf and old_fi < m.user_objs.len and old_fi < m.fn_names.len {
+        OC.push_stack_summary_one(
+          &frames,
+          &callees,
+          &has_ind,
+          &names,
+          m.fn_name_map,
+          m.ty_name_map,
+          g_drop_fid,
+          f_reach,
+          fmap,
+          nf,
+          total_nf,
+          m.user_objs[old_fi],
+          m.fn_names[old_fi].clone(),
+        )
+        can_grow.push(if old_fi < m.user_can_grow.len { m.user_can_grow[old_fi] } else { 0 })
+      } else if old_fi >= nf and old_fi < bdu {
+        let ri = old_fi - nf
+        if ri < rt_objs.len and ri < rt_mfuncs.len {
+          if let Some(x) = rt_objs[ri] {
+            OC.push_stack_summary_one(
+              &frames,
+              &callees,
+              &has_ind,
+              &names,
+              m.fn_name_map,
+              m.ty_name_map,
+              g_drop_fid,
+              f_reach,
+              fmap,
+              nf,
+              total_nf,
+              x,
+              rt_mfuncs[ri].name.clone(),
+            )
+            can_grow.push(0)
+          }
+        }
+      } else if old_fi >= bdu {
+        let di = old_fi - bdu
+        if di < m.drop_objs.len and di < m.drop_names.len {
+          OC.push_stack_summary_one(
+            &frames,
+            &callees,
+            &has_ind,
+            &names,
+            m.fn_name_map,
+            m.ty_name_map,
+            g_drop_fid,
+            f_reach,
+            fmap,
+            nf,
+            total_nf,
+            m.drop_objs[di],
+            format(f"drop.{m.drop_names[di]}"),
+          )
+          can_grow.push(0)
+        }
+      }
+    }
+  }
+  (frames, callees, has_ind, names, can_grow)
+}
+
+/// Merge `GSCC01` AArch64 object bundles and emit an ELF64 or Mach-O 64 native executable.
+@[allow(loop_clone)]
+pub fn scc_link_bundles_to_binary(
+  bundles: Vec<SccObjBundle>,
+  entry_opt: Vec<u8>?,
+  os_darwin: bool,
+  macho_ident: Vec<u8>,
+  thin_lto: bool,
+) -> Result<Vec<u8>, Vec<u8>> ! Alloc {
+  let m = scc_merge_obj_bundles(bundles, entry_opt)
+  let Some(mi) = m.main_idx_opt else {
+    return Err(b"link-objs: no `main` entry point found across input objects".to_vec())
+  }
+  let main_fn = mi as u32
+  let nf = m.user_objs.len
+  let nd_types = m.drop_objs.len
+  let rt_n = RT.rt_total_fns() as usize
+  let base_drop: u32 = nf +% rt_n as u32
+  let total_nf = nf +% rt_n +% nd_types
+  var g_datas: Vec<M.MData> = Vec.with_capacity(64)
+  let rt = RT.rt_init_ids(&g_datas, nf as u32)
+  let d_argv: u32 = if os_darwin {
+    RTD.darwin_add_bss(&g_datas, "rt.darwin_argv", 8, 8)
+  } else {
+    0
+  }
+  let rt_datas_len = g_datas.len
+  var g_str_map: IndexMap<Vec<u8>, u32> = IndexMap.new()
+  var g_static_did: Vec<u32?> = Vec.with_capacity(m.st_blobs.len)
+  for _ in 0..m.st_blobs.len { g_static_did.push(None) }
+  var g_drop_fid: Vec<u32?> = Vec.with_capacity(nd_types)
+  for di in 0..nd_types {
+    g_drop_fid.push(Some(base_drop +% (di as u32)))
+  }
+  let g_drop_queue: Vec<usize> = (0..nd_types).to_vec()
+  for obj in m.user_objs {
+    scc_replay_obj_datas(obj, &g_datas, &g_str_map, m.st_blobs, m.st_name_map, &g_static_did)
+  }
+  for dobj in m.drop_objs {
+    scc_replay_obj_datas(dobj, &g_datas, &g_str_map, m.st_blobs, m.st_name_map, &g_static_did)
+  }
+  let rt_mfuncs = OC.oc_build_rt_mfuncs_for_os(rt, d_argv, rt_n, main_fn, os_darwin)
+  let total_nd = g_datas.len
+  let (f_reach, d_reach, fmap, dmap, new_nf, new_nd) = if thin_lto {
+    OC.cache_compute_reachability(
+      m.user_objs,
+      rt_mfuncs,
+      m.drop_objs,
+      m.fn_name_map,
+      m.ty_name_map,
+      g_drop_fid,
+      g_str_map,
+      m.st_name_map,
+      g_static_did,
+      nf,
+      base_drop,
+      total_nf,
+      total_nd,
+      main_fn,
+      rt,
+    )
+  } else {
+    scc_compute_no_dce_reachability(
+      m.user_objs,
+      rt_mfuncs,
+      m.drop_objs,
+      m.fn_name_map,
+      m.ty_name_map,
+      g_drop_fid,
+      g_str_map,
+      m.st_name_map,
+      g_static_did,
+      nf,
+      base_drop,
+      total_nf,
+      total_nd,
+      main_fn,
+      rt,
+    )
+  }
+  scc_check_reachable_undefs(
+    m.user_objs,
+    m.drop_objs,
+    f_reach,
+    m.fn_name_map,
+    m.ty_name_map,
+    m.st_name_map,
+    nf,
+    base_drop,
+  )?
+  let dummy_prog = scc_make_dummy_lin_prog(m.fn_names, m.drop_names)
+  let empty_v: Vec<u8> = Vec.new()
+  let empty_m: Vec<u32> = Vec.new()
+  var rt_objs: Vec<OC.CachedFuncObj?> = Vec.with_capacity(rt_n)
+  for ri in 0..rt_n {
+    if nf < f_reach.len and ri < f_reach.len - nf and f_reach[nf + ri] != 0 and ri < rt_mfuncs.len {
+      let cobj = OC.compile_mfunc_to_obj(
+        dummy_prog,
+        g_datas,
+        g_drop_queue,
+        rt_datas_len,
+        nf,
+        base_drop,
+        rt,
+        empty_v,
+        empty_m,
+        empty_m.clone(),
+        os_darwin,
+        false,
+        rt_mfuncs[ri].clone(),
+      )?
+      rt_objs.push(Some(cobj))
+    } else {
+      rt_objs.push(None)
+    }
+  }
+  let nfu = new_nf as usize
+  let (frames, callees, has_ind, _, can_grow) = scc_collect_link_stack_summaries(
+    m,
+    rt_objs,
+    rt_mfuncs,
+    g_drop_fid,
+    f_reach,
+    fmap,
+    nf,
+    base_drop,
+    total_nf,
+    nfu,
+  )
+  let new_main = OC.cache_fmap_lookup(fmap, main_fn as i64)
+  let new_start = OC.cache_fmap_lookup(fmap, rt.fn_start as i64)
+  let new_stack = OC.cache_fmap_lookup(fmap, rt.fn_stack as i64)
+  let new_trap = OC.cache_fmap_lookup(fmap, rt.fn_trap as i64)
+  var plan = A64.a64_compute_stack_plan_from_summaries(
+    frames,
+    callees,
+    has_ind,
+    can_grow,
+    new_start as usize,
+    new_trap as usize,
+  )
+  let icf_canon: Vec<u32> = if thin_lto {
+    let extra_pins = OC.cache_build_stack_pins(dummy_prog, f_reach, fmap, nf, new_nf, plan)
+    OC.compute_obj_safe_icf(
+      m.user_objs,
+      rt_objs,
+      m.drop_objs,
+      f_reach,
+      fmap,
+      dmap,
+      m.fn_name_map,
+      m.ty_name_map,
+      g_drop_fid,
+      g_str_map,
+      m.st_name_map,
+      g_static_did,
+      nf,
+      base_drop,
+      total_nf,
+      total_nd,
+      new_nf,
+      new_main,
+      new_start,
+      new_stack,
+      new_trap,
+      extra_pins,
+    )
+  } else {
+    scc_id_u32_vec(nfu)
+  }
+  let total_words = OC.cache_count_total_words(
+    m.user_objs,
+    rt_objs,
+    m.drop_objs,
+    f_reach,
+    fmap,
+    icf_canon,
+    nf,
+    base_drop,
+    total_nf,
+  ) +% 256
+  var cb: A64.CodeBuf = {
+    words: Vec.with_capacity(total_words),
+    rodata: Vec.with_capacity(4096),
+    data: Vec.new(),
+    bss_size: 0,
+    relocs: Vec.with_capacity(total_words / 8 + 256),
+    ro_map: IndexMap.new(),
+    fn_word: Vec.filled(nfu, 0),
+    data_sec: Vec.filled(new_nd as usize, ELF.ElfSec.EsRodata),
+    data_off: Vec.filled(new_nd as usize, 0),
+    sys_word: 0,
+    call2_word: 0,
+    fiber_switch_word: 0,
+    fiber_tramp_word: 0,
+    clone_thread_word: 0,
+    rt_futex_wait: 0xffffffff,
+    rt_futex_wake: 0xffffffff,
+    rt_thread_spawn: 0xffffffff,
+    rt_thread_join: 0xffffffff,
+    rt_fiber_init: 0xffffffff,
+    rt_clock_ns: 0xffffffff,
+    rt_alloc: 0xffffffff,
+    rt_free: 0xffffffff,
+    trap_fn_id: new_trap,
+    use_sve: false,
+  }
+  OC.cache_layout_datas(&cb, g_datas, d_reach, dmap, total_nd)
+  OC.cache_emit_entry_stubs_for_os(
+    &cb,
+    new_nf,
+    new_start,
+    new_stack,
+    plan.main_stack_size as% i64,
+    os_darwin,
+  )
+  plan.grow_stack_word = OC.cache_emit_rt_trampolines_for_os(&cb, os_darwin)
+  let ts_old = rt.fn_thread_spawn as usize
+  let new_rt_ts: i64 = if ts_old < f_reach.len and ts_old < fmap.len and f_reach[ts_old] != 0 {
+    fmap[ts_old] as i64
+  } else {
+    -1
+  }
+  OC.cache_stitch_all_objs(
+    &cb,
+    dummy_prog,
+    frames,
+    callees,
+    plan,
+    new_rt_ts,
+    m.user_objs,
+    rt_objs,
+    m.drop_objs,
+    f_reach,
+    fmap,
+    dmap,
+    icf_canon,
+    m.fn_name_map,
+    m.ty_name_map,
+    g_drop_fid,
+    g_str_map,
+    m.st_name_map,
+    g_static_did,
+    nf,
+    base_drop,
+    total_nf,
+    total_nd,
+    new_nf,
+    new_trap,
+  )?
+  if os_darwin {
+    MO64.build_macho64_bytes(
+      {
+        entry_word: 0,
+        text_words: cb.words,
+        rodata: cb.rodata,
+        data: cb.data,
+        bss_size: cb.bss_size,
+        relocs: cb.relocs,
+      },
+      macho_ident,
+    )
+  } else {
+    ELF.build_elf64({
+      entry_word: 0,
+      text_words: cb.words,
+      rodata: cb.rodata,
+      data: cb.data,
+      bss_size: cb.bss_size,
+      relocs: cb.relocs,
+    })
+  }
+}
+
+test "entry module matching handles module names, stems, and dotted paths" {
+  assert_eq(scc_entry_matches("app.main".as_bytes, "app.main".as_bytes), true)
+  assert_eq(scc_entry_matches("app.main".as_bytes, "other.main".as_bytes), false)
+  assert_eq(scc_entry_matches("main".as_bytes, "src/app/main.gl".as_bytes), true)
+  assert_eq(scc_entry_matches("app.main".as_bytes, "src/app/main.gl".as_bytes), true)
+  assert_eq(scc_entry_matches("p.main".as_bytes, "src/app/main.gl".as_bytes), false)
+}
+
+test "link error when no main symbol is present" {
+  let empty_objs: Vec<SccObjBundle> = Vec.new()
+  assert_err(scc_link_bundles_to_binary(empty_objs, None, false, b"godel".to_vec(), false))
+  let empty_lin: Vec<SccLinBundle> = Vec.new()
+  assert_err(scc_link_lin_bundles_to_x64(empty_lin, None, 2, b"godel".to_vec(), false, false))
+}
+
+test "static value remapping rejects missing type ids" {
+  var ok = true
+  let sv = L.StaticVal.SvStruct(Id.of(0usize), Vec.new())
+  let ty_map: Vec<u32> = Vec.new().push(5u32)
+  let remapped = scc_remap_sval(sv, ty_map, &ok)
+  assert_eq(ok, true)
+  assert_eq(remapped is SvStruct(_, _), true)
+  var ok2 = true
+  let sv2 = L.StaticVal.SvStruct(Id.of(3usize), Vec.new())
+  let _ = scc_remap_sval(sv2, Vec.new(), &ok2)
+  assert_eq(ok2, false)
+}

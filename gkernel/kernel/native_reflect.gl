@@ -1,0 +1,4540 @@
+//! Proof-carrying native reflection for `gkernel`: compiles closed checker IR to AArch64 and
+//! independently verifies the emitted machine words before execution.
+//!
+//! Implements a three-stage reflection pipeline:
+//! 1. Closed, total Reflective Checker IR (`RProg` / `RNode`) with reference
+//!    semantics `eval_rprog(p: RProg, input: Slice<u8>) -> bool`.
+//! 2. Untrusted AArch64 compiler `compile_rprog_a64` emitting position-independent
+//!    machine words (`Vec<u32>`) and a per-node simulation certificate `SimCert`.
+//! 3. Independent verifier `verify_a64_pure_and_sim` that decodes raw `u32` words
+//!    from scratch and checks the pure instruction whitelist, overflow-free `x0`
+//!    load bounds guards, bounded loop-fuel termination, and `SimCert` simulation
+//!    equivalence before W^X `jit_alloc_rx` installation and SHA-256 caching in
+//!    `NativeReflectCache` (falling back to `eval_rprog` in interpreter mode).
+//!
+//! Written for `gkernel` under the Apache License, Version 2.0 (`gkernel/kernel/LICENSE`,
+//! `THIRD_PARTY.md`).
+module gkernel.kernel.native_reflect
+import std.bits
+import std.seq
+import std.sha256.{Sha256}
+import std.slice.*
+import std.sync.{jit_alloc_rx, jit_call2, jit_free_rx, slice_ptr, tcb_self}
+import std.sys.{ArchAarch64, ArchUnsupported, ArchX86_64, Sys, SysArch}
+
+// 1. Reflective Checker IR (`RProg`, `RNode`) & Builder
+inline const R_TEMP_BASE: u8 = 8
+
+/// Binary 64-bit integer and comparison operators in `RProg` native-reflection IR.
+pub enum RBinOp: Data {
+  RbAdd
+  RbSub
+  RbMul
+  RbAnd
+  RbOr
+  RbXor
+  RbShl
+  RbShr
+  RbRotl
+  RbRotr
+  RbEq
+  RbNe
+  RbLt
+  RbLe
+  RbSlt
+  RbSle
+} deriving(Eq)
+
+/// Unary 64-bit operators in `RProg` native-reflection IR.
+pub enum RUnOp: Data {
+  RuNot
+  RuLnot
+  RuNeg
+} deriving(Eq)
+
+/// Single SSA/DAG node in an `RProg` reflective computation program.
+pub enum RNode: Data {
+  RnConst(val: u64)
+  RnArg
+  RnVar(slot: u32)
+  RnLoadU8(idx: u32)
+  RnLoadU64Le(off: u32)
+  RnLet(slot: u32, rhs: u32, body: u32)
+  RnUn(op: RUnOp, x: u32)
+  RnBin(op: RBinOp, lhs: u32, rhs: u32)
+  RnIte(cond: u32, then_br: u32, else_br: u32)
+  RnForallRange(var_slot: u32, lo: u64, hi: u64, body: u32)
+  RnFoldRange(var_slot: u32, acc_slot: u32, lo: u64, hi: u64, init: u32, step: u32)
+} deriving(Eq)
+
+/// Immutable reflective program DAG with its root node index.
+pub struct RProg: Data {
+  nodes: Vec<RNode>
+  root: u32
+} deriving(Eq)
+
+/// Incremental builder for constructing `RProg` DAGs.
+pub struct RBuilder: Data {
+  nodes: Vec<RNode>
+}
+
+/// Create an empty `RBuilder` with pre-allocated node storage.
+pub fn r_builder_new() -> RBuilder ! Alloc = { nodes: Vec.with_capacity(32) }
+
+fn r_push(mut b: RBuilder, n: RNode) -> u32 ! Alloc {
+  let id: u32 = b.nodes.len as u32
+  b.nodes.push(n)
+  id
+}
+
+/// Emit a 64-bit constant node `v`.
+pub fn r_const(mut b: RBuilder, v: u64) -> u32 ! Alloc = r_push(&b, RnConst(v))
+
+/// Emit a local variable read node for `slot`.
+pub fn r_var(mut b: RBuilder, slot: u32) -> u32 ! Alloc = r_push(&b, RnVar(slot))
+
+/// Emit a byte load from the input buffer at index expression `idx`.
+pub fn r_load_u8(mut b: RBuilder, idx: u32) -> u32 ! Alloc = r_push(&b, RnLoadU8(idx))
+
+/// Emit a little-endian `u64` load from the input buffer at byte offset `off`.
+pub fn r_load_u64_le(mut b: RBuilder, off: u32) -> u32 ! Alloc = r_push(&b, RnLoadU64Le(off))
+
+/// Emit a `let` binding assigning `rhs` to `slot` across `body`.
+pub fn r_let(mut b: RBuilder, slot: u32, rhs: u32, body: u32) -> u32 ! Alloc {
+  r_push(&b, RnLet(slot, rhs, body))
+}
+
+/// Emit a logical negation (`x == 0 ? 1 : 0`) node.
+pub fn r_lnot(mut b: RBuilder, x: u32) -> u32 ! Alloc = r_push(&b, RnUn(RuLnot, x))
+
+/// Emit a two's-complement negation (`0 -% x`) node.
+pub fn r_neg(mut b: RBuilder, x: u32) -> u32 ! Alloc = r_push(&b, RnUn(RuNeg, x))
+
+/// Emit a wrapping 64-bit addition (`l +% r`) node.
+pub fn r_add(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbAdd, l, r))
+
+/// Emit a wrapping 64-bit subtraction (`l -% r`) node.
+pub fn r_sub(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbSub, l, r))
+
+/// Emit a wrapping 64-bit multiplication (`l *% r`) node.
+pub fn r_mul(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbMul, l, r))
+
+/// Emit a bitwise AND (`l & r`) node.
+pub fn r_and(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbAnd, l, r))
+
+/// Emit a bitwise OR (`l | r`) node.
+pub fn r_or(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbOr, l, r))
+
+/// Emit a bitwise XOR (`l ^ r`) node.
+pub fn r_xor(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbXor, l, r))
+
+/// Emit a logical left shift (`l << (r & 63)`) node.
+pub fn r_shl(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbShl, l, r))
+
+/// Emit a logical right shift (`l >> (r & 63)`) node.
+pub fn r_shr(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbShr, l, r))
+
+/// Emit an equality comparison (`l == r ? 1 : 0`) node.
+pub fn r_eq(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbEq, l, r))
+
+/// Emit an unsigned less-than comparison (`l < r ? 1 : 0`) node.
+pub fn r_lt(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbLt, l, r))
+
+/// Emit an unsigned less-than-or-equal comparison (`l <= r ? 1 : 0`) node.
+pub fn r_le(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbLe, l, r))
+
+/// Emit a signed less-than comparison (`(l as i64) < (r as i64) ? 1 : 0`) node.
+pub fn r_slt(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbSlt, l, r))
+
+/// Emit a signed less-than-or-equal comparison (`(l as i64) <= (r as i64) ? 1 : 0`) node.
+pub fn r_sle(mut b: RBuilder, l: u32, r: u32) -> u32 ! Alloc = r_push(&b, RnBin(RbSle, l, r))
+
+/// Emit a conditional select (`c != 0 ? t : e`) node.
+pub fn r_ite(mut b: RBuilder, c: u32, t: u32, e: u32) -> u32 ! Alloc = r_push(&b, RnIte(c, t, e))
+
+/// Emit a bounded universal quantifier over `var_slot in lo..hi` returning `1` iff all iterations
+/// yield nonzero.
+pub fn r_forall_range(mut b: RBuilder, var_slot: u32, lo: u64, hi: u64, body: u32) -> u32 ! Alloc {
+  r_push(&b, RnForallRange(var_slot, lo, hi, body))
+}
+
+/// Emit a bounded fold over `var_slot in lo..hi` threading `acc_slot` from `init` through `step`.
+pub fn r_fold_range(
+  mut b: RBuilder,
+  var_slot: u32,
+  acc_slot: u32,
+  lo: u64,
+  hi: u64,
+  init: u32,
+  step: u32,
+) -> u32 ! Alloc = r_push(&b, RnFoldRange(var_slot, acc_slot, lo, hi, init, step))
+
+/// Finalize `b` into an immutable `RProg` rooted at `root`.
+pub fn r_finish(own b: RBuilder, root: u32) -> RProg = { nodes: b.nodes, root }
+
+// 2. Pure Reference Mathematical Evaluator (`eval_rprog`)
+fn r_read_u64_le(input: Slice<u8>, off: u64) -> u64 {
+  let ilen: u64 = input.len as u64
+  if ilen < 8 or off > ilen - 8 {
+    0
+  } else {
+    let i: usize = off as usize
+    let b0: u64 = input[i] as u64
+    let b1: u64 = (input[i + 1] as u64) << 8
+    let b2: u64 = (input[i + 2] as u64) << 16
+    let b3: u64 = (input[i + 3] as u64) << 24
+    let b4: u64 = (input[i + 4] as u64) << 32
+    let b5: u64 = (input[i + 5] as u64) << 40
+    let b6: u64 = (input[i + 6] as u64) << 48
+    let b7: u64 = (input[i + 7] as u64) << 56
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+  }
+}
+
+fn r_eval_un(op: RUnOp, x: u64) -> u64 {
+  match op {
+    RuNot => x ^ 0xffffffffffffffff
+    RuLnot => if x == 0 { 1 } else { 0 }
+    RuNeg => 0 -% x
+  }
+}
+
+fn r_eval_bin(op: RBinOp, a: u64, b: u64) -> u64 {
+  match op {
+    RbAdd => a +% b
+    RbSub => a -% b
+    RbMul => a *% b
+    RbAnd => a & b
+    RbOr => a | b
+    RbXor => a ^ b
+    RbShl => a << (b & 63)
+    RbShr => a >> (b & 63)
+    RbRotl => {
+      let k = b & 63
+      if k == 0 { a } else { (a << k) | (a >> (64 - k)) }
+    }
+    RbRotr => {
+      let k = b & 63
+      if k == 0 { a } else { (a >> k) | (a << (64 - k)) }
+    }
+    RbEq => if a == b { 1 } else { 0 }
+    RbNe => if a != b { 1 } else { 0 }
+    RbLt => if a < b { 1 } else { 0 }
+    RbLe => if a <= b { 1 } else { 0 }
+    RbSlt => if a as% i64 < b as% i64 { 1 } else { 0 }
+    RbSle => if a as% i64 <= b as% i64 { 1 } else { 0 }
+  }
+}
+
+struct REnv: Data {
+  s0: u64
+  s1: u64
+  s2: u64
+  s3: u64
+  s4: u64
+  s5: u64
+}
+
+fn renv_get(e: REnv, s: u32) -> u64 {
+  if s == 0 {
+    e.s0
+  } else if s == 1 {
+    e.s1
+  } else if s == 2 {
+    e.s2
+  } else if s == 3 {
+    e.s3
+  } else if s == 4 {
+    e.s4
+  } else if s == 5 {
+    e.s5
+  } else {
+    0
+  }
+}
+
+fn renv_set(mut e: REnv, s: u32, v: u64) {
+  if s == 0 {
+    e.s0 = v
+  } else if s == 1 {
+    e.s1 = v
+  } else if s == 2 {
+    e.s2 = v
+  } else if s == 3 {
+    e.s3 = v
+  } else if s == 4 {
+    e.s4 = v
+  } else if s == 5 {
+    e.s5 = v
+  }
+}
+
+fn nr_dec_depth(d: u32) -> u32
+  requires pos: d > 0
+  ensures lt: result < d
+{ d - 1 }
+
+fn eval_rnode_forall(
+  p: RProg,
+  s: u32,
+  lo: u64,
+  hi: u64,
+  body: u32,
+  input: Slice<u8>,
+  mut env: REnv,
+  depth: u32,
+) -> u64
+  decreases 2 * (depth as u64)
+{
+  if depth == 0 {
+    return 0
+  }
+  let ndep = nr_dec_depth(depth)
+  if s >= 6 {
+    return 1
+  }
+  if lo >= hi {
+    return 1
+  }
+  let count = hi - lo
+  if count > 16777216 {
+    return 0
+  }
+  var i: u64 = lo
+  var rem: u64 = count
+  while rem > 0
+      decreases rem {
+    renv_set(&env, s, i)
+    let vb = eval_rnode_env(p, body, input, &env, ndep)
+    if vb == 0 {
+      return 0
+    }
+    i = i +% 1
+    rem = rem - 1
+  }
+  1
+}
+
+fn eval_rnode_env(p: RProg, nid: u32, input: Slice<u8>, mut env: REnv, depth: u32) -> u64
+  decreases 2 * (depth as u64) + 1
+{
+  if depth == 0 {
+    return 0
+  }
+  let ndep = nr_dec_depth(depth)
+  if nid as usize >= p.nodes.len {
+    return 0
+  }
+  let nd = p.nodes[nid as usize]
+  match nd {
+    RnConst(v) => v
+    RnArg => input.len as u64
+    RnVar(s) => if s < 6 { renv_get(env, s) } else { 0 }
+    RnLoadU8(idx) => {
+      if idx < 0 {
+        return 0
+      }
+      let i = eval_rnode_env(p, idx, input, &env, ndep)
+      if i < input.len as u64 { input[i as usize] as u64 } else { 0 }
+    }
+    RnLoadU64Le(off) => {
+      if off < 0 {
+        return 0
+      }
+      let o = eval_rnode_env(p, off, input, &env, ndep)
+      r_read_u64_le(input, o)
+    }
+    RnLet(s, rhs, body) => {
+      if rhs < 0 {
+        return 0
+      }
+      if body < 0 {
+        return 0
+      }
+      let v = eval_rnode_env(p, rhs, input, &env, ndep)
+      if s >= 0 and s < 6 { renv_set(&env, s, v) }
+      eval_rnode_env(p, body, input, &env, ndep)
+    }
+    RnUn(op, x) => {
+      if x < 0 {
+        return 0
+      }
+      let vx = eval_rnode_env(p, x, input, &env, ndep)
+      r_eval_un(op, vx)
+    }
+    RnBin(op, l, r) => {
+      if l < 0 {
+        return 0
+      }
+      if r < 0 {
+        return 0
+      }
+      let vl = eval_rnode_env(p, l, input, &env, ndep)
+      let vr = eval_rnode_env(p, r, input, &env, ndep)
+      r_eval_bin(op, vl, vr)
+    }
+    RnIte(c, t, e) => {
+      if c < 0 {
+        return 0
+      }
+      if t < 0 {
+        return 0
+      }
+      if e < 0 {
+        return 0
+      }
+      let vc = eval_rnode_env(p, c, input, &env, ndep)
+      if vc != 0 {
+        eval_rnode_env(p, t, input, &env, ndep)
+      } else {
+        eval_rnode_env(p, e, input, &env, ndep)
+      }
+    }
+    RnForallRange(s, lo, hi, body) => {
+      if s < 0 {
+        return 1
+      }
+      if body < 0 {
+        return 0
+      }
+      eval_rnode_forall(p, s, lo, hi, body, input, &env, depth)
+    }
+    RnFoldRange(s, a, lo, hi, init, step) => {
+      if init < 0 {
+        return 0
+      }
+      if step < 0 {
+        return 0
+      }
+      let v0 = eval_rnode_env(p, init, input, &env, ndep)
+      if s < 0 or s >= 6 or a < 0 or a >= 6 or s == a or lo >= hi {
+        return v0
+      }
+      let count = hi - lo
+      if count > 16777216 {
+        return 0
+      }
+      renv_set(&env, a, v0)
+      var i: u64 = lo
+      var rem: u64 = count
+      while rem > 0
+          decreases rem {
+        renv_set(&env, s, i)
+        let nxt = eval_rnode_env(p, step, input, &env, ndep)
+        renv_set(&env, a, nxt)
+        i = i +% 1
+        rem = rem - 1
+      }
+      renv_get(env, a)
+    }
+  }
+}
+
+/// Pure mathematical reference semantics of `RProg` over `input`.
+pub fn eval_rprog(p: RProg, input: Slice<u8>) -> bool {
+  if p.root < 0 {
+    return false
+  }
+  var re: REnv = { s0: 0, s1: 0, s2: 0, s3: 0, s4: 0, s5: 0 }
+  eval_rnode_env(p, p.root, input, &re, 256) != 0
+}
+
+// 3. AArch64 `A64Pure` Encoding & Independent Raw-Word Decoder
+// AArch64 condition codes
+enum A64Inst: Data {
+  A64Movz(rd: u8, imm16: u16, hw: u8)
+  A64Movk(rd: u8, imm16: u16, hw: u8)
+  A64Movn(rd: u8, imm16: u16, hw: u8)
+  A64AddReg(rd: u8, rn: u8, rm: u8)
+  A64SubReg(rd: u8, rn: u8, rm: u8)
+  A64AddImm(rd: u8, rn: u8, imm12: u16)
+  A64SubImm(rd: u8, rn: u8, imm12: u16)
+  A64SubsImm(rd: u8, rn: u8, imm12: u16)
+  A64SubsReg(rd: u8, rn: u8, rm: u8)
+  A64Madd(rd: u8, rn: u8, rm: u8, ra: u8)
+  A64AndReg(rd: u8, rn: u8, rm: u8)
+  A64OrrReg(rd: u8, rn: u8, rm: u8)
+  A64EorReg(rd: u8, rn: u8, rm: u8)
+  A64OrnReg(rd: u8, rn: u8, rm: u8)
+  A64BicReg(rd: u8, rn: u8, rm: u8)
+  A64Lslv(rd: u8, rn: u8, rm: u8)
+  A64Lsrv(rd: u8, rn: u8, rm: u8)
+  A64Rorv(rd: u8, rn: u8, rm: u8)
+  A64Ubfm(rd: u8, rn: u8, immr: u8, imms: u8)
+  A64Csel(rd: u8, rn: u8, rm: u8, cond: u8)
+  A64Csinc(rd: u8, rn: u8, rm: u8, cond: u8)
+  A64Cbz(rt: u8, is_nz: bool, imm19: i32)
+  A64B(imm26: i32)
+  A64Bcond(cond: u8, imm19: i32)
+  A64LdrbReg(rt: u8, rn: u8, rm: u8)
+  A64Ldr64Reg(rt: u8, rn: u8, rm: u8)
+  A64NeonDup2d(vd: u8, rn: u8)
+  A64NeonIns2d(vd: u8, rn: u8, lane: u8)
+  A64NeonUmov64(rd: u8, vn: u8, lane: u8)
+  A64NeonAdd2d(vd: u8, vn: u8, vm: u8)
+  A64NeonSub2d(vd: u8, vn: u8, vm: u8)
+  A64NeonAnd16b(vd: u8, vn: u8, vm: u8)
+  A64NeonOrr16b(vd: u8, vn: u8, vm: u8)
+  A64NeonEor16b(vd: u8, vn: u8, vm: u8)
+  A64NeonMvn16b(vd: u8, vn: u8)
+  A64NeonNeg2d(vd: u8, vn: u8)
+  A64NeonCmeq2d(vd: u8, vn: u8, vm: u8)
+  A64NeonCmeqZero2d(vd: u8, vn: u8)
+  A64NeonCmhi2d(vd: u8, vn: u8, vm: u8)
+  A64NeonCmhs2d(vd: u8, vn: u8, vm: u8)
+  A64NeonCmgt2d(vd: u8, vn: u8, vm: u8)
+  A64NeonCmge2d(vd: u8, vn: u8, vm: u8)
+  A64NeonShl2dImm(vd: u8, vn: u8, sh: u8)
+  A64NeonUshr2dImm(vd: u8, vn: u8, sh: u8)
+  A64Ret
+} deriving(Eq)
+
+// Sign-extend an N-bit unsigned integer to `i32`.
+fn sign_ext_i32(v: u32, bits: u32) -> i32 {
+  if bits == 0 or bits >= 32 {
+    return v as% i32
+  }
+  let sign_bit: u32 = (1: u32) << (bits - 1)
+  if (v & sign_bit) != 0 {
+    let mask: u32 = 0xffffffff << bits
+    v | mask as% i32
+  } else {
+    v as% i32
+  }
+}
+
+/// Independent raw-word decoder for the strict `A64Pure` subset.
+/// Every reserved, shift, option, and size bit is checked explicitly.
+/// Any instruction outside `A64Pure` (including `svc`, `brk`, `hlt`, `msr`, `mrs`,
+/// `bl`, `blr`, `br`, `str*`, immediate-offset `ldr`, etc.) decodes to `none`.
+fn decode_a64_neon(w: u32) -> A64Inst? {
+  let rd: u8 = w & 31 as u8
+  let rn: u8 = (w >> 5) & 31 as u8
+  let rm: u8 = (w >> 16) & 31 as u8
+  let alu_key = w & 0xffe0fc00
+  let neon1_key = w & 0xfffffc00
+  if neon1_key == 0x4e080c00 {
+    return Some(A64NeonDup2d(rd, rn))
+  }
+  if neon1_key == 0x4e081c00 {
+    return Some(A64NeonIns2d(rd, rn, 0))
+  }
+  if neon1_key == 0x4e181c00 {
+    return Some(A64NeonIns2d(rd, rn, 1))
+  }
+  if neon1_key == 0x4e083c00 {
+    return Some(A64NeonUmov64(rd, rn, 0))
+  }
+  if neon1_key == 0x4e183c00 {
+    return Some(A64NeonUmov64(rd, rn, 1))
+  }
+  if neon1_key == 0x6e205800 {
+    return Some(A64NeonMvn16b(rd, rn))
+  }
+  if neon1_key == 0x6ee0b800 {
+    return Some(A64NeonNeg2d(rd, rn))
+  }
+  if neon1_key == 0x4ee09800 {
+    return Some(A64NeonCmeqZero2d(rd, rn))
+  }
+  if alu_key == 0x4ee08400 {
+    return Some(A64NeonAdd2d(rd, rn, rm))
+  }
+  if alu_key == 0x6ee08400 {
+    return Some(A64NeonSub2d(rd, rn, rm))
+  }
+  if alu_key == 0x4e201c00 {
+    return Some(A64NeonAnd16b(rd, rn, rm))
+  }
+  if alu_key == 0x4ea01c00 {
+    return Some(A64NeonOrr16b(rd, rn, rm))
+  }
+  if alu_key == 0x6e201c00 {
+    return Some(A64NeonEor16b(rd, rn, rm))
+  }
+  if alu_key == 0x6ee08c00 {
+    return Some(A64NeonCmeq2d(rd, rn, rm))
+  }
+  if alu_key == 0x6ee03400 {
+    return Some(A64NeonCmhi2d(rd, rn, rm))
+  }
+  if alu_key == 0x6ee03c00 {
+    return Some(A64NeonCmhs2d(rd, rn, rm))
+  }
+  if alu_key == 0x4ee03400 {
+    return Some(A64NeonCmgt2d(rd, rn, rm))
+  }
+  if alu_key == 0x4ee03c00 {
+    return Some(A64NeonCmge2d(rd, rn, rm))
+  }
+  let sh_key = w & 0xffc0fc00
+  if sh_key == 0x4f405400 {
+    let sh: u8 = (w >> 16) & 63 as u8
+    if sh >= 1 {
+      return Some(A64NeonShl2dImm(rd, rn, sh))
+    }
+  }
+  if sh_key == 0x6f400400 {
+    let imm: u8 = (w >> 16) & 63 as u8
+    if imm >= 1 and imm <= 63 {
+      return Some(A64NeonUshr2dImm(rd, rn, 64 - imm))
+    }
+  }
+  None
+}
+
+fn decode_a64_pure(w: u32) -> A64Inst? {
+  if w == 0xd65f03c0 {
+    return Some(A64Ret)
+  }
+  let rd: u8 = w & 31 as u8
+  let rn: u8 = (w >> 5) & 31 as u8
+  let rm: u8 = (w >> 16) & 31 as u8
+  let ra: u8 = (w >> 10) & 31 as u8
+  let top9 = w & 0xff800000
+  if top9 == 0xd2800000 {
+    return Some(A64Movz(rd, (w >> 5) & 0xffff as u16, (w >> 21) & 3 as u8))
+  }
+  if top9 == 0xf2800000 {
+    return Some(A64Movk(rd, (w >> 5) & 0xffff as u16, (w >> 21) & 3 as u8))
+  }
+  if top9 == 0x92800000 {
+    return Some(A64Movn(rd, (w >> 5) & 0xffff as u16, (w >> 21) & 3 as u8))
+  }
+  let top10 = w & 0xffc00000
+  if top10 == 0x91000000 {
+    return Some(A64AddImm(rd, rn, (w >> 10) & 0xfff as u16))
+  }
+  if top10 == 0xd1000000 {
+    return Some(A64SubImm(rd, rn, (w >> 10) & 0xfff as u16))
+  }
+  if top10 == 0xf1000000 {
+    return Some(A64SubsImm(rd, rn, (w >> 10) & 0xfff as u16))
+  }
+  let alu_key = w & 0xffe0fc00
+  if alu_key == 0x8b000000 {
+    return Some(A64AddReg(rd, rn, rm))
+  }
+  if alu_key == 0xcb000000 {
+    return Some(A64SubReg(rd, rn, rm))
+  }
+  if alu_key == 0xeb000000 {
+    return Some(A64SubsReg(rd, rn, rm))
+  }
+  if alu_key == 0x8a000000 {
+    return Some(A64AndReg(rd, rn, rm))
+  }
+  if alu_key == 0xaa000000 {
+    return Some(A64OrrReg(rd, rn, rm))
+  }
+  if alu_key == 0xca000000 {
+    return Some(A64EorReg(rd, rn, rm))
+  }
+  if alu_key == 0xaa200000 {
+    return Some(A64OrnReg(rd, rn, rm))
+  }
+  if alu_key == 0x8a200000 {
+    return Some(A64BicReg(rd, rn, rm))
+  }
+  if alu_key == 0x9ac02000 {
+    return Some(A64Lslv(rd, rn, rm))
+  }
+  if alu_key == 0x9ac02400 {
+    return Some(A64Lsrv(rd, rn, rm))
+  }
+  if alu_key == 0x9ac02c00 {
+    return Some(A64Rorv(rd, rn, rm))
+  }
+  if (w & 0xffe08000) == 0x9b000000 {
+    return Some(A64Madd(rd, rn, rm, ra))
+  }
+  if (w & 0xffc00000) == 0xd3400000 {
+    return Some(A64Ubfm(rd, rn, (w >> 16) & 63 as u8, (w >> 10) & 63 as u8))
+  }
+  let csel_key = w & 0xffe00c00
+  if csel_key == 0x9a800000 {
+    return Some(A64Csel(rd, rn, rm, (w >> 12) & 15 as u8))
+  }
+  if csel_key == 0x9a800400 {
+    return Some(A64Csinc(rd, rn, rm, (w >> 12) & 15 as u8))
+  }
+  let top8 = w & 0xff000000
+  if top8 == 0xb4000000 {
+    return Some(A64Cbz(rd, false, sign_ext_i32((w >> 5) & 0x7ffff, 19)))
+  }
+  if top8 == 0xb5000000 {
+    return Some(A64Cbz(rd, true, sign_ext_i32((w >> 5) & 0x7ffff, 19)))
+  }
+  if (w & 0xfc000000) == 0x14000000 {
+    return Some(A64B(sign_ext_i32(w & 0x3ffffff, 26)))
+  }
+  if (w & 0xff000010) == 0x54000000 {
+    return Some(A64Bcond(w & 15 as u8, sign_ext_i32((w >> 5) & 0x7ffff, 19)))
+  }
+  if alu_key == 0x38606800 {
+    return Some(A64LdrbReg(rd, rn, rm))
+  }
+  if alu_key == 0xf8606800 {
+    return Some(A64Ldr64Reg(rd, rn, rm))
+  }
+  decode_a64_neon(w)
+}
+
+// Exact AArch64 word encoders (used by the untrusted compiler)
+fn nr_enc_movz(rd: u8, imm16: u16, hw: u8) -> u32 {
+  0xd2800000 | ((hw & 3 as u32) << 21) | ((imm16 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_movk(rd: u8, imm16: u16, hw: u8) -> u32 {
+  0xf2800000 | ((hw & 3 as u32) << 21) | ((imm16 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_add_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+  0x8b000000 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_sub_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+  0xcb000000 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_add_imm(rd: u8, rn: u8, imm12: u16) -> u32 {
+  0x91000000 | ((imm12 & 0xfff as u32) << 10) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_sub_imm(rd: u8, rn: u8, imm12: u16) -> u32 {
+  0xd1000000 | ((imm12 & 0xfff as u32) << 10) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_subs_imm(rd: u8, rn: u8, imm12: u16) -> u32 {
+  0xf1000000 | ((imm12 & 0xfff as u32) << 10) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_subs_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+  0xeb000000 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_mul(rd: u8, rn: u8, rm: u8) -> u32 {
+  0x9b007c00 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_and_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+  0x8a000000 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_orr_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+  0xaa000000 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_mov_reg(rd: u8, rm: u8) -> u32 = nr_enc_orr_reg(rd, 31, rm)
+
+fn nr_enc_eor_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+  0xca000000 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_orn_reg(rd: u8, rn: u8, rm: u8) -> u32 {
+  0xaa200000 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_lslv(rd: u8, rn: u8, rm: u8) -> u32 {
+  0x9ac02000 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_lsrv(rd: u8, rn: u8, rm: u8) -> u32 {
+  0x9ac02400 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_rorv(rd: u8, rn: u8, rm: u8) -> u32 {
+  0x9ac02c00 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_cset(rd: u8, cond: u8) -> u32 {
+  let inv: u32 = (cond ^ 1) & 15 as u32
+  0x9a9f07e0 | (inv << 12) | (rd & 31 as u32)
+}
+
+fn nr_enc_cbz(rt: u8, is_nz: bool, off: i32) -> u32 {
+  let base: u32 = if is_nz { 0xb5000000 } else { 0xb4000000 }
+  let imm19: u32 = (off as% u32) & 0x7ffff
+  base | (imm19 << 5) | (rt & 31 as u32)
+}
+
+fn nr_enc_b(off: i32) -> u32 = 0x14000000 | ((off as% u32) & 0x3ffffff)
+
+fn nr_enc_bcond(cond: u8, off: i32) -> u32 {
+  let imm19: u32 = (off as% u32) & 0x7ffff
+  0x54000000 | (imm19 << 5) | (cond & 15 as u32)
+}
+
+fn nr_enc_ldrb_reg(rt: u8, rn: u8, rm: u8) -> u32 {
+  0x38606800 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rt & 31 as u32)
+}
+
+fn nr_enc_ldr64_reg(rt: u8, rn: u8, rm: u8) -> u32 {
+  0xf8606800 | ((rm & 31 as u32) << 16) | ((rn & 31 as u32) << 5) | (rt & 31 as u32)
+}
+
+fn nr_enc_ret() -> u32 = 0xd65f03c0
+
+// Pure 128-bit NEON `.2d` / `.16b` encoders (caller-saved `v0..v7`, `v16..v24` only)
+fn nr_enc_neon_dup2d(vd: u8, rn: u8) -> u32 {
+  0x4e080c00 | ((rn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_ins2d(vd: u8, rn: u8, lane: u8) -> u32 {
+  let base: u32 = if lane == 0 { 0x4e081c00 } else { 0x4e181c00 }
+  base | ((rn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_umov64(rd: u8, vn: u8, lane: u8) -> u32 {
+  let base: u32 = if lane == 0 { 0x4e083c00 } else { 0x4e183c00 }
+  base | ((vn & 31 as u32) << 5) | (rd & 31 as u32)
+}
+
+fn nr_enc_neon_add2d(vd: u8, vn: u8, vm: u8) -> u32 {
+  0x4ee08400 | ((vm & 31 as u32) << 16) | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_sub2d(vd: u8, vn: u8, vm: u8) -> u32 {
+  0x6ee08400 | ((vm & 31 as u32) << 16) | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_and16b(vd: u8, vn: u8, vm: u8) -> u32 {
+  0x4e201c00 | ((vm & 31 as u32) << 16) | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_orr16b(vd: u8, vn: u8, vm: u8) -> u32 {
+  0x4ea01c00 | ((vm & 31 as u32) << 16) | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_mov16b(vd: u8, vn: u8) -> u32 = nr_enc_neon_orr16b(vd, vn, vn)
+
+fn nr_enc_neon_eor16b(vd: u8, vn: u8, vm: u8) -> u32 {
+  0x6e201c00 | ((vm & 31 as u32) << 16) | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_mvn16b(vd: u8, vn: u8) -> u32 {
+  0x6e205800 | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_neg2d(vd: u8, vn: u8) -> u32 {
+  0x6ee0b800 | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_cmeq2d(vd: u8, vn: u8, vm: u8) -> u32 {
+  0x6ee08c00 | ((vm & 31 as u32) << 16) | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_cmeq_zero2d(vd: u8, vn: u8) -> u32 {
+  0x4ee09800 | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_cmhi2d(vd: u8, vn: u8, vm: u8) -> u32 {
+  0x6ee03400 | ((vm & 31 as u32) << 16) | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_cmhs2d(vd: u8, vn: u8, vm: u8) -> u32 {
+  0x6ee03c00 | ((vm & 31 as u32) << 16) | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_cmgt2d(vd: u8, vn: u8, vm: u8) -> u32 {
+  0x4ee03400 | ((vm & 31 as u32) << 16) | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_cmge2d(vd: u8, vn: u8, vm: u8) -> u32 {
+  0x4ee03c00 | ((vm & 31 as u32) << 16) | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_shl2d_imm(vd: u8, vn: u8, sh: u8) -> u32 {
+  0x4f405400 | ((sh & 63 as u32) << 16) | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+fn nr_enc_neon_ushr2d_imm(vd: u8, vn: u8, sh: u8) -> u32 {
+  let imm: u32 = (64 - (sh & 63 as u32)) & 63
+  0x6f400400 | (imm << 16) | ((vn & 31 as u32) << 5) | (vd & 31 as u32)
+}
+
+// 4. Simulation Certificate (`SimCert`) & Untrusted Compiler (`compile_rprog_a64`)
+struct SimStep: Data {
+  node_id: u32
+  start_pc: u32
+  end_pc: u32
+  dst_reg: u8
+  aux_reg: u8
+} deriving(Eq)
+
+struct SimCert: Data {
+  root_reg: u8
+  root_end_pc: u32
+  steps: Vec<SimStep>
+} deriving(Eq)
+
+fn nr_emit_u64(mut words: Vec<u32>, rd: u8, v: u64) ! Alloc {
+  let h0: u16 = v & 0xffff as u16
+  let h1: u16 = (v >> 16) & 0xffff as u16
+  let h2: u16 = (v >> 32) & 0xffff as u16
+  let h3: u16 = (v >> 48) & 0xffff as u16
+  words.push(nr_enc_movz(rd, h0, 0))
+  if h1 != 0 { words.push(nr_enc_movk(rd, h1, 1)) }
+  if h2 != 0 { words.push(nr_enc_movk(rd, h2, 2)) }
+  if h3 != 0 { words.push(nr_enc_movk(rd, h3, 3)) }
+}
+
+fn nr_bin_cmp_cond(op: RBinOp) -> u8? {
+  match op {
+    RbEq => Some(0)
+    RbNe => Some(1)
+    RbLt => Some(3)
+    RbLe => Some(9)
+    RbSlt => Some(11)
+    RbSle => Some(13)
+    _ => None
+  }
+}
+
+fn nr_b2u(b: bool) -> u8 {
+  if b { 1 } else { 0 }
+}
+
+fn nr_slot_bit(s: u32) -> u32
+  ensures bound: result <= 32
+{
+  if s == 0 {
+    1
+  } else if s == 1 {
+    2
+  } else if s == 2 {
+    4
+  } else if s == 3 {
+    8
+  } else if s == 4 {
+    16
+  } else {
+    32
+  }
+}
+
+fn nr_slot_reg(s: u32) -> u8
+  ensures bound: result <= 7
+{
+  if s == 0 {
+    2
+  } else if s == 1 {
+    3
+  } else if s == 2 {
+    4
+  } else if s == 3 {
+    5
+  } else if s == 4 {
+    6
+  } else {
+    7
+  }
+}
+
+fn compile_rbin_op(op: RBinOp, dst_reg: u8, r_rhs: u8, mut words: Vec<u32>) ! Alloc {
+  match op {
+    RbAdd => words.push(nr_enc_add_reg(dst_reg, dst_reg, r_rhs))
+    RbSub => words.push(nr_enc_sub_reg(dst_reg, dst_reg, r_rhs))
+    RbMul => words.push(nr_enc_mul(dst_reg, dst_reg, r_rhs))
+    RbAnd => words.push(nr_enc_and_reg(dst_reg, dst_reg, r_rhs))
+    RbOr => words.push(nr_enc_orr_reg(dst_reg, dst_reg, r_rhs))
+    RbXor => words.push(nr_enc_eor_reg(dst_reg, dst_reg, r_rhs))
+    RbShl => words.push(nr_enc_lslv(dst_reg, dst_reg, r_rhs))
+    RbShr => words.push(nr_enc_lsrv(dst_reg, dst_reg, r_rhs))
+    RbRotr => words.push(nr_enc_rorv(dst_reg, dst_reg, r_rhs))
+    RbRotl => {
+      words.push(nr_enc_sub_reg(16, 31, r_rhs))
+      words.push(nr_enc_rorv(dst_reg, dst_reg, 16))
+    }
+    RbEq => {
+      words.push(nr_enc_subs_reg(31, dst_reg, r_rhs))
+      words.push(nr_enc_cset(dst_reg, 0))
+    }
+    RbNe => {
+      words.push(nr_enc_subs_reg(31, dst_reg, r_rhs))
+      words.push(nr_enc_cset(dst_reg, 1))
+    }
+    RbLt => {
+      words.push(nr_enc_subs_reg(31, dst_reg, r_rhs))
+      words.push(nr_enc_cset(dst_reg, 3))
+    }
+    RbLe => {
+      words.push(nr_enc_subs_reg(31, dst_reg, r_rhs))
+      words.push(nr_enc_cset(dst_reg, 9))
+    }
+    RbSlt => {
+      words.push(nr_enc_subs_reg(31, dst_reg, r_rhs))
+      words.push(nr_enc_cset(dst_reg, 11))
+    }
+    RbSle => {
+      words.push(nr_enc_subs_reg(31, dst_reg, r_rhs))
+      words.push(nr_enc_cset(dst_reg, 13))
+    }
+  }
+}
+
+/// Check whether `nid` is eligible for the 128-bit NEON `.2d` (`u64x2`) vectorized fast-path.
+/// Pure integer/bitvector arithmetic, comparisons, constant shifts/rotations, and `let` bindings
+/// (zero memory loads, zero `RbMul`, zero nested loops, expression NEON temp depth <= 8).
+fn nr_can_neon_body(p: RProg, nid: u32, vdst: u8, live_mask: u32, depth: u32) -> bool
+  decreases depth
+{
+  if depth == 0 or nid as usize >= p.nodes.len or vdst < 16 or vdst > 23 or live_mask > 63 {
+    return false
+  }
+  let ndep = nr_dec_depth(depth)
+  match p.nodes[nid as usize] {
+    RnConst(_) => true
+    RnArg => true
+    RnVar(s) => s < 6 and (live_mask & nr_slot_bit(s)) != 0
+    RnLet(s, rhs, body) => {
+      if s >= 6 or (live_mask & nr_slot_bit(s)) != 0 {
+        false
+      } else {
+        nr_can_neon_body(p, rhs, vdst, live_mask, ndep) and
+          nr_can_neon_body(p, body, vdst, live_mask + nr_slot_bit(s), ndep)
+      }
+    }
+    RnUn(_, x) => nr_can_neon_body(p, x, vdst, live_mask, ndep)
+    RnBin(op, l, r) => {
+      match op {
+        RbMul => false
+        RbShl | RbShr | RbRotl | RbRotr => {
+          if r as usize >= p.nodes.len {
+            false
+          } else {
+            match p.nodes[r as usize] {
+              RnConst(_) => nr_can_neon_body(p, l, vdst, live_mask, ndep)
+              _ => false
+            }
+          }
+        }
+        _ => {
+          if vdst >= 23 {
+            false
+          } else {
+            nr_can_neon_body(p, l, vdst, live_mask, ndep) and
+              nr_can_neon_body(p, r, vdst + 1, live_mask, ndep)
+          }
+        }
+      }
+    }
+    _ => false
+  }
+}
+
+/// Check whether a non-NEON `RnForallRange` body is compact enough for 4-way scalar unrolling.
+fn nr_body_node_count(p: RProg, nid: u32, depth: u32) -> u32
+  decreases depth
+{
+  if depth == 0 or nid as usize >= p.nodes.len {
+    return 1000
+  }
+  let ndep = nr_dec_depth(depth)
+  match p.nodes[nid as usize] {
+    RnConst(_) | RnArg | RnVar(_) => 1
+    RnLoadU8(idx) => 1 +% nr_body_node_count(p, idx, ndep)
+    RnLoadU64Le(off) => 2 +% nr_body_node_count(p, off, ndep)
+    RnLet(_, rhs, body) => {
+      1 +% nr_body_node_count(p, rhs, ndep) +% nr_body_node_count(p, body, ndep)
+    }
+    RnUn(_, x) => 1 +% nr_body_node_count(p, x, ndep)
+    RnBin(_, l, r) => 1 +% nr_body_node_count(p, l, ndep) +% nr_body_node_count(p, r, ndep)
+    RnIte(c, t, e) => {
+      2 +% nr_body_node_count(p, c, ndep) +% nr_body_node_count(p, t, ndep) +%
+        nr_body_node_count(p, e, ndep)
+    }
+    _ => 1000
+  }
+}
+
+fn emit_neon_bin_op(
+  op: RBinOp,
+  vdst: u8,
+  vrhs: u8,
+  mut words: Vec<u32>,
+) -> Result<Unit, str> ! Alloc {
+  match op {
+    RbAdd => words.push(nr_enc_neon_add2d(vdst, vdst, vrhs))
+    RbSub => words.push(nr_enc_neon_sub2d(vdst, vdst, vrhs))
+    RbAnd => words.push(nr_enc_neon_and16b(vdst, vdst, vrhs))
+    RbOr => words.push(nr_enc_neon_orr16b(vdst, vdst, vrhs))
+    RbXor => words.push(nr_enc_neon_eor16b(vdst, vdst, vrhs))
+    RbEq => {
+      words.push(nr_enc_neon_cmeq2d(vdst, vdst, vrhs))
+      words.push(nr_enc_neon_ushr2d_imm(vdst, vdst, 63))
+    }
+    RbNe => {
+      words.push(nr_enc_neon_cmeq2d(vdst, vdst, vrhs))
+      words.push(nr_enc_neon_mvn16b(vdst, vdst))
+      words.push(nr_enc_neon_ushr2d_imm(vdst, vdst, 63))
+    }
+    RbLt => {
+      words.push(nr_enc_neon_cmhi2d(vdst, vrhs, vdst))
+      words.push(nr_enc_neon_ushr2d_imm(vdst, vdst, 63))
+    }
+    RbLe => {
+      words.push(nr_enc_neon_cmhs2d(vdst, vrhs, vdst))
+      words.push(nr_enc_neon_ushr2d_imm(vdst, vdst, 63))
+    }
+    RbSlt => {
+      words.push(nr_enc_neon_cmgt2d(vdst, vrhs, vdst))
+      words.push(nr_enc_neon_ushr2d_imm(vdst, vdst, 63))
+    }
+    RbSle => {
+      words.push(nr_enc_neon_cmge2d(vdst, vrhs, vdst))
+      words.push(nr_enc_neon_ushr2d_imm(vdst, vdst, 63))
+    }
+    _ => {
+      return Err("neon unsupported binop")
+    }
+  }
+  Ok()
+}
+
+/// Compile a pure NEON-eligible expression into 128-bit `u64x2` (`.2d`) vector register `vdst`
+/// (`v16..v23`; slots `0..5` live in `v0..v5`; scratch in `v24`, `x16`).
+fn compile_rnode_neon(
+  p: RProg,
+  nid: u32,
+  vdst: u8,
+  live_mask: u32,
+  depth: u32,
+  mut words: Vec<u32>,
+) -> Result<Unit, str> ! Alloc
+  decreases depth
+{
+  if depth == 0 or nid as usize >= p.nodes.len or vdst < 16 or vdst > 23 or live_mask > 63 {
+    return Err("neon rnode invalid")
+  }
+  if words.len > 65536 {
+    return Err("compiled code exceeds word cap")
+  }
+  let ndep = nr_dec_depth(depth)
+  match p.nodes[nid as usize] {
+    RnConst(v) => {
+      nr_emit_u64(&words, 16, v)
+      words.push(nr_enc_neon_dup2d(vdst, 16))
+    }
+    RnArg => words.push(nr_enc_neon_dup2d(vdst, 1))
+    RnVar(s) => {
+      if s >= 6 or (live_mask & nr_slot_bit(s)) == 0 {
+        return Err("neon unbound var")
+      }
+      words.push(nr_enc_neon_mov16b(vdst, s as u8))
+    }
+    RnLet(s, rhs, body) => {
+      if s >= 6 or (live_mask & nr_slot_bit(s)) != 0 {
+        return Err("neon let slot invalid")
+      }
+      compile_rnode_neon(p, rhs, vdst, live_mask, ndep, &words)?
+      words.push(nr_enc_neon_mov16b(s as u8, vdst))
+      compile_rnode_neon(p, body, vdst, live_mask + nr_slot_bit(s), ndep, &words)?
+    }
+    RnUn(op, x) => {
+      compile_rnode_neon(p, x, vdst, live_mask, ndep, &words)?
+      match op {
+        RuNot => words.push(nr_enc_neon_mvn16b(vdst, vdst))
+        RuNeg => words.push(nr_enc_neon_neg2d(vdst, vdst))
+        RuLnot => {
+          words.push(nr_enc_neon_cmeq_zero2d(vdst, vdst))
+          words.push(nr_enc_neon_ushr2d_imm(vdst, vdst, 63))
+        }
+      }
+    }
+    RnBin(op, l, r) => {
+      match op {
+        RbShl | RbShr | RbRotl | RbRotr => {
+          if r as usize >= p.nodes.len {
+            return Err("neon shift rhs out of range")
+          }
+          match p.nodes[r as usize] {
+            RnConst(kv) => {
+              compile_rnode_neon(p, l, vdst, live_mask, ndep, &words)?
+              let k: u8 = kv & 63 as u8
+              if k > 0 {
+                match op {
+                  RbShl => words.push(nr_enc_neon_shl2d_imm(vdst, vdst, k))
+                  RbShr => words.push(nr_enc_neon_ushr2d_imm(vdst, vdst, k))
+                  RbRotl => {
+                    words.push(nr_enc_neon_shl2d_imm(24, vdst, k))
+                    words.push(nr_enc_neon_ushr2d_imm(vdst, vdst, 64 - (k as u32) as u8))
+                    words.push(nr_enc_neon_orr16b(vdst, vdst, 24))
+                  }
+                  RbRotr => {
+                    words.push(nr_enc_neon_ushr2d_imm(24, vdst, k))
+                    words.push(nr_enc_neon_shl2d_imm(vdst, vdst, 64 - (k as u32) as u8))
+                    words.push(nr_enc_neon_orr16b(vdst, vdst, 24))
+                  }
+                  _ => ()
+                }
+              }
+            }
+            _ => {
+              return Err("neon shift requires constant count")
+            }
+          }
+        }
+        _ => {
+          if vdst >= 23 {
+            return Err("neon register stack overflow")
+          }
+          let vrhs: u8 = vdst + 1
+          compile_rnode_neon(p, l, vdst, live_mask, ndep, &words)?
+          compile_rnode_neon(p, r, vrhs, live_mask, ndep, &words)?
+          emit_neon_bin_op(op, vdst, vrhs, &words)?
+        }
+      }
+    }
+    _ => {
+      return Err("neon unsupported node")
+    }
+  }
+  Ok()
+}
+
+/// Emit a 4-lane (`2 x u64x2`) hardware NEON vectorized loop for `RnForallRange`,
+/// followed by a scalar tail for `count % 4`.
+fn compile_rnode_forall_neon(
+  p: RProg,
+  s: u32,
+  lo: u64,
+  count: u64,
+  body: u32,
+  dst_reg: u8,
+  live_mask: u32,
+  step_idx: usize,
+  ndep: u32,
+  mut words: Vec<u32>,
+  mut steps: Vec<SimStep>,
+) -> Result<Unit, str> ! Alloc
+  requires s < 6 and
+    dst_reg >= 8 and dst_reg <= 13 and live_mask <= 63 and count >= 4 and count <= 16777216
+  decreases 2 * (ndep as u64) + 1
+{
+  let bit: u32 = nr_slot_bit(s)
+  let r_var: u8 = nr_slot_reg(s)
+  let r_rem: u8 = dst_reg + 1
+  let r_body: u8 = dst_reg + 2
+  let chunks: u64 = count / 4
+  let tail: u64 = count % 4
+  let v_var: u8 = s as u8
+  if step_idx < steps.len {
+    steps[step_idx].aux_reg = r_rem + 64
+  }
+  var k: u32 = 0
+  while k < 6
+      decreases 6 - k {
+    if (live_mask & nr_slot_bit(k)) != 0 {
+      words.push(nr_enc_neon_dup2d(k as u8, nr_slot_reg(k)))
+    }
+    k += 1
+  }
+  nr_emit_u64(&words, 16, lo)
+  words.push(nr_enc_neon_ins2d(v_var, 16, 0))
+  words.push(nr_enc_add_imm(16, 16, 1))
+  words.push(nr_enc_neon_ins2d(v_var, 16, 1))
+  words.push(nr_enc_movz(16, 2, 0))
+  words.push(nr_enc_neon_dup2d(6, 16))
+  nr_emit_u64(&words, r_rem, chunks)
+  words.push(nr_enc_movz(dst_reg, 1, 0))
+  let loop_pc = words.len
+  compile_rnode_neon(p, body, 16, live_mask + bit, ndep, &words)?
+  words.push(nr_enc_neon_cmeq_zero2d(7, 16))
+  words.push(nr_enc_neon_add2d(v_var, v_var, 6))
+  compile_rnode_neon(p, body, 16, live_mask + bit, ndep, &words)?
+  words.push(nr_enc_neon_cmeq_zero2d(24, 16))
+  words.push(nr_enc_neon_orr16b(7, 7, 24))
+  words.push(nr_enc_neon_umov64(16, 7, 0))
+  words.push(nr_enc_neon_umov64(17, 7, 1))
+  words.push(nr_enc_orr_reg(16, 16, 17))
+  words.push(nr_enc_cbz(16, false, 3))
+  words.push(nr_enc_movz(dst_reg, 0, 0))
+  words.push(nr_enc_b(4))
+  words.push(nr_enc_neon_add2d(v_var, v_var, 6))
+  words.push(nr_enc_subs_imm(r_rem, r_rem, 1))
+  let bne_pc = words.len
+  if loop_pc > 65536 or bne_pc > 65536 {
+    return Err("compiled code exceeds word cap")
+  }
+  words.push(nr_enc_bcond(1, loop_pc as i32 - (bne_pc as i32)))
+  if tail > 0 {
+    let skip_cbz_pc = words.len
+    words.push(0)
+    nr_emit_u64(&words, r_var, lo +% chunks *% 4)
+    nr_emit_u64(&words, r_rem, tail)
+    let tail_loop_pc = words.len
+    compile_rnode(p, body, r_body, live_mask + bit, ndep, &words, &steps)?
+    words.push(nr_enc_cbz(r_body, true, 3))
+    words.push(nr_enc_movz(dst_reg, 0, 0))
+    words.push(nr_enc_b(4))
+    words.push(nr_enc_add_imm(r_var, r_var, 1))
+    words.push(nr_enc_subs_imm(r_rem, r_rem, 1))
+    let tail_bne_pc = words.len
+    if tail_loop_pc > 65536 or tail_bne_pc > 65536 {
+      return Err("compiled code exceeds word cap")
+    }
+    words.push(nr_enc_bcond(1, tail_loop_pc as i32 - (tail_bne_pc as i32)))
+    let end_pc = words.len
+    if end_pc > 65536 or end_pc < skip_cbz_pc or skip_cbz_pc >= words.len {
+      return Err("compiled code exceeds word cap")
+    }
+    words[skip_cbz_pc] = nr_enc_cbz(dst_reg, false, end_pc - skip_cbz_pc as i32)
+  }
+  Ok()
+}
+
+/// Emit a 4-way unrolled pipelined ARM64 loop for general `RnForallRange` (loads/mul/ite).
+fn compile_rnode_forall_unroll4(
+  p: RProg,
+  s: u32,
+  lo: u64,
+  count: u64,
+  body: u32,
+  dst_reg: u8,
+  live_mask: u32,
+  step_idx: usize,
+  ndep: u32,
+  mut words: Vec<u32>,
+  mut steps: Vec<SimStep>,
+) -> Result<Unit, str> ! Alloc
+  requires s < 6 and
+    dst_reg >= 8 and dst_reg <= 13 and live_mask <= 63 and count >= 4 and count <= 16777216
+  decreases 2 * (ndep as u64) + 1
+{
+  let bit: u32 = nr_slot_bit(s)
+  let r_var: u8 = nr_slot_reg(s)
+  let r_rem: u8 = dst_reg + 1
+  let r_body: u8 = dst_reg + 2
+  let chunks: u64 = count / 4
+  let tail: u64 = count % 4
+  if step_idx < steps.len {
+    steps[step_idx].aux_reg = r_rem + 128
+  }
+  nr_emit_u64(&words, r_var, lo)
+  nr_emit_u64(&words, r_rem, chunks)
+  words.push(nr_enc_movz(dst_reg, 1, 0))
+  let loop_pc = words.len
+  compile_rnode(p, body, r_body, live_mask + bit, ndep, &words, &steps)?
+  let c0_pc = words.len
+  words.push(0)
+  words.push(nr_enc_add_imm(r_var, r_var, 1))
+  compile_rnode(p, body, r_body, live_mask + bit, ndep, &words, &steps)?
+  let c1_pc = words.len
+  words.push(0)
+  words.push(nr_enc_add_imm(r_var, r_var, 1))
+  compile_rnode(p, body, r_body, live_mask + bit, ndep, &words, &steps)?
+  let c2_pc = words.len
+  words.push(0)
+  words.push(nr_enc_add_imm(r_var, r_var, 1))
+  compile_rnode(p, body, r_body, live_mask + bit, ndep, &words, &steps)?
+  let c3_pc = words.len
+  words.push(0)
+  words.push(nr_enc_add_imm(r_var, r_var, 1))
+  words.push(nr_enc_subs_imm(r_rem, r_rem, 1))
+  let bne_pc = words.len
+  if loop_pc > 65536 or bne_pc > 65536 {
+    return Err("compiled code exceeds word cap")
+  }
+  words.push(nr_enc_bcond(1, loop_pc as i32 - (bne_pc as i32)))
+  words.push(nr_enc_b(2))
+  let fail_pc = words.len
+  words.push(nr_enc_movz(dst_reg, 0, 0))
+  if fail_pc > 65536 or
+    fail_pc < c3_pc or
+      fail_pc < c2_pc or
+        fail_pc < c1_pc or
+          fail_pc < c0_pc or
+            c3_pc >= words.len or c2_pc >= words.len or c1_pc >= words.len or c0_pc >= words.len {
+    return Err("compiled code exceeds word cap")
+  }
+  words[c0_pc] = nr_enc_cbz(r_body, false, fail_pc - c0_pc as i32)
+  words[c1_pc] = nr_enc_cbz(r_body, false, fail_pc - c1_pc as i32)
+  words[c2_pc] = nr_enc_cbz(r_body, false, fail_pc - c2_pc as i32)
+  words[c3_pc] = nr_enc_cbz(r_body, false, fail_pc - c3_pc as i32)
+  if tail > 0 {
+    let skip_cbz_pc = words.len
+    words.push(0)
+    nr_emit_u64(&words, r_rem, tail)
+    let tail_loop_pc = words.len
+    compile_rnode(p, body, r_body, live_mask + bit, ndep, &words, &steps)?
+    words.push(nr_enc_cbz(r_body, true, 3))
+    words.push(nr_enc_movz(dst_reg, 0, 0))
+    words.push(nr_enc_b(4))
+    words.push(nr_enc_add_imm(r_var, r_var, 1))
+    words.push(nr_enc_subs_imm(r_rem, r_rem, 1))
+    let tail_bne_pc = words.len
+    if tail_loop_pc > 65536 or tail_bne_pc > 65536 {
+      return Err("compiled code exceeds word cap")
+    }
+    words.push(nr_enc_bcond(1, tail_loop_pc as i32 - (tail_bne_pc as i32)))
+    let end_pc = words.len
+    if end_pc > 65536 or end_pc < skip_cbz_pc or skip_cbz_pc >= words.len {
+      return Err("compiled code exceeds word cap")
+    }
+    words[skip_cbz_pc] = nr_enc_cbz(dst_reg, false, end_pc - skip_cbz_pc as i32)
+  }
+  Ok()
+}
+
+fn compile_rnode_forall(
+  p: RProg,
+  s: u32,
+  lo: u64,
+  hi: u64,
+  body: u32,
+  dst_reg: u8,
+  live_mask: u32,
+  step_idx: usize,
+  depth: u32,
+  mut words: Vec<u32>,
+  mut steps: Vec<SimStep>,
+) -> Result<Unit, str> ! Alloc
+  decreases 2 * (depth as u64)
+{
+  if depth == 0 {
+    return Err("rprog exceeds max AST depth")
+  }
+  let ndep = nr_dec_depth(depth)
+  if s >= 6 {
+    return Err("forall slot out of range")
+  }
+  if dst_reg < 8 {
+    return Err("rprog expression register stack overflow")
+  }
+  if dst_reg > 15 {
+    return Err("rprog expression register stack overflow")
+  }
+  if live_mask > 63 {
+    return Err("forall shadows already-live variable slot")
+  }
+  let bit: u32 = nr_slot_bit(s)
+  if (live_mask & bit) != 0 {
+    return Err("forall shadows already-live variable slot")
+  }
+  if lo >= hi {
+    words.push(nr_enc_movz(dst_reg, 1, 0))
+    return Ok()
+  }
+  let count = hi - lo
+  if count > 16777216 {
+    return Err("forall range exceeds iteration bound")
+  }
+  if dst_reg > 13 {
+    return Err("forall register stack overflow")
+  }
+  if count >= 4 and nr_can_neon_body(p, body, 16, live_mask + bit, ndep) {
+    return compile_rnode_forall_neon(
+      p,
+      s,
+      lo,
+      count,
+      body,
+      dst_reg,
+      live_mask,
+      step_idx,
+      ndep,
+      &words,
+      &steps,
+    )
+  }
+  if count >= 8 and nr_body_node_count(p, body, ndep) <= 64 {
+    return compile_rnode_forall_unroll4(
+      p,
+      s,
+      lo,
+      count,
+      body,
+      dst_reg,
+      live_mask,
+      step_idx,
+      ndep,
+      &words,
+      &steps,
+    )
+  }
+  let r_var: u8 = nr_slot_reg(s)
+  let r_rem: u8 = dst_reg + 1
+  let r_body: u8 = dst_reg + 2
+  if step_idx < steps.len {
+    steps[step_idx].aux_reg = r_rem
+  }
+  nr_emit_u64(&words, r_var, lo)
+  nr_emit_u64(&words, r_rem, count)
+  words.push(nr_enc_movz(dst_reg, 1, 0))
+  let loop_pc = words.len
+  compile_rnode(p, body, r_body, live_mask + bit, ndep, &words, &steps)?
+  words.push(nr_enc_cbz(r_body, true, 3))
+  words.push(nr_enc_movz(dst_reg, 0, 0))
+  words.push(nr_enc_b(4))
+  words.push(nr_enc_add_imm(r_var, r_var, 1))
+  words.push(nr_enc_subs_imm(r_rem, r_rem, 1))
+  let bne_pc = words.len
+  if loop_pc > 65536 {
+    return Err("compiled code exceeds word cap")
+  }
+  if bne_pc > 65536 {
+    return Err("compiled code exceeds word cap")
+  }
+  words.push(nr_enc_bcond(1, loop_pc as i32 - (bne_pc as i32)))
+  Ok()
+}
+
+fn compile_rnode_fold(
+  p: RProg,
+  s: u32,
+  a: u32,
+  lo: u64,
+  hi: u64,
+  init: u32,
+  step: u32,
+  dst_reg: u8,
+  live_mask: u32,
+  step_idx: usize,
+  depth: u32,
+  mut words: Vec<u32>,
+  mut steps: Vec<SimStep>,
+) -> Result<Unit, str> ! Alloc
+  decreases 2 * (depth as u64)
+{
+  if depth == 0 {
+    return Err("rprog exceeds max AST depth")
+  }
+  let ndep = nr_dec_depth(depth)
+  if s >= 6 {
+    return Err("fold slots invalid")
+  }
+  if a >= 6 {
+    return Err("fold slots invalid")
+  }
+  if s == a {
+    return Err("fold slots invalid")
+  }
+  if dst_reg < 8 {
+    return Err("rprog expression register stack overflow")
+  }
+  if dst_reg > 15 {
+    return Err("rprog expression register stack overflow")
+  }
+  if live_mask > 63 {
+    return Err("fold shadows already-live variable slot")
+  }
+  let bit_s: u32 = nr_slot_bit(s)
+  let bit_a: u32 = nr_slot_bit(a)
+  if (live_mask & bit_s) != 0 {
+    return Err("fold shadows already-live variable slot")
+  }
+  if (live_mask & bit_a) != 0 {
+    return Err("fold shadows already-live variable slot")
+  }
+  let r_var: u8 = nr_slot_reg(s)
+  let r_acc: u8 = nr_slot_reg(a)
+  compile_rnode(p, init, dst_reg, live_mask, ndep, &words, &steps)?
+  words.push(nr_enc_mov_reg(r_acc, dst_reg))
+  if lo < hi {
+    let count = hi - lo
+    if count > 16777216 {
+      return Err("fold range exceeds iteration bound")
+    }
+    if dst_reg > 14 {
+      return Err("fold register stack overflow")
+    }
+    let r_rem: u8 = dst_reg
+    let r_step: u8 = dst_reg + 1
+    if step_idx < steps.len {
+      steps[step_idx].aux_reg = r_rem
+    }
+    nr_emit_u64(&words, r_var, lo)
+    nr_emit_u64(&words, r_rem, count)
+    let loop_pc = words.len
+    compile_rnode(p, step, r_step, live_mask + bit_s + bit_a, ndep, &words, &steps)?
+    words.push(nr_enc_mov_reg(r_acc, r_step))
+    words.push(nr_enc_add_imm(r_var, r_var, 1))
+    words.push(nr_enc_subs_imm(r_rem, r_rem, 1))
+    let bne_pc = words.len
+    if loop_pc > 65536 {
+      return Err("compiled code exceeds word cap")
+    }
+    if bne_pc > 65536 {
+      return Err("compiled code exceeds word cap")
+    }
+    words.push(nr_enc_bcond(1, loop_pc as i32 - (bne_pc as i32)))
+  }
+  words.push(nr_enc_mov_reg(dst_reg, r_acc))
+  Ok()
+}
+
+fn emit_guarded_load_u8(dst_reg: u8, mut words: Vec<u32>) ! Alloc {
+  words.push(nr_enc_mov_reg(16, dst_reg))
+  words.push(nr_enc_movz(dst_reg, 0, 0))
+  words.push(nr_enc_subs_reg(31, 16, 1))
+  words.push(nr_enc_bcond(2, 2))
+  words.push(nr_enc_ldrb_reg(dst_reg, 0, 16))
+}
+
+fn emit_guarded_load_u64_le(dst_reg: u8, mut words: Vec<u32>) ! Alloc {
+  words.push(nr_enc_mov_reg(16, dst_reg))
+  words.push(nr_enc_movz(dst_reg, 0, 0))
+  words.push(nr_enc_subs_imm(31, 1, 8))
+  words.push(nr_enc_bcond(3, 5))
+  words.push(nr_enc_sub_imm(17, 1, 8))
+  words.push(nr_enc_subs_reg(31, 16, 17))
+  words.push(nr_enc_bcond(8, 2))
+  words.push(nr_enc_ldr64_reg(dst_reg, 0, 16))
+}
+
+fn compile_rnode_ite(
+  p: RProg,
+  c: u32,
+  t: u32,
+  e: u32,
+  dst_reg: u8,
+  live_mask: u32,
+  depth: u32,
+  mut words: Vec<u32>,
+  mut steps: Vec<SimStep>,
+) -> Result<Unit, str> ! Alloc
+  requires depth > 0
+  decreases 2 * (depth as u64)
+{
+  let ndep = nr_dec_depth(depth)
+  compile_rnode(p, c, dst_reg, live_mask, ndep, &words, &steps)?
+  let cbz_pc = words.len
+  words.push(0)
+  compile_rnode(p, t, dst_reg, live_mask, ndep, &words, &steps)?
+  let b_pc = words.len
+  words.push(0)
+  let else_pc = words.len
+  if else_pc > 65536 or else_pc < cbz_pc or cbz_pc >= words.len {
+    return Err("compiled code exceeds word cap")
+  }
+  words[cbz_pc] = nr_enc_cbz(dst_reg, false, else_pc - cbz_pc as i32)
+  compile_rnode(p, e, dst_reg, live_mask, ndep, &words, &steps)?
+  let join_pc = words.len
+  if join_pc > 65536 or join_pc < b_pc or b_pc >= words.len {
+    return Err("compiled code exceeds word cap")
+  }
+  words[b_pc] = nr_enc_b(join_pc - b_pc as i32)
+  Ok()
+}
+
+fn compile_rnode(
+  p: RProg,
+  nid: u32,
+  dst_reg: u8,
+  live_mask: u32,
+  depth: u32,
+  mut words: Vec<u32>,
+  mut steps: Vec<SimStep>,
+) -> Result<Unit, str> ! Alloc
+  decreases 2 * (depth as u64) + 1
+{
+  if depth == 0 {
+    return Err("rprog exceeds max AST depth")
+  }
+  let ndep = nr_dec_depth(depth)
+  if nid as usize >= p.nodes.len {
+    return Err("rprog node index out of range")
+  }
+  if dst_reg < 8 or dst_reg > 15 {
+    return Err("rprog expression register stack overflow")
+  }
+  if live_mask > 63 {
+    return Err("use of unbound variable slot")
+  }
+  if words.len > 65536 {
+    return Err("compiled code exceeds word cap")
+  }
+  let step_idx = steps.len
+  let start_pc: u32 = words.len as u32
+  steps.push({ node_id: nid, start_pc, end_pc: start_pc, dst_reg, aux_reg: 0 })
+  match p.nodes[nid as usize] {
+    RnConst(v) => nr_emit_u64(&words, dst_reg, v)
+    RnArg => words.push(nr_enc_mov_reg(dst_reg, 1))
+    RnVar(s) => {
+      if s >= 6 {
+        return Err("variable slot out of range")
+      }
+      if (live_mask & nr_slot_bit(s)) == 0 {
+        return Err("use of unbound variable slot")
+      }
+      words.push(nr_enc_mov_reg(dst_reg, nr_slot_reg(s)))
+    }
+    RnLoadU8(idx) => {
+      compile_rnode(p, idx, dst_reg, live_mask, ndep, &words, &steps)?
+      emit_guarded_load_u8(dst_reg, &words)
+    }
+    RnLoadU64Le(off) => {
+      compile_rnode(p, off, dst_reg, live_mask, ndep, &words, &steps)?
+      emit_guarded_load_u64_le(dst_reg, &words)
+    }
+    RnLet(s, rhs, body) => {
+      if s >= 6 {
+        return Err("let slot out of range")
+      }
+      let bit: u32 = nr_slot_bit(s)
+      if (live_mask & bit) != 0 {
+        return Err("let shadows already-live variable slot")
+      }
+      compile_rnode(p, rhs, dst_reg, live_mask, ndep, &words, &steps)?
+      words.push(nr_enc_mov_reg(nr_slot_reg(s), dst_reg))
+      compile_rnode(p, body, dst_reg, live_mask + bit, ndep, &words, &steps)?
+    }
+    RnUn(op, x) => {
+      compile_rnode(p, x, dst_reg, live_mask, ndep, &words, &steps)?
+      match op {
+        RuNot => words.push(nr_enc_orn_reg(dst_reg, 31, dst_reg))
+        RuNeg => words.push(nr_enc_sub_reg(dst_reg, 31, dst_reg))
+        RuLnot => {
+          words.push(nr_enc_subs_imm(31, dst_reg, 0))
+          words.push(nr_enc_cset(dst_reg, 0))
+        }
+      }
+    }
+    RnBin(op, l, r) => {
+      if dst_reg > 14 {
+        return Err("binary expression register stack overflow")
+      }
+      let r_rhs: u8 = dst_reg + 1
+      if step_idx < steps.len {
+        steps[step_idx].aux_reg = r_rhs
+      }
+      compile_rnode(p, l, dst_reg, live_mask, ndep, &words, &steps)?
+      compile_rnode(p, r, r_rhs, live_mask, ndep, &words, &steps)?
+      compile_rbin_op(op, dst_reg, r_rhs, &words)
+    }
+    RnIte(c, t, e) => compile_rnode_ite(p, c, t, e, dst_reg, live_mask, depth, &words, &steps)?
+    RnForallRange(s, lo, hi, body) => {
+      compile_rnode_forall(p, s, lo, hi, body, dst_reg, live_mask, step_idx, depth, &words, &steps)?
+    }
+    RnFoldRange(s, a, lo, hi, init, step) => {
+      compile_rnode_fold(
+        p,
+        s,
+        a,
+        lo,
+        hi,
+        init,
+        step,
+        dst_reg,
+        live_mask,
+        step_idx,
+        depth,
+        &words,
+        &steps,
+      )?
+    }
+  }
+  if words.len > 65536 {
+    return Err("compiled code exceeds word cap")
+  }
+  if step_idx < steps.len {
+    steps[step_idx].end_pc = words.len as u32
+  }
+  Ok()
+}
+
+/// Internal in-place compilation helper populating `words` and `cert`.
+fn compile_rprog_a64_into(
+  p: RProg,
+  mut words: Vec<u32>,
+  mut cert: SimCert,
+) -> Result<Unit, str> ! Alloc {
+  if p.root < 0 {
+    return Err("rprog node index out of range")
+  }
+  var steps: Vec<SimStep> = Vec.with_capacity(32)
+  compile_rnode(p, p.root, 8, 0, 256, &words, &steps)?
+  if words.len > 65536 {
+    return Err("compiled code exceeds word cap")
+  }
+  let root_end: u32 = words.len as u32
+  words.push(nr_enc_subs_imm(31, 8, 0))
+  words.push(nr_enc_cset(0, 1))
+  words.push(nr_enc_ret())
+  if words.len > 65536 {
+    return Err("compiled code exceeds word cap")
+  }
+  cert = { root_reg: 8, root_end_pc: root_end, steps }
+  Ok()
+}
+
+// 5. Independent `A64Pure` safety and simulation verifier (TCB gate)
+enum VerifyResult: Data {
+  VrOk
+  VrEmpty
+  VrTooLarge
+  VrIllegalInst(pc: usize, word: u32)
+  VrIllegalReg(pc: usize, reg: u8)
+  VrMissingRet
+  VrBadBranch(pc: usize)
+  VrUnguardedMem(pc: usize)
+  VrUnboundedLoop(pc: usize)
+  VrSimMismatch(node_id: u32, pc: usize)
+  VrBadEpilogue(pc: usize)
+} deriving(Eq)
+
+fn a64_dest_reg(ins: A64Inst) -> u8? {
+  match ins {
+    A64Movz(rd, _, _) => Some(rd)
+    A64Movk(rd, _, _) => Some(rd)
+    A64Movn(rd, _, _) => Some(rd)
+    A64AddReg(rd, _, _) => Some(rd)
+    A64SubReg(rd, _, _) => Some(rd)
+    A64AddImm(rd, _, _) => Some(rd)
+    A64SubImm(rd, _, _) => Some(rd)
+    A64SubsImm(rd, _, _) => if rd == 31 { None } else { Some(rd) }
+    A64SubsReg(rd, _, _) => if rd == 31 { None } else { Some(rd) }
+    A64Madd(rd, _, _, _) => Some(rd)
+    A64AndReg(rd, _, _) => Some(rd)
+    A64OrrReg(rd, _, _) => Some(rd)
+    A64EorReg(rd, _, _) => Some(rd)
+    A64OrnReg(rd, _, _) => Some(rd)
+    A64BicReg(rd, _, _) => Some(rd)
+    A64Lslv(rd, _, _) => Some(rd)
+    A64Lsrv(rd, _, _) => Some(rd)
+    A64Rorv(rd, _, _) => Some(rd)
+    A64Ubfm(rd, _, _, _) => Some(rd)
+    A64Csel(rd, _, _, _) => Some(rd)
+    A64Csinc(rd, _, _, _) => Some(rd)
+    A64LdrbReg(rt, _, _) => Some(rt)
+    A64Ldr64Reg(rt, _, _) => Some(rt)
+    A64NeonUmov64(rd, _, _) => Some(rd)
+    _ => None
+  }
+}
+
+fn a64_dest_vreg(ins: A64Inst) -> u8? {
+  match ins {
+    A64NeonDup2d(vd, _) => Some(vd)
+    A64NeonIns2d(vd, _, _) => Some(vd)
+    A64NeonAdd2d(vd, _, _) => Some(vd)
+    A64NeonSub2d(vd, _, _) => Some(vd)
+    A64NeonAnd16b(vd, _, _) => Some(vd)
+    A64NeonOrr16b(vd, _, _) => Some(vd)
+    A64NeonEor16b(vd, _, _) => Some(vd)
+    A64NeonMvn16b(vd, _) => Some(vd)
+    A64NeonNeg2d(vd, _) => Some(vd)
+    A64NeonCmeq2d(vd, _, _) => Some(vd)
+    A64NeonCmeqZero2d(vd, _) => Some(vd)
+    A64NeonCmhi2d(vd, _, _) => Some(vd)
+    A64NeonCmhs2d(vd, _, _) => Some(vd)
+    A64NeonCmgt2d(vd, _, _) => Some(vd)
+    A64NeonCmge2d(vd, _, _) => Some(vd)
+    A64NeonShl2dImm(vd, _, _) => Some(vd)
+    A64NeonUshr2dImm(vd, _, _) => Some(vd)
+    _ => None
+  }
+}
+
+/// Only AAPCS64 caller-saved NEON registers `v0..v7` and `v16..v24` are permitted in `A64Pure`
+/// (callee-saved `v8..v15` are strictly forbidden).
+fn a64_is_vreg_safe(v: u8) -> bool = v <= 7 or v >= 16 and v <= 24
+
+fn a64_branch_off(ins: A64Inst) -> i32? {
+  match ins {
+    A64Cbz(_, _, off) => Some(off)
+    A64B(off) => Some(off)
+    A64Bcond(_, off) => Some(off)
+    _ => None
+  }
+}
+
+fn a64_is_reg_safe_body(r: u8) -> bool = r >= 2 and r <= 17
+
+/// Independently verify a `movz`/`movk` materialization into `rd` starting at `pc`,
+/// returning `some (next_pc, value)` iff the sequence sets `rd` to exact `value`
+/// without touching any other register.
+fn verify_const_seq(insts: Vec<A64Inst>, pc: usize, rd: u8) -> (usize, u64)? {
+  if pc >= insts.len {
+    return None
+  }
+  match insts[pc] {
+    A64Movz(r0, imm0, hw0) => {
+      if r0 != rd {
+        return None
+      }
+      if hw0 != 0 {
+        return None
+      }
+      var val: u64 = imm0 as u64
+      var cur: usize = pc + 1
+      var last_hw: u8 = 0
+      while cur < insts.len
+          invariant cur_lo: 0 <= cur
+          decreases insts.len - cur {
+        match insts[cur] {
+          A64Movk(rk, immk, hwk) => {
+            if rk == rd and hwk > last_hw and hwk <= 3 {
+              let shift: u64 = (hwk as u64) * 16
+              let mask: u64 = (0xffff: u64) << shift
+              val = (val & (mask ^ 0xffffffffffffffff)) | ((immk as u64) << shift)
+              last_hw = hwk
+              cur = cur + 1
+            } else {
+              return Some((cur, val))
+            }
+          }
+          _ => {
+            return Some((cur, val))
+          }
+        }
+      }
+      Some((cur, val))
+    }
+    _ => None
+  }
+}
+
+fn verify_sim_bin_op(
+  insts: Vec<A64Inst>,
+  nid: u32,
+  op: RBinOp,
+  expected_dst: u8,
+  r_rhs: u8,
+  mut pc: usize,
+) -> VerifyResult {
+  match op {
+    RbAdd => {
+      if pc >= insts.len {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64AddReg(expected_dst, expected_dst, r_rhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbSub => {
+      if pc >= insts.len {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64SubReg(expected_dst, expected_dst, r_rhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbMul => {
+      if pc >= insts.len {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64Madd(expected_dst, expected_dst, r_rhs, 31) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbAnd => {
+      if pc >= insts.len {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64AndReg(expected_dst, expected_dst, r_rhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbOr => {
+      if pc >= insts.len {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64OrrReg(expected_dst, expected_dst, r_rhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbXor => {
+      if pc >= insts.len {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64EorReg(expected_dst, expected_dst, r_rhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbShl => {
+      if pc >= insts.len {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64Lslv(expected_dst, expected_dst, r_rhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbShr => {
+      if pc >= insts.len {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64Lsrv(expected_dst, expected_dst, r_rhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbRotr => {
+      if pc >= insts.len {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64Rorv(expected_dst, expected_dst, r_rhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbRotl => {
+      if pc > insts.len or insts.len - pc < 2 {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64SubReg(16, 31, r_rhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc + 1] != A64Rorv(expected_dst, expected_dst, 16) {
+        return VrSimMismatch(nid, pc + 1)
+      }
+      pc = pc + 2
+    }
+    _ => {
+      match nr_bin_cmp_cond(op) {
+        Some(cnd) => {
+          if pc > insts.len or insts.len - pc < 2 {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[pc] != A64SubsReg(31, expected_dst, r_rhs) {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[pc + 1] != A64Csinc(expected_dst, 31, 31, cnd ^ 1) {
+            return VrSimMismatch(nid, pc + 1)
+          }
+          pc = pc + 2
+        }
+        None => {
+          return VrSimMismatch(nid, pc)
+        }
+      }
+    }
+  }
+  VrOk
+}
+
+/// Independent TCB simulation verifier for pure 128-bit NEON `.2d` (`u64x2`) expression bodies.
+fn verify_sim_neon_bin_op(
+  insts: Vec<A64Inst>,
+  nid: u32,
+  op: RBinOp,
+  vdst: u8,
+  vrhs: u8,
+  mut pc: usize,
+) -> VerifyResult {
+  match op {
+    RbAdd => {
+      if pc >= insts.len or insts[pc] != A64NeonAdd2d(vdst, vdst, vrhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbSub => {
+      if pc >= insts.len or insts[pc] != A64NeonSub2d(vdst, vdst, vrhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbAnd => {
+      if pc >= insts.len or insts[pc] != A64NeonAnd16b(vdst, vdst, vrhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbOr => {
+      if pc >= insts.len or insts[pc] != A64NeonOrr16b(vdst, vdst, vrhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbXor => {
+      if pc >= insts.len or insts[pc] != A64NeonEor16b(vdst, vdst, vrhs) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbEq => {
+      if (pc > insts.len or insts.len - pc < 2) or
+        insts[pc] != A64NeonCmeq2d(vdst, vdst, vrhs) or
+          insts[pc + 1] != A64NeonUshr2dImm(vdst, vdst, 63) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 2
+    }
+    RbNe => {
+      if (pc > insts.len or insts.len - pc < 3) or
+        insts[pc] != A64NeonCmeq2d(vdst, vdst, vrhs) or
+          insts[pc + 1] != A64NeonMvn16b(vdst, vdst) or
+            insts[pc + 2] != A64NeonUshr2dImm(vdst, vdst, 63) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 3
+    }
+    RbLt => {
+      if (pc > insts.len or insts.len - pc < 2) or
+        insts[pc] != A64NeonCmhi2d(vdst, vrhs, vdst) or
+          insts[pc + 1] != A64NeonUshr2dImm(vdst, vdst, 63) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 2
+    }
+    RbLe => {
+      if (pc > insts.len or insts.len - pc < 2) or
+        insts[pc] != A64NeonCmhs2d(vdst, vrhs, vdst) or
+          insts[pc + 1] != A64NeonUshr2dImm(vdst, vdst, 63) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 2
+    }
+    RbSlt => {
+      if (pc > insts.len or insts.len - pc < 2) or
+        insts[pc] != A64NeonCmgt2d(vdst, vrhs, vdst) or
+          insts[pc + 1] != A64NeonUshr2dImm(vdst, vdst, 63) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 2
+    }
+    RbSle => {
+      if (pc > insts.len or insts.len - pc < 2) or
+        insts[pc] != A64NeonCmge2d(vdst, vrhs, vdst) or
+          insts[pc + 1] != A64NeonUshr2dImm(vdst, vdst, 63) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 2
+    }
+    _ => {
+      return VrSimMismatch(nid, pc)
+    }
+  }
+  VrOk
+}
+
+fn verify_sim_neon_shift_tail(
+  insts: Vec<A64Inst>,
+  nid: u32,
+  op: RBinOp,
+  vdst: u8,
+  k: u8,
+  mut pc: usize,
+) -> VerifyResult
+  requires k < 64
+{
+  if k == 0 {
+    return VrOk
+  }
+  match op {
+    RbShl => {
+      if pc >= insts.len or insts[pc] != A64NeonShl2dImm(vdst, vdst, k) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbShr => {
+      if pc >= insts.len or insts[pc] != A64NeonUshr2dImm(vdst, vdst, k) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RbRotl => {
+      let rk: u8 = 64 - (k as u32) as u8
+      if (pc > insts.len or insts.len - pc < 3) or
+        insts[pc] != A64NeonShl2dImm(24, vdst, k) or
+          insts[pc + 1] != A64NeonUshr2dImm(vdst, vdst, rk) or
+            insts[pc + 2] != A64NeonOrr16b(vdst, vdst, 24) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 3
+    }
+    RbRotr => {
+      let rk: u8 = 64 - (k as u32) as u8
+      if (pc > insts.len or insts.len - pc < 3) or
+        insts[pc] != A64NeonUshr2dImm(24, vdst, k) or
+          insts[pc + 1] != A64NeonShl2dImm(vdst, vdst, rk) or
+            insts[pc + 2] != A64NeonOrr16b(vdst, vdst, 24) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 3
+    }
+    _ => {
+      return VrSimMismatch(nid, pc)
+    }
+  }
+  VrOk
+}
+
+fn verify_sim_neon_un_tail(
+  insts: Vec<A64Inst>,
+  nid: u32,
+  op: RUnOp,
+  vdst: u8,
+  mut pc: usize,
+) -> VerifyResult {
+  match op {
+    RuNot => {
+      if pc >= insts.len or insts[pc] != A64NeonMvn16b(vdst, vdst) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RuNeg => {
+      if pc >= insts.len or insts[pc] != A64NeonNeg2d(vdst, vdst) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RuLnot => {
+      if (pc > insts.len or insts.len - pc < 2) or
+        insts[pc] != A64NeonCmeqZero2d(vdst, vdst) or
+          insts[pc + 1] != A64NeonUshr2dImm(vdst, vdst, 63) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 2
+    }
+  }
+  VrOk
+}
+
+fn verify_sim_node_neon(
+  p: RProg,
+  insts: Vec<A64Inst>,
+  nid: u32,
+  vdst: u8,
+  live_mask: u32,
+  depth: u32,
+  mut pc: usize,
+) -> VerifyResult
+  decreases depth
+{
+  if depth == 0 or nid as usize >= p.nodes.len or vdst < 16 or vdst > 23 or live_mask > 63 {
+    return VrSimMismatch(nid, pc)
+  }
+  let ndep = nr_dec_depth(depth)
+  match p.nodes[nid as usize] {
+    RnConst(expected_v) => {
+      match verify_const_seq(insts, pc, 16) {
+        None => {
+          return VrSimMismatch(nid, pc)
+        }
+        Some((nxt, got_v)) => {
+          if got_v != expected_v or nxt < 0 or nxt >= insts.len {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[nxt] != A64NeonDup2d(vdst, 16) {
+            return VrSimMismatch(nid, pc)
+          }
+          pc = nxt + 1
+        }
+      }
+    }
+    RnArg => {
+      if pc >= insts.len or insts[pc] != A64NeonDup2d(vdst, 1) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RnVar(s) => {
+      if s >= 6 or (live_mask & nr_slot_bit(s)) == 0 {
+        return VrSimMismatch(nid, pc)
+      }
+      if pc >= insts.len or insts[pc] != A64NeonOrr16b(vdst, s as u8, s as u8) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RnLet(s, rhs, body) => {
+      if s >= 6 or (live_mask & nr_slot_bit(s)) != 0 {
+        return VrSimMismatch(nid, pc)
+      }
+      let r0 = verify_sim_node_neon(p, insts, rhs, vdst, live_mask, ndep, &pc)
+      if r0 != VrOk {
+        return r0
+      }
+      if pc >= insts.len or insts[pc] != A64NeonOrr16b(s as u8, vdst, vdst) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+      let r1 = verify_sim_node_neon(p, insts, body, vdst, live_mask + nr_slot_bit(s), ndep, &pc)
+      if r1 != VrOk {
+        return r1
+      }
+    }
+    RnUn(op, x) => {
+      let r0 = verify_sim_node_neon(p, insts, x, vdst, live_mask, ndep, &pc)
+      if r0 != VrOk {
+        return r0
+      }
+      let ru = verify_sim_neon_un_tail(insts, nid, op, vdst, &pc)
+      if ru != VrOk {
+        return ru
+      }
+    }
+    RnBin(op, l, r) => {
+      match op {
+        RbShl | RbShr | RbRotl | RbRotr => {
+          if r as usize >= p.nodes.len {
+            return VrSimMismatch(nid, pc)
+          }
+          match p.nodes[r as usize] {
+            RnConst(kv) => {
+              let r0 = verify_sim_node_neon(p, insts, l, vdst, live_mask, ndep, &pc)
+              if r0 != VrOk {
+                return r0
+              }
+              let k: u8 = kv & 63 as u8
+              let rs = verify_sim_neon_shift_tail(insts, nid, op, vdst, k, &pc)
+              if rs != VrOk {
+                return rs
+              }
+            }
+            _ => {
+              return VrSimMismatch(nid, pc)
+            }
+          }
+        }
+        _ => {
+          if vdst >= 23 {
+            return VrSimMismatch(nid, pc)
+          }
+          let vrhs: u8 = vdst + 1
+          let r0 = verify_sim_node_neon(p, insts, l, vdst, live_mask, ndep, &pc)
+          if r0 != VrOk {
+            return r0
+          }
+          let r1 = verify_sim_node_neon(p, insts, r, vrhs, live_mask, ndep, &pc)
+          if r1 != VrOk {
+            return r1
+          }
+          let rb = verify_sim_neon_bin_op(insts, nid, op, vdst, vrhs, &pc)
+          if rb != VrOk {
+            return rb
+          }
+        }
+      }
+    }
+    _ => {
+      return VrSimMismatch(nid, pc)
+    }
+  }
+  VrOk
+}
+
+/// Independent TCB verifier for the 4-lane (`2 x u64x2`) NEON `RnForallRange` fast-path.
+fn verify_sim_forall_neon_tail(
+  p: RProg,
+  insts: Vec<A64Inst>,
+  cert: SimCert,
+  nid: u32,
+  r_var: u8,
+  r_rem: u8,
+  r_body: u8,
+  expected_dst: u8,
+  tail_lo: u64,
+  tail: u64,
+  body: u32,
+  next_mask: u32,
+  ndep: u32,
+  mut step_cur: usize,
+  mut pc: usize,
+) -> VerifyResult
+  decreases 3 * (ndep as u64) + 2
+{
+  if pc >= insts.len {
+    return VrSimMismatch(nid, pc)
+  }
+  let skip_pc = pc
+  var skip_off: i32 = 0
+  match insts[skip_pc] {
+    A64Cbz(rt, is_nz, off) => {
+      if rt != expected_dst or nr_b2u(is_nz) != 0 or off <= 0 {
+        return VrSimMismatch(nid, skip_pc)
+      }
+      skip_off = off
+    }
+    _ => {
+      return VrSimMismatch(nid, skip_pc)
+    }
+  }
+  pc = pc + 1
+  match verify_const_seq(insts, pc, r_var) {
+    None => VrSimMismatch(nid, pc)
+    Some((tpc1, tv_lo)) => {
+      if tv_lo != tail_lo or tpc1 < 0 {
+        return VrSimMismatch(nid, pc)
+      }
+      match verify_const_seq(insts, tpc1, r_rem) {
+        None => VrSimMismatch(nid, tpc1)
+        Some((tpc2, tv_cnt)) => {
+          if tv_cnt != tail or tpc2 < 0 {
+            return VrSimMismatch(nid, tpc1)
+          }
+          let tloop_pc = tpc2
+          pc = tloop_pc
+          let rbt = verify_sim_node(p, insts, cert, body, r_body, next_mask, ndep, &step_cur, &pc)
+          if rbt != VrOk {
+            return rbt
+          }
+          if pc > insts.len or insts.len - pc < 6 {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[pc] != A64Cbz(r_body, true, 3) {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[pc + 1] != A64Movz(expected_dst, 0, 0) {
+            return VrSimMismatch(nid, pc + 1)
+          }
+          if insts[pc + 2] != A64B(4) {
+            return VrSimMismatch(nid, pc + 2)
+          }
+          if insts[pc + 3] != A64AddImm(r_var, r_var, 1) {
+            return VrSimMismatch(nid, pc + 3)
+          }
+          if insts[pc + 4] != A64SubsImm(r_rem, r_rem, 1) {
+            return VrSimMismatch(nid, pc + 4)
+          }
+          if tloop_pc > 65536 or pc + 5 > 65536 {
+            return VrSimMismatch(nid, pc + 5)
+          }
+          if insts[pc + 5] != A64Bcond(1, tloop_pc as i32 - (pc + 5 as i32)) {
+            return VrSimMismatch(nid, pc + 5)
+          }
+          pc = pc + 6
+          if skip_pc > 65536 or pc > 65536 or skip_pc as i64 + (skip_off as i64) != pc as i64 {
+            return VrSimMismatch(nid, skip_pc)
+          }
+          VrOk
+        }
+      }
+    }
+  }
+}
+
+fn verify_sim_forall_neon_epilogue(
+  insts: Vec<A64Inst>,
+  nid: u32,
+  v_var: u8,
+  r_rem: u8,
+  expected_dst: u8,
+  loop_pc: usize,
+  mut pc: usize,
+) -> VerifyResult {
+  if pc > insts.len or insts.len - pc < 11 {
+    return VrSimMismatch(nid, pc)
+  }
+  if insts[pc] != A64NeonCmeqZero2d(24, 16) {
+    return VrSimMismatch(nid, pc)
+  }
+  if insts[pc + 1] != A64NeonOrr16b(7, 7, 24) {
+    return VrSimMismatch(nid, pc + 1)
+  }
+  if insts[pc + 2] != A64NeonUmov64(16, 7, 0) {
+    return VrSimMismatch(nid, pc + 2)
+  }
+  if insts[pc + 3] != A64NeonUmov64(17, 7, 1) {
+    return VrSimMismatch(nid, pc + 3)
+  }
+  if insts[pc + 4] != A64OrrReg(16, 16, 17) {
+    return VrSimMismatch(nid, pc + 4)
+  }
+  if insts[pc + 5] != A64Cbz(16, false, 3) {
+    return VrSimMismatch(nid, pc + 5)
+  }
+  if insts[pc + 6] != A64Movz(expected_dst, 0, 0) {
+    return VrSimMismatch(nid, pc + 6)
+  }
+  if insts[pc + 7] != A64B(4) {
+    return VrSimMismatch(nid, pc + 7)
+  }
+  if insts[pc + 8] != A64NeonAdd2d(v_var, v_var, 6) {
+    return VrSimMismatch(nid, pc + 8)
+  }
+  if insts[pc + 9] != A64SubsImm(r_rem, r_rem, 1) {
+    return VrSimMismatch(nid, pc + 9)
+  }
+  let p10 = pc + 10
+  if loop_pc > 65536 or p10 > 65536 {
+    return VrSimMismatch(nid, p10)
+  }
+  let exp_back: i32 = loop_pc as% i32 -% (p10 as% i32)
+  if insts[p10] != A64Bcond(1, exp_back) {
+    return VrSimMismatch(nid, p10)
+  }
+  pc = pc + 11
+  VrOk
+}
+
+fn verify_sim_forall_neon(
+  p: RProg,
+  insts: Vec<A64Inst>,
+  cert: SimCert,
+  nid: u32,
+  s: u32,
+  lo: u64,
+  count: u64,
+  body: u32,
+  expected_dst: u8,
+  live_mask: u32,
+  ndep: u32,
+  mut step_cur: usize,
+  mut pc: usize,
+) -> VerifyResult
+  decreases 3 * (ndep as u64) + 3
+{
+  if count < 4 or s >= 6 or expected_dst < 8 or expected_dst > 13 or live_mask > 63 {
+    return VrSimMismatch(nid, pc)
+  }
+  let bit: u32 = nr_slot_bit(s)
+  let r_var: u8 = nr_slot_reg(s)
+  let r_rem: u8 = expected_dst + 1
+  let r_body: u8 = expected_dst + 2
+  let chunks: u64 = count / 4
+  let tail: u64 = count % 4
+  let v_var: u8 = s as u8
+  var k: u32 = 0
+  while k < 6
+      decreases 6 - k {
+    if (live_mask & nr_slot_bit(k)) != 0 {
+      if pc >= insts.len or pc >= 65536 {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64NeonDup2d(k as u8, nr_slot_reg(k)) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    k += 1
+  }
+  match verify_const_seq(insts, pc, 16) {
+    None => VrSimMismatch(nid, pc)
+    Some((pc1, v_lo)) => {
+      if v_lo != lo or pc1 < 0 or pc1 + 5 > insts.len {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc1] != A64NeonIns2d(v_var, 16, 0) {
+        return VrSimMismatch(nid, pc1)
+      }
+      if insts[pc1 + 1] != A64AddImm(16, 16, 1) {
+        return VrSimMismatch(nid, pc1 + 1)
+      }
+      if insts[pc1 + 2] != A64NeonIns2d(v_var, 16, 1) {
+        return VrSimMismatch(nid, pc1 + 2)
+      }
+      if insts[pc1 + 3] != A64Movz(16, 2, 0) {
+        return VrSimMismatch(nid, pc1 + 3)
+      }
+      if insts[pc1 + 4] != A64NeonDup2d(6, 16) {
+        return VrSimMismatch(nid, pc1 + 4)
+      }
+      let pc2 = pc1 + 5
+      match verify_const_seq(insts, pc2, r_rem) {
+        None => VrSimMismatch(nid, pc2)
+        Some((pc3, v_chk)) => {
+          if v_chk != chunks or pc3 < 0 or pc3 >= insts.len {
+            return VrSimMismatch(nid, pc2)
+          }
+          if insts[pc3] != A64Movz(expected_dst, 1, 0) {
+            return VrSimMismatch(nid, pc3)
+          }
+          let loop_pc = pc3 + 1
+          pc = loop_pc
+          let rb1 = verify_sim_node_neon(p, insts, body, 16, live_mask + bit, ndep, &pc)
+          if rb1 != VrOk {
+            return rb1
+          }
+          if pc > insts.len or insts.len - pc < 2 {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[pc] != A64NeonCmeqZero2d(7, 16) {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[pc + 1] != A64NeonAdd2d(v_var, v_var, 6) {
+            return VrSimMismatch(nid, pc + 1)
+          }
+          pc = pc + 2
+          let rb2 = verify_sim_node_neon(p, insts, body, 16, live_mask + bit, ndep, &pc)
+          if rb2 != VrOk {
+            return rb2
+          }
+          let re = verify_sim_forall_neon_epilogue(
+            insts,
+            nid,
+            v_var,
+            r_rem,
+            expected_dst,
+            loop_pc,
+            &pc,
+          )
+          if re != VrOk {
+            return re
+          }
+          if tail > 0 {
+            return verify_sim_forall_neon_tail(
+              p,
+              insts,
+              cert,
+              nid,
+              r_var,
+              r_rem,
+              r_body,
+              expected_dst,
+              lo +% chunks *% 4,
+              tail,
+              body,
+              live_mask + bit,
+              ndep,
+              &step_cur,
+              &pc,
+            )
+          }
+          VrOk
+        }
+      }
+    }
+  }
+}
+
+/// Independent TCB verifier for the 4-way unrolled scalar `RnForallRange` fast-path.
+fn verify_sim_forall_unroll4_tail(
+  p: RProg,
+  insts: Vec<A64Inst>,
+  cert: SimCert,
+  nid: u32,
+  r_var: u8,
+  r_rem: u8,
+  r_body: u8,
+  expected_dst: u8,
+  tail: u64,
+  body: u32,
+  next_mask: u32,
+  ndep: u32,
+  mut step_cur: usize,
+  mut pc: usize,
+) -> VerifyResult
+  decreases 3 * (ndep as u64) + 2
+{
+  if pc >= insts.len {
+    return VrSimMismatch(nid, pc)
+  }
+  let skip_pc = pc
+  var skip_off: i32 = 0
+  match insts[skip_pc] {
+    A64Cbz(rt, is_nz, off) => {
+      if rt != expected_dst or nr_b2u(is_nz) != 0 or off <= 0 {
+        return VrSimMismatch(nid, skip_pc)
+      }
+      skip_off = off
+    }
+    _ => {
+      return VrSimMismatch(nid, skip_pc)
+    }
+  }
+  pc = pc + 1
+  match verify_const_seq(insts, pc, r_rem) {
+    None => VrSimMismatch(nid, pc)
+    Some((tpc2, tv_cnt)) => {
+      if tv_cnt != tail or tpc2 < 0 {
+        return VrSimMismatch(nid, pc)
+      }
+      let tloop_pc = tpc2
+      pc = tloop_pc
+      let rbt = verify_sim_node(p, insts, cert, body, r_body, next_mask, ndep, &step_cur, &pc)
+      if rbt != VrOk {
+        return rbt
+      }
+      if pc > insts.len or insts.len - pc < 6 {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64Cbz(r_body, true, 3) {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc + 1] != A64Movz(expected_dst, 0, 0) {
+        return VrSimMismatch(nid, pc + 1)
+      }
+      if insts[pc + 2] != A64B(4) {
+        return VrSimMismatch(nid, pc + 2)
+      }
+      if insts[pc + 3] != A64AddImm(r_var, r_var, 1) {
+        return VrSimMismatch(nid, pc + 3)
+      }
+      if insts[pc + 4] != A64SubsImm(r_rem, r_rem, 1) {
+        return VrSimMismatch(nid, pc + 4)
+      }
+      if tloop_pc > 65536 or pc + 5 > 65536 {
+        return VrSimMismatch(nid, pc + 5)
+      }
+      if insts[pc + 5] != A64Bcond(1, tloop_pc as i32 - (pc + 5 as i32)) {
+        return VrSimMismatch(nid, pc + 5)
+      }
+      pc = pc + 6
+      if skip_pc > 65536 or pc > 65536 or skip_pc as i64 + (skip_off as i64) != pc as i64 {
+        return VrSimMismatch(nid, skip_pc)
+      }
+      VrOk
+    }
+  }
+}
+
+fn verify_sim_unroll4_lane(
+  p: RProg,
+  insts: Vec<A64Inst>,
+  cert: SimCert,
+  nid: u32,
+  r_var: u8,
+  r_body: u8,
+  body: u32,
+  next_mask: u32,
+  ndep: u32,
+  mut step_cur: usize,
+  mut pc: usize,
+  mut cbz_pc_out: usize,
+  mut cbz_off_out: i32,
+) -> VerifyResult
+  decreases 3 * (ndep as u64) + 2
+{
+  let rb = verify_sim_node(p, insts, cert, body, r_body, next_mask, ndep, &step_cur, &pc)
+  if rb != VrOk {
+    return rb
+  }
+  if pc > insts.len or insts.len - pc < 2 {
+    return VrSimMismatch(nid, pc)
+  }
+  match insts[pc] {
+    A64Cbz(rt, is_nz, off) => {
+      if rt != r_body or nr_b2u(is_nz) != 0 or off <= 0 {
+        return VrSimMismatch(nid, pc)
+      }
+      cbz_pc_out = pc
+      cbz_off_out = off
+    }
+    _ => {
+      return VrSimMismatch(nid, pc)
+    }
+  }
+  if insts[pc + 1] != A64AddImm(r_var, r_var, 1) {
+    return VrSimMismatch(nid, pc + 1)
+  }
+  pc = pc + 2
+  VrOk
+}
+
+fn verify_sim_forall_unroll4(
+  p: RProg,
+  insts: Vec<A64Inst>,
+  cert: SimCert,
+  nid: u32,
+  s: u32,
+  lo: u64,
+  count: u64,
+  body: u32,
+  expected_dst: u8,
+  live_mask: u32,
+  ndep: u32,
+  mut step_cur: usize,
+  mut pc: usize,
+) -> VerifyResult
+  decreases 3 * (ndep as u64) + 3
+{
+  if count < 4 or s >= 6 or expected_dst < 8 or expected_dst > 13 or live_mask > 63 {
+    return VrSimMismatch(nid, pc)
+  }
+  let bit: u32 = nr_slot_bit(s)
+  let r_var: u8 = nr_slot_reg(s)
+  let r_rem: u8 = expected_dst + 1
+  let r_body: u8 = expected_dst + 2
+  let chunks: u64 = count / 4
+  let tail: u64 = count % 4
+  match verify_const_seq(insts, pc, r_var) {
+    None => VrSimMismatch(nid, pc)
+    Some((pc1, v_lo)) => {
+      if v_lo != lo or pc1 < 0 {
+        return VrSimMismatch(nid, pc)
+      }
+      match verify_const_seq(insts, pc1, r_rem) {
+        None => VrSimMismatch(nid, pc1)
+        Some((pc2, v_chk)) => {
+          if v_chk != chunks or pc2 < 0 or pc2 >= insts.len {
+            return VrSimMismatch(nid, pc1)
+          }
+          if insts[pc2] != A64Movz(expected_dst, 1, 0) {
+            return VrSimMismatch(nid, pc2)
+          }
+          let loop_pc = pc2 + 1
+          pc = loop_pc
+          var p0: usize = 0
+          var o0: i32 = 0
+          let r0 = verify_sim_unroll4_lane(
+            p,
+            insts,
+            cert,
+            nid,
+            r_var,
+            r_body,
+            body,
+            live_mask + bit,
+            ndep,
+            &step_cur,
+            &pc,
+            &p0,
+            &o0,
+          )
+          if r0 != VrOk {
+            return r0
+          }
+          var p1: usize = 0
+          var o1: i32 = 0
+          let r1 = verify_sim_unroll4_lane(
+            p,
+            insts,
+            cert,
+            nid,
+            r_var,
+            r_body,
+            body,
+            live_mask + bit,
+            ndep,
+            &step_cur,
+            &pc,
+            &p1,
+            &o1,
+          )
+          if r1 != VrOk {
+            return r1
+          }
+          var p2: usize = 0
+          var o2: i32 = 0
+          let r2 = verify_sim_unroll4_lane(
+            p,
+            insts,
+            cert,
+            nid,
+            r_var,
+            r_body,
+            body,
+            live_mask + bit,
+            ndep,
+            &step_cur,
+            &pc,
+            &p2,
+            &o2,
+          )
+          if r2 != VrOk {
+            return r2
+          }
+          var p3: usize = 0
+          var o3: i32 = 0
+          let r3 = verify_sim_unroll4_lane(
+            p,
+            insts,
+            cert,
+            nid,
+            r_var,
+            r_body,
+            body,
+            live_mask + bit,
+            ndep,
+            &step_cur,
+            &pc,
+            &p3,
+            &o3,
+          )
+          if r3 != VrOk {
+            return r3
+          }
+          if (pc > insts.len or insts.len - pc < 4) or loop_pc > 65536 or pc + 1 > 65536 {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[pc] != A64SubsImm(r_rem, r_rem, 1) {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[pc + 1] != A64Bcond(1, loop_pc as i32 - (pc + 1 as i32)) {
+            return VrSimMismatch(nid, pc + 1)
+          }
+          if insts[pc + 2] != A64B(2) {
+            return VrSimMismatch(nid, pc + 2)
+          }
+          if insts[pc + 3] != A64Movz(expected_dst, 0, 0) {
+            return VrSimMismatch(nid, pc + 3)
+          }
+          let fail_pc = pc + 3
+          if fail_pc > 65536 {
+            return VrSimMismatch(nid, fail_pc)
+          }
+          if p0 > 65536 or p0 as i64 + (o0 as i64) != fail_pc as i64 {
+            return VrSimMismatch(nid, p0)
+          }
+          if p1 > 65536 or p1 as i64 + (o1 as i64) != fail_pc as i64 {
+            return VrSimMismatch(nid, p1)
+          }
+          if p2 > 65536 or p2 as i64 + (o2 as i64) != fail_pc as i64 {
+            return VrSimMismatch(nid, p2)
+          }
+          if p3 > 65536 or p3 as i64 + (o3 as i64) != fail_pc as i64 {
+            return VrSimMismatch(nid, p3)
+          }
+          pc = pc + 4
+          if tail > 0 {
+            return verify_sim_forall_unroll4_tail(
+              p,
+              insts,
+              cert,
+              nid,
+              r_var,
+              r_rem,
+              r_body,
+              expected_dst,
+              tail,
+              body,
+              live_mask + bit,
+              ndep,
+              &step_cur,
+              &pc,
+            )
+          }
+          VrOk
+        }
+      }
+    }
+  }
+}
+
+fn verify_sim_forall(
+  p: RProg,
+  insts: Vec<A64Inst>,
+  cert: SimCert,
+  nid: u32,
+  s: u32,
+  lo: u64,
+  hi: u64,
+  body: u32,
+  expected_dst: u8,
+  st: SimStep,
+  live_mask: u32,
+  depth: u32,
+  mut step_cur: usize,
+  mut pc: usize,
+) -> VerifyResult
+  decreases 3 * (depth as u64) + 1
+{
+  if depth == 0 {
+    return VrSimMismatch(nid, pc)
+  }
+  let ndep = nr_dec_depth(depth)
+  if s >= 6 {
+    return VrSimMismatch(nid, pc)
+  }
+  if expected_dst < 8 {
+    return VrSimMismatch(nid, pc)
+  }
+  if expected_dst > 15 {
+    return VrSimMismatch(nid, pc)
+  }
+  if live_mask > 63 {
+    return VrSimMismatch(nid, pc)
+  }
+  let bit: u32 = nr_slot_bit(s)
+  if (live_mask & bit) != 0 {
+    return VrSimMismatch(nid, pc)
+  }
+  if lo >= hi {
+    if pc >= insts.len {
+      return VrSimMismatch(nid, pc)
+    }
+    if insts[pc] != A64Movz(expected_dst, 1, 0) {
+      return VrSimMismatch(nid, pc)
+    }
+    pc = pc + 1
+    return VrOk
+  }
+  let count = hi - lo
+  if count > 16777216 {
+    return VrSimMismatch(nid, pc)
+  }
+  if expected_dst > 13 {
+    return VrSimMismatch(nid, pc)
+  }
+  let r_var: u8 = nr_slot_reg(s)
+  let r_rem: u8 = expected_dst + 1
+  let r_body: u8 = expected_dst + 2
+  if st.aux_reg == r_rem + 64 {
+    return verify_sim_forall_neon(
+      p,
+      insts,
+      cert,
+      nid,
+      s,
+      lo,
+      count,
+      body,
+      expected_dst,
+      live_mask,
+      ndep,
+      &step_cur,
+      &pc,
+    )
+  }
+  if st.aux_reg == r_rem + 128 {
+    return verify_sim_forall_unroll4(
+      p,
+      insts,
+      cert,
+      nid,
+      s,
+      lo,
+      count,
+      body,
+      expected_dst,
+      live_mask,
+      ndep,
+      &step_cur,
+      &pc,
+    )
+  }
+  if st.aux_reg != r_rem {
+    return VrSimMismatch(nid, pc)
+  }
+  match verify_const_seq(insts, pc, r_var) {
+    None => VrSimMismatch(nid, pc)
+    Some((pc1, v_lo)) => {
+      if v_lo != lo {
+        return VrSimMismatch(nid, pc)
+      }
+      if pc1 < 0 {
+        return VrSimMismatch(nid, pc)
+      }
+      match verify_const_seq(insts, pc1, r_rem) {
+        None => VrSimMismatch(nid, pc1)
+        Some((pc2, v_cnt)) => {
+          if v_cnt != count {
+            return VrSimMismatch(nid, pc1)
+          }
+          if pc2 < 0 {
+            return VrSimMismatch(nid, pc1)
+          }
+          if pc2 >= insts.len {
+            return VrSimMismatch(nid, pc2)
+          }
+          if insts[pc2] != A64Movz(expected_dst, 1, 0) {
+            return VrSimMismatch(nid, pc2)
+          }
+          let loop_pc = pc2 + 1
+          pc = loop_pc
+          let rb = verify_sim_node(
+            p,
+            insts,
+            cert,
+            body,
+            r_body,
+            live_mask + bit,
+            ndep,
+            &step_cur,
+            &pc,
+          )
+          if rb != VrOk {
+            return rb
+          }
+          if pc > insts.len or insts.len - pc < 6 {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[pc] != A64Cbz(r_body, true, 3) {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[pc + 1] != A64Movz(expected_dst, 0, 0) {
+            return VrSimMismatch(nid, pc + 1)
+          }
+          if insts[pc + 2] != A64B(4) {
+            return VrSimMismatch(nid, pc + 2)
+          }
+          if insts[pc + 3] != A64AddImm(r_var, r_var, 1) {
+            return VrSimMismatch(nid, pc + 3)
+          }
+          if insts[pc + 4] != A64SubsImm(r_rem, r_rem, 1) {
+            return VrSimMismatch(nid, pc + 4)
+          }
+          if loop_pc > 65536 {
+            return VrSimMismatch(nid, pc + 5)
+          }
+          if pc + 5 > 65536 {
+            return VrSimMismatch(nid, pc + 5)
+          }
+          let expected_back: i32 = loop_pc as i32 - (pc + 5 as i32)
+          if insts[pc + 5] != A64Bcond(1, expected_back) {
+            return VrSimMismatch(nid, pc + 5)
+          }
+          pc = pc + 6
+          VrOk
+        }
+      }
+    }
+  }
+}
+
+fn verify_sim_fold_loop(
+  p: RProg,
+  insts: Vec<A64Inst>,
+  cert: SimCert,
+  nid: u32,
+  lo: u64,
+  hi: u64,
+  step: u32,
+  expected_dst: u8,
+  st: SimStep,
+  r_var: u8,
+  r_acc: u8,
+  next_mask: u32,
+  depth: u32,
+  mut step_cur: usize,
+  mut pc: usize,
+) -> VerifyResult
+  decreases 3 * (depth as u64)
+{
+  if depth == 0 {
+    return VrSimMismatch(nid, pc)
+  }
+  let ndep = nr_dec_depth(depth)
+  if lo >= hi {
+    return VrOk
+  }
+  let count = hi - lo
+  if count > 16777216 {
+    return VrSimMismatch(nid, pc)
+  }
+  if expected_dst > 14 {
+    return VrSimMismatch(nid, pc)
+  }
+  let r_rem: u8 = expected_dst
+  let r_step: u8 = expected_dst + 1
+  if st.aux_reg != r_rem {
+    return VrSimMismatch(nid, pc)
+  }
+  match verify_const_seq(insts, pc, r_var) {
+    None => VrSimMismatch(nid, pc)
+    Some((pc1, v_lo)) => {
+      if v_lo != lo {
+        return VrSimMismatch(nid, pc)
+      }
+      if pc1 < 0 {
+        return VrSimMismatch(nid, pc)
+      }
+      match verify_const_seq(insts, pc1, r_rem) {
+        None => VrSimMismatch(nid, pc1)
+        Some((pc2, v_cnt)) => {
+          if v_cnt != count {
+            return VrSimMismatch(nid, pc1)
+          }
+          if pc2 < 0 {
+            return VrSimMismatch(nid, pc1)
+          }
+          let loop_pc = pc2
+          pc = loop_pc
+          let rs = verify_sim_node(p, insts, cert, step, r_step, next_mask, ndep, &step_cur, &pc)
+          if rs != VrOk {
+            return rs
+          }
+          if pc > insts.len or insts.len - pc < 4 {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[pc] != A64OrrReg(r_acc, 31, r_step) {
+            return VrSimMismatch(nid, pc)
+          }
+          if insts[pc + 1] != A64AddImm(r_var, r_var, 1) {
+            return VrSimMismatch(nid, pc + 1)
+          }
+          if insts[pc + 2] != A64SubsImm(r_rem, r_rem, 1) {
+            return VrSimMismatch(nid, pc + 2)
+          }
+          if loop_pc > 65536 {
+            return VrSimMismatch(nid, pc + 3)
+          }
+          if pc + 3 > 65536 {
+            return VrSimMismatch(nid, pc + 3)
+          }
+          let expected_back: i32 = loop_pc as i32 - (pc + 3 as i32)
+          if insts[pc + 3] != A64Bcond(1, expected_back) {
+            return VrSimMismatch(nid, pc + 3)
+          }
+          pc = pc + 4
+          VrOk
+        }
+      }
+    }
+  }
+}
+
+fn verify_sim_fold(
+  p: RProg,
+  insts: Vec<A64Inst>,
+  cert: SimCert,
+  nid: u32,
+  s: u32,
+  a: u32,
+  lo: u64,
+  hi: u64,
+  init: u32,
+  step: u32,
+  expected_dst: u8,
+  st: SimStep,
+  live_mask: u32,
+  depth: u32,
+  mut step_cur: usize,
+  mut pc: usize,
+) -> VerifyResult
+  decreases 3 * (depth as u64) + 1
+{
+  if depth == 0 {
+    return VrSimMismatch(nid, pc)
+  }
+  let ndep = nr_dec_depth(depth)
+  if s >= 6 {
+    return VrSimMismatch(nid, pc)
+  }
+  if a >= 6 {
+    return VrSimMismatch(nid, pc)
+  }
+  if s == a {
+    return VrSimMismatch(nid, pc)
+  }
+  if expected_dst < 8 {
+    return VrSimMismatch(nid, pc)
+  }
+  if expected_dst > 15 {
+    return VrSimMismatch(nid, pc)
+  }
+  if live_mask > 63 {
+    return VrSimMismatch(nid, pc)
+  }
+  let bit_s: u32 = nr_slot_bit(s)
+  let bit_a: u32 = nr_slot_bit(a)
+  if (live_mask & bit_s) != 0 {
+    return VrSimMismatch(nid, pc)
+  }
+  if (live_mask & bit_a) != 0 {
+    return VrSimMismatch(nid, pc)
+  }
+  let r_var: u8 = nr_slot_reg(s)
+  let r_acc: u8 = nr_slot_reg(a)
+  let r0 = verify_sim_node(p, insts, cert, init, expected_dst, live_mask, ndep, &step_cur, &pc)
+  if r0 != VrOk {
+    return r0
+  }
+  if pc >= insts.len {
+    return VrSimMismatch(nid, pc)
+  }
+  if insts[pc] != A64OrrReg(r_acc, 31, expected_dst) {
+    return VrSimMismatch(nid, pc)
+  }
+  pc = pc + 1
+  let rl = verify_sim_fold_loop(
+    p,
+    insts,
+    cert,
+    nid,
+    lo,
+    hi,
+    step,
+    expected_dst,
+    st,
+    r_var,
+    r_acc,
+    live_mask + bit_s + bit_a,
+    depth,
+    &step_cur,
+    &pc,
+  )
+  if rl != VrOk {
+    return rl
+  }
+  if pc >= insts.len {
+    return VrSimMismatch(nid, pc)
+  }
+  if insts[pc] != A64OrrReg(expected_dst, 31, r_acc) {
+    return VrSimMismatch(nid, pc)
+  }
+  pc = pc + 1
+  VrOk
+}
+
+fn verify_sim_load_u8_tail(
+  insts: Vec<A64Inst>,
+  nid: u32,
+  expected_dst: u8,
+  mut pc: usize,
+) -> VerifyResult {
+  if pc > insts.len or insts.len - pc < 5 {
+    return VrSimMismatch(nid, pc)
+  }
+  if insts[pc] != A64OrrReg(16, 31, expected_dst) {
+    return VrSimMismatch(nid, pc)
+  }
+  if insts[pc + 1] != A64Movz(expected_dst, 0, 0) {
+    return VrSimMismatch(nid, pc + 1)
+  }
+  if insts[pc + 2] != A64SubsReg(31, 16, 1) {
+    return VrSimMismatch(nid, pc + 2)
+  }
+  if insts[pc + 3] != A64Bcond(2, 2) {
+    return VrSimMismatch(nid, pc + 3)
+  }
+  if insts[pc + 4] != A64LdrbReg(expected_dst, 0, 16) {
+    return VrSimMismatch(nid, pc + 4)
+  }
+  pc = pc + 5
+  VrOk
+}
+
+fn verify_sim_load_u64_tail(
+  insts: Vec<A64Inst>,
+  nid: u32,
+  expected_dst: u8,
+  mut pc: usize,
+) -> VerifyResult {
+  if pc > insts.len or insts.len - pc < 8 {
+    return VrSimMismatch(nid, pc)
+  }
+  if insts[pc] != A64OrrReg(16, 31, expected_dst) {
+    return VrSimMismatch(nid, pc)
+  }
+  if insts[pc + 1] != A64Movz(expected_dst, 0, 0) {
+    return VrSimMismatch(nid, pc + 1)
+  }
+  if insts[pc + 2] != A64SubsImm(31, 1, 8) {
+    return VrSimMismatch(nid, pc + 2)
+  }
+  if insts[pc + 3] != A64Bcond(3, 5) {
+    return VrSimMismatch(nid, pc + 3)
+  }
+  if insts[pc + 4] != A64SubImm(17, 1, 8) {
+    return VrSimMismatch(nid, pc + 4)
+  }
+  if insts[pc + 5] != A64SubsReg(31, 16, 17) {
+    return VrSimMismatch(nid, pc + 5)
+  }
+  if insts[pc + 6] != A64Bcond(8, 2) {
+    return VrSimMismatch(nid, pc + 6)
+  }
+  if insts[pc + 7] != A64Ldr64Reg(expected_dst, 0, 16) {
+    return VrSimMismatch(nid, pc + 7)
+  }
+  pc = pc + 8
+  VrOk
+}
+
+fn verify_sim_un_tail(
+  insts: Vec<A64Inst>,
+  nid: u32,
+  op: RUnOp,
+  expected_dst: u8,
+  mut pc: usize,
+) -> VerifyResult {
+  match op {
+    RuNot => {
+      if pc >= insts.len or insts[pc] != A64OrnReg(expected_dst, 31, expected_dst) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RuNeg => {
+      if pc >= insts.len or insts[pc] != A64SubReg(expected_dst, 31, expected_dst) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RuLnot => {
+      if pc > insts.len or insts.len - pc < 2 {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc] != A64SubsImm(31, expected_dst, 0) {
+        return VrSimMismatch(nid, pc)
+      }
+      if insts[pc + 1] != A64Csinc(expected_dst, 31, 31, 1) {
+        return VrSimMismatch(nid, pc + 1)
+      }
+      pc = pc + 2
+    }
+  }
+  VrOk
+}
+
+fn verify_sim_ite(
+  p: RProg,
+  insts: Vec<A64Inst>,
+  cert: SimCert,
+  nid: u32,
+  c: u32,
+  t: u32,
+  e: u32,
+  expected_dst: u8,
+  live_mask: u32,
+  depth: u32,
+  mut step_cur: usize,
+  mut pc: usize,
+) -> VerifyResult
+  requires depth > 0
+  decreases 3 * (depth as u64) + 1
+{
+  let ndep = nr_dec_depth(depth)
+  let r0 = verify_sim_node(p, insts, cert, c, expected_dst, live_mask, ndep, &step_cur, &pc)
+  if r0 != VrOk {
+    return r0
+  }
+  if pc >= insts.len {
+    return VrSimMismatch(nid, pc)
+  }
+  let cbz_pc = pc
+  var cbz_off: i32 = 0
+  match insts[cbz_pc] {
+    A64Cbz(rt, is_nz, off) => {
+      if rt != expected_dst or nr_b2u(is_nz) != 0 or off <= 0 {
+        return VrSimMismatch(nid, cbz_pc)
+      }
+      cbz_off = off
+    }
+    _ => {
+      return VrSimMismatch(nid, cbz_pc)
+    }
+  }
+  pc = pc + 1
+  let r1 = verify_sim_node(p, insts, cert, t, expected_dst, live_mask, ndep, &step_cur, &pc)
+  if r1 != VrOk {
+    return r1
+  }
+  if pc >= insts.len {
+    return VrSimMismatch(nid, pc)
+  }
+  let b_pc = pc
+  var b_off: i32 = 0
+  match insts[b_pc] {
+    A64B(off) => {
+      if off <= 0 {
+        return VrSimMismatch(nid, b_pc)
+      }
+      b_off = off
+    }
+    _ => {
+      return VrSimMismatch(nid, b_pc)
+    }
+  }
+  pc = pc + 1
+  if cbz_pc > 65536 or pc > 65536 or b_pc > 65536 {
+    return VrSimMismatch(nid, pc)
+  }
+  if cbz_pc as i64 + (cbz_off as i64) != pc as i64 {
+    return VrSimMismatch(nid, cbz_pc)
+  }
+  let r2 = verify_sim_node(p, insts, cert, e, expected_dst, live_mask, ndep, &step_cur, &pc)
+  if r2 != VrOk {
+    return r2
+  }
+  if pc > 65536 {
+    return VrSimMismatch(nid, pc)
+  }
+  if b_pc as i64 + (b_off as i64) != pc as i64 {
+    return VrSimMismatch(nid, b_pc)
+  }
+  VrOk
+}
+
+fn verify_sim_leaf(
+  insts: Vec<A64Inst>,
+  nid: u32,
+  nd: RNode,
+  expected_dst: u8,
+  live_mask: u32,
+  mut pc: usize,
+) -> VerifyResult {
+  match nd {
+    RnConst(expected_v) => {
+      let Some((nxt, got_v)) = verify_const_seq(insts, pc, expected_dst) else {
+        return VrSimMismatch(nid, pc)
+      }
+      if got_v != expected_v {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = nxt
+    }
+    RnArg => {
+      if pc >= insts.len or insts[pc] != A64OrrReg(expected_dst, 31, 1) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    RnVar(s) => {
+      if s >= 6 or (live_mask & nr_slot_bit(s)) == 0 {
+        return VrSimMismatch(nid, pc)
+      }
+      if pc >= insts.len or insts[pc] != A64OrrReg(expected_dst, 31, nr_slot_reg(s)) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+    }
+    _ => {
+      return VrSimMismatch(nid, pc)
+    }
+  }
+  VrOk
+}
+
+fn verify_sim_node(
+  p: RProg,
+  insts: Vec<A64Inst>,
+  cert: SimCert,
+  nid: u32,
+  expected_dst: u8,
+  live_mask: u32,
+  depth: u32,
+  mut step_cur: usize,
+  mut pc: usize,
+) -> VerifyResult
+  decreases 3 * (depth as u64) + 2
+{
+  if depth == 0 or nid as usize >= p.nodes.len or step_cur >= cert.steps.len or insts.len > 65536 {
+    return VrSimMismatch(nid, pc)
+  }
+  let ndep = nr_dec_depth(depth)
+  let st = cert.steps[step_cur]
+  step_cur = step_cur + 1
+  if st.node_id != nid or
+    st.start_pc as usize != pc or
+      st.dst_reg != expected_dst or expected_dst < 8 or expected_dst > 15 or live_mask > 63 {
+    return VrSimMismatch(nid, pc)
+  }
+  let nd = p.nodes[nid as usize]
+  match nd {
+    RnConst(_) | RnArg | RnVar(_) => {
+      let rl = verify_sim_leaf(insts, nid, nd, expected_dst, live_mask, &pc)
+      if rl != VrOk {
+        return rl
+      }
+    }
+    RnLoadU8(idx) => {
+      let r0 = verify_sim_node(p, insts, cert, idx, expected_dst, live_mask, ndep, &step_cur, &pc)
+      if r0 != VrOk {
+        return r0
+      }
+      let rl = verify_sim_load_u8_tail(insts, nid, expected_dst, &pc)
+      if rl != VrOk {
+        return rl
+      }
+    }
+    RnLoadU64Le(off) => {
+      let r0 = verify_sim_node(p, insts, cert, off, expected_dst, live_mask, ndep, &step_cur, &pc)
+      if r0 != VrOk {
+        return r0
+      }
+      let rl = verify_sim_load_u64_tail(insts, nid, expected_dst, &pc)
+      if rl != VrOk {
+        return rl
+      }
+    }
+    RnLet(s, rhs, body) => {
+      if s >= 6 {
+        return VrSimMismatch(nid, pc)
+      }
+      let bit: u32 = nr_slot_bit(s)
+      if (live_mask & bit) != 0 {
+        return VrSimMismatch(nid, pc)
+      }
+      let r0 = verify_sim_node(p, insts, cert, rhs, expected_dst, live_mask, ndep, &step_cur, &pc)
+      if r0 != VrOk {
+        return r0
+      }
+      if pc >= insts.len or insts[pc] != A64OrrReg(nr_slot_reg(s), 31, expected_dst) {
+        return VrSimMismatch(nid, pc)
+      }
+      pc = pc + 1
+      let r1 = verify_sim_node(
+        p,
+        insts,
+        cert,
+        body,
+        expected_dst,
+        live_mask + bit,
+        ndep,
+        &step_cur,
+        &pc,
+      )
+      if r1 != VrOk {
+        return r1
+      }
+    }
+    RnUn(op, x) => {
+      let r0 = verify_sim_node(p, insts, cert, x, expected_dst, live_mask, ndep, &step_cur, &pc)
+      if r0 != VrOk {
+        return r0
+      }
+      let ru = verify_sim_un_tail(insts, nid, op, expected_dst, &pc)
+      if ru != VrOk {
+        return ru
+      }
+    }
+    RnBin(op, l, r) => {
+      if expected_dst > 14 {
+        return VrSimMismatch(nid, pc)
+      }
+      let r_rhs: u8 = expected_dst + 1
+      if st.aux_reg != r_rhs {
+        return VrSimMismatch(nid, pc)
+      }
+      let r0 = verify_sim_node(p, insts, cert, l, expected_dst, live_mask, ndep, &step_cur, &pc)
+      if r0 != VrOk {
+        return r0
+      }
+      let r1 = verify_sim_node(p, insts, cert, r, r_rhs, live_mask, ndep, &step_cur, &pc)
+      if r1 != VrOk {
+        return r1
+      }
+      let rb = verify_sim_bin_op(insts, nid, op, expected_dst, r_rhs, &pc)
+      if rb != VrOk {
+        return rb
+      }
+    }
+    RnIte(c, t, e) => {
+      let ri = verify_sim_ite(
+        p,
+        insts,
+        cert,
+        nid,
+        c,
+        t,
+        e,
+        expected_dst,
+        live_mask,
+        depth,
+        &step_cur,
+        &pc,
+      )
+      if ri != VrOk {
+        return ri
+      }
+    }
+    RnForallRange(s, lo, hi, body) => {
+      let rf = verify_sim_forall(
+        p,
+        insts,
+        cert,
+        nid,
+        s,
+        lo,
+        hi,
+        body,
+        expected_dst,
+        st,
+        live_mask,
+        depth,
+        &step_cur,
+        &pc,
+      )
+      if rf != VrOk {
+        return rf
+      }
+    }
+    RnFoldRange(s, a, lo, hi, init, step) => {
+      let rf = verify_sim_fold(
+        p,
+        insts,
+        cert,
+        nid,
+        s,
+        a,
+        lo,
+        hi,
+        init,
+        step,
+        expected_dst,
+        st,
+        live_mask,
+        depth,
+        &step_cur,
+        &pc,
+      )
+      if rf != VrOk {
+        return rf
+      }
+    }
+  }
+  if st.end_pc as usize != pc {
+    return VrSimMismatch(nid, pc)
+  }
+  VrOk
+}
+
+fn verify_a64_regs(insts: Slice<A64Inst>) -> VerifyResult {
+  if insts.len < 3 {
+    return VrEmpty
+  }
+  let n = insts.len
+  if insts[n - 1] != A64Ret {
+    return VrMissingRet
+  }
+  var i: usize = 0
+  while i < n - 1
+      invariant i_lo: 0 <= i
+      decreases n - 1 - i {
+    if insts[i] == A64Ret {
+      return VrBadEpilogue(i)
+    }
+    i += 1
+  }
+  var j: usize = 0
+  while j < n - 2
+      invariant j_lo: 0 <= j
+      decreases n - 2 - j {
+    match insts[j] {
+      A64AddImm(_, rn, _) => {
+        if rn == 31 {
+          return VrIllegalReg(j, rn)
+        }
+      }
+      A64SubImm(_, rn, _) => {
+        if rn == 31 {
+          return VrIllegalReg(j, rn)
+        }
+      }
+      A64SubsImm(_, rn, _) => {
+        if rn == 31 {
+          return VrIllegalReg(j, rn)
+        }
+      }
+      _ => ()
+    }
+    match a64_dest_reg(insts[j]) {
+      Some(rd) => {
+        if nr_b2u(a64_is_reg_safe_body(rd)) == 0 {
+          return VrIllegalReg(j, rd)
+        }
+      }
+      None => ()
+    }
+    match a64_dest_vreg(insts[j]) {
+      Some(vd) => {
+        if nr_b2u(a64_is_vreg_safe(vd)) == 0 {
+          return VrIllegalReg(j, vd)
+        }
+      }
+      None => ()
+    }
+    j += 1
+  }
+  VrOk
+}
+
+fn a64_branch_target(i: usize, n: usize, off: i32) -> usize
+  requires i_in: i < n
+  ensures bound: 0 <= result and result <= n
+{
+  let off64: i64 = off as i64
+  if off64 < -2147483648 or off64 > 2147483647 {
+    return n
+  }
+  if off64 < 0 {
+    let back: usize = 0 - off64 as usize
+    if back > i { n } else { i - back }
+  } else {
+    let fwd: usize = off64 as usize
+    if fwd >= n - i { n } else { i + fwd }
+  }
+}
+
+fn verify_a64_branches(insts: Slice<A64Inst>, mut is_target: Vec<u8>) -> VerifyResult {
+  let n = insts.len
+  var i: usize = 0
+  while i < n
+      invariant i_lo: 0 <= i
+      decreases n - i {
+    match a64_branch_off(insts[i]) {
+      Some(off) => {
+        let tgt = a64_branch_target(i, n, off)
+        if tgt >= n {
+          return VrBadBranch(i)
+        }
+        if tgt < is_target.len {
+          is_target[tgt] = 1
+        }
+        if off <= 0 {
+          if off == 0 {
+            return VrUnboundedLoop(i)
+          }
+          match insts[i] {
+            A64Bcond(cnd, _) => {
+              if cnd != 1 {
+                return VrUnboundedLoop(i)
+              }
+              if i < 2 {
+                return VrUnboundedLoop(i)
+              }
+              match insts[i - 1] {
+                A64SubsImm(r_rem, rn, imm12) => {
+                  if r_rem != rn {
+                    return VrUnboundedLoop(i)
+                  }
+                  if imm12 != 1 {
+                    return VrUnboundedLoop(i)
+                  }
+                  if r_rem < 8 {
+                    return VrUnboundedLoop(i)
+                  }
+                  if r_rem > 15 {
+                    return VrUnboundedLoop(i)
+                  }
+                  var k: usize = tgt
+                  while k < i - 1
+                      invariant k_lo: 0 <= k
+                      decreases i - 1 - k {
+                    match a64_dest_reg(insts[k]) {
+                      Some(dr) => {
+                        if dr == r_rem {
+                          return VrUnboundedLoop(i)
+                        }
+                      }
+                      None => ()
+                    }
+                    k += 1
+                  }
+                }
+                _ => {
+                  return VrUnboundedLoop(i)
+                }
+              }
+            }
+            _ => {
+              return VrUnboundedLoop(i)
+            }
+          }
+        }
+      }
+      None => ()
+    }
+    i += 1
+  }
+  VrOk
+}
+
+fn verify_a64_ldrb_guard(
+  insts: Slice<A64Inst>,
+  is_target: Slice<u8>,
+  i: usize,
+  rt: u8,
+  rn: u8,
+  rm: u8,
+) -> bool {
+  if rn != 0 {
+    return false
+  }
+  if rm != 16 {
+    return false
+  }
+  if rt < 8 {
+    return false
+  }
+  if rt > 15 {
+    return false
+  }
+  if i < 3 {
+    return false
+  }
+  if i >= insts.len {
+    return false
+  }
+  if i >= is_target.len {
+    return false
+  }
+  if insts[i - 3] != A64Movz(rt, 0, 0) {
+    return false
+  }
+  if insts[i - 2] != A64SubsReg(31, 16, 1) {
+    return false
+  }
+  if insts[i - 1] != A64Bcond(2, 2) {
+    return false
+  }
+  if is_target[i - 2] != 0 {
+    return false
+  }
+  if is_target[i - 1] != 0 {
+    return false
+  }
+  is_target[i] == 0
+}
+
+fn verify_a64_ldr64_guard(
+  insts: Slice<A64Inst>,
+  is_target: Slice<u8>,
+  i: usize,
+  rt: u8,
+  rn: u8,
+  rm: u8,
+) -> bool {
+  if rn != 0 {
+    return false
+  }
+  if rm != 16 {
+    return false
+  }
+  if rt < 8 {
+    return false
+  }
+  if rt > 15 {
+    return false
+  }
+  if i < 6 {
+    return false
+  }
+  if i >= insts.len {
+    return false
+  }
+  if i >= is_target.len {
+    return false
+  }
+  if insts[i - 6] != A64Movz(rt, 0, 0) {
+    return false
+  }
+  if insts[i - 5] != A64SubsImm(31, 1, 8) {
+    return false
+  }
+  if insts[i - 4] != A64Bcond(3, 5) {
+    return false
+  }
+  if insts[i - 3] != A64SubImm(17, 1, 8) {
+    return false
+  }
+  if insts[i - 2] != A64SubsReg(31, 16, 17) {
+    return false
+  }
+  if insts[i - 1] != A64Bcond(8, 2) {
+    return false
+  }
+  if is_target[i - 5] != 0 {
+    return false
+  }
+  if is_target[i - 4] != 0 {
+    return false
+  }
+  if is_target[i - 3] != 0 {
+    return false
+  }
+  if is_target[i - 2] != 0 {
+    return false
+  }
+  if is_target[i - 1] != 0 {
+    return false
+  }
+  is_target[i] == 0
+}
+
+fn verify_a64_loads(insts: Slice<A64Inst>, is_target: Slice<u8>) -> VerifyResult {
+  let n = insts.len
+  var i: usize = 0
+  while i < n
+      invariant i_lo: 0 <= i
+      decreases n - i {
+    match insts[i] {
+      A64LdrbReg(rt, rn, rm) => {
+        if nr_b2u(verify_a64_ldrb_guard(insts, is_target, i, rt, rn, rm)) == 0 {
+          return VrUnguardedMem(i)
+        }
+      }
+      A64Ldr64Reg(rt, rn, rm) => {
+        if nr_b2u(verify_a64_ldr64_guard(insts, is_target, i, rt, rn, rm)) == 0 {
+          return VrUnguardedMem(i)
+        }
+      }
+      _ => ()
+    }
+    i += 1
+  }
+  VrOk
+}
+
+/// Independent TCB Gate with rich diagnostics.
+/// Verifies raw `u32` words completely independently of `compile_rprog_a64`:
+/// * Gate 1: Full `A64Pure` decode whitelist (zero `svc`/`brk`/`hlt`/`msr`/`mrs`/`bl`/`blr`/`br`/stores).
+/// * Gate 2: Register discipline, mandatory `ret` termination, branch target bounds,
+/// overflow-free bounds guards on every `ldrb`/`ldr` from `x0`, and strict
+/// decreasing fuel counter on every backward branch (zero infinite loops).
+/// * Gate 3: Structural simulation equivalence against `p` via `cert`.
+fn verify_a64_pure_and_sim_detail(
+  p: RProg,
+  words: Slice<u32>,
+  cert: SimCert,
+) -> VerifyResult ! Alloc {
+  if words.len < 3 {
+    return VrEmpty
+  }
+  if words.len > 65536 {
+    return VrTooLarge
+  }
+  var insts: Vec<A64Inst> = Vec.with_capacity(words.len)
+  var di: usize = 0
+  while di < words.len
+      invariant di_lo: 0 <= di
+      decreases words.len - di {
+    match decode_a64_pure(words[di]) {
+      Some(ins) => insts.push(ins)
+      None => {
+        return VrIllegalInst(di, words[di])
+      }
+    }
+    di += 1
+  }
+  let n = insts.len
+  let rr = verify_a64_regs(insts)
+  if rr != VrOk {
+    return rr
+  }
+  var is_target: Vec<u8> = Vec.filled(n, 0)
+  let br = verify_a64_branches(insts, &is_target)
+  if br != VrOk {
+    return br
+  }
+  let lr = verify_a64_loads(insts, is_target)
+  if lr != VrOk {
+    return lr
+  }
+  if cert.root_reg != 8 {
+    return VrBadEpilogue(0)
+  }
+  if p.root < 0 {
+    return VrSimMismatch(p.root, 0)
+  }
+  var step_cur: usize = 0
+  var pc: usize = 0
+  let sr = verify_sim_node(p, insts, cert, p.root, 8, 0, 256, &step_cur, &pc)
+  if sr != VrOk {
+    return sr
+  }
+  if step_cur != cert.steps.len {
+    return VrSimMismatch(p.root, pc)
+  }
+  if pc != cert.root_end_pc as usize {
+    return VrSimMismatch(p.root, pc)
+  }
+  if pc + 3 != n {
+    return VrBadEpilogue(pc)
+  }
+  if insts[pc] != A64SubsImm(31, 8, 0) {
+    return VrBadEpilogue(pc)
+  }
+  if insts[pc + 1] != A64Csinc(0, 31, 31, 0) {
+    return VrBadEpilogue(pc + 1)
+  }
+  if insts[pc + 2] != A64Ret {
+    return VrBadEpilogue(pc + 2)
+  }
+  VrOk
+}
+
+/// Boolean TCB gate: returns `true` iff `words` is a verified safe `A64Pure` implementation
+/// semantically equivalent to `eval_rprog p`.
+fn verify_a64_pure_and_sim(p: RProg, words: Slice<u32>, cert: SimCert) -> bool ! Alloc {
+  verify_a64_pure_and_sim_detail(p, words, cert) == VrOk
+}
+
+// 6. Canonical FIPS SHA-256 Fingerprinting & `NativeReflectCache`
+fn push_le32(mut out: Vec<u8>, v: u32) ! Alloc {
+  out.push(v & 0xff as u8)
+  out.push((v >> 8) & 0xff as u8)
+  out.push((v >> 16) & 0xff as u8)
+  out.push((v >> 24) & 0xff as u8)
+}
+
+/// Append `v` as eight little-endian bytes to `out`.
+pub fn push_le64(mut out: Vec<u8>, v: u64) ! Alloc {
+  out.push(v & 0xff as u8)
+  out.push((v >> 8) & 0xff as u8)
+  out.push((v >> 16) & 0xff as u8)
+  out.push((v >> 24) & 0xff as u8)
+  out.push((v >> 32) & 0xff as u8)
+  out.push((v >> 40) & 0xff as u8)
+  out.push((v >> 48) & 0xff as u8)
+  out.push((v >> 56) & 0xff as u8)
+}
+
+fn binop_tag(op: RBinOp) -> u8 {
+  match op {
+    RbAdd => 0
+    RbSub => 1
+    RbMul => 2
+    RbAnd => 3
+    RbOr => 4
+    RbXor => 5
+    RbShl => 6
+    RbShr => 7
+    RbRotl => 8
+    RbRotr => 9
+    RbEq => 10
+    RbNe => 11
+    RbLt => 12
+    RbLe => 13
+    RbSlt => 14
+    RbSle => 15
+  }
+}
+
+fn unop_tag(op: RUnOp) -> u8 {
+  match op {
+    RuNot => 0
+    RuLnot => 1
+    RuNeg => 2
+  }
+}
+
+fn serialize_rnode(nd: RNode, mut out: Vec<u8>) ! Alloc {
+  match nd {
+    RnConst(v) => {
+      out.push(1)
+      push_le64(&out, v)
+    }
+    RnArg => out.push(2)
+    RnVar(s) => {
+      out.push(3)
+      push_le32(&out, s)
+    }
+    RnLoadU8(idx) => {
+      out.push(4)
+      push_le32(&out, idx)
+    }
+    RnLoadU64Le(off) => {
+      out.push(5)
+      push_le32(&out, off)
+    }
+    RnLet(s, rhs, body) => {
+      out.push(6)
+      push_le32(&out, s)
+      push_le32(&out, rhs)
+      push_le32(&out, body)
+    }
+    RnUn(op, x) => {
+      out.push(7)
+      out.push(unop_tag(op))
+      push_le32(&out, x)
+    }
+    RnBin(op, l, r) => {
+      out.push(8)
+      out.push(binop_tag(op))
+      push_le32(&out, l)
+      push_le32(&out, r)
+    }
+    RnIte(c, t, e) => {
+      out.push(9)
+      push_le32(&out, c)
+      push_le32(&out, t)
+      push_le32(&out, e)
+    }
+    RnForallRange(s, lo, hi, body) => {
+      out.push(10)
+      push_le32(&out, s)
+      push_le64(&out, lo)
+      push_le64(&out, hi)
+      push_le32(&out, body)
+    }
+    RnFoldRange(s, a, lo, hi, init, step) => {
+      out.push(11)
+      push_le32(&out, s)
+      push_le32(&out, a)
+      push_le64(&out, lo)
+      push_le64(&out, hi)
+      push_le32(&out, init)
+      push_le32(&out, step)
+    }
+  }
+}
+
+fn serialize_rprog(p: RProg) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(16 + p.nodes.len * 16)
+  out.push(b'G')
+  out.push(b'N')
+  out.push(b'R')
+  out.push(b'1')
+  push_le32(&out, p.root)
+  push_le32(&out, p.nodes.len as u32)
+  var i: usize = 0
+  while i < p.nodes.len
+      invariant i_lo: 0 <= i
+      decreases p.nodes.len - i {
+    serialize_rnode(p.nodes[i], &out)
+    i += 1
+  }
+  out
+}
+
+/// 256-bit SHA-256 digest packed as four little-endian `u64` words.
+pub struct Sha256Key: Data {
+  h0: u64
+  h1: u64
+  h2: u64
+  h3: u64
+} deriving(Eq, Clone)
+
+fn sha256_pack_slice(d: Slice<u8>) -> Sha256Key {
+  let w0: u64 = r_read_u64_le(d, 0)
+  let w1: u64 = r_read_u64_le(d, 8)
+  let w2: u64 = r_read_u64_le(d, 16)
+  let w3: u64 = r_read_u64_le(d, 24)
+  { h0: w0, h1: w1, h2: w2, h3: w3 }
+}
+
+/// Compute the canonical SHA-256 content hash of reflective program `p`.
+pub fn sha256_rprog(p: RProg) -> Sha256Key ! Alloc {
+  let bs = serialize_rprog(p)
+  var dig: [u8; 32] = [0; 32]
+  Sha256.hash_into(bs, &dig[..])
+  sha256_pack_slice(dig)
+}
+
+fn sha256_rprog_and_words(p: RProg, words: Slice<u32>) -> Sha256Key ! Alloc {
+  var bs = serialize_rprog(p)
+  push_le32(&bs, words.len as u32)
+  var i: usize = 0
+  while i < words.len
+      invariant i_lo: 0 <= i
+      decreases words.len - i {
+    push_le32(&bs, words[i])
+    i += 1
+  }
+  var dig: [u8; 32] = [0; 32]
+  Sha256.hash_into(bs, &dig[..])
+  sha256_pack_slice(dig)
+}
+
+/// Verified W^X executable code cache entry keyed by `RProg` and machine-code hashes.
+@[large_copy]
+pub struct ReflectCacheEntry {
+  prog_hash: Sha256Key
+  full_hash: Sha256Key
+  code_addr: u64
+  byte_len: usize
+  word_count: usize
+  hits: u64
+}
+
+/// Process-local W^X cache and telemetry counters for verified native reflection.
+pub struct NativeReflectCache {
+  entries: Vec<ReflectCacheEntry>
+  native_calls: u64
+  fallback_calls: u64
+  verified_compiles: u64
+  rejected_compiles: u64
+}
+
+/// True iff the host architecture executes native AArch64 W^X reflection code pages.
+fn arch_supports_a64_jit(arch: SysArch) -> bool = arch == ArchAarch64
+
+impl NativeReflectCache {
+  /// Create an empty `NativeReflectCache`.
+  pub fn new() -> NativeReflectCache ! Alloc {
+    {
+      entries: Vec.with_capacity(16),
+      native_calls: 0,
+      fallback_calls: 0,
+      verified_compiles: 0,
+      rejected_compiles: 0,
+    }
+  }
+
+  fn find_prog(self, ph: Sha256Key) -> usize? {
+    if let Some((i, _)) = self.entries.enumerate().find(pair => pair.1.prog_hash == ph) {
+      Some(i)
+    } else {
+      None
+    }
+  }
+
+  /// Compile, independently verify via `verify_a64_pure_and_sim`, map W^X RX on AArch64 Linux,
+  /// and cache `p`. Returns `Ok(handle)` (whose `code_addr` is `0` under `--backend interp` or
+  /// non-AArch64 hosts, causing `run_handle` to fall back transparently to `eval_rprog`).
+  pub fn prepare(mut self, p: RProg) -> Result<usize, str> ! Alloc {
+    let ph = sha256_rprog(p)
+    match self.find_prog(ph) {
+      Some(idx) => {
+        return Ok(idx)
+      }
+      None => ()
+    }
+    var words: Vec<u32> = Vec.with_capacity(64)
+    var cert: SimCert = { root_reg: R_TEMP_BASE, root_end_pc: 0, steps: Vec.new() }
+    match compile_rprog_a64_into(p, &words, &cert) {
+      Err(e) => {
+        self.rejected_compiles = self.rejected_compiles +% 1
+        return Err(e)
+      }
+      Ok(_) => ()
+    }
+    if not verify_a64_pure_and_sim(p, words, cert) {
+      self.rejected_compiles = self.rejected_compiles +% 1
+      return Err("A64Pure verification rejected compiled code")
+    }
+    let fh = sha256_rprog_and_words(p, words)
+    let blen = words.len * 4
+    let addr: u64 = if tcb_self() != 0 and arch_supports_a64_jit(Sys.arch()) {
+      jit_alloc_rx(words)
+    } else {
+      0
+    }
+    self.verified_compiles = self.verified_compiles +% 1
+    let idx = self.entries.len
+    self
+      .entries
+      .push({
+        prog_hash: ph,
+        full_hash: fh,
+        code_addr: addr,
+        byte_len: blen,
+        word_count: words.len,
+        hits: 0,
+      })
+    Ok(idx)
+  }
+
+  /// Fast-path execution of a prepared handle (single-digit ns native dispatch when mapped,
+  /// transparent fallback to `eval_rprog` when `tcb_self () = 0` or unmapped).
+  pub fn run_handle(mut self, handle: usize, p: RProg, input: Slice<u8>) -> bool {
+    if handle < self.entries.len {
+      let addr = self.entries[handle].code_addr
+      if addr != 0 {
+        self.entries[handle].hits = self.entries[handle].hits +% 1
+        self.native_calls = self.native_calls +% 1
+        return jit_call2(addr, slice_ptr(input), input.len as u64) != 0
+      }
+    }
+    self.fallback_calls = self.fallback_calls +% 1
+    eval_rprog(p, input)
+  }
+
+  /// Pure-dispatch helper for tight microbenchmarks (no counter mutation): invokes the
+  /// cached verified RX page directly, or falls back to `eval_rprog` in interp mode.
+  inline fn call_fast(self, handle: usize, p: RProg, input: Slice<u8>) -> bool {
+    if handle < self.entries.len {
+      let addr = self.entries[handle].code_addr
+      if addr != 0 {
+        return jit_call2(addr, slice_ptr(input), input.len as u64) != 0
+      }
+    }
+    eval_rprog(p, input)
+  }
+
+  /// Return the cached W^X RX code address for `handle` (or `0` if unmapped / interp).
+  fn code_addr(self, handle: usize) -> u64 {
+    if handle < self.entries.len { self.entries[handle].code_addr } else { 0 }
+  }
+
+  /// One-shot cached reflective evaluation: verifies and caches `p` on first call,
+  /// then executes natively on every subsequent call, with transparent `eval_rprog` fallback.
+  pub fn eval(mut self, p: RProg, input: Slice<u8>) -> bool ! Alloc {
+    match self.prepare(p) {
+      Ok(h) => self.run_handle(h, p, input)
+      Err(_) => {
+        self.fallback_calls = self.fallback_calls +% 1
+        eval_rprog(p, input)
+      }
+    }
+  }
+
+  /// Unmap all cached RX pages via `jit_free_rx` and clear the cache.
+  pub fn free_all(mut self) ! Alloc {
+    self.entries.for_each(e => if e.code_addr != 0 { jit_free_rx(e.code_addr, e.byte_len) })
+    self.entries = Vec.new()
+  }
+}
+
+/// Declarative witness certifying a verified W^X `A64Pure` native reflection artifact:
+/// - `word_count`: number of 32-bit AArch64 instruction words (`3 <= word_count <= 65536`);
+/// - `byte_len`: exact mapped code size (`byte_len == word_count * 4`);
+/// - `page_size`: OS W^X page granularity (`>= 4096`);
+/// - `wx_rx_only`: strict W^X invariant (`1` = mapped `PROT_READ|PROT_EXEC` only, never `RWX`);
+/// - `a64_pure_ok`: all instructions decoded inside `A64Pure` whitelist (`0` syscalls/stores);
+/// - `mem_guarded`: every `ldrb`/`ldr` from `x0` preceded by unbranchable bounds guard;
+/// - `loops_bounded`: every backward branch guarded by strictly decreasing temp-reg fuel;
+/// - `sim_cert_ok`: structural simulation certificate matched `eval_rprog` (`VrOk`).
+struct NativeReflectSound: Data {
+  word_count: u64
+  byte_len: u64
+  page_size: u64
+  wx_rx_only: u64
+  a64_pure_ok: u64
+  mem_guarded: u64
+  loops_bounded: u64
+  sim_cert_ok: u64
+} deriving(Eq)
+
+/// Code size & W^X page-granularity invariant (`1` = sound, `0` = invalid).
+spec fn native_reflect_wx_ok(st: NativeReflectSound) -> Nat {
+  if st.word_count >= 3 {
+    if st.word_count <= 65536 {
+      if st.byte_len == st.word_count * 4 {
+        if st.page_size >= 4096 {
+          if st.wx_rx_only == 1 { 1 } else { 0 }
+        } else {
+          0
+        }
+      } else {
+        0
+      }
+    } else {
+      0
+    }
+  } else {
+    0
+  }
+}
+
+/// Independent TCB sandbox + simulation equivalence invariant (`1` = sound, `0` = invalid).
+spec fn native_reflect_tcb_ok(st: NativeReflectSound) -> Nat {
+  if st.a64_pure_ok == 1 {
+    if st.mem_guarded == 1 {
+      if st.loops_bounded == 1 {
+        if st.sim_cert_ok == 1 { 1 } else { 0 }
+      } else {
+        0
+      }
+    } else {
+      0
+    }
+  } else {
+    0
+  }
+}
+
+/// Top-level Native Reflection Soundness invariant (`NativeReflectSound`).
+spec fn native_reflect_sound(st: NativeReflectSound) -> Nat {
+  if native_reflect_wx_ok(st) == 1 {
+    if native_reflect_tcb_ok(st) == 1 { 1 } else { 0 }
+  } else {
+    0
+  }
+}
+
+theorem native_reflect_decompose(st: NativeReflectSound)
+  requires ok: native_reflect_sound(st) == 1
+  ensures wx: native_reflect_wx_ok(st) == 1
+  ensures tcb: native_reflect_tcb_ok(st) == 1
+{
+  reveal native_reflect_sound
+  ()
+}
+
+theorem native_reflect_compose(st: NativeReflectSound)
+  requires wx: native_reflect_wx_ok(st) == 1
+  requires tcb: native_reflect_tcb_ok(st) == 1
+  ensures ok: native_reflect_sound(st) == 1
+{
+  reveal native_reflect_sound
+  ()
+}
+
+theorem native_reflect_wx_guarantees(st: NativeReflectSound)
+  requires wx: native_reflect_wx_ok(st) == 1
+  ensures rx_only: st.wx_rx_only == 1
+  ensures byte_bound: st.byte_len <= 262144
+{
+  reveal native_reflect_wx_ok
+  ()
+}
+
+theorem native_reflect_tcb_guarantees(st: NativeReflectSound)
+  requires tcb: native_reflect_tcb_ok(st) == 1
+  ensures sim_ok: st.sim_cert_ok == 1
+{
+  reveal native_reflect_tcb_ok
+  ()
+}
+
+/// Any sound native reflection artifact satisfies strict W^X, bounded code size, and TCB
+/// simulation.
+theorem native_reflect_sound_guarantees(st: NativeReflectSound)
+  requires ok: native_reflect_sound(st) == 1
+  ensures rx_only: st.wx_rx_only == 1
+  ensures byte_bound: st.byte_len <= 262144
+  ensures sim_ok: st.sim_cert_ok == 1
+{
+  native_reflect_decompose(st)
+  native_reflect_wx_guarantees(st)
+  native_reflect_tcb_guarantees(st)
+}
+
+theorem native_reflect_witness_parts()
+  ensures wx: native_reflect_wx_ok({
+    word_count: 4,
+    byte_len: 16,
+    page_size: 4096,
+    wx_rx_only: 1,
+    a64_pure_ok: 1,
+    mem_guarded: 1,
+    loops_bounded: 1,
+    sim_cert_ok: 1,
+  }) == 1
+  ensures tcb: native_reflect_tcb_ok({
+    word_count: 4,
+    byte_len: 16,
+    page_size: 4096,
+    wx_rx_only: 1,
+    a64_pure_ok: 1,
+    mem_guarded: 1,
+    loops_bounded: 1,
+    sim_cert_ok: 1,
+  }) == 1
+{
+  reveal native_reflect_wx_ok
+  reveal native_reflect_tcb_ok
+  ()
+}
+
+/// Non-vacuity: minimal 4-word constant `A64Pure` program satisfies `native_reflect_sound`.
+theorem native_reflect_witness_sound()
+  ensures ok: native_reflect_sound({
+    word_count: 4,
+    byte_len: 16,
+    page_size: 4096,
+    wx_rx_only: 1,
+    a64_pure_ok: 1,
+    mem_guarded: 1,
+    loops_bounded: 1,
+    sim_cert_ok: 1,
+  }) == 1
+{
+  native_reflect_witness_parts()
+  native_reflect_compose({
+    word_count: 4,
+    byte_len: 16,
+    page_size: 4096,
+    wx_rx_only: 1,
+    a64_pure_ok: 1,
+    mem_guarded: 1,
+    loops_bounded: 1,
+    sim_cert_ok: 1,
+  })
+}
+
+theorem native_reflect_wx_rejects_rwx(st: NativeReflectSound)
+  requires bad_wx: st.wx_rx_only == 0
+  ensures bad: native_reflect_wx_ok(st) == 0
+{
+  reveal native_reflect_wx_ok
+  ()
+}
+
+/// Non-vacuity: RWX (non-W^X) page or unverified simulation is rejected by `native_reflect_sound`.
+theorem native_reflect_rejects_rwx(st: NativeReflectSound)
+  requires bad_wx: st.wx_rx_only == 0
+  ensures rejected: native_reflect_sound(st) == 0
+{
+  native_reflect_wx_rejects_rwx(st)
+  reveal native_reflect_sound
+  ()
+}
+
+test "native_reflect builds, evaluates, compiles, decodes, and verifies a simple RProg" {
+  var b = r_builder_new()
+  let c1 = r_const(&b, 42u64)
+  let c2 = r_const(&b, 42u64)
+  let eq_n = r_eq(&b, c1, c2)
+  let prog = r_finish(b, eq_n)
+  assert_eq(eval_rprog(prog, "".as_bytes), true)
+  var words: Vec<u32> = Vec.with_capacity(64)
+  var cert: SimCert = { root_reg: R_TEMP_BASE, root_end_pc: 0u32, steps: Vec.new() }
+  assert_ok(compile_rprog_a64_into(prog, &words, &cert))
+  assert_eq(verify_a64_pure_and_sim(prog, words, cert), true)
+  assert_eq(decode_a64_pure(0xd65f03c0u32) is Some(A64Ret), true)
+  assert_eq(decode_a64_pure(0u32) is None, true)
+  assert arch_supports_a64_jit(ArchAarch64)
+  assert not arch_supports_a64_jit(ArchX86_64)
+  assert not arch_supports_a64_jit(ArchUnsupported)
+  var cache = NativeReflectCache.new()
+  assert cache.eval(prog, "".as_bytes)
+  cache.free_all()
+}

@@ -1,0 +1,554 @@
+//! Zero-allocation Server-Sent Events (`text/event-stream`, WHATWG HTML §9.2) codec.
+//!
+//! Provides `Simd<16, u8>` EOL scanning, atomic rollback event writers
+//! (`write_sse_event`, `write_done`, `write_comment`), and a streaming client
+//! `SseParser` handling arbitrary chunk splits, `last_event_id`, `retry:`, and `[DONE]`.
+module std.http.sse
+import std.array_buf.{ArrayBuf}
+import std.bits.{Bytes}
+import std.bytes.{Bytes}
+import std.http.response.{Http.Response, Http.stream_base, Http.stream_unknown, InAsset}
+import std.simd.{Simd}
+import std.slice.*
+import std.text
+
+/// Return `true` iff none of `buf[k..k+16]` is `\n` (`10`) or `\r` (`13`).
+fn sse_no_eol16(buf: Slice<u8>, k: usize) -> bool
+  requires k + 16 <= buf.len
+{
+  let v: Simd<16, u8> = Simd.load_u8x16(buf, k)
+  let m0 = Simd.cmpeq_u8x16(v, Simd.splat(10))
+  let m1 = Simd.cmpeq_u8x16(v, Simd.splat(13))
+  not Simd.any_nonzero_u8x16(Simd.bitwise_or_u8x16(m0, m1))
+}
+
+/// Scalar tail for `sse_find_eol_simd`.
+fn sse_find_eol_tail(buf: Slice<u8>, lo: usize, start: usize) -> usize
+  requires lo <= start and start <= buf.len
+  ensures ge: lo <= result
+  ensures le: result <= buf.len
+{
+  var k = start
+  while k < buf.len
+      invariant hb: lo <= k and k <= buf.len
+      decreases buf.len - k {
+    let c = buf[k]
+    if c == 10 or c == 13 {
+      return k
+    }
+    k += 1
+  }
+  k
+}
+
+/// Scan forward from `lo` using `Simd<16, u8>` for `\n` or `\r`.
+fn sse_find_eol_simd(buf: Slice<u8>, lo: usize) -> usize
+  requires lo <= buf.len
+  ensures ge: lo <= result
+  ensures le: result <= buf.len
+{
+  var k = lo
+  while k + 16 <= buf.len
+      invariant hb: lo <= k and k <= buf.len
+      decreases buf.len - k {
+    if sse_no_eol16(buf, k) {
+      k += 16
+    } else {
+      return sse_find_eol_tail(buf, lo, k)
+    }
+  }
+  sse_find_eol_tail(buf, lo, k)
+}
+
+/// True iff `s` contains any `\r` or `\n` (disallowed in single-line `event:`/`id:` fields).
+fn sse_has_eol(s: Slice<u8>) -> bool = sse_find_eol_simd(s, 0) < s.len
+
+/// Try appending `src` into `buf` without allocating. Returns `false` if room is insufficient.
+fn sse_try_extend(mut buf: ArrayBuf<u8, n>, src: Slice<u8>) -> bool {
+  if src.len > buf.room {
+    return false
+  }
+  ArrayBuf.extend(&buf, src)
+  true
+}
+
+/// Format unsigned decimal `v` into `buf` without allocating. Returns `false` on overflow.
+fn sse_try_put_u64(mut buf: ArrayBuf<u8, n>, v: u64) -> bool {
+  var tmp: [u8; 20] = [48; 20]
+  var count: usize = 0
+  if v == 0 {
+    tmp[0] = 48
+    count = 1
+  } else {
+    var x = v
+    while x > 0 and count < 20
+        invariant hc: count <= 20
+        decreases x {
+      let d: u8 = x % 10 as u8
+      tmp[count] = 48 + d
+      count += 1
+      x = x / 10
+    }
+  }
+  if count > buf.room {
+    return false
+  }
+  var i = count
+  while i > 0
+      invariant hi: i <= count and count <= 20
+      decreases i {
+    i -= 1
+    if not ArrayBuf.try_push(&buf, tmp[i]) {
+      return false
+    }
+  }
+  true
+}
+
+/// Advance past an EOL at `eol` (`p <= eol <= data.len`, `p < data.len`),
+/// returning `(next_pos, had_trailing_eol)` with strictly advancing `p < next_pos <= data.len`.
+fn sse_step_eol(data: Slice<u8>, p: usize, eol: usize) -> (usize, bool)
+  requires p < data.len and p <= eol and eol <= data.len
+  ensures adv: p < result.0 and result.0 <= data.len
+{
+  if eol >= data.len {
+    return (data.len, false)
+  }
+  if data[eol] == 13 and eol + 2 <= data.len and data[eol + 1] == 10 {
+    return (eol + 2, eol + 2 == data.len)
+  }
+  (eol + 1, eol + 1 == data.len)
+}
+
+/// Server-Sent Events (SSE) stream framing and event-encoding helpers.
+pub struct Http.Sse {
+}
+
+impl Http.Sse {
+  /// Build a `200 OK` chunked `text/event-stream` streaming `Http.Response` backed by
+  /// `Http.stream` with unknown length (compatible with `Http.Response.valid`).
+  pub fn stream_response(tag: u64) -> Http.Response {
+    let t: usize = tag % 4611686018427387904 as usize
+    {
+      status: 200,
+      fields: "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n".as_bytes,
+      body: InAsset(Http.stream_base + Http.stream_unknown + t, 1),
+      close: false,
+    }
+  }
+}
+
+fn sse_rollback(mut buf: ArrayBuf<u8, n>, saved: usize) {
+  if saved <= buf.len { buf.truncate(saved) }
+}
+
+impl Http.Sse {
+  /// Zero-alloc SSE event encoder writing into `buf`.
+  ///
+  /// - Splits multi-line `data` across `\r\n`, `\n`, and `\r`, prefixing each line
+  ///   with `data: `.
+  /// - Rejects CR/LF in `event` or `id` (returning `false` with `buf` unchanged).
+  /// - Rolls back `buf.len` atomically if capacity `n` is exceeded.
+  pub fn write_sse_event(
+    mut buf: ArrayBuf<u8, n>,
+    event: Slice<u8>,
+    id: Slice<u8>,
+    data: Slice<u8>,
+    retry_ms: u64,
+  ) -> bool {
+    let saved = buf.len
+    if sse_has_eol(event) or sse_has_eol(id) {
+      return false
+    }
+    if not event.is_empty and
+      (not sse_try_extend(&buf, "event: ".as_bytes) or
+        not sse_try_extend(&buf, event) or not ArrayBuf.try_push(&buf, 10)) {
+      sse_rollback(&buf, saved)
+      return false
+    }
+    if not id.is_empty and
+      (not sse_try_extend(&buf, "id: ".as_bytes) or
+        not sse_try_extend(&buf, id) or not ArrayBuf.try_push(&buf, 10)) {
+      sse_rollback(&buf, saved)
+      return false
+    }
+    if retry_ms > 0 and
+      (not sse_try_extend(&buf, "retry: ".as_bytes) or
+        not sse_try_put_u64(&buf, retry_ms) or not ArrayBuf.try_push(&buf, 10)) {
+      sse_rollback(&buf, saved)
+      return false
+    }
+    if data.is_empty {
+      if not sse_try_extend(&buf, "data: \n\n".as_bytes) {
+        sse_rollback(&buf, saved)
+        return false
+      }
+      return true
+    }
+    var p: usize = 0
+    while p < data.len
+        invariant hp: p <= data.len
+        decreases data.len - p {
+      let eol = sse_find_eol_simd(data, p)
+      if not sse_try_extend(&buf, "data: ".as_bytes) or
+        not sse_try_extend(&buf, data[p..eol]) or not ArrayBuf.try_push(&buf, 10) {
+        sse_rollback(&buf, saved)
+        return false
+      }
+      let (next_p, trailing_eol) = sse_step_eol(data, p, eol)
+      if trailing_eol {
+        if not sse_try_extend(&buf, "data: \n".as_bytes) {
+          sse_rollback(&buf, saved)
+          return false
+        }
+      }
+      p = next_p
+    }
+    if not ArrayBuf.try_push(&buf, 10) {
+      sse_rollback(&buf, saved)
+      return false
+    }
+    true
+  }
+
+  /// Zero-alloc OpenAI/LLM streaming termination sentinel (`data: [DONE]\n\n`).
+  pub fn write_done(mut buf: ArrayBuf<u8, n>) -> bool {
+    sse_try_extend(&buf, "data: [DONE]\n\n".as_bytes)
+  }
+
+  /// Zero-alloc SSE keepalive comment (`: <comment>\n\n`). Rejects CR/LF in `comment`.
+  pub fn write_comment(mut buf: ArrayBuf<u8, n>, comment: Slice<u8>) -> bool {
+    let saved = buf.len
+    if sse_has_eol(comment) {
+      return false
+    }
+    if not sse_try_extend(&buf, ": ".as_bytes) or
+      not sse_try_extend(&buf, comment) or not sse_try_extend(&buf, "\n\n".as_bytes) {
+      sse_rollback(&buf, saved)
+      return false
+    }
+    true
+  }
+}
+
+/// Append a decimal `u64` to a `Vec<u8>`.
+fn sse_vec_push_u64(mut out: Vec<u8>, v: u64) ! Alloc {
+  var tmp: [u8; 20] = [48; 20]
+  var count: usize = 0
+  if v == 0 {
+    tmp[0] = 48
+    count = 1
+  } else {
+    var x = v
+    while x > 0 and count < 20
+        invariant hc: count <= 20
+        decreases x {
+      let d: u8 = x % 10 as u8
+      tmp[count] = 48 + d
+      count += 1
+      x = x / 10
+    }
+  }
+  var i = count
+  while i > 0
+      invariant hi: i <= count and count <= 20
+      decreases i {
+    i -= 1
+    out.push(tmp[i])
+  }
+}
+
+impl Http.Sse {
+  /// Heap-backed convenience SSE encoder appending one event directly to `out`.
+  pub fn append_sse_event(
+    mut out: Vec<u8>,
+    event: Slice<u8>,
+    id: Slice<u8>,
+    data: Slice<u8>,
+    retry_ms: u64,
+  ) -> bool ! Alloc {
+    if sse_has_eol(event) or sse_has_eol(id) {
+      return false
+    }
+    if not event.is_empty {
+      Vec.extend_from_slice(&out, "event: ".as_bytes)
+      Vec.extend_from_slice(&out, event)
+      out.push(10)
+    }
+    if not id.is_empty {
+      Vec.extend_from_slice(&out, "id: ".as_bytes)
+      Vec.extend_from_slice(&out, id)
+      out.push(10)
+    }
+    if retry_ms > 0 {
+      Vec.extend_from_slice(&out, "retry: ".as_bytes)
+      sse_vec_push_u64(&out, retry_ms)
+      out.push(10)
+    }
+    if data.is_empty {
+      Vec.extend_from_slice(&out, "data: \n\n".as_bytes)
+      return true
+    }
+    var p: usize = 0
+    while p < data.len
+        invariant hp: p <= data.len
+        decreases data.len - p {
+      let eol = sse_find_eol_simd(data, p)
+      Vec.extend_from_slice(&out, "data: ".as_bytes)
+      Vec.extend_from_slice(&out, data[p..eol])
+      out.push(10)
+      let (next_p, trailing_eol) = sse_step_eol(data, p, eol)
+      if trailing_eol {
+        Vec.extend_from_slice(&out, "data: \n".as_bytes)
+      }
+      p = next_p
+    }
+    out.push(10)
+    true
+  }
+
+  /// Append the OpenAI/LLM `data: [DONE]\n\n` sentinel to `out`.
+  pub fn append_done(mut out: Vec<u8>) ! Alloc {
+    Vec.extend_from_slice(&out, "data: [DONE]\n\n".as_bytes)
+  }
+}
+
+/// One decoded Server-Sent Event dispatched by `SseParser`.
+pub struct SseEvent {
+  event: Vec<u8>
+  id: Vec<u8>
+  data: Vec<u8>
+  retry_ms: u64
+  is_done: bool
+}
+
+impl SseEvent {
+  /// Effective event type: returns `"message"` when `ev.event` was omitted, else `ev.event`.
+  pub fn event_type(self) -> Slice<u8> {
+    if self.event.is_empty { "message".as_bytes } else { self.event }
+  }
+}
+
+/// Stateful streaming Server-Sent Events parser handling arbitrary TCP/chunk splits.
+pub struct SseParser {
+  buf: Vec<u8>
+  cur_event: Vec<u8>
+  cur_data: Vec<u8>
+  has_data: bool
+  last_event_id: Vec<u8>
+  retry_ms: u64
+  checked_bom: bool
+  pending_cr: bool
+}
+
+impl SseParser {
+  /// Construct a fresh `SseParser`.
+  pub fn new() -> SseParser {
+    {
+      buf: Vec.new(),
+      cur_event: Vec.new(),
+      cur_data: Vec.new(),
+      has_data: false,
+      last_event_id: Vec.new(),
+      retry_ms: 0,
+      checked_bom: false,
+      pending_cr: false,
+    }
+  }
+}
+
+/// Clone a `Slice<u8>` into a `Vec<u8>`.
+fn sse_clone(s: Slice<u8>) -> Vec<u8> ! Alloc {
+  var v: Vec<u8> = Vec.with_capacity(s.len)
+  Vec.extend_from_slice(&v, s)
+  v
+}
+
+/// Parse an all-ASCII-digit `retry:` millisecond value.
+fn sse_parse_retry(s: Slice<u8>) -> u64? {
+  if s.is_empty {
+    return None
+  }
+  var acc: u64 = 0
+  for i in 0..s.len {
+    let b = s[i]
+    if b < 48 or b > 57 {
+      return None
+    }
+    let d: u64 = b - 48 as u64
+    if acc > 1844674407370955161 {
+      return None
+    }
+    let m = acc * 10
+    if d > 18446744073709551615 - m {
+      return None
+    }
+    acc = m + d
+  }
+  Some(acc)
+}
+
+/// Extract the field value after `:` at `colon <= line.len`, stripping one optional space.
+fn sse_field_value(line: Slice<u8>, colon: usize) -> Slice<u8>
+  requires colon <= line.len
+{
+  if colon >= line.len {
+    return line[line.len..line.len]
+  }
+  if colon + 1 < line.len and line[colon + 1] == 32 {
+    return line[colon + 2..line.len]
+  }
+  line[colon + 1..line.len]
+}
+
+/// Process a single complete SSE line (without trailing `\r` or `\n`).
+fn sse_process_line(mut self: SseParser, line: Slice<u8>, mut out: Vec<SseEvent>) ! Alloc {
+  if line.is_empty {
+    if self.has_data {
+      let is_done = Bytes.eq_str(self.cur_data, "[DONE]")
+      out.push({
+        event: sse_clone(self.cur_event),
+        id: sse_clone(self.last_event_id),
+        data: sse_clone(self.cur_data),
+        retry_ms: self.retry_ms,
+        is_done,
+      })
+    }
+    self.cur_event = Vec.new()
+    self.cur_data = Vec.new()
+    self.has_data = false
+    return ()
+  }
+  if line[0] == 58 {
+    return ()
+  }
+  var colon: usize = 0
+  while colon < line.len and line[colon] != 58
+      invariant hc: colon <= line.len
+      decreases line.len - colon {
+    colon += 1
+  }
+  let field = line[0..colon]
+  let val = sse_field_value(line, colon)
+  if Bytes.eq_str(field, "data") {
+    if self.has_data { self.cur_data.push(10) }
+    Vec.extend_from_slice(&self.cur_data, val)
+    self.has_data = true
+  } else if Bytes.eq_str(field, "event") {
+    self.cur_event = sse_clone(val)
+  } else if Bytes.eq_str(field, "id") {
+    var has_nul = false
+    for elem in val {
+      if elem == 0 {
+        has_nul = true
+      }
+    }
+    if not has_nul {
+      self.last_event_id = sse_clone(val)
+    }
+  } else if Bytes.eq_str(field, "retry") {
+    match sse_parse_retry(val) {
+      Some(ms) => {
+        self.retry_ms = ms
+      }
+      None => ()
+    }
+  }
+}
+
+/// Drain all complete EOL-terminated lines from `buf[start..buf.len]`, returning the
+/// start offset of the remaining incomplete trailing line (`result <= buf.len`).
+fn sse_drain_lines(
+  mut self: SseParser,
+  buf: Slice<u8>,
+  start: usize,
+  mut events: Vec<SseEvent>,
+) -> usize ! Alloc
+  ensures le: result <= buf.len
+{
+  let n = buf.len
+  if start >= n {
+    return n
+  }
+  var pos = start
+  while pos < n
+      invariant hp: pos <= n
+      decreases n - pos {
+    let eol = sse_find_eol_simd(buf, pos)
+    if eol >= n {
+      return pos
+    }
+    sse_process_line(&self, buf[pos..eol], &events)
+    if buf[eol] == 13 and eol + 1 == n {
+      self.pending_cr = true
+    }
+    let (next_p, _) = sse_step_eol(buf, pos, eol)
+    pos = next_p
+  }
+  pos
+}
+
+impl SseParser {
+  /// Feed a chunk of incoming stream bytes into `self` and return every complete
+  /// `SseEvent` dispatched by this chunk (handles arbitrary splits & CRLF/LF/CR).
+  pub fn feed(mut self, chunk: Slice<u8>) -> Vec<SseEvent> ! Alloc {
+    var events: Vec<SseEvent> = Vec.new()
+    if chunk.is_empty {
+      return events
+    }
+    var start: usize = 0
+    if self.pending_cr {
+      self.pending_cr = false
+      if chunk[0] == 10 {
+        start = 1
+      }
+    }
+    if start < chunk.len {
+      Vec.extend_from_slice(&self.buf, chunk[start..chunk.len])
+    }
+    if not self.checked_bom {
+      if self.buf.len >= 3 {
+        self.checked_bom = true
+        if self.buf[0] == 0xef and self.buf[1] == 0xbb and self.buf[2] == 0xbf {
+          let rest = sse_clone(self.buf[3..self.buf.len])
+          self.buf = rest
+        }
+      } else if not self.buf.is_empty and self.buf[0] != 0xef {
+        self.checked_bom = true
+      } else {
+        return events
+      }
+    }
+    let buf_copy = sse_clone(self.buf)
+    let n = buf_copy.len
+    let rem_pos = sse_drain_lines(&self, buf_copy, 0, &events)
+    if rem_pos >= n {
+      self.buf = Vec.new()
+    } else {
+      self.buf = sse_clone(buf_copy[rem_pos..n])
+    }
+    events
+  }
+}
+
+test "SSE event writer multi-line splitting and streaming SseParser round-trip" {
+  var buf: ArrayBuf<u8, 256> = ArrayBuf.new(256, 0)
+  assert Http.Sse.write_sse_event(
+    &buf,
+    "token".as_bytes,
+    "42".as_bytes,
+    "line1\nline2".as_bytes,
+    1500,
+  )
+  assert Http.Sse.write_done(&buf)
+  let wire = buf.as_slice
+  var parser = SseParser.new()
+  let ev1 = SseParser.feed(&parser, wire[..15])
+  assert_eq(ev1.len, 0 as usize)
+  let ev2 = SseParser.feed(&parser, wire[15..])
+  assert_eq(ev2.len, 2 as usize)
+  assert SseEvent.event_type(ev2[0]).eq("token".as_bytes)
+  assert ev2[0].id.eq("42".as_bytes)
+  assert ev2[0].data.eq("line1\nline2".as_bytes)
+  assert ev2[1].is_done
+}

@@ -1,0 +1,1044 @@
+module bench.gb300.p6_mamba_fla_ssm.gb90_fla_based_taylor_linear_attn
+import std.gpu.{Block, DevMem, Gpu, Simt, Vec4U32}
+import std.gpu.tensor.{MmaAccF32x4, MmaFragA, MmaFragB, TensorCore}
+
+/* GB300 Pack 6 — Deliverable GB90: `Based` 2nd-order Taylor linear attention, exact semantics of
+   `fla.ops.based.fused_chunk_based(q, k, v, scale = D^-0.5, use_norm=True)`:
+
+     a_ij = 1 + s_ij + s_ij^2 / 2,  s_ij = scale * q_i . k_j            (j <= i, causal)
+     o_i  = (sum_j a_ij v_j) / (sum_j a_ij + 1e-6)
+
+   `q, k: [B = 8, T = 4096, H = 16, D = 16]`, `v, o: [B, T, H, V = 64]` BF16.
+
+   Fused chunked Tensor Core design (chunk `64`, one CTA of 5 warps per `(b, h)` head):
+     - Feature map `phi(x) = [x (x) x (256), x (16), 1, 0 x 15]` (288 features, `phi(q) . phi(k) = 1 + s + s^2/2`
+       with the `1/2` folded into the q side and `scale = 1/4` exact in BF16), built per chunk in SMEM as
+       BF16 (`592 B` padded rows) exactly like upstream's BF16 `q (x) q`, `k (x) k`.
+     - The normalizer rides along as an extra value column: `V' = [v (64), 1, 0 x 15]`, so numerator and
+       denominator come out of the same MMAs (`sum_j a_ij` = column 64).
+     - The FP32 state `H'^T = sum_j V'_j phi(k_j)^T` (`80 x 288`) lives in `mma.sync` accumulator registers
+       for the whole sequence (warp `w` owns value rows `16w .. 16w + 16`: 36 `m16n8` tiles): `0` state
+       write-backs. Its accumulator layout is the B-fragment layout of `H'`, so the inter-chunk product
+       `phi(Q) H'` consumes it directly from registers (`cvt.rn.bf16x2`).
+     - Intra-chunk: `s = Q K^T` (one `k16` step), `a = 1 + s + s^2/2`, causal mask, BF16 `P` in SMEM, `P V'`
+       with causal tile skipping.
+     - `q`, `k`, `v` stream through a 2-stage `cp.async.cg` pipeline.
+     - Grid `128` CTAs x `160` threads, `121,088 B` dynamic SMEM. */
+/// Verified token-row index `(b * T + t) * H + h` (`T = 4096`, `H = 16`).
+@[gpu_device]
+fn gb90_row(b: u32, t: u32, h: u32) -> u32
+  requires b < 8
+  requires t < 4096
+  requires h < 16
+  ensures bound: result < 524288
+{ (b * 4096 + t) * 16 + h }
+
+/// Verified token index `64 * ch + r`.
+@[gpu_device]
+fn gb90_tok(ch: u32, r: u32) -> u32
+  requires ch < 64
+  requires r < 64
+  ensures bound: result < 4096
+{ ch * 64 + r }
+
+/// Verified (clamped) next chunk `min(c + 1, 63)`.
+@[gpu_device]
+fn gb90_next(c: u32) -> u32
+  requires c < 64
+  ensures bound: result < 64
+{
+  if c + 1 < 64 { c + 1 } else { 63 }
+}
+
+/// Verified SMEM byte offset of raw stage `s` (`q` `[64][16]` at `+0`, `k` at `+2048`, padded `V'`
+/// `[64][80]` at `+4096`).
+@[gpu_device]
+fn gb90_stage(s: u32) -> u32
+  requires s < 2
+  ensures bound: result + 15360 <= 117760
+  ensures align: result % 16 == 0
+{ 87040 + s * 15360 }
+
+/// Verified 32-bit word index of output pair `p` (`< 32`) of token row `row`.
+@[gpu_device]
+fn gb90_o_idx(row: u32, p: u32) -> u32
+  requires row < 524288
+  requires p < 32
+  ensures bound: result < 16777216
+{ row * 32 + p }
+
+/// One BF16 of a packed pair, selected by `odd`.
+@[gpu_device]
+fn gb90_half(word: u32, odd: bool) -> f32 ! TensorCore {
+  let lo = TensorCore.cvt_bf16_lo_to_f32(word)
+  let hi = TensorCore.cvt_bf16_hi_to_f32(word)
+  if odd { hi } else { lo }
+}
+
+/// `bf16x2(m * x0, m * x1)`.
+@[gpu_device]
+fn gb90_pm(m: f32, word: u32) -> u32 ! TensorCore {
+  TensorCore.cvt_f32x2_to_bf16x2(
+    m * TensorCore.cvt_bf16_lo_to_f32(word),
+    m * TensorCore.cvt_bf16_hi_to_f32(word),
+  )
+}
+
+/// `m * x[0..8]` for an 8-wide BF16 vector.
+@[gpu_device]
+fn gb90_pm8(m: f32, v: Vec4U32) -> Vec4U32 ! TensorCore {
+  { x: gb90_pm(m, v.x), y: gb90_pm(m, v.y), z: gb90_pm(m, v.z), w: gb90_pm(m, v.w) }
+}
+
+/// Masked Taylor score `1 + s + s^2/2` (`s` already scaled), `0` above the diagonal.
+@[gpu_device]
+fn gb90_taylor(s: f32, i: u32, j: u32) -> f32 ! DevMem {
+  let a = DevMem.fma_rn_f32(0.5 * s, s, 1.0 + s)
+  if j <= i { a } else { 0.0 }
+}
+
+@[gpu_kernel("sm_103a")]
+@[reqntid(160)]
+@[max_smem(117760)]
+@[maxnreg_hint(255)]
+fn gb90_fla_based_taylor_linear_attn(
+  q_ptr: u64,
+  k_ptr: u64,
+  v_ptr: u64,
+  o_ptr: u64,
+  scale: f32,
+) -> Unit ! {Simt, Block, DevMem, TensorCore} {
+  @[shared]
+  var smem: [u32; 29440] = [0; 29440]
+  let bh = Gpu.block_x() % 128
+  let b = bh / 16
+  let h = bh % 16
+  let tid = Gpu.thread_x() % 160
+  let w = tid / 32
+  let lane = tid % 32
+  let gid = lane / 4
+  let t4 = lane % 4
+  var h0: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h1: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h2: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h3: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h4: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h5: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h6: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h7: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h8: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h9: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h10: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h11: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h12: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h13: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h14: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h15: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h16: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h17: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h18: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h19: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h20: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h21: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h22: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h23: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h24: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h25: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h26: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h27: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h28: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h29: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h30: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h31: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h32: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h33: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h34: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var h35: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  for i in 0..2 {
+    let ti = tid + i * 160
+    if ti < 256 {
+      let r = ti % 64
+      let sg = ti / 64
+      let base = gb90_stage(sg / 2) + 4096 + r * 176 + 128 + sg % 2 * 16
+      let first: u32 = if sg % 2 == 0 { 16256 } else { 0 }
+      TensorCore.st_shared_b_v4_u32(base, { x: first, y: 0, z: 0, w: 0 })
+    }
+  }
+  if tid < 128 {
+    let rq = gb90_row(b, gb90_tok(0, tid / 2), h)
+    TensorCore.cp_async_cg_16b(gb90_stage(0) + tid * 16, q_ptr, rq * 32 + tid % 2 * 16)
+    TensorCore.cp_async_cg_16b(gb90_stage(0) + 2048 + tid * 16, k_ptr, rq * 32 + tid % 2 * 16)
+  }
+  for i in 0..4 {
+    let ci = tid + i * 160
+    if ci < 512 {
+      let rv = gb90_row(b, gb90_tok(0, ci / 8), h)
+      TensorCore.cp_async_cg_16b(
+        gb90_stage(0) + 4096 + ci / 8 * 176 + ci % 8 * 16,
+        v_ptr,
+        rv * 128 + ci % 8 * 16,
+      )
+    }
+  }
+  TensorCore.cp_async_commit()
+  var c: u32 = 0
+  while c < 64
+      invariant c <= 64
+      decreases 64 - c {
+    TensorCore.cp_async_wait_0()
+    Block.sync()
+    let stg = gb90_stage(c % 2)
+    let cn = gb90_next(c)
+    if tid < 128 {
+      let rq = gb90_row(b, gb90_tok(cn, tid / 2), h)
+      TensorCore.cp_async_cg_16b(gb90_stage((c + 1) % 2) + tid * 16, q_ptr, rq * 32 + tid % 2 * 16)
+      TensorCore.cp_async_cg_16b(
+        gb90_stage((c + 1) % 2) + 2048 + tid * 16,
+        k_ptr,
+        rq * 32 + tid % 2 * 16,
+      )
+    }
+    for i in 0..4 {
+      let ci = tid + i * 160
+      if ci < 512 {
+        let rv = gb90_row(b, gb90_tok(cn, ci / 8), h)
+        TensorCore.cp_async_cg_16b(
+          gb90_stage((c + 1) % 2) + 4096 + ci / 8 * 176 + ci % 8 * 16,
+          v_ptr,
+          rv * 128 + ci % 8 * 16,
+        )
+      }
+    }
+    TensorCore.cp_async_commit()
+    for i in 0..15 {
+      let ti = tid + i * 160
+      if ti < 2304 {
+        let isk = ti >= 1152
+        let u = if isk { ti - 1152 } else { ti }
+        let raw = stg +% (if isk { 2048 } else { 0 })
+        let dst = if isk { 37888 } else { 0 }
+        let mul = if isk { 1.0 } else { scale }
+        let half = if isk { 1.0 } else { 0.5 * scale * scale }
+        if u < 1024 {
+          let tok = u / 16
+          let a = u % 16
+          let aw = TensorCore.ld_shared_b_u32(raw +% tok *% 32 +% a / 2 *% 4)
+          let xa = gb90_half(aw, a % 2 == 1) * half
+          let r0 = TensorCore.ld_shared_v4_u32((raw +% tok *% 32) / 16)
+          let r1 = TensorCore.ld_shared_v4_u32((raw +% tok *% 32) / 16 +% 1)
+          TensorCore.st_shared_b_v4_u32(dst +% tok *% 592 +% a *% 32, gb90_pm8(xa, r0))
+          TensorCore.st_shared_b_v4_u32(dst +% tok *% 592 +% a *% 32 +% 16, gb90_pm8(xa, r1))
+        } else {
+          let tok = (u - 1024) / 2
+          let part = (u - 1024) % 2
+          let r0 = TensorCore.ld_shared_v4_u32((raw +% tok *% 32) / 16)
+          let r1 = TensorCore.ld_shared_v4_u32((raw +% tok *% 32) / 16 +% 1)
+          let ob = dst +% tok *% 592 +% 512 +% part *% 32
+          if part == 0 {
+            TensorCore.st_shared_b_v4_u32(ob, gb90_pm8(mul, r0))
+            TensorCore.st_shared_b_v4_u32(ob +% 16, gb90_pm8(mul, r1))
+          } else {
+            TensorCore.st_shared_b_v4_u32(ob, { x: 16256, y: 0, z: 0, w: 0 })
+            TensorCore.st_shared_b_v4_u32(ob +% 16, { x: 0, y: 0, z: 0, w: 0 })
+          }
+        }
+      }
+    }
+    Block.sync()
+    if w < 4 {
+      let fq = TensorCore.ldmatrix_x4(stg + (w * 16 + lane % 16) * 32 + lane / 16 * 16)
+      let kb = stg + 2048 + lane % 8 * 32 + lane / 8 % 2 * 16
+      let i0 = w * 16 + gid
+      if 0 <= w * 2 + 1 {
+        let z0: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+        let p0 = TensorCore.mma_m16n8k16_bf16(z0, fq, TensorCore.ldmatrix_x2(kb + 0))
+        let jj0 = 0 + t4 * 2
+        let lo0 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p0.c0 * scale, i0, jj0),
+          gb90_taylor(p0.c1 * scale, i0, jj0 + 1),
+        )
+        let hi0 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p0.c2 * scale, i0 + 8, jj0),
+          gb90_taylor(p0.c3 * scale, i0 + 8, jj0 + 1),
+        )
+        TensorCore.st_shared_b_u32(75776 + i0 * 144 + jj0 * 2, lo0)
+        TensorCore.st_shared_b_u32(75776 + (i0 + 8) * 144 + jj0 * 2, hi0)
+      }
+      if 1 <= w * 2 + 1 {
+        let z1: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+        let p1 = TensorCore.mma_m16n8k16_bf16(z1, fq, TensorCore.ldmatrix_x2(kb + 256))
+        let jj1 = 8 + t4 * 2
+        let lo1 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p1.c0 * scale, i0, jj1),
+          gb90_taylor(p1.c1 * scale, i0, jj1 + 1),
+        )
+        let hi1 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p1.c2 * scale, i0 + 8, jj1),
+          gb90_taylor(p1.c3 * scale, i0 + 8, jj1 + 1),
+        )
+        TensorCore.st_shared_b_u32(75776 + i0 * 144 + jj1 * 2, lo1)
+        TensorCore.st_shared_b_u32(75776 + (i0 + 8) * 144 + jj1 * 2, hi1)
+      }
+      if 2 <= w * 2 + 1 {
+        let z2: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+        let p2 = TensorCore.mma_m16n8k16_bf16(z2, fq, TensorCore.ldmatrix_x2(kb + 512))
+        let jj2 = 16 + t4 * 2
+        let lo2 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p2.c0 * scale, i0, jj2),
+          gb90_taylor(p2.c1 * scale, i0, jj2 + 1),
+        )
+        let hi2 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p2.c2 * scale, i0 + 8, jj2),
+          gb90_taylor(p2.c3 * scale, i0 + 8, jj2 + 1),
+        )
+        TensorCore.st_shared_b_u32(75776 + i0 * 144 + jj2 * 2, lo2)
+        TensorCore.st_shared_b_u32(75776 + (i0 + 8) * 144 + jj2 * 2, hi2)
+      }
+      if 3 <= w * 2 + 1 {
+        let z3: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+        let p3 = TensorCore.mma_m16n8k16_bf16(z3, fq, TensorCore.ldmatrix_x2(kb + 768))
+        let jj3 = 24 + t4 * 2
+        let lo3 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p3.c0 * scale, i0, jj3),
+          gb90_taylor(p3.c1 * scale, i0, jj3 + 1),
+        )
+        let hi3 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p3.c2 * scale, i0 + 8, jj3),
+          gb90_taylor(p3.c3 * scale, i0 + 8, jj3 + 1),
+        )
+        TensorCore.st_shared_b_u32(75776 + i0 * 144 + jj3 * 2, lo3)
+        TensorCore.st_shared_b_u32(75776 + (i0 + 8) * 144 + jj3 * 2, hi3)
+      }
+      if 4 <= w * 2 + 1 {
+        let z4: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+        let p4 = TensorCore.mma_m16n8k16_bf16(z4, fq, TensorCore.ldmatrix_x2(kb + 1024))
+        let jj4 = 32 + t4 * 2
+        let lo4 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p4.c0 * scale, i0, jj4),
+          gb90_taylor(p4.c1 * scale, i0, jj4 + 1),
+        )
+        let hi4 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p4.c2 * scale, i0 + 8, jj4),
+          gb90_taylor(p4.c3 * scale, i0 + 8, jj4 + 1),
+        )
+        TensorCore.st_shared_b_u32(75776 + i0 * 144 + jj4 * 2, lo4)
+        TensorCore.st_shared_b_u32(75776 + (i0 + 8) * 144 + jj4 * 2, hi4)
+      }
+      if 5 <= w * 2 + 1 {
+        let z5: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+        let p5 = TensorCore.mma_m16n8k16_bf16(z5, fq, TensorCore.ldmatrix_x2(kb + 1280))
+        let jj5 = 40 + t4 * 2
+        let lo5 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p5.c0 * scale, i0, jj5),
+          gb90_taylor(p5.c1 * scale, i0, jj5 + 1),
+        )
+        let hi5 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p5.c2 * scale, i0 + 8, jj5),
+          gb90_taylor(p5.c3 * scale, i0 + 8, jj5 + 1),
+        )
+        TensorCore.st_shared_b_u32(75776 + i0 * 144 + jj5 * 2, lo5)
+        TensorCore.st_shared_b_u32(75776 + (i0 + 8) * 144 + jj5 * 2, hi5)
+      }
+      if 6 <= w * 2 + 1 {
+        let z6: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+        let p6 = TensorCore.mma_m16n8k16_bf16(z6, fq, TensorCore.ldmatrix_x2(kb + 1536))
+        let jj6 = 48 + t4 * 2
+        let lo6 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p6.c0 * scale, i0, jj6),
+          gb90_taylor(p6.c1 * scale, i0, jj6 + 1),
+        )
+        let hi6 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p6.c2 * scale, i0 + 8, jj6),
+          gb90_taylor(p6.c3 * scale, i0 + 8, jj6 + 1),
+        )
+        TensorCore.st_shared_b_u32(75776 + i0 * 144 + jj6 * 2, lo6)
+        TensorCore.st_shared_b_u32(75776 + (i0 + 8) * 144 + jj6 * 2, hi6)
+      }
+      if 7 <= w * 2 + 1 {
+        let z7: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+        let p7 = TensorCore.mma_m16n8k16_bf16(z7, fq, TensorCore.ldmatrix_x2(kb + 1792))
+        let jj7 = 56 + t4 * 2
+        let lo7 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p7.c0 * scale, i0, jj7),
+          gb90_taylor(p7.c1 * scale, i0, jj7 + 1),
+        )
+        let hi7 = TensorCore.cvt_f32x2_to_bf16x2(
+          gb90_taylor(p7.c2 * scale, i0 + 8, jj7),
+          gb90_taylor(p7.c3 * scale, i0 + 8, jj7 + 1),
+        )
+        TensorCore.st_shared_b_u32(75776 + i0 * 144 + jj7 * 2, lo7)
+        TensorCore.st_shared_b_u32(75776 + (i0 + 8) * 144 + jj7 * 2, hi7)
+      }
+    }
+    Block.sync()
+    var o00: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+    var o01: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+    var o10: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+    var o11: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+    var o20: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+    var o21: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+    var o30: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+    var o31: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+    let qall = lane % 16 * 592 + lane / 16 * 16
+    let hb00: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h0.c0, h0.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h1.c0, h1.c1),
+    }
+    let hb01: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h0.c2, h0.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h1.c2, h1.c3),
+    }
+    let qa0_0 = TensorCore.ldmatrix_x4(qall + 0)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa0_0, hb00)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa0_0, hb01)
+    let qa0_1 = TensorCore.ldmatrix_x4(qall + 9472)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa0_1, hb00)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa0_1, hb01)
+    let qa0_2 = TensorCore.ldmatrix_x4(qall + 18944)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa0_2, hb00)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa0_2, hb01)
+    let qa0_3 = TensorCore.ldmatrix_x4(qall + 28416)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa0_3, hb00)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa0_3, hb01)
+    let hb10: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h2.c0, h2.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h3.c0, h3.c1),
+    }
+    let hb11: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h2.c2, h2.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h3.c2, h3.c3),
+    }
+    let qa1_0 = TensorCore.ldmatrix_x4(qall + 32)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa1_0, hb10)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa1_0, hb11)
+    let qa1_1 = TensorCore.ldmatrix_x4(qall + 9504)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa1_1, hb10)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa1_1, hb11)
+    let qa1_2 = TensorCore.ldmatrix_x4(qall + 18976)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa1_2, hb10)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa1_2, hb11)
+    let qa1_3 = TensorCore.ldmatrix_x4(qall + 28448)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa1_3, hb10)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa1_3, hb11)
+    let hb20: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h4.c0, h4.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h5.c0, h5.c1),
+    }
+    let hb21: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h4.c2, h4.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h5.c2, h5.c3),
+    }
+    let qa2_0 = TensorCore.ldmatrix_x4(qall + 64)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa2_0, hb20)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa2_0, hb21)
+    let qa2_1 = TensorCore.ldmatrix_x4(qall + 9536)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa2_1, hb20)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa2_1, hb21)
+    let qa2_2 = TensorCore.ldmatrix_x4(qall + 19008)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa2_2, hb20)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa2_2, hb21)
+    let qa2_3 = TensorCore.ldmatrix_x4(qall + 28480)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa2_3, hb20)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa2_3, hb21)
+    let hb30: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h6.c0, h6.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h7.c0, h7.c1),
+    }
+    let hb31: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h6.c2, h6.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h7.c2, h7.c3),
+    }
+    let qa3_0 = TensorCore.ldmatrix_x4(qall + 96)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa3_0, hb30)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa3_0, hb31)
+    let qa3_1 = TensorCore.ldmatrix_x4(qall + 9568)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa3_1, hb30)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa3_1, hb31)
+    let qa3_2 = TensorCore.ldmatrix_x4(qall + 19040)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa3_2, hb30)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa3_2, hb31)
+    let qa3_3 = TensorCore.ldmatrix_x4(qall + 28512)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa3_3, hb30)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa3_3, hb31)
+    let hb40: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h8.c0, h8.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h9.c0, h9.c1),
+    }
+    let hb41: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h8.c2, h8.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h9.c2, h9.c3),
+    }
+    let qa4_0 = TensorCore.ldmatrix_x4(qall + 128)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa4_0, hb40)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa4_0, hb41)
+    let qa4_1 = TensorCore.ldmatrix_x4(qall + 9600)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa4_1, hb40)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa4_1, hb41)
+    let qa4_2 = TensorCore.ldmatrix_x4(qall + 19072)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa4_2, hb40)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa4_2, hb41)
+    let qa4_3 = TensorCore.ldmatrix_x4(qall + 28544)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa4_3, hb40)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa4_3, hb41)
+    let hb50: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h10.c0, h10.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h11.c0, h11.c1),
+    }
+    let hb51: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h10.c2, h10.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h11.c2, h11.c3),
+    }
+    let qa5_0 = TensorCore.ldmatrix_x4(qall + 160)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa5_0, hb50)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa5_0, hb51)
+    let qa5_1 = TensorCore.ldmatrix_x4(qall + 9632)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa5_1, hb50)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa5_1, hb51)
+    let qa5_2 = TensorCore.ldmatrix_x4(qall + 19104)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa5_2, hb50)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa5_2, hb51)
+    let qa5_3 = TensorCore.ldmatrix_x4(qall + 28576)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa5_3, hb50)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa5_3, hb51)
+    let hb60: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h12.c0, h12.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h13.c0, h13.c1),
+    }
+    let hb61: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h12.c2, h12.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h13.c2, h13.c3),
+    }
+    let qa6_0 = TensorCore.ldmatrix_x4(qall + 192)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa6_0, hb60)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa6_0, hb61)
+    let qa6_1 = TensorCore.ldmatrix_x4(qall + 9664)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa6_1, hb60)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa6_1, hb61)
+    let qa6_2 = TensorCore.ldmatrix_x4(qall + 19136)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa6_2, hb60)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa6_2, hb61)
+    let qa6_3 = TensorCore.ldmatrix_x4(qall + 28608)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa6_3, hb60)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa6_3, hb61)
+    let hb70: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h14.c0, h14.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h15.c0, h15.c1),
+    }
+    let hb71: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h14.c2, h14.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h15.c2, h15.c3),
+    }
+    let qa7_0 = TensorCore.ldmatrix_x4(qall + 224)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa7_0, hb70)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa7_0, hb71)
+    let qa7_1 = TensorCore.ldmatrix_x4(qall + 9696)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa7_1, hb70)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa7_1, hb71)
+    let qa7_2 = TensorCore.ldmatrix_x4(qall + 19168)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa7_2, hb70)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa7_2, hb71)
+    let qa7_3 = TensorCore.ldmatrix_x4(qall + 28640)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa7_3, hb70)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa7_3, hb71)
+    let hb80: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h16.c0, h16.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h17.c0, h17.c1),
+    }
+    let hb81: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h16.c2, h16.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h17.c2, h17.c3),
+    }
+    let qa8_0 = TensorCore.ldmatrix_x4(qall + 256)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa8_0, hb80)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa8_0, hb81)
+    let qa8_1 = TensorCore.ldmatrix_x4(qall + 9728)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa8_1, hb80)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa8_1, hb81)
+    let qa8_2 = TensorCore.ldmatrix_x4(qall + 19200)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa8_2, hb80)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa8_2, hb81)
+    let qa8_3 = TensorCore.ldmatrix_x4(qall + 28672)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa8_3, hb80)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa8_3, hb81)
+    let hb90: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h18.c0, h18.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h19.c0, h19.c1),
+    }
+    let hb91: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h18.c2, h18.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h19.c2, h19.c3),
+    }
+    let qa9_0 = TensorCore.ldmatrix_x4(qall + 288)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa9_0, hb90)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa9_0, hb91)
+    let qa9_1 = TensorCore.ldmatrix_x4(qall + 9760)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa9_1, hb90)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa9_1, hb91)
+    let qa9_2 = TensorCore.ldmatrix_x4(qall + 19232)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa9_2, hb90)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa9_2, hb91)
+    let qa9_3 = TensorCore.ldmatrix_x4(qall + 28704)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa9_3, hb90)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa9_3, hb91)
+    let hb100: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h20.c0, h20.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h21.c0, h21.c1),
+    }
+    let hb101: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h20.c2, h20.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h21.c2, h21.c3),
+    }
+    let qa10_0 = TensorCore.ldmatrix_x4(qall + 320)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa10_0, hb100)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa10_0, hb101)
+    let qa10_1 = TensorCore.ldmatrix_x4(qall + 9792)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa10_1, hb100)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa10_1, hb101)
+    let qa10_2 = TensorCore.ldmatrix_x4(qall + 19264)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa10_2, hb100)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa10_2, hb101)
+    let qa10_3 = TensorCore.ldmatrix_x4(qall + 28736)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa10_3, hb100)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa10_3, hb101)
+    let hb110: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h22.c0, h22.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h23.c0, h23.c1),
+    }
+    let hb111: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h22.c2, h22.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h23.c2, h23.c3),
+    }
+    let qa11_0 = TensorCore.ldmatrix_x4(qall + 352)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa11_0, hb110)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa11_0, hb111)
+    let qa11_1 = TensorCore.ldmatrix_x4(qall + 9824)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa11_1, hb110)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa11_1, hb111)
+    let qa11_2 = TensorCore.ldmatrix_x4(qall + 19296)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa11_2, hb110)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa11_2, hb111)
+    let qa11_3 = TensorCore.ldmatrix_x4(qall + 28768)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa11_3, hb110)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa11_3, hb111)
+    let hb120: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h24.c0, h24.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h25.c0, h25.c1),
+    }
+    let hb121: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h24.c2, h24.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h25.c2, h25.c3),
+    }
+    let qa12_0 = TensorCore.ldmatrix_x4(qall + 384)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa12_0, hb120)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa12_0, hb121)
+    let qa12_1 = TensorCore.ldmatrix_x4(qall + 9856)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa12_1, hb120)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa12_1, hb121)
+    let qa12_2 = TensorCore.ldmatrix_x4(qall + 19328)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa12_2, hb120)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa12_2, hb121)
+    let qa12_3 = TensorCore.ldmatrix_x4(qall + 28800)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa12_3, hb120)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa12_3, hb121)
+    let hb130: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h26.c0, h26.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h27.c0, h27.c1),
+    }
+    let hb131: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h26.c2, h26.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h27.c2, h27.c3),
+    }
+    let qa13_0 = TensorCore.ldmatrix_x4(qall + 416)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa13_0, hb130)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa13_0, hb131)
+    let qa13_1 = TensorCore.ldmatrix_x4(qall + 9888)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa13_1, hb130)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa13_1, hb131)
+    let qa13_2 = TensorCore.ldmatrix_x4(qall + 19360)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa13_2, hb130)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa13_2, hb131)
+    let qa13_3 = TensorCore.ldmatrix_x4(qall + 28832)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa13_3, hb130)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa13_3, hb131)
+    let hb140: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h28.c0, h28.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h29.c0, h29.c1),
+    }
+    let hb141: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h28.c2, h28.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h29.c2, h29.c3),
+    }
+    let qa14_0 = TensorCore.ldmatrix_x4(qall + 448)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa14_0, hb140)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa14_0, hb141)
+    let qa14_1 = TensorCore.ldmatrix_x4(qall + 9920)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa14_1, hb140)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa14_1, hb141)
+    let qa14_2 = TensorCore.ldmatrix_x4(qall + 19392)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa14_2, hb140)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa14_2, hb141)
+    let qa14_3 = TensorCore.ldmatrix_x4(qall + 28864)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa14_3, hb140)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa14_3, hb141)
+    let hb150: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h30.c0, h30.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h31.c0, h31.c1),
+    }
+    let hb151: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h30.c2, h30.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h31.c2, h31.c3),
+    }
+    let qa15_0 = TensorCore.ldmatrix_x4(qall + 480)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa15_0, hb150)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa15_0, hb151)
+    let qa15_1 = TensorCore.ldmatrix_x4(qall + 9952)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa15_1, hb150)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa15_1, hb151)
+    let qa15_2 = TensorCore.ldmatrix_x4(qall + 19424)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa15_2, hb150)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa15_2, hb151)
+    let qa15_3 = TensorCore.ldmatrix_x4(qall + 28896)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa15_3, hb150)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa15_3, hb151)
+    let hb160: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h32.c0, h32.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h33.c0, h33.c1),
+    }
+    let hb161: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h32.c2, h32.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h33.c2, h33.c3),
+    }
+    let qa16_0 = TensorCore.ldmatrix_x4(qall + 512)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa16_0, hb160)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa16_0, hb161)
+    let qa16_1 = TensorCore.ldmatrix_x4(qall + 9984)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa16_1, hb160)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa16_1, hb161)
+    let qa16_2 = TensorCore.ldmatrix_x4(qall + 19456)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa16_2, hb160)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa16_2, hb161)
+    let qa16_3 = TensorCore.ldmatrix_x4(qall + 28928)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa16_3, hb160)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa16_3, hb161)
+    let hb170: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h34.c0, h34.c1),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h35.c0, h35.c1),
+    }
+    let hb171: MmaFragB = {
+      b0: TensorCore.cvt_f32x2_to_bf16x2(h34.c2, h34.c3),
+      b1: TensorCore.cvt_f32x2_to_bf16x2(h35.c2, h35.c3),
+    }
+    let qa17_0 = TensorCore.ldmatrix_x4(qall + 544)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, qa17_0, hb170)
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, qa17_0, hb171)
+    let qa17_1 = TensorCore.ldmatrix_x4(qall + 10016)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, qa17_1, hb170)
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, qa17_1, hb171)
+    let qa17_2 = TensorCore.ldmatrix_x4(qall + 19488)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, qa17_2, hb170)
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, qa17_2, hb171)
+    let qa17_3 = TensorCore.ldmatrix_x4(qall + 28960)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, qa17_3, hb170)
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, qa17_3, hb171)
+    let prow = 75776 + lane % 16 * 144 + lane / 16 * 16
+    let vrow = stg + 4096 + lane % 16 * 176 + w * 32
+    let pf00 = TensorCore.ldmatrix_x4(prow + 0)
+    o00 = TensorCore.mma_m16n8k16_bf16(o00, pf00, TensorCore.ldmatrix_x2_trans(vrow + 0))
+    o01 = TensorCore.mma_m16n8k16_bf16(o01, pf00, TensorCore.ldmatrix_x2_trans(vrow + 16))
+    let pf10 = TensorCore.ldmatrix_x4(prow + 2304)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, pf10, TensorCore.ldmatrix_x2_trans(vrow + 0))
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, pf10, TensorCore.ldmatrix_x2_trans(vrow + 16))
+    let pf11 = TensorCore.ldmatrix_x4(prow + 2336)
+    o10 = TensorCore.mma_m16n8k16_bf16(o10, pf11, TensorCore.ldmatrix_x2_trans(vrow + 2816))
+    o11 = TensorCore.mma_m16n8k16_bf16(o11, pf11, TensorCore.ldmatrix_x2_trans(vrow + 2832))
+    let pf20 = TensorCore.ldmatrix_x4(prow + 4608)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, pf20, TensorCore.ldmatrix_x2_trans(vrow + 0))
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, pf20, TensorCore.ldmatrix_x2_trans(vrow + 16))
+    let pf21 = TensorCore.ldmatrix_x4(prow + 4640)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, pf21, TensorCore.ldmatrix_x2_trans(vrow + 2816))
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, pf21, TensorCore.ldmatrix_x2_trans(vrow + 2832))
+    let pf22 = TensorCore.ldmatrix_x4(prow + 4672)
+    o20 = TensorCore.mma_m16n8k16_bf16(o20, pf22, TensorCore.ldmatrix_x2_trans(vrow + 5632))
+    o21 = TensorCore.mma_m16n8k16_bf16(o21, pf22, TensorCore.ldmatrix_x2_trans(vrow + 5648))
+    let pf30 = TensorCore.ldmatrix_x4(prow + 6912)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, pf30, TensorCore.ldmatrix_x2_trans(vrow + 0))
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, pf30, TensorCore.ldmatrix_x2_trans(vrow + 16))
+    let pf31 = TensorCore.ldmatrix_x4(prow + 6944)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, pf31, TensorCore.ldmatrix_x2_trans(vrow + 2816))
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, pf31, TensorCore.ldmatrix_x2_trans(vrow + 2832))
+    let pf32 = TensorCore.ldmatrix_x4(prow + 6976)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, pf32, TensorCore.ldmatrix_x2_trans(vrow + 5632))
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, pf32, TensorCore.ldmatrix_x2_trans(vrow + 5648))
+    let pf33 = TensorCore.ldmatrix_x4(prow + 7008)
+    o30 = TensorCore.mma_m16n8k16_bf16(o30, pf33, TensorCore.ldmatrix_x2_trans(vrow + 8448))
+    o31 = TensorCore.mma_m16n8k16_bf16(o31, pf33, TensorCore.ldmatrix_x2_trans(vrow + 8464))
+    if w == 4 and t4 == 0 {
+      DevMem.st_shared_f32(21248 + 0 + gid, o00.c0)
+      DevMem.st_shared_f32(21248 + 8 + gid, o00.c2)
+      DevMem.st_shared_f32(21248 + 16 + gid, o10.c0)
+      DevMem.st_shared_f32(21248 + 24 + gid, o10.c2)
+      DevMem.st_shared_f32(21248 + 32 + gid, o20.c0)
+      DevMem.st_shared_f32(21248 + 40 + gid, o20.c2)
+      DevMem.st_shared_f32(21248 + 48 + gid, o30.c0)
+      DevMem.st_shared_f32(21248 + 56 + gid, o30.c2)
+    }
+    Block.sync()
+    if w < 4 {
+      let da0 = DevMem.rcp_f32(DevMem.ld_shared_f32(21248 + 0 + gid) + 0.000001)
+      let db0 = DevMem.rcp_f32(DevMem.ld_shared_f32(21248 + 8 + gid) + 0.000001)
+      let ra0 = gb90_row(b, gb90_tok(c, 0 + gid), h)
+      let rb0 = gb90_row(b, gb90_tok(c, 8 + gid), h)
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(ra0, w * 8 + 0 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o00.c0 * da0, o00.c1 * da0),
+      )
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(rb0, w * 8 + 0 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o00.c2 * db0, o00.c3 * db0),
+      )
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(ra0, w * 8 + 4 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o01.c0 * da0, o01.c1 * da0),
+      )
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(rb0, w * 8 + 4 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o01.c2 * db0, o01.c3 * db0),
+      )
+      let da1 = DevMem.rcp_f32(DevMem.ld_shared_f32(21248 + 16 + gid) + 0.000001)
+      let db1 = DevMem.rcp_f32(DevMem.ld_shared_f32(21248 + 24 + gid) + 0.000001)
+      let ra1 = gb90_row(b, gb90_tok(c, 16 + gid), h)
+      let rb1 = gb90_row(b, gb90_tok(c, 24 + gid), h)
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(ra1, w * 8 + 0 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o10.c0 * da1, o10.c1 * da1),
+      )
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(rb1, w * 8 + 0 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o10.c2 * db1, o10.c3 * db1),
+      )
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(ra1, w * 8 + 4 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o11.c0 * da1, o11.c1 * da1),
+      )
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(rb1, w * 8 + 4 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o11.c2 * db1, o11.c3 * db1),
+      )
+      let da2 = DevMem.rcp_f32(DevMem.ld_shared_f32(21248 + 32 + gid) + 0.000001)
+      let db2 = DevMem.rcp_f32(DevMem.ld_shared_f32(21248 + 40 + gid) + 0.000001)
+      let ra2 = gb90_row(b, gb90_tok(c, 32 + gid), h)
+      let rb2 = gb90_row(b, gb90_tok(c, 40 + gid), h)
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(ra2, w * 8 + 0 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o20.c0 * da2, o20.c1 * da2),
+      )
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(rb2, w * 8 + 0 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o20.c2 * db2, o20.c3 * db2),
+      )
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(ra2, w * 8 + 4 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o21.c0 * da2, o21.c1 * da2),
+      )
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(rb2, w * 8 + 4 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o21.c2 * db2, o21.c3 * db2),
+      )
+      let da3 = DevMem.rcp_f32(DevMem.ld_shared_f32(21248 + 48 + gid) + 0.000001)
+      let db3 = DevMem.rcp_f32(DevMem.ld_shared_f32(21248 + 56 + gid) + 0.000001)
+      let ra3 = gb90_row(b, gb90_tok(c, 48 + gid), h)
+      let rb3 = gb90_row(b, gb90_tok(c, 56 + gid), h)
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(ra3, w * 8 + 0 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o30.c0 * da3, o30.c1 * da3),
+      )
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(rb3, w * 8 + 0 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o30.c2 * db3, o30.c3 * db3),
+      )
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(ra3, w * 8 + 4 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o31.c0 * da3, o31.c1 * da3),
+      )
+      DevMem.st_global_u32(
+        o_ptr,
+        gb90_o_idx(rb3, w * 8 + 4 + t4),
+        TensorCore.cvt_f32x2_to_bf16x2(o31.c2 * db3, o31.c3 * db3),
+      )
+    }
+    let vt = stg + 4096 + lane % 8 * 176 + (w * 2 + lane / 8 % 2) * 16
+    let kt = 37888 + lane % 16 * 592
+    let vl0 = TensorCore.ldmatrix_x2_trans(vt + 0)
+    let vh0 = TensorCore.ldmatrix_x2_trans(vt + 1408)
+    let fv0: MmaFragA = { a0: vl0.b0, a1: vl0.b1, a2: vh0.b0, a3: vh0.b1 }
+    h0 = TensorCore.mma_m16n8k16_bf16(h0, fv0, TensorCore.ldmatrix_x2_trans(kt + 0))
+    h1 = TensorCore.mma_m16n8k16_bf16(h1, fv0, TensorCore.ldmatrix_x2_trans(kt + 16))
+    h2 = TensorCore.mma_m16n8k16_bf16(h2, fv0, TensorCore.ldmatrix_x2_trans(kt + 32))
+    h3 = TensorCore.mma_m16n8k16_bf16(h3, fv0, TensorCore.ldmatrix_x2_trans(kt + 48))
+    h4 = TensorCore.mma_m16n8k16_bf16(h4, fv0, TensorCore.ldmatrix_x2_trans(kt + 64))
+    h5 = TensorCore.mma_m16n8k16_bf16(h5, fv0, TensorCore.ldmatrix_x2_trans(kt + 80))
+    h6 = TensorCore.mma_m16n8k16_bf16(h6, fv0, TensorCore.ldmatrix_x2_trans(kt + 96))
+    h7 = TensorCore.mma_m16n8k16_bf16(h7, fv0, TensorCore.ldmatrix_x2_trans(kt + 112))
+    h8 = TensorCore.mma_m16n8k16_bf16(h8, fv0, TensorCore.ldmatrix_x2_trans(kt + 128))
+    h9 = TensorCore.mma_m16n8k16_bf16(h9, fv0, TensorCore.ldmatrix_x2_trans(kt + 144))
+    h10 = TensorCore.mma_m16n8k16_bf16(h10, fv0, TensorCore.ldmatrix_x2_trans(kt + 160))
+    h11 = TensorCore.mma_m16n8k16_bf16(h11, fv0, TensorCore.ldmatrix_x2_trans(kt + 176))
+    h12 = TensorCore.mma_m16n8k16_bf16(h12, fv0, TensorCore.ldmatrix_x2_trans(kt + 192))
+    h13 = TensorCore.mma_m16n8k16_bf16(h13, fv0, TensorCore.ldmatrix_x2_trans(kt + 208))
+    h14 = TensorCore.mma_m16n8k16_bf16(h14, fv0, TensorCore.ldmatrix_x2_trans(kt + 224))
+    h15 = TensorCore.mma_m16n8k16_bf16(h15, fv0, TensorCore.ldmatrix_x2_trans(kt + 240))
+    h16 = TensorCore.mma_m16n8k16_bf16(h16, fv0, TensorCore.ldmatrix_x2_trans(kt + 256))
+    h17 = TensorCore.mma_m16n8k16_bf16(h17, fv0, TensorCore.ldmatrix_x2_trans(kt + 272))
+    h18 = TensorCore.mma_m16n8k16_bf16(h18, fv0, TensorCore.ldmatrix_x2_trans(kt + 288))
+    h19 = TensorCore.mma_m16n8k16_bf16(h19, fv0, TensorCore.ldmatrix_x2_trans(kt + 304))
+    h20 = TensorCore.mma_m16n8k16_bf16(h20, fv0, TensorCore.ldmatrix_x2_trans(kt + 320))
+    h21 = TensorCore.mma_m16n8k16_bf16(h21, fv0, TensorCore.ldmatrix_x2_trans(kt + 336))
+    h22 = TensorCore.mma_m16n8k16_bf16(h22, fv0, TensorCore.ldmatrix_x2_trans(kt + 352))
+    h23 = TensorCore.mma_m16n8k16_bf16(h23, fv0, TensorCore.ldmatrix_x2_trans(kt + 368))
+    h24 = TensorCore.mma_m16n8k16_bf16(h24, fv0, TensorCore.ldmatrix_x2_trans(kt + 384))
+    h25 = TensorCore.mma_m16n8k16_bf16(h25, fv0, TensorCore.ldmatrix_x2_trans(kt + 400))
+    h26 = TensorCore.mma_m16n8k16_bf16(h26, fv0, TensorCore.ldmatrix_x2_trans(kt + 416))
+    h27 = TensorCore.mma_m16n8k16_bf16(h27, fv0, TensorCore.ldmatrix_x2_trans(kt + 432))
+    h28 = TensorCore.mma_m16n8k16_bf16(h28, fv0, TensorCore.ldmatrix_x2_trans(kt + 448))
+    h29 = TensorCore.mma_m16n8k16_bf16(h29, fv0, TensorCore.ldmatrix_x2_trans(kt + 464))
+    h30 = TensorCore.mma_m16n8k16_bf16(h30, fv0, TensorCore.ldmatrix_x2_trans(kt + 480))
+    h31 = TensorCore.mma_m16n8k16_bf16(h31, fv0, TensorCore.ldmatrix_x2_trans(kt + 496))
+    h32 = TensorCore.mma_m16n8k16_bf16(h32, fv0, TensorCore.ldmatrix_x2_trans(kt + 512))
+    h33 = TensorCore.mma_m16n8k16_bf16(h33, fv0, TensorCore.ldmatrix_x2_trans(kt + 528))
+    h34 = TensorCore.mma_m16n8k16_bf16(h34, fv0, TensorCore.ldmatrix_x2_trans(kt + 544))
+    h35 = TensorCore.mma_m16n8k16_bf16(h35, fv0, TensorCore.ldmatrix_x2_trans(kt + 560))
+    let vl1 = TensorCore.ldmatrix_x2_trans(vt + 2816)
+    let vh1 = TensorCore.ldmatrix_x2_trans(vt + 4224)
+    let fv1: MmaFragA = { a0: vl1.b0, a1: vl1.b1, a2: vh1.b0, a3: vh1.b1 }
+    h0 = TensorCore.mma_m16n8k16_bf16(h0, fv1, TensorCore.ldmatrix_x2_trans(kt + 9472))
+    h1 = TensorCore.mma_m16n8k16_bf16(h1, fv1, TensorCore.ldmatrix_x2_trans(kt + 9488))
+    h2 = TensorCore.mma_m16n8k16_bf16(h2, fv1, TensorCore.ldmatrix_x2_trans(kt + 9504))
+    h3 = TensorCore.mma_m16n8k16_bf16(h3, fv1, TensorCore.ldmatrix_x2_trans(kt + 9520))
+    h4 = TensorCore.mma_m16n8k16_bf16(h4, fv1, TensorCore.ldmatrix_x2_trans(kt + 9536))
+    h5 = TensorCore.mma_m16n8k16_bf16(h5, fv1, TensorCore.ldmatrix_x2_trans(kt + 9552))
+    h6 = TensorCore.mma_m16n8k16_bf16(h6, fv1, TensorCore.ldmatrix_x2_trans(kt + 9568))
+    h7 = TensorCore.mma_m16n8k16_bf16(h7, fv1, TensorCore.ldmatrix_x2_trans(kt + 9584))
+    h8 = TensorCore.mma_m16n8k16_bf16(h8, fv1, TensorCore.ldmatrix_x2_trans(kt + 9600))
+    h9 = TensorCore.mma_m16n8k16_bf16(h9, fv1, TensorCore.ldmatrix_x2_trans(kt + 9616))
+    h10 = TensorCore.mma_m16n8k16_bf16(h10, fv1, TensorCore.ldmatrix_x2_trans(kt + 9632))
+    h11 = TensorCore.mma_m16n8k16_bf16(h11, fv1, TensorCore.ldmatrix_x2_trans(kt + 9648))
+    h12 = TensorCore.mma_m16n8k16_bf16(h12, fv1, TensorCore.ldmatrix_x2_trans(kt + 9664))
+    h13 = TensorCore.mma_m16n8k16_bf16(h13, fv1, TensorCore.ldmatrix_x2_trans(kt + 9680))
+    h14 = TensorCore.mma_m16n8k16_bf16(h14, fv1, TensorCore.ldmatrix_x2_trans(kt + 9696))
+    h15 = TensorCore.mma_m16n8k16_bf16(h15, fv1, TensorCore.ldmatrix_x2_trans(kt + 9712))
+    h16 = TensorCore.mma_m16n8k16_bf16(h16, fv1, TensorCore.ldmatrix_x2_trans(kt + 9728))
+    h17 = TensorCore.mma_m16n8k16_bf16(h17, fv1, TensorCore.ldmatrix_x2_trans(kt + 9744))
+    h18 = TensorCore.mma_m16n8k16_bf16(h18, fv1, TensorCore.ldmatrix_x2_trans(kt + 9760))
+    h19 = TensorCore.mma_m16n8k16_bf16(h19, fv1, TensorCore.ldmatrix_x2_trans(kt + 9776))
+    h20 = TensorCore.mma_m16n8k16_bf16(h20, fv1, TensorCore.ldmatrix_x2_trans(kt + 9792))
+    h21 = TensorCore.mma_m16n8k16_bf16(h21, fv1, TensorCore.ldmatrix_x2_trans(kt + 9808))
+    h22 = TensorCore.mma_m16n8k16_bf16(h22, fv1, TensorCore.ldmatrix_x2_trans(kt + 9824))
+    h23 = TensorCore.mma_m16n8k16_bf16(h23, fv1, TensorCore.ldmatrix_x2_trans(kt + 9840))
+    h24 = TensorCore.mma_m16n8k16_bf16(h24, fv1, TensorCore.ldmatrix_x2_trans(kt + 9856))
+    h25 = TensorCore.mma_m16n8k16_bf16(h25, fv1, TensorCore.ldmatrix_x2_trans(kt + 9872))
+    h26 = TensorCore.mma_m16n8k16_bf16(h26, fv1, TensorCore.ldmatrix_x2_trans(kt + 9888))
+    h27 = TensorCore.mma_m16n8k16_bf16(h27, fv1, TensorCore.ldmatrix_x2_trans(kt + 9904))
+    h28 = TensorCore.mma_m16n8k16_bf16(h28, fv1, TensorCore.ldmatrix_x2_trans(kt + 9920))
+    h29 = TensorCore.mma_m16n8k16_bf16(h29, fv1, TensorCore.ldmatrix_x2_trans(kt + 9936))
+    h30 = TensorCore.mma_m16n8k16_bf16(h30, fv1, TensorCore.ldmatrix_x2_trans(kt + 9952))
+    h31 = TensorCore.mma_m16n8k16_bf16(h31, fv1, TensorCore.ldmatrix_x2_trans(kt + 9968))
+    h32 = TensorCore.mma_m16n8k16_bf16(h32, fv1, TensorCore.ldmatrix_x2_trans(kt + 9984))
+    h33 = TensorCore.mma_m16n8k16_bf16(h33, fv1, TensorCore.ldmatrix_x2_trans(kt + 10000))
+    h34 = TensorCore.mma_m16n8k16_bf16(h34, fv1, TensorCore.ldmatrix_x2_trans(kt + 10016))
+    h35 = TensorCore.mma_m16n8k16_bf16(h35, fv1, TensorCore.ldmatrix_x2_trans(kt + 10032))
+    let vl2 = TensorCore.ldmatrix_x2_trans(vt + 5632)
+    let vh2 = TensorCore.ldmatrix_x2_trans(vt + 7040)
+    let fv2: MmaFragA = { a0: vl2.b0, a1: vl2.b1, a2: vh2.b0, a3: vh2.b1 }
+    h0 = TensorCore.mma_m16n8k16_bf16(h0, fv2, TensorCore.ldmatrix_x2_trans(kt + 18944))
+    h1 = TensorCore.mma_m16n8k16_bf16(h1, fv2, TensorCore.ldmatrix_x2_trans(kt + 18960))
+    h2 = TensorCore.mma_m16n8k16_bf16(h2, fv2, TensorCore.ldmatrix_x2_trans(kt + 18976))
+    h3 = TensorCore.mma_m16n8k16_bf16(h3, fv2, TensorCore.ldmatrix_x2_trans(kt + 18992))
+    h4 = TensorCore.mma_m16n8k16_bf16(h4, fv2, TensorCore.ldmatrix_x2_trans(kt + 19008))
+    h5 = TensorCore.mma_m16n8k16_bf16(h5, fv2, TensorCore.ldmatrix_x2_trans(kt + 19024))
+    h6 = TensorCore.mma_m16n8k16_bf16(h6, fv2, TensorCore.ldmatrix_x2_trans(kt + 19040))
+    h7 = TensorCore.mma_m16n8k16_bf16(h7, fv2, TensorCore.ldmatrix_x2_trans(kt + 19056))
+    h8 = TensorCore.mma_m16n8k16_bf16(h8, fv2, TensorCore.ldmatrix_x2_trans(kt + 19072))
+    h9 = TensorCore.mma_m16n8k16_bf16(h9, fv2, TensorCore.ldmatrix_x2_trans(kt + 19088))
+    h10 = TensorCore.mma_m16n8k16_bf16(h10, fv2, TensorCore.ldmatrix_x2_trans(kt + 19104))
+    h11 = TensorCore.mma_m16n8k16_bf16(h11, fv2, TensorCore.ldmatrix_x2_trans(kt + 19120))
+    h12 = TensorCore.mma_m16n8k16_bf16(h12, fv2, TensorCore.ldmatrix_x2_trans(kt + 19136))
+    h13 = TensorCore.mma_m16n8k16_bf16(h13, fv2, TensorCore.ldmatrix_x2_trans(kt + 19152))
+    h14 = TensorCore.mma_m16n8k16_bf16(h14, fv2, TensorCore.ldmatrix_x2_trans(kt + 19168))
+    h15 = TensorCore.mma_m16n8k16_bf16(h15, fv2, TensorCore.ldmatrix_x2_trans(kt + 19184))
+    h16 = TensorCore.mma_m16n8k16_bf16(h16, fv2, TensorCore.ldmatrix_x2_trans(kt + 19200))
+    h17 = TensorCore.mma_m16n8k16_bf16(h17, fv2, TensorCore.ldmatrix_x2_trans(kt + 19216))
+    h18 = TensorCore.mma_m16n8k16_bf16(h18, fv2, TensorCore.ldmatrix_x2_trans(kt + 19232))
+    h19 = TensorCore.mma_m16n8k16_bf16(h19, fv2, TensorCore.ldmatrix_x2_trans(kt + 19248))
+    h20 = TensorCore.mma_m16n8k16_bf16(h20, fv2, TensorCore.ldmatrix_x2_trans(kt + 19264))
+    h21 = TensorCore.mma_m16n8k16_bf16(h21, fv2, TensorCore.ldmatrix_x2_trans(kt + 19280))
+    h22 = TensorCore.mma_m16n8k16_bf16(h22, fv2, TensorCore.ldmatrix_x2_trans(kt + 19296))
+    h23 = TensorCore.mma_m16n8k16_bf16(h23, fv2, TensorCore.ldmatrix_x2_trans(kt + 19312))
+    h24 = TensorCore.mma_m16n8k16_bf16(h24, fv2, TensorCore.ldmatrix_x2_trans(kt + 19328))
+    h25 = TensorCore.mma_m16n8k16_bf16(h25, fv2, TensorCore.ldmatrix_x2_trans(kt + 19344))
+    h26 = TensorCore.mma_m16n8k16_bf16(h26, fv2, TensorCore.ldmatrix_x2_trans(kt + 19360))
+    h27 = TensorCore.mma_m16n8k16_bf16(h27, fv2, TensorCore.ldmatrix_x2_trans(kt + 19376))
+    h28 = TensorCore.mma_m16n8k16_bf16(h28, fv2, TensorCore.ldmatrix_x2_trans(kt + 19392))
+    h29 = TensorCore.mma_m16n8k16_bf16(h29, fv2, TensorCore.ldmatrix_x2_trans(kt + 19408))
+    h30 = TensorCore.mma_m16n8k16_bf16(h30, fv2, TensorCore.ldmatrix_x2_trans(kt + 19424))
+    h31 = TensorCore.mma_m16n8k16_bf16(h31, fv2, TensorCore.ldmatrix_x2_trans(kt + 19440))
+    h32 = TensorCore.mma_m16n8k16_bf16(h32, fv2, TensorCore.ldmatrix_x2_trans(kt + 19456))
+    h33 = TensorCore.mma_m16n8k16_bf16(h33, fv2, TensorCore.ldmatrix_x2_trans(kt + 19472))
+    h34 = TensorCore.mma_m16n8k16_bf16(h34, fv2, TensorCore.ldmatrix_x2_trans(kt + 19488))
+    h35 = TensorCore.mma_m16n8k16_bf16(h35, fv2, TensorCore.ldmatrix_x2_trans(kt + 19504))
+    let vl3 = TensorCore.ldmatrix_x2_trans(vt + 8448)
+    let vh3 = TensorCore.ldmatrix_x2_trans(vt + 9856)
+    let fv3: MmaFragA = { a0: vl3.b0, a1: vl3.b1, a2: vh3.b0, a3: vh3.b1 }
+    h0 = TensorCore.mma_m16n8k16_bf16(h0, fv3, TensorCore.ldmatrix_x2_trans(kt + 28416))
+    h1 = TensorCore.mma_m16n8k16_bf16(h1, fv3, TensorCore.ldmatrix_x2_trans(kt + 28432))
+    h2 = TensorCore.mma_m16n8k16_bf16(h2, fv3, TensorCore.ldmatrix_x2_trans(kt + 28448))
+    h3 = TensorCore.mma_m16n8k16_bf16(h3, fv3, TensorCore.ldmatrix_x2_trans(kt + 28464))
+    h4 = TensorCore.mma_m16n8k16_bf16(h4, fv3, TensorCore.ldmatrix_x2_trans(kt + 28480))
+    h5 = TensorCore.mma_m16n8k16_bf16(h5, fv3, TensorCore.ldmatrix_x2_trans(kt + 28496))
+    h6 = TensorCore.mma_m16n8k16_bf16(h6, fv3, TensorCore.ldmatrix_x2_trans(kt + 28512))
+    h7 = TensorCore.mma_m16n8k16_bf16(h7, fv3, TensorCore.ldmatrix_x2_trans(kt + 28528))
+    h8 = TensorCore.mma_m16n8k16_bf16(h8, fv3, TensorCore.ldmatrix_x2_trans(kt + 28544))
+    h9 = TensorCore.mma_m16n8k16_bf16(h9, fv3, TensorCore.ldmatrix_x2_trans(kt + 28560))
+    h10 = TensorCore.mma_m16n8k16_bf16(h10, fv3, TensorCore.ldmatrix_x2_trans(kt + 28576))
+    h11 = TensorCore.mma_m16n8k16_bf16(h11, fv3, TensorCore.ldmatrix_x2_trans(kt + 28592))
+    h12 = TensorCore.mma_m16n8k16_bf16(h12, fv3, TensorCore.ldmatrix_x2_trans(kt + 28608))
+    h13 = TensorCore.mma_m16n8k16_bf16(h13, fv3, TensorCore.ldmatrix_x2_trans(kt + 28624))
+    h14 = TensorCore.mma_m16n8k16_bf16(h14, fv3, TensorCore.ldmatrix_x2_trans(kt + 28640))
+    h15 = TensorCore.mma_m16n8k16_bf16(h15, fv3, TensorCore.ldmatrix_x2_trans(kt + 28656))
+    h16 = TensorCore.mma_m16n8k16_bf16(h16, fv3, TensorCore.ldmatrix_x2_trans(kt + 28672))
+    h17 = TensorCore.mma_m16n8k16_bf16(h17, fv3, TensorCore.ldmatrix_x2_trans(kt + 28688))
+    h18 = TensorCore.mma_m16n8k16_bf16(h18, fv3, TensorCore.ldmatrix_x2_trans(kt + 28704))
+    h19 = TensorCore.mma_m16n8k16_bf16(h19, fv3, TensorCore.ldmatrix_x2_trans(kt + 28720))
+    h20 = TensorCore.mma_m16n8k16_bf16(h20, fv3, TensorCore.ldmatrix_x2_trans(kt + 28736))
+    h21 = TensorCore.mma_m16n8k16_bf16(h21, fv3, TensorCore.ldmatrix_x2_trans(kt + 28752))
+    h22 = TensorCore.mma_m16n8k16_bf16(h22, fv3, TensorCore.ldmatrix_x2_trans(kt + 28768))
+    h23 = TensorCore.mma_m16n8k16_bf16(h23, fv3, TensorCore.ldmatrix_x2_trans(kt + 28784))
+    h24 = TensorCore.mma_m16n8k16_bf16(h24, fv3, TensorCore.ldmatrix_x2_trans(kt + 28800))
+    h25 = TensorCore.mma_m16n8k16_bf16(h25, fv3, TensorCore.ldmatrix_x2_trans(kt + 28816))
+    h26 = TensorCore.mma_m16n8k16_bf16(h26, fv3, TensorCore.ldmatrix_x2_trans(kt + 28832))
+    h27 = TensorCore.mma_m16n8k16_bf16(h27, fv3, TensorCore.ldmatrix_x2_trans(kt + 28848))
+    h28 = TensorCore.mma_m16n8k16_bf16(h28, fv3, TensorCore.ldmatrix_x2_trans(kt + 28864))
+    h29 = TensorCore.mma_m16n8k16_bf16(h29, fv3, TensorCore.ldmatrix_x2_trans(kt + 28880))
+    h30 = TensorCore.mma_m16n8k16_bf16(h30, fv3, TensorCore.ldmatrix_x2_trans(kt + 28896))
+    h31 = TensorCore.mma_m16n8k16_bf16(h31, fv3, TensorCore.ldmatrix_x2_trans(kt + 28912))
+    h32 = TensorCore.mma_m16n8k16_bf16(h32, fv3, TensorCore.ldmatrix_x2_trans(kt + 28928))
+    h33 = TensorCore.mma_m16n8k16_bf16(h33, fv3, TensorCore.ldmatrix_x2_trans(kt + 28944))
+    h34 = TensorCore.mma_m16n8k16_bf16(h34, fv3, TensorCore.ldmatrix_x2_trans(kt + 28960))
+    h35 = TensorCore.mma_m16n8k16_bf16(h35, fv3, TensorCore.ldmatrix_x2_trans(kt + 28976))
+    c = c + 1
+  }
+}

@@ -1,0 +1,1059 @@
+//! Local hermetic sandbox execution over CAS, sysroot/tool staging, and parallel local waves.
+//!
+//! Runs individual `BzlActionSpec` jobs inside isolated per-action sandboxes with
+//! read-only staged toolchain/sysroot directories, and schedules waves of independent
+//! uncached actions across up to `max_jobs` worker threads with live progress callbacks.
+module gbuild.remote_exec
+import std.env.{Env}
+import std.format.{format}
+import std.fs.{Fs}
+import std.io.{IO, file_size_b}
+import std.path.{Path}
+import std.sandbox.{Sandbox}
+import std.seq
+import std.slice.*
+import std.string.*
+import std.sync.{
+  atomic_fetch_add_u64,
+  atomic_load_u64,
+  atomic_store_u64,
+  clock_ns,
+  dmb_ish,
+  linux_syscall6,
+  slice_mut_ptr,
+  slice_ptr,
+  thread_join,
+  thread_spawn,
+}
+import std.sys.{
+  ArchAarch64,
+  ArchUnsupported,
+  ArchX86_64,
+  SYS_AT_FDCWD,
+  SYS_DARWIN_STAT,
+  SYS_ENOSYS,
+  Sys,
+  sys_nanosleep,
+}
+import std.vec.*
+import gbuild.cas.{
+  bzl_collect_tree_entries,
+  bzl_hex_encode32,
+  bzl_is_safe_rel,
+  bzl_join_path,
+  bzl_join_str,
+  bzl_link_or_copy,
+  bzl_parent_dir,
+  bzl_read_all_file,
+  bzl_write_atomic,
+  put_file,
+  stage_file,
+}
+import gbuild.remote_wire.{
+  BzlActionResult,
+  BzlActionSpec,
+  BzlOutArtifact,
+  RemoteErr,
+  SandboxError,
+  bzl_ac_store,
+  bzl_decode_action_result,
+  bzl_encode_action_result,
+  rem_decode_action_req,
+  rem_encode_action_req,
+  rem_get_bytes,
+  rem_get_string,
+  rem_get_u32,
+  rem_get_u64,
+  rem_put_bytes,
+  rem_put_u32,
+  rem_put_u64,
+}
+
+/// Search a colon-separated `PATH` value for an existing executable named `name`.
+pub fn bzl_find_in_path_env(path_val: String, name: str) -> String? ! {IO, Alloc} {
+  let pv = path_val.bytes
+  var start: usize = 0
+  var i: usize = 0
+  while i <= pv.len
+      invariant hi: i <= pv.len + 1 and start <= i
+      decreases pv.len + 1 - i {
+    if i == pv.len or pv[i] == b':' {
+      if i > start {
+        let cand = String { bytes: Path.join(pv[start..i], name.as_bytes) }
+        if file_size_b(cand.as_bytes) >= 0 {
+          return Some(cand)
+        }
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  None
+}
+
+/// Locate the `godel` compiler binary via `$GODEL`, sibling of `self_gmk`, `$PATH`,
+/// `$HOME/.godel/bin`, or system paths.
+pub fn gmk_find_godel_compiler(self_gmk: String) -> String ! {IO, Alloc} {
+  if let Some(gv) = Env.get_var("GODEL") {
+    if gv.len > 0 and file_size_b(gv) >= 0 {
+      return String { bytes: gv }
+    }
+  }
+  if let Some(dir) = Path.parent(self_gmk.as_bytes) {
+    if dir.len > 0 {
+      let sib = String { bytes: Path.join(dir, "godel".as_bytes) }
+      if file_size_b(sib.as_bytes) >= 0 {
+        return sib
+      }
+    }
+  }
+  if let Some(pv) = Env.get_var("PATH") {
+    if let Some(found) = bzl_find_in_path_env(String { bytes: pv }, "godel") {
+      return found
+    }
+  }
+  if let Some(hm) = Env.get_var("HOME") {
+    let hg = String { bytes: Path.join(hm, ".godel/bin/godel".as_bytes) }
+    if file_size_b(hg.as_bytes) >= 0 {
+      return hg
+    }
+  }
+  if file_size_b("/godel".as_bytes) >= 0 {
+    return "/godel".to_string()
+  }
+  if file_size_b("/usr/local/bin/godel".as_bytes) >= 0 {
+    return "/usr/local/bin/godel".to_string()
+  }
+  if file_size_b("/usr/bin/godel".as_bytes) >= 0 {
+    return "/usr/bin/godel".to_string()
+  }
+  String.new()
+}
+
+fn dir_has_sysroot(dir: String) -> bool ! {IO, Alloc} {
+  let rt_p = bzl_join_str(dir, "godelc/codegen/rt.gl")
+  let std_p = bzl_join_str(dir, "std/prelude.gl")
+  file_size_b(rt_p.as_bytes) >= 0 and file_size_b(std_p.as_bytes) >= 0
+}
+
+/// Strip redundant trailing `/` bytes while preserving root `"/"`.
+fn gmk_strip_trailing_slash(p: String) -> String ! Alloc {
+  let bs = p.as_bytes
+  var end = bs.len
+  while end > 1 and bs[end - 1] == b'/'
+      decreases end {
+    end = end - 1
+  }
+  String.from_bytes(bs[0..end])
+}
+
+fn walk_up_sysroot(start_dir: String, steps: usize) -> String? ! {IO, Alloc} {
+  if start_dir.is_empty {
+    return None
+  }
+  var cur = gmk_strip_trailing_slash(start_dir)
+  for _ in 0..steps {
+    if dir_has_sysroot(cur) {
+      return Some(cur)
+    }
+    let Some(par) = Path.parent(cur.as_bytes) else {
+      return None
+    }
+    if par.len == 0 or String.bytes_eq(par, cur.as_bytes) {
+      return None
+    }
+    cur = String.from_bytes(par)
+  }
+  None
+}
+
+fn walk_up_exe_sysroot(exe_path: String) -> String? ! {IO, Alloc} {
+  if exe_path.is_empty {
+    return None
+  }
+  if let Some(d) = Path.parent(exe_path.as_bytes) {
+    if d.len > 0 {
+      if let Some(r) = walk_up_sysroot(String.from_bytes(d), 6) {
+        return Some(r)
+      }
+    }
+  }
+  if not Path.is_abs(exe_path.as_bytes) {
+    if let Some(cwd) = Env.current_dir() {
+      if cwd.len > 0 {
+        let abs_p = Path.join(cwd, exe_path.as_bytes)
+        if let Some(abs_d) = Path.parent(abs_p) {
+          if abs_d.len > 0 {
+            return walk_up_sysroot(String.from_bytes(abs_d), 6)
+          }
+        }
+      }
+    }
+  }
+  None
+}
+
+/// Locate the host Godel sysroot (`godelc/codegen/rt.gl` and `std/prelude.gl`)
+/// so `bzl_stage_isolated_tools` can stage it read-only inside `ro_tool_dir`.
+pub fn gmk_discover_sysroot(godel_src: String, self_gmk: String) -> String? ! {IO, Alloc} {
+  if let Some(gr) = Env.get_var("GODEL_ROOT") {
+    let gr_s = String { bytes: gr }
+    if not gr_s.is_empty and dir_has_sysroot(gr_s) {
+      return Some(gmk_strip_trailing_slash(gr_s))
+    }
+  }
+  if let Some(r) = walk_up_exe_sysroot(godel_src) {
+    return Some(r)
+  }
+  if let Some(r) = walk_up_exe_sysroot(self_gmk) {
+    return Some(r)
+  }
+  if let Some(cwd) = Env.current_dir() {
+    if let Some(r) = walk_up_sysroot(String { bytes: cwd }, 6) {
+      return Some(r)
+    }
+  } else if dir_has_sysroot(String.new()) {
+    return Some(".".to_string())
+  }
+  if let Some(gh) = Env.get_var("GODEL_HOME") {
+    let gh_s = String { bytes: gh }
+    if not gh_s.is_empty and dir_has_sysroot(gh_s) {
+      return Some(gmk_strip_trailing_slash(gh_s))
+    }
+  }
+  if let Some(hm) = Env.get_var("HOME") {
+    if hm.len > 0 {
+      let dot_g = bzl_join_str(String { bytes: hm }, ".godel")
+      if dir_has_sysroot(dot_g) {
+        return Some(dot_g)
+      }
+    }
+  }
+  None
+}
+
+/// True iff `rel` ends with `.gl`.
+fn gmk_is_gl_file(rel: String) -> bool
+  ensures short: rel.bytes.len < 3 ==> not result
+{
+  if rel.bytes.len < 3 { false } else { rel.ends_with(".gl") }
+}
+
+fn stage_ro_file(src_path: String, dst_path: String) -> bool ! {IO, Alloc} {
+  if let Some(parent) = Path.parent(dst_path.as_bytes) {
+    if parent.len > 0 {
+      let _ = Sandbox.mkdir_p(parent)
+    }
+  }
+  if Sandbox.euid() != 0 and Sandbox.hardlink_replace(src_path.as_bytes, dst_path.as_bytes) {
+    return true
+  }
+  if let Some(bytes) = bzl_read_all_file(src_path) {
+    bzl_write_atomic(dst_path, bytes, false)
+  } else {
+    false
+  }
+}
+
+fn stage_sysroot_into(base_tc: String, sys_src: String, sentinel: String) -> bool ! {IO, Alloc} {
+  if sys_src.eq(base_tc) {
+    return true
+  }
+  let src_rt = bzl_join_str(sys_src, "godelc/codegen/rt.gl")
+  let dst_rt = bzl_join_str(base_tc, "godelc/codegen/rt.gl")
+  if not stage_ro_file(src_rt, dst_rt) {
+    return false
+  }
+  let src_std = bzl_join_str(sys_src, "std")
+  let dst_std = bzl_join_str(base_tc, "std")
+  var rels: Vec<String> = Vec.new()
+  bzl_collect_tree_entries(src_std, String.new(), &rels, 16)
+  for rel in rels {
+    if gmk_is_gl_file(rel) {
+      let sf = bzl_join_path(src_std, rel)
+      let df = bzl_join_path(dst_std, rel)
+      if not stage_ro_file(sf, df) {
+        return false
+      }
+    }
+  }
+  bzl_write_atomic(sentinel, "ok\n".as_bytes, false)
+}
+
+fn tool_u32_le(buf: Slice<u8>, off: usize) -> u32
+  requires off + 4 <= buf.len
+{
+  buf[off] as u32 | ((buf[off + 1] as u32) << 8) | ((buf[off + 2] as u32) << 16) |
+    ((buf[off + 3] as u32) << 24)
+}
+
+fn tool_u64_le(buf: Slice<u8>, off: usize) -> u64
+  requires off + 8 <= buf.len
+{
+  tool_u32_le(buf, off) as u64 | ((tool_u32_le(buf, off + 4) as u64) << 32)
+}
+
+/// File identity snapshot (`ino`, `size`, `mtime`) used to skip restaging unchanged host tools.
+struct ToolStatKey {
+  ino: u64
+  size: u64
+  mtime_sec: i64
+  mtime_nsec: u32
+}
+
+fn tool_stat_key(path: Slice<u8>) -> ToolStatKey? ! {IO, Alloc} {
+  if path.is_empty or path.len >= 4096 {
+    return None
+  }
+  var cp: Vec<u8> = Vec.with_capacity(path.len + 1)
+  cp.extend_from_slice(path)
+  cp.push(0)
+  var stbuf: [u8; 256] = [0; 256]
+  let bp = slice_mut_ptr(&stbuf[..])
+  if Sys.is_darwin() {
+    if linux_syscall6(SYS_DARWIN_STAT, slice_ptr(cp), bp, 0, 0, 0, 0) == 0 {
+      let s = stbuf
+      return Some(ToolStatKey {
+        ino: tool_u64_le(s, 8),
+        size: tool_u64_le(s, 96),
+        mtime_sec: tool_u64_le(s, 48) as% i64,
+        mtime_nsec: tool_u32_le(s, 56),
+      })
+    }
+    return None
+  }
+  let rc = match Sys.arch() {
+    ArchAarch64 => linux_syscall6(291, SYS_AT_FDCWD, slice_ptr(cp), 0, 0x07ff, bp, 0)
+    ArchX86_64 => linux_syscall6(332, SYS_AT_FDCWD, slice_ptr(cp), 0, 0x07ff, bp, 0)
+    ArchUnsupported => SYS_ENOSYS
+  }
+  if rc == 0 {
+    let s = stbuf
+    return Some(ToolStatKey {
+      ino: tool_u64_le(s, 32),
+      size: tool_u64_le(s, 40),
+      mtime_sec: tool_u64_le(s, 112) as% i64,
+      mtime_nsec: tool_u32_le(s, 120),
+    })
+  }
+  if rc != SYS_ENOSYS {
+    return None
+  }
+  let st = Sandbox.stat(path)?
+  Some(ToolStatKey { ino: 0, size: st.size, mtime_sec: st.mtime_sec, mtime_nsec: st.mtime_nsec })
+}
+
+fn staged_tool_keys_match(src: ToolStatKey, dst: ToolStatKey, non_root: bool) -> bool {
+  if src.ino != 0 and dst.ino != 0 and non_root {
+    return src.ino == dst.ino and
+      src.size == dst.size and src.mtime_sec == dst.mtime_sec and src.mtime_nsec == dst.mtime_nsec
+  }
+  src.size == dst.size and src.mtime_sec == dst.mtime_sec and src.mtime_nsec == dst.mtime_nsec
+}
+
+fn staged_tool_is_current(src_path: String, dst_path: String) -> bool ! {IO, Alloc} {
+  let Some(sk) = tool_stat_key(src_path.as_bytes) else {
+    return false
+  }
+  let Some(dk) = tool_stat_key(dst_path.as_bytes) else {
+    return false
+  }
+  staged_tool_keys_match(sk, dk, Sandbox.euid() != 0)
+}
+
+fn ensure_staged_tool_bin(src_path: String, dst_path: String) ! {IO, Alloc} {
+  if staged_tool_is_current(src_path, dst_path) {
+    return ()
+  }
+  let _ = bzl_link_or_copy(src_path, dst_path, true)
+}
+
+/// Stage read-only copies/hardlinks of `gmk`, `godel` (honoring explicit `godel_override`),
+/// optional `gmk-cluster`, and the sysroot.
+/// Always refreshes staged binaries whenever the source binary `(size, mtime)` changes so stale
+/// `godel` binaries can never execute.
+pub fn bzl_stage_isolated_tools_with_godel(
+  sandboxes_root: String,
+  self_gmk: String,
+  godel_override: String,
+) -> (String, String, String) ! {IO, Alloc} {
+  let root_parent = bzl_parent_dir(sandboxes_root)
+  let base_tc = bzl_join_str(root_parent, "toolchain")
+  let _ = Sandbox.mkdir_p(base_tc.as_bytes)
+  var staged_gmk = String.new()
+  if not self_gmk.is_empty {
+    let gmk_dst = bzl_join_str(base_tc, "bin/gmk")
+    ensure_staged_tool_bin(self_gmk, gmk_dst)
+    staged_gmk = gmk_dst
+  }
+  var staged_godel = String.new()
+  let godel_src = if not godel_override.is_empty {
+    godel_override.clone()
+  } else {
+    gmk_find_godel_compiler(self_gmk)
+  }
+  if not godel_src.is_empty {
+    let gdl_dst = bzl_join_str(base_tc, "bin/godel")
+    ensure_staged_tool_bin(godel_src, gdl_dst)
+    staged_godel = gdl_dst
+  }
+  let dir_s = bzl_parent_dir(self_gmk)
+  if not dir_s.is_empty {
+    let cl_src = bzl_join_str(dir_s, "gbuild-cluster")
+    if file_size_b(cl_src.as_bytes) >= 0 {
+      let cl_dst = bzl_join_str(base_tc, "bin/gbuild-cluster")
+      ensure_staged_tool_bin(cl_src, cl_dst)
+    } else {
+      let leg_src = bzl_join_str(dir_s, "gmk-cluster")
+      if file_size_b(leg_src.as_bytes) >= 0 {
+        let leg_dst = bzl_join_str(base_tc, "bin/gmk-cluster")
+        ensure_staged_tool_bin(leg_src, leg_dst)
+      }
+    }
+  }
+  let sys_sentinel = bzl_join_str(base_tc, ".sysroot_ready")
+  if file_size_b(sys_sentinel.as_bytes) < 0 {
+    if let Some(sys_src) = gmk_discover_sysroot(godel_src, self_gmk) {
+      let _ = stage_sysroot_into(base_tc, sys_src, sys_sentinel)
+    }
+  }
+  (staged_gmk, staged_godel, base_tc)
+}
+
+/// Stage read-only copies/hardlinks of `gmk`, `godel`, optional `gmk-cluster`, and the sysroot.
+fn bzl_stage_isolated_tools(
+  sandboxes_root: String,
+  self_gmk: String,
+) -> (String, String, String) ! {IO, Alloc} {
+  bzl_stage_isolated_tools_with_godel(sandboxes_root, self_gmk, String.new())
+}
+
+/// Resolve `$GMK`, `$GODEL`, absolute paths, or execroot-relative program paths.
+fn bzl_resolve_prog(
+  prog: String,
+  staged_gmk: String,
+  staged_godel: String,
+  execroot: String,
+) -> String ! Alloc {
+  if prog.eq_str("$GBUILD") or prog.eq_str("$GMK") {
+    return staged_gmk.clone()
+  }
+  if prog.eq_str("$GODEL") {
+    return staged_godel.clone()
+  }
+  if Path.is_abs(prog.as_bytes) {
+    return prog.clone()
+  }
+  bzl_join_path(execroot, prog)
+}
+
+/// Substitute `$GMK` and `$GODEL` placeholders in action argument vectors.
+fn bzl_resolve_args(
+  args: Vec<String>,
+  staged_gmk: String,
+  staged_godel: String,
+) -> Vec<String> ! Alloc {
+  args
+    .map(arg => {
+      if arg.eq_str("$GBUILD") or arg.eq_str("$GMK") {
+        staged_gmk.clone()
+      } else if arg.eq_str("$GODEL") {
+        staged_godel.clone()
+      } else {
+        arg.clone()
+      }
+    })
+    .to_vec()
+}
+
+/// Append `GBUILD`, `GMK`, `GODEL`, and `GODEL_ROOT` environment bindings for staged sandbox tools.
+fn bzl_augment_env_godel(
+  extra_env: Vec<String>,
+  staged_gmk: String,
+  staged_godel: String,
+  ro_tool_dir: String,
+) -> Vec<String> ! Alloc {
+  var out: Vec<String> = extra_env.map(e => e.clone()).to_vec()
+  if not staged_gmk.is_empty {
+    out.push(String { bytes: format(f"GBUILD={staged_gmk}") })
+    out.push(String { bytes: format(f"GMK={staged_gmk}") })
+  }
+  if not staged_godel.is_empty {
+    out.push(String { bytes: format(f"GODEL={staged_godel}") })
+  }
+  if not ro_tool_dir.is_empty {
+    out.push(String { bytes: format(f"GODEL_ROOT={ro_tool_dir}") })
+  }
+  out
+}
+
+fn stage_action_io(
+  cas_root: String,
+  execroot: String,
+  act: BzlActionSpec,
+) -> Result<Unit, RemoteErr> ! {IO, Alloc} {
+  for inp in act.inputs {
+    if not bzl_is_safe_rel(inp.rel_path.as_bytes) {
+      return Err(
+        SandboxError(String { bytes: format(f"unsafe input path rejected: {inp.rel_path}") }),
+      )
+    }
+    let dst = bzl_join_path(execroot, inp.rel_path)
+    if not stage_file(cas_root, inp.digest, inp.is_exec, dst) {
+      return Err(
+        SandboxError(String { bytes: format(f"missing CAS input blob for {inp.rel_path}") }),
+      )
+    }
+  }
+  for out_p in act.output_paths {
+    if not bzl_is_safe_rel(out_p.as_bytes) {
+      return Err(SandboxError(String { bytes: format(f"unsafe output path rejected: {out_p}") }))
+    }
+    let op_dst = bzl_join_path(execroot, out_p)
+    if let Some(op_parent) = Path.parent(op_dst.as_bytes) {
+      if op_parent.len > 0 {
+        let _ = Sandbox.mkdir_p(op_parent)
+      }
+    }
+  }
+  Ok()
+}
+
+fn bzl_resolve_action_godel_jobs_env(
+  env_resolved: Vec<Vec<u8>>,
+  parent_godel_jobs: Vec<u8>?,
+  godel_jobs: usize,
+) -> Vec<u8>? ! Alloc {
+  if env_resolved.any(e => e.starts_with("GODEL_JOBS=".as_bytes)) {
+    return None
+  }
+  if let Some(pj) = parent_godel_jobs {
+    if not pj.is_empty {
+      return Some(format(f"GODEL_JOBS={pj}"))
+    }
+  }
+  if godel_jobs > 0 {
+    return Some(format(f"GODEL_JOBS={godel_jobs}"))
+  }
+  None
+}
+
+/// Execute one `BzlActionSpec` inside an isolated sandbox using pre-staged `tools` and optional
+/// out-of-band `GODEL_JOBS` concurrency budget (`0` = leave unset).
+@[allow(loop_clone)]
+pub fn bzl_exec_action_with_tools_jobs(
+  cas_root: String,
+  sandboxes_root: String,
+  tools: (String, String, String),
+  act: BzlActionSpec,
+  seq_id: u64,
+  godel_jobs: usize,
+) -> Result<BzlActionResult, String> ! {IO, Alloc} {
+  let ahex = bzl_hex_encode32(act.action_digest)
+  let tid = Sandbox.tid()
+  let sbx_name = String { bytes: format(f"sbx_{ahex.bytes[0..12]}_{tid}_{seq_id}") }
+  let sbx_dir = bzl_join_path(sandboxes_root, sbx_name)
+  Sandbox.rm_rf(sbx_dir.as_bytes, 16)
+  defer Sandbox.rm_rf(sbx_dir.as_bytes, 16)
+  let execroot = bzl_join_str(sbx_dir, "execroot")
+  if not Sandbox.mkdir_p(execroot.as_bytes) {
+    return Err(String { bytes: format(f"sandbox: failed to create execroot {execroot}") })
+  }
+  if let Err(e) = stage_action_io(cas_root, execroot, act) {
+    return Err(e.to_string())
+  }
+  let prog_resolved = bzl_resolve_prog(act.program, tools.0, tools.1, execroot)
+  let args_resolved =
+    bzl_resolve_args(act.args, tools.0, tools.1).map(s => s.bytes.clone()).to_vec()
+  var env_resolved = bzl_augment_env_godel(act.extra_env, tools.0, tools.1, tools.2)
+    .map(s => s.bytes.clone())
+    .to_vec()
+  if let Some(gj_env) = bzl_resolve_action_godel_jobs_env(
+    env_resolved,
+    Env.get_var("GODEL_JOBS"),
+    godel_jobs,
+  ) {
+    env_resolved.push(gj_env)
+  }
+  let job = Sandbox.prepare_job(
+    sbx_dir.as_bytes,
+    execroot.as_bytes,
+    tools.2.as_bytes,
+    prog_resolved.as_bytes,
+    args_resolved,
+    env_resolved,
+    act.hermetic,
+  )
+  let proc_out = Sandbox.run_one(job)
+  if proc_out.spawn_err != 0 {
+    let eno = proc_out.spawn_err as% u64
+    return Err(String { bytes: format(f"sandbox: failed to exec '{prog_resolved}' (errno={eno})") })
+  }
+  var collected: Vec<BzlOutArtifact> = Vec.with_capacity(act.output_paths.len)
+  if proc_out.status == 0 {
+    for rel_out in act.output_paths {
+      let full_out = bzl_join_path(execroot, rel_out)
+      match put_file(cas_root, full_out) {
+        Err(cas_err) => {
+          var err_out = proc_out.stderr
+          if Fs.path_exists(full_out.as_bytes) {
+            err_out.write(f"action produced '{rel_out}' but CAS ingestion failed: {cas_err}\n")
+          } else {
+            err_out.write(
+              f"action succeeded (exit 0) but did not produce declared output '{rel_out}'\n",
+            )
+          }
+          return Ok({
+            status: 1,
+            cached: false,
+            remote_exec: false,
+            outputs: Vec.new(),
+            stdout: proc_out.stdout,
+            stderr: err_out,
+          })
+        }
+        Ok((dg, ex_flag)) => {
+          collected.push({ rel_path: rel_out.clone(), digest: dg, is_exec: ex_flag })
+        }
+      }
+    }
+  }
+  Ok({
+    status: proc_out.status,
+    cached: false,
+    remote_exec: false,
+    outputs: collected,
+    stdout: proc_out.stdout,
+    stderr: proc_out.stderr,
+  })
+}
+
+/// Execute one `BzlActionSpec` inside an isolated sandbox using pre-staged `tools`.
+pub fn bzl_exec_action_with_tools(
+  cas_root: String,
+  sandboxes_root: String,
+  tools: (String, String, String),
+  act: BzlActionSpec,
+  seq_id: u64,
+) -> Result<BzlActionResult, String> ! {IO, Alloc} {
+  bzl_exec_action_with_tools_jobs(cas_root, sandboxes_root, tools, act, seq_id, 0)
+}
+
+/// Stage isolated tools and execute one `BzlActionSpec` over `cas_root`.
+pub fn bzl_exec_action_on_cas(
+  cas_root: String,
+  sandboxes_root: String,
+  self_godel: String,
+  act: BzlActionSpec,
+  seq_id: u64,
+) -> Result<BzlActionResult, String> ! {IO, Alloc} {
+  let tools = bzl_stage_isolated_tools(sandboxes_root, self_godel)
+  bzl_exec_action_with_tools(cas_root, sandboxes_root, tools, act, seq_id)
+}
+
+/// Bundled local wave execution configuration.
+pub struct BzlLocalWaveCtx {
+  cas_root: String
+  sandboxes_root: String
+  ac_root: String
+  self_godel: String
+  max_jobs: usize
+  seq_base: u64
+} deriving(Eq, Clone)
+
+/// Encode a local wave worker manifest for zero-lock cross-thread handoff.
+fn gmk_encode_wave_manifest(
+  ctx: BzlLocalWaveCtx,
+  tools: (String, String, String),
+  acts: Vec<BzlActionSpec>,
+) -> Vec<u8> ! Alloc {
+  var buf: Vec<u8> = Vec.with_capacity(4096)
+  rem_put_bytes(&buf, ctx.cas_root.as_bytes)
+  rem_put_bytes(&buf, ctx.sandboxes_root.as_bytes)
+  rem_put_bytes(&buf, ctx.ac_root.as_bytes)
+  rem_put_bytes(&buf, tools.0.as_bytes)
+  rem_put_bytes(&buf, tools.1.as_bytes)
+  rem_put_bytes(&buf, tools.2.as_bytes)
+  rem_put_u64(&buf, ctx.seq_base)
+  rem_put_u32(&buf, acts.len as% u32)
+  for act in acts {
+    let enc_a = rem_encode_action_req(act)
+    rem_put_bytes(&buf, enc_a)
+  }
+  buf
+}
+
+/// Decoded local wave worker manifest (`cas_root`, `sbx_root`, `ac_root`, tool paths, sequence
+/// base, actions).
+struct WaveManifest {
+  cas_root: String
+  sbx_root: String
+  ac_root: String
+  tools: (String, String, String)
+  seq_base: u64
+  actions: Vec<BzlActionSpec>
+}
+
+/// Decode a local wave worker manifest serialized by `gmk_encode_wave_manifest`.
+fn gmk_decode_wave_manifest(buf: Slice<u8>) -> WaveManifest? ! Alloc {
+  var pos: usize = 0
+  let cas_root = rem_get_string(buf, &pos)?
+  let sbx_root = rem_get_string(buf, &pos)?
+  let ac_root = rem_get_string(buf, &pos)?
+  let gm = rem_get_string(buf, &pos)?
+  let gd = rem_get_string(buf, &pos)?
+  let rt = rem_get_string(buf, &pos)?
+  let seq_base = rem_get_u64(buf, &pos)?
+  let cnt = rem_get_u32(buf, &pos)? as usize
+  var actions: Vec<BzlActionSpec> = Vec.with_capacity(cnt)
+  for _ in 0..cnt {
+    let ab = rem_get_bytes(buf, &pos)?
+    if ab.len < 7 {
+      return None
+    }
+    var apos: usize = 7
+    actions.push(rem_decode_action_req(ab, &apos)?)
+  }
+  Some(WaveManifest { cas_root, sbx_root, ac_root, tools: (gm, gd, rt), seq_base, actions })
+}
+
+fn wave_res_path(wave_dir: String, idx: usize) -> String ! Alloc {
+  bzl_join_path(wave_dir, String { bytes: format(f"res_{idx}.bin") })
+}
+
+fn local_wave_worker(arg_ptr: u64) ! {IO, Alloc} {
+  if arg_ptr == 0 {
+    return ()
+  }
+  let next_ptr = atomic_load_u64(arg_ptr)
+  let slots_ptr = atomic_load_u64(arg_ptr +% 8)
+  let total_u = atomic_load_u64(arg_ptr +% 16)
+  let dlen_u = atomic_load_u64(arg_ptr +% 24)
+  if next_ptr == 0 or slots_ptr == 0 or total_u == 0 or dlen_u == 0 or dlen_u > 4096 {
+    return ()
+  }
+  let dlen = dlen_u as usize
+  var wdir_bytes: Vec<u8> = Vec.with_capacity(dlen)
+  for k in 0..dlen {
+    wdir_bytes.push(atomic_load_u64(arg_ptr +% 32 +% (k as u64) *% 8) as% u8)
+  }
+  let wdir = String { bytes: wdir_bytes }
+  let mf_path = bzl_join_str(wdir, "manifest.bin")
+  let Some(mf_bytes) = bzl_read_all_file(mf_path) else {
+    return ()
+  }
+  let Some(mf) = gmk_decode_wave_manifest(mf_bytes) else {
+    return ()
+  }
+  let total = mf.actions.len
+  for _ in 0..total {
+    let idx_u = atomic_fetch_add_u64(next_ptr, 1)
+    if idx_u < total as u64 {
+      let idx = idx_u as usize
+      let sp = slots_ptr +% idx_u *% 16
+      atomic_store_u64(sp, 1)
+      let t0 = clock_ns()
+      let res = bzl_exec_action_with_tools(
+        mf.cas_root,
+        mf.sbx_root,
+        mf.tools,
+        mf.actions[idx],
+        mf.seq_base +% idx_u,
+      )
+      let t1 = clock_ns()
+      let dt_ms: u64 = if t1 >= t0 { (t1 - t0) / 1000000 } else { 0 }
+      let rp = wave_res_path(wdir, idx)
+      match res {
+        Ok(ok_r) => {
+          if ok_r.status == 0 {
+            bzl_ac_store(mf.ac_root, mf.actions[idx].action_digest, ok_r)
+          }
+          let enc_body = bzl_encode_action_result(ok_r)
+          var enc: Vec<u8> = Vec.with_capacity(enc_body.len +% 1)
+          enc.push(1)
+          enc.extend_from_slice(enc_body)
+          let _ = bzl_write_atomic(rp, enc, false)
+        }
+        Err(e) => {
+          let ebs = e.as_bytes
+          var enc_e: Vec<u8> = Vec.with_capacity(ebs.len +% 1)
+          enc_e.push(0)
+          enc_e.extend_from_slice(ebs)
+          let _ = bzl_write_atomic(rp, enc_e, false)
+        }
+      }
+      atomic_store_u64(sp +% 8, dt_ms)
+      atomic_store_u64(sp, 2)
+    }
+  }
+}
+
+fn collect_active_slots(slots_ptr: u64, total: usize) -> Vec<usize> ! Alloc {
+  (0..total).filter(k => atomic_load_u64(slots_ptr +% (k as u64) *% 16) == 1).to_vec()
+}
+
+fn drain_ready_slots(
+  wave_dir: String,
+  slots_ptr: u64,
+  total: usize,
+  mut consumed: Vec<u8>,
+  mut out_slots: Vec<BzlActionResult?>,
+  mut first_err: String?,
+  on_event: bool -> usize -> BzlActionResult -> u64 -> Vec<usize> -> Unit ! {IO, Alloc},
+) -> usize ! {IO, Alloc}
+  requires hlen: consumed.len == total and out_slots.len == total
+  ensures hkept: consumed.len == total and out_slots.len == total
+{
+  var newly_done: usize = 0
+  for i in 0..total
+      invariant hc: consumed.len == total and out_slots.len == total {
+    let sp = slots_ptr +% (i as u64) *% 16
+    if consumed[i] == 0 and atomic_load_u64(sp) == 2 {
+      consumed[i] = 1
+      newly_done = newly_done +% 1
+      let dt_ms = atomic_load_u64(sp +% 8)
+      let rp = wave_res_path(wave_dir, i)
+      if let Some(bs) = bzl_read_all_file(rp) {
+        if bs.len > 0 and bs[0] == 1 {
+          if let Some(r) = bzl_decode_action_result(bs[1..bs.len], false, false) {
+            if first_err is None {
+              on_event(true, i, r, dt_ms, collect_active_slots(slots_ptr, total))
+            }
+            out_slots[i] = Some(r)
+          } else if first_err is None {
+            first_err = Some("sandbox: corrupt local action result".to_string())
+          }
+        } else if bs.len > 1 and first_err is None {
+          first_err = Some(String.from_bytes(bs[1..bs.len]))
+        }
+      } else if first_err is None {
+        first_err = Some("sandbox: missing local action result".to_string())
+      }
+    }
+  }
+  newly_done
+}
+
+@[allow(prefer_std_par)]
+fn spawn_local_wave_workers(
+  ctx: BzlLocalWaveCtx,
+  acts: Vec<BzlActionSpec>,
+  total: usize,
+  next_ptr: u64,
+  slots_ptr: u64,
+  mut arg_buf: Vec<u64>,
+) -> Result<(String, Vec<u64>), String> ! {IO, Alloc} {
+  let tools = bzl_stage_isolated_tools(ctx.sandboxes_root, ctx.self_godel)
+  let par0 = if ctx.max_jobs < 1 { 1 } else if ctx.max_jobs > 64 { 64 } else { ctx.max_jobs }
+  let nw = if par0 < total { par0 } else { total }
+  let tid = Sandbox.tid()
+  let wname = String { bytes: format(f".wave_{tid}_{ctx.seq_base}") }
+  let wave_dir = bzl_join_path(ctx.sandboxes_root, wname)
+  Sandbox.rm_rf(wave_dir.as_bytes, 8)
+  if not Sandbox.mkdir_p(wave_dir.as_bytes) {
+    return Err(String { bytes: format(f"sandbox: failed creating wave state dir {wave_dir}") })
+  }
+  let mf_bytes = gmk_encode_wave_manifest(ctx, tools, acts)
+  let mf_path = bzl_join_str(wave_dir, "manifest.bin")
+  if not bzl_write_atomic(mf_path, mf_bytes, false) {
+    Sandbox.rm_rf(wave_dir.as_bytes, 8)
+    return Err("sandbox: failed writing local wave manifest".to_string())
+  }
+  let wd_bs = wave_dir.bytes
+  arg_buf = Vec.filled(4 +% wd_bs.len, 0)
+  let arg_ptr = slice_mut_ptr(&arg_buf[..])
+  atomic_store_u64(arg_ptr, next_ptr)
+  atomic_store_u64(arg_ptr +% 8, slots_ptr)
+  atomic_store_u64(arg_ptr +% 16, total as u64)
+  atomic_store_u64(arg_ptr +% 24, wd_bs.len as u64)
+  for bi in 0..wd_bs.len {
+    atomic_store_u64(arg_ptr +% 32 +% (bi as u64) *% 8, wd_bs[bi] as u64)
+  }
+  dmb_ish()
+  var handles: Vec<u64> = Vec.with_capacity(nw)
+  for _ in 0..nw {
+    let h = thread_spawn(local_wave_worker, arg_ptr, 2097152)
+    if h == 0 { local_wave_worker(arg_ptr) } else { handles.push(h) }
+  }
+  Ok((wave_dir, handles))
+}
+
+/// Execute a wave of independent uncached `BzlActionSpec`s in parallel across up to `ctx.max_jobs`
+/// worker threads, invoking `on_event` on the main thread as individual actions start and finish.
+@[allow(unused_pub)]
+pub fn bzl_exec_actions_wave_local_live(
+  ctx: BzlLocalWaveCtx,
+  acts: Vec<BzlActionSpec>,
+  on_event: bool -> usize -> BzlActionResult -> u64 -> Vec<usize> -> Unit ! {IO, Alloc},
+) -> Result<Vec<BzlActionResult>, String> ! {IO, Alloc}
+  ensures exact_len: match result {
+    Result.Ok(rs) => rs.len == acts.len
+    Result.Err(_) => true
+  }
+{
+  let total = acts.len
+  if total == 0 {
+    let empty: Vec<BzlActionResult> = Vec.with_capacity(0)
+    return Ok(empty)
+  }
+  var next_slot: Vec<u64> = Vec.filled(1, 0)
+  let next_ptr = slice_mut_ptr(&next_slot[..])
+  var slots_buf: Vec<u64> = Vec.filled(total *% 2, 0)
+  let slots_ptr = slice_mut_ptr(&slots_buf[..])
+  var arg_buf: Vec<u64> = Vec.new()
+  let (wave_dir, handles) =
+    spawn_local_wave_workers(ctx, acts, total, next_ptr, slots_ptr, &arg_buf)?
+  var consumed: Vec<u8> = Vec.with_capacity(total)
+  var out_slots: Vec<BzlActionResult?> = Vec.with_capacity(total)
+  for zi in 0..total
+      invariant hzi: consumed.len == zi and out_slots.len == zi {
+    consumed.push(0)
+    out_slots.push(None)
+  }
+  var first_err: String? = None
+  var done_cnt: usize = 0
+  var fuel: usize = total *% 60000 +% 60000
+  while done_cnt < total and fuel > 0
+      invariant hc_inv: consumed.len == total and out_slots.len == total
+      decreases fuel {
+    fuel = fuel - 1
+    let got = drain_ready_slots(
+      wave_dir,
+      slots_ptr,
+      total,
+      &consumed,
+      &out_slots,
+      &first_err,
+      on_event,
+    )
+    done_cnt = done_cnt +% got
+    if done_cnt < total and got == 0 {
+      let active_now = collect_active_slots(slots_ptr, total)
+      if active_now.len > 0 and first_err is None {
+        on_event(false, 0, BzlActionResult.empty(), 0, active_now)
+      }
+      var ts = Sys.pack_timespec(0, 10000000)
+      let _ = sys_nanosleep(slice_ptr(ts), 0)
+    }
+  }
+  for h in handles {
+    if h != 0 {
+      let _ = thread_join(h)
+    }
+  }
+  let _ = drain_ready_slots(wave_dir, slots_ptr, total, &consumed, &out_slots, &first_err, on_event)
+  Sandbox.rm_rf(wave_dir.as_bytes, 8)
+  if next_slot.len == 0xffffffff or slots_buf.len == 0xffffffff or arg_buf.len == 0xffffffff { () }
+  if let Some(e) = first_err {
+    return Err(e)
+  }
+  var out_res: Vec<BzlActionResult> = Vec.with_capacity(total)
+  @[allow(loop_clone)]
+  for m in 0..total
+      invariant hm: out_res.len == m and out_slots.len == total {
+    let Some(r) = out_slots[m] else {
+      return Err("sandbox: incomplete local wave action slot".to_string())
+    }
+    out_res.push(r.clone())
+  }
+  Ok(out_res)
+}
+
+test "tool path resolution, arg substitution, and env augmentation" {
+  let gmk = "/tc/gbuild".to_string()
+  let godel = "/tc/godel".to_string()
+  let exec = "/sbx/exec".to_string()
+  assert_eq(bzl_resolve_prog("$GBUILD".to_string(), gmk, godel, exec), gmk)
+  assert_eq(bzl_resolve_prog("$GMK".to_string(), gmk, godel, exec), gmk)
+  assert_eq(bzl_resolve_prog("$GODEL".to_string(), gmk, godel, exec), godel)
+  assert_eq(
+    bzl_resolve_prog("/usr/bin/cc".to_string(), gmk, godel, exec),
+    "/usr/bin/cc".to_string(),
+  )
+  assert_eq(
+    bzl_resolve_prog("bin/tool".to_string(), gmk, godel, exec),
+    "/sbx/exec/bin/tool".to_string(),
+  )
+  var args: Vec<String> = Vec.new()
+  args.push("$GODEL".to_string())
+  args.push("build".to_string())
+  args.push("$GBUILD".to_string())
+  let resolved = bzl_resolve_args(args, gmk, godel)
+  assert_eq(resolved.len, 3)
+  assert_eq(resolved[0], godel)
+  assert_eq(resolved[1], "build".to_string())
+  assert_eq(resolved[2], gmk)
+  let env = bzl_augment_env_godel(Vec.new(), gmk, godel, "/tc".to_string())
+  assert_eq(env.len, 4)
+  assert_eq(env[0], "GBUILD=/tc/gbuild".to_string())
+  assert_eq(env[1], "GMK=/tc/gbuild".to_string())
+  assert_eq(env[2], "GODEL=/tc/godel".to_string())
+  assert_eq(env[3], "GODEL_ROOT=/tc".to_string())
+  assert_eq(gmk_strip_trailing_slash("/a/b///".to_string()), "/a/b".to_string())
+  assert_eq(gmk_strip_trailing_slash("/".to_string()), "/".to_string())
+  assert_eq(gmk_is_gl_file("foo.gl".to_string()), true)
+  assert_eq(gmk_is_gl_file("foo.rs".to_string()), false)
+  assert_eq(gmk_is_gl_file("gl".to_string()), false)
+  let explicit_env = Vec.new().push(format(f"GODEL_JOBS=2"))
+  assert_none(bzl_resolve_action_godel_jobs_env(explicit_env, Some(format(f"1")), 14))
+  assert_eq(
+    bzl_resolve_action_godel_jobs_env(Vec.new(), Some(format(f"1")), 14),
+    Some(format(f"GODEL_JOBS=1")),
+  )
+  assert_eq(
+    bzl_resolve_action_godel_jobs_env(Vec.new(), Some(format(f"1")), 0),
+    Some(format(f"GODEL_JOBS=1")),
+  )
+  assert_eq(bzl_resolve_action_godel_jobs_env(Vec.new(), None, 7), Some(format(f"GODEL_JOBS=7")))
+  assert_none(bzl_resolve_action_godel_jobs_env(Vec.new(), None, 0))
+}
+
+test "wave manifest encode and decode round-trip" {
+  let ctx = BzlLocalWaveCtx {
+    cas_root: "/cas".to_string(),
+    sandboxes_root: "/sbx".to_string(),
+    ac_root: "/ac".to_string(),
+    self_godel: "/gmk".to_string(),
+    max_jobs: 4,
+    seq_base: 77,
+  }
+  let tools = ("/tc/gmk".to_string(), "/tc/godel".to_string(), "/tc".to_string())
+  let dg: [u8; 32] = [5; 32]
+  var acts: Vec<BzlActionSpec> = Vec.new()
+  acts.push({
+    action_digest: dg,
+    program: "$GODEL".to_string(),
+    args: Vec.new(),
+    extra_env: Vec.new(),
+    inputs: Vec.new(),
+    output_paths: Vec.new(),
+    hermetic: true,
+  })
+  let enc = gmk_encode_wave_manifest(ctx, tools, acts)
+  let dec_opt = gmk_decode_wave_manifest(enc)
+  assert_some(dec_opt)
+  if let Some(mf) = dec_opt {
+    assert_eq(mf.cas_root, "/cas".to_string())
+    assert_eq(mf.sbx_root, "/sbx".to_string())
+    assert_eq(mf.ac_root, "/ac".to_string())
+    assert_eq(mf.tools.0, "/tc/gmk".to_string())
+    assert_eq(mf.tools.1, "/tc/godel".to_string())
+    assert_eq(mf.tools.2, "/tc".to_string())
+    assert_eq(mf.seq_base, 77 as u64)
+    assert_eq(mf.actions.len, 1)
+  }
+  assert_none(gmk_decode_wave_manifest("short".as_bytes))
+}
+
+test "staged_tool_keys_match requires matching inode for non-root when both inodes are nonzero" {
+  let src = ToolStatKey { ino: 101, size: 4096, mtime_sec: 1700000000, mtime_nsec: 12345 }
+  let same_ino = ToolStatKey { ino: 101, size: 4096, mtime_sec: 1700000000, mtime_nsec: 12345 }
+  let diff_ino = ToolStatKey { ino: 202, size: 4096, mtime_sec: 1700000000, mtime_nsec: 12345 }
+  let zero_ino = ToolStatKey { ino: 0, size: 4096, mtime_sec: 1700000000, mtime_nsec: 12345 }
+  let diff_sz = ToolStatKey { ino: 101, size: 8192, mtime_sec: 1700000000, mtime_nsec: 12345 }
+  assert_eq(staged_tool_keys_match(src, diff_ino, true), false)
+  assert_eq(staged_tool_keys_match(src, same_ino, true), true)
+  assert_eq(staged_tool_keys_match(src, diff_ino, false), true)
+  assert_eq(staged_tool_keys_match(src, zero_ino, true), true)
+  assert_eq(staged_tool_keys_match(src, diff_sz, true), false)
+}

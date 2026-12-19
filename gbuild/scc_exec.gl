@@ -1,0 +1,994 @@
+//! Fine-grained module-SCC DAG execution and workspace graph wave orchestrator.
+//!
+//! Compiles and proves Gödel targets across four pipelined waves:
+//! - Wave A (`emit-rmeta`): topological `.grmeta` interface extraction for early cutoff.
+//! - Wave C (`prove-scc`): single parallel wave for formal verification (`gmk prove` / `proved: true`).
+//! - Wave B (`compile-scc`): single parallel codegen wave staging only each SCC's `.gl` + upstream `.grmeta`.
+//! - Wave D (`link-objs`): final link of all SCC object files into the target executable.
+module gbuild.scc_exec
+import std.format.{format}
+import std.graph.{BitColumn}
+import std.indexmap.{IndexMap, IndexSet}
+import std.io.{IO}
+import std.seq
+import std.slice.*
+import std.sort.{Vec.sort_by}
+import std.string
+import gbuild.cas.{BzlStagedInput, bzl_join_path}
+import gbuild.graph.{BzlGraph}
+import gbuild.label.{BzlLabel, LtoMode, TargetVisibility}
+import gbuild.lower.{collect_dep_artifacts, stage_target_own_srcs}
+import gbuild.remote_wire.{
+  BzlActionResult,
+  BzlActionSpec,
+  BzlOutArtifact,
+  bzl_compute_action_digest,
+}
+import gbuild.scc_graph.{BzlSccGraph, bzl_build_module_scc_graph_ex, bzl_is_gl_rel}
+import gbuild.state.{
+  BzlExecOpts,
+  BzlExecSummary,
+  BzlServerState,
+  SccMode,
+  inputs_have_full_sysroot,
+  out_rel_base,
+  push_staged_if_absent,
+  push_staged_uniq,
+  sbx_pkg_dir,
+  scc_obj_cfg_tag,
+  sort_staged_inputs,
+}
+import gbuild.target.{BzlTarget, BzlWorkspaceCfg, TargetKind, TargetSpec}
+import gbuild.toolchain.{
+  BzlPrepFileStat,
+  compute_scc_prep_cache_key,
+  gmk_stat_meta,
+  load_cached_scc_prep,
+  save_cached_scc_prep,
+}
+import gbuild.wave.{BzlWaveRunState}
+
+/// Finalize a hermetic `$GODEL` action spec with multiple output paths, sorted inputs, and
+/// content-addressed digest.
+fn finish_godel_action_multi(
+  salt: String,
+  own args: Vec<String>,
+  own inputs: Vec<BzlStagedInput>,
+  own outs_rel: Vec<String>,
+) -> BzlActionSpec ! Alloc {
+  var ins = inputs
+  sort_staged_inputs(&ins)
+  let prog = "$GODEL".to_string()
+  let adg = bzl_compute_action_digest(salt.as_bytes, prog, args, Vec.new(), ins, outs_rel, true)
+  {
+    action_digest: adg,
+    program: prog,
+    args,
+    extra_env: Vec.new(),
+    inputs: ins,
+    output_paths: outs_rel,
+    hermetic: true,
+  }
+}
+
+/// Finalize a hermetic `$GODEL` action spec with sorted inputs and a content-addressed digest.
+fn finish_godel_action(
+  salt: String,
+  own args: Vec<String>,
+  own inputs: Vec<BzlStagedInput>,
+  own out_rel: String,
+) -> BzlActionSpec ! Alloc {
+  finish_godel_action_multi(salt, args, inputs, Vec.with_capacity(1).push(out_rel))
+}
+
+/// Append `--release` and LTO flags matching `(release_mode, eff_lto)` to `args`.
+fn push_release_lto_args(mut args: Vec<String>, release_mode: bool, eff_lto: LtoMode) ! Alloc {
+  if release_mode { args.push("--release".to_string()) }
+  if release_mode and eff_lto is LtoMode.Disabled {
+    args.push("--lto=none".to_string())
+  } else if not release_mode and eff_lto is LtoMode.Thin {
+    args.push("--lto=thin".to_string())
+  }
+}
+
+/// Append `--target <triple>` to `args` when `target_triple` is non-empty.
+fn push_target_triple_arg(mut args: Vec<String>, target_triple: String) ! Alloc {
+  if not target_triple.is_empty {
+    args.push("--target".to_string())
+    args.push(target_triple.clone())
+  }
+}
+
+/// Stage only `sc`'s own `.gl` sources, hermetic sysroot inputs (without overriding staged `.gl`),
+/// and transitive upstream `.grmeta` artifacts, passing `--sysroot .` iff both `std/prelude.gl`
+/// and `godelc/codegen/rt.gl` are staged.
+fn scc_stage_and_args(
+  scc_g: BzlSccGraph,
+  sid: usize,
+  scc_rmetas: Vec<BzlOutArtifact?>,
+  subcmd: str,
+) -> (Vec<String>, Vec<BzlStagedInput>) ! Alloc
+  requires sid_ok: sid < scc_g.sccs.as_slice.len
+{
+  let sccs = scc_g.sccs.as_slice
+  let mods = scc_g.mods.as_slice
+  let sc = sccs[sid]
+  var args: Vec<String> = Vec.new()
+  var inputs: Vec<BzlStagedInput> = Vec.new()
+  args.push(subcmd.to_string())
+  sc
+    .mod_indices
+    .for_each(mi => {
+      if mi < mods.len {
+        let m = mods[mi]
+        args.push(m.rel_path.clone())
+        push_staged_uniq(
+          &inputs,
+          { rel_path: m.rel_path.clone(), digest: m.digest, is_exec: m.is_exec },
+        )
+      }
+    })
+  scc_g.sysroot_inputs.for_each(si => push_staged_if_absent(&inputs, si.clone()))
+  if inputs_have_full_sysroot(inputs) {
+    args.push("--sysroot".to_string())
+    args.push(".".to_string())
+  }
+  var seen_rm: IndexSet<String> = IndexSet.new()
+  sc
+    .trans_deps
+    .for_each(dep_sid => {
+      if dep_sid < scc_rmetas.len {
+        if let Some(rm_art) = scc_rmetas[dep_sid] {
+          if not seen_rm.contains(rm_art.rel_path) {
+            let _ = seen_rm.insert(rm_art.rel_path.clone())
+            args.push("--rmeta".to_string())
+            args.push(rm_art.rel_path.clone())
+            push_staged_uniq(
+              &inputs,
+              {
+                rel_path: rm_art.rel_path.clone(),
+                digest: rm_art.digest,
+                is_exec: rm_art.is_exec,
+              },
+            )
+          }
+        }
+      }
+    })
+  (args, inputs)
+}
+
+/// Build a target-level batched `compile-scc` action compiling all SCCs in `batch_sids` in one
+/// multi-threaded `godel` invocation, emitting both a combined `.grmeta` (when `emit_rmeta_rel`
+/// is non-empty) and a combined `.o` object bundle.
+@[allow(loop_clone)]
+pub fn build_scc_batched_action(
+  scc_g: BzlSccGraph,
+  batch_sids: Vec<usize>,
+  scc_rmetas: Vec<BzlOutArtifact?>,
+  extra_rmetas: Vec<BzlOutArtifact>,
+  release_mode: bool,
+  unchecked_mode: bool,
+  eff_lto: LtoMode,
+  target_triple: String,
+  own emit_rmeta_rel: String,
+  own out_obj_rel: String,
+  salt: String,
+) -> BzlActionSpec ! Alloc {
+  let sccs = scc_g.sccs.as_slice
+  let mods = scc_g.mods.as_slice
+  var in_batch: BitColumn<usize> = BitColumn.with_capacity(sccs.len)
+  for sid in batch_sids {
+    if sid < sccs.len {
+      let _ = in_batch.insert_idx(sid)
+    }
+  }
+  var args: Vec<String> = Vec.new()
+  var inputs: Vec<BzlStagedInput> = Vec.new()
+  var seen_gl: IndexSet<String> = IndexSet.new()
+  var seen_rm: IndexSet<String> = IndexSet.new()
+  args.push("compile-scc".to_string())
+  if let Some(em) = scc_g.entry_mod {
+    if em < mods.len {
+      let in_b = batch_sids.any(sid => sid < sccs.len and sccs[sid].mod_indices.any(mi => mi == em))
+      if in_b {
+        let m = mods[em]
+        let _ = seen_gl.insert(m.rel_path.clone())
+        args.push(m.rel_path.clone())
+        push_staged_uniq(
+          &inputs,
+          { rel_path: m.rel_path.clone(), digest: m.digest, is_exec: m.is_exec },
+        )
+      }
+    }
+  }
+  for sid in batch_sids {
+    if sid < sccs.len {
+      let sc = sccs[sid]
+      for mi in sc.mod_indices {
+        if mi < mods.len {
+          let m = mods[mi]
+          if not seen_gl.contains(m.rel_path) {
+            let _ = seen_gl.insert(m.rel_path.clone())
+            args.push(m.rel_path.clone())
+            push_staged_uniq(
+              &inputs,
+              { rel_path: m.rel_path.clone(), digest: m.digest, is_exec: m.is_exec },
+            )
+          }
+        }
+      }
+    }
+  }
+  scc_g.sysroot_inputs.for_each(si => push_staged_if_absent(&inputs, si.clone()))
+  if inputs_have_full_sysroot(inputs) {
+    args.push("--sysroot".to_string())
+    args.push(".".to_string())
+  }
+  for sid in batch_sids {
+    if sid < sccs.len {
+      let sc = sccs[sid]
+      for dep_sid in sc.trans_deps {
+        let outside = dep_sid < sccs.len and not in_batch.contains_idx(dep_sid)
+        if outside and dep_sid < scc_rmetas.len {
+          if let Some(rm_art) = scc_rmetas[dep_sid] {
+            if not seen_rm.contains(rm_art.rel_path) {
+              let _ = seen_rm.insert(rm_art.rel_path.clone())
+              args.push("--rmeta".to_string())
+              args.push(rm_art.rel_path.clone())
+              push_staged_uniq(
+                &inputs,
+                {
+                  rel_path: rm_art.rel_path.clone(),
+                  digest: rm_art.digest,
+                  is_exec: rm_art.is_exec,
+                },
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+  var sorted_extra: Vec<BzlOutArtifact> = extra_rmetas.map(a => a.clone()).to_vec
+  Vec.sort_by((a, b) => a.rel_path < b.rel_path, &sorted_extra)
+  for rm_art in sorted_extra {
+    if not seen_rm.contains(rm_art.rel_path) {
+      let _ = seen_rm.insert(rm_art.rel_path.clone())
+      args.push("--rmeta".to_string())
+      args.push(rm_art.rel_path.clone())
+      push_staged_uniq(
+        &inputs,
+        { rel_path: rm_art.rel_path.clone(), digest: rm_art.digest, is_exec: rm_art.is_exec },
+      )
+    }
+  }
+  push_release_lto_args(&args, release_mode, eff_lto)
+  if unchecked_mode { args.push("--unchecked".to_string()) }
+  push_target_triple_arg(&args, target_triple)
+  var outs: Vec<String> = Vec.with_capacity(2)
+  if not emit_rmeta_rel.is_empty {
+    args.push("--emit-rmeta".to_string())
+    args.push(emit_rmeta_rel.clone())
+    outs.push(emit_rmeta_rel)
+  }
+  args.push("-o".to_string())
+  args.push(out_obj_rel.clone())
+  outs.push(out_obj_rel)
+  finish_godel_action_multi(salt, args, inputs, outs)
+}
+
+/// Build a target-level batched `emit-rmeta` action emitting a combined `.grmeta` interface bundle
+/// for all SCCs in `batch_sids` without running backend `.o` codegen, allowing downstream targets
+/// to start pipelined compilation immediately.
+@[allow(loop_clone)]
+pub fn build_scc_emit_rmeta_batch_action(
+  scc_g: BzlSccGraph,
+  batch_sids: Vec<usize>,
+  scc_rmetas: Vec<BzlOutArtifact?>,
+  extra_rmetas: Vec<BzlOutArtifact>,
+  release_mode: bool,
+  eff_lto: LtoMode,
+  use_batch_thin: bool,
+  target_triple: String,
+  own out_rmeta_rel: String,
+  salt: String,
+) -> BzlActionSpec ! Alloc {
+  let sccs = scc_g.sccs.as_slice
+  let mods = scc_g.mods.as_slice
+  var in_batch: BitColumn<usize> = BitColumn.with_capacity(sccs.len)
+  for sid in batch_sids {
+    if sid < sccs.len {
+      let _ = in_batch.insert_idx(sid)
+    }
+  }
+  var args: Vec<String> = Vec.new()
+  var inputs: Vec<BzlStagedInput> = Vec.new()
+  var seen_gl: IndexSet<String> = IndexSet.new()
+  var seen_rm: IndexSet<String> = IndexSet.new()
+  args.push("emit-rmeta".to_string())
+  for sid in batch_sids {
+    if sid < sccs.len {
+      let sc = sccs[sid]
+      for mi in sc.mod_indices {
+        if mi < mods.len {
+          let m = mods[mi]
+          if not seen_gl.contains(m.rel_path) {
+            let _ = seen_gl.insert(m.rel_path.clone())
+            args.push(m.rel_path.clone())
+            push_staged_uniq(
+              &inputs,
+              { rel_path: m.rel_path.clone(), digest: m.digest, is_exec: m.is_exec },
+            )
+          }
+        }
+      }
+    }
+  }
+  scc_g.sysroot_inputs.for_each(si => push_staged_if_absent(&inputs, si.clone()))
+  if inputs_have_full_sysroot(inputs) {
+    args.push("--sysroot".to_string())
+    args.push(".".to_string())
+  }
+  for sid in batch_sids {
+    if sid < sccs.len {
+      let sc = sccs[sid]
+      for dep_sid in sc.trans_deps {
+        let outside = dep_sid < sccs.len and not in_batch.contains_idx(dep_sid)
+        if outside and dep_sid < scc_rmetas.len {
+          if let Some(rm_art) = scc_rmetas[dep_sid] {
+            if not seen_rm.contains(rm_art.rel_path) {
+              let _ = seen_rm.insert(rm_art.rel_path.clone())
+              args.push("--rmeta".to_string())
+              args.push(rm_art.rel_path.clone())
+              push_staged_uniq(
+                &inputs,
+                {
+                  rel_path: rm_art.rel_path.clone(),
+                  digest: rm_art.digest,
+                  is_exec: rm_art.is_exec,
+                },
+              )
+            }
+          }
+        }
+      }
+    }
+  }
+  var sorted_extra: Vec<BzlOutArtifact> = extra_rmetas.map(a => a.clone()).to_vec
+  Vec.sort_by((a, b) => a.rel_path < b.rel_path, &sorted_extra)
+  for rm_art in sorted_extra {
+    if not seen_rm.contains(rm_art.rel_path) {
+      let _ = seen_rm.insert(rm_art.rel_path.clone())
+      args.push("--rmeta".to_string())
+      args.push(rm_art.rel_path.clone())
+      push_staged_uniq(
+        &inputs,
+        { rel_path: rm_art.rel_path.clone(), digest: rm_art.digest, is_exec: rm_art.is_exec },
+      )
+    }
+  }
+  push_release_lto_args(&args, release_mode, eff_lto)
+  if use_batch_thin { args.push("--batch-thin".to_string()) }
+  push_target_triple_arg(&args, target_triple)
+  args.push("-o".to_string())
+  args.push(out_rmeta_rel.clone())
+  finish_godel_action(salt, args, inputs, out_rmeta_rel)
+}
+
+/// Build an `emit-rmeta` action spec for SCC `sid`.
+pub fn build_scc_emit_rmeta_action(
+  scc_g: BzlSccGraph,
+  sid: usize,
+  scc_rmetas: Vec<BzlOutArtifact?>,
+  release_mode: bool,
+  eff_lto: LtoMode,
+  target_triple: String,
+  salt: String,
+) -> BzlActionSpec ! Alloc
+  requires sid_ok: sid < scc_g.sccs.as_slice.len
+{
+  let sc = scc_g.sccs.as_slice[sid]
+  let (args0, inputs0) = scc_stage_and_args(scc_g, sid, scc_rmetas, "emit-rmeta")
+  var args = args0
+  var inputs = inputs0
+  push_release_lto_args(&args, release_mode, eff_lto)
+  push_target_triple_arg(&args, target_triple)
+  args.push("-o".to_string())
+  args.push(sc.rmeta_rel.clone())
+  finish_godel_action(salt, args, inputs, sc.rmeta_rel.clone())
+}
+
+/// Build a `compile-scc` action spec for SCC `sid`.
+pub fn build_scc_compile_action(
+  scc_g: BzlSccGraph,
+  sid: usize,
+  scc_rmetas: Vec<BzlOutArtifact?>,
+  scc_proves: Vec<BzlOutArtifact?>,
+  release_mode: bool,
+  unchecked_mode: bool,
+  target_triple: String,
+  salt: String,
+) -> BzlActionSpec ! Alloc
+  requires sid_ok: sid < scc_g.sccs.as_slice.len
+{
+  let sc = scc_g.sccs.as_slice[sid]
+  let (args0, inputs0) = scc_stage_and_args(scc_g, sid, scc_rmetas, "compile-scc")
+  var args = args0
+  var inputs = inputs0
+  if release_mode { args.push("--release".to_string()) }
+  if unchecked_mode { args.push("--unchecked".to_string()) }
+  if not unchecked_mode and sid < scc_proves.len {
+    if let Some(p_art) = scc_proves[sid] {
+      args.push("--proved-manifest".to_string())
+      args.push(p_art.rel_path.clone())
+      push_staged_uniq(
+        &inputs,
+        { rel_path: p_art.rel_path.clone(), digest: p_art.digest, is_exec: p_art.is_exec },
+      )
+    }
+  }
+  push_target_triple_arg(&args, target_triple)
+  args.push("-o".to_string())
+  args.push(sc.obj_rel.clone())
+  finish_godel_action(salt, args, inputs, sc.obj_rel.clone())
+}
+
+/// Build a `prove-scc` action spec for SCC `sid`.
+pub fn build_scc_prove_action(
+  scc_g: BzlSccGraph,
+  sid: usize,
+  scc_rmetas: Vec<BzlOutArtifact?>,
+  slow_vc_ms: u64,
+  salt: String,
+) -> BzlActionSpec ! Alloc
+  requires sid_ok: sid < scc_g.sccs.as_slice.len
+{
+  let sc = scc_g.sccs.as_slice[sid]
+  let (args0, inputs0) = scc_stage_and_args(scc_g, sid, scc_rmetas, "prove-scc")
+  var args = args0
+  var inputs = inputs0
+  args.push("--strict-slow".to_string())
+  args.push("--slow-vc-ms".to_string())
+  args.push(String { bytes: format(f"{slow_vc_ms}") })
+  args.push("-o".to_string())
+  args.push(sc.prove_rel.clone())
+  finish_godel_action(salt, args, inputs, sc.prove_rel.clone())
+}
+
+/// Build a `link-objs` action spec joining all compiled SCC objects into `out_bin`,
+/// deduplicating object inputs by `rel_path` (`scc_key`) so shared upstream `GodelLib`
+/// objects are never linked twice.
+pub fn build_scc_link_action(
+  scc_objs: Vec<BzlOutArtifact?>,
+  entry_mod_name: String,
+  release_mode: bool,
+  eff_lto: LtoMode,
+  target_triple: String,
+  out_bin: String,
+  salt: String,
+) -> BzlActionSpec ! Alloc {
+  var args: Vec<String> = Vec.new()
+  var inputs: Vec<BzlStagedInput> = Vec.new()
+  var seen_obj: IndexSet<String> = IndexSet.new()
+  args.push("link-objs".to_string())
+  scc_objs.for_each(ob_opt => {
+    if let Some(ob) = ob_opt {
+      if not seen_obj.contains(ob.rel_path) {
+        let _ = seen_obj.insert(ob.rel_path.clone())
+        args.push(ob.rel_path.clone())
+        push_staged_uniq(
+          &inputs,
+          { rel_path: ob.rel_path.clone(), digest: ob.digest, is_exec: ob.is_exec },
+        )
+      }
+    }
+  })
+  if not entry_mod_name.is_empty {
+    args.push("--entry".to_string())
+    args.push(entry_mod_name.clone())
+  }
+  push_release_lto_args(&args, release_mode, eff_lto)
+  push_target_triple_arg(&args, target_triple)
+  args.push("-o".to_string())
+  args.push(out_bin.clone())
+  finish_godel_action(salt, args, inputs, out_bin.clone())
+}
+
+/// Append a standardized `[fail] <label> (<phase>)` diagnostic plus stdout/stderr to `ws.err_log`.
+fn record_scc_fail(
+  mut ws: BzlWaveRunState,
+  lbl: BzlLabel,
+  phase: str,
+  wr: BzlActionResult,
+) ! Alloc {
+  let lbl_s = lbl.format
+  ws.err_log.write(f"[fail] {lbl_s} ({phase})\n")
+  ws.err_log.extend_from_slice(wr.stdout)
+  ws.err_log.extend_from_slice(wr.stderr)
+}
+
+/// Apply one SCC wave's results for `sids` into `slots`, returning `false` on any action failure.
+fn apply_scc_wave_results(
+  mut ws: BzlWaveRunState,
+  lbl: BzlLabel,
+  phase: str,
+  ns: usize,
+  sids: Vec<usize>,
+  res: Vec<BzlActionResult>,
+  mut slots: Vec<BzlOutArtifact?>,
+  mut any_built: bool,
+  mut any_remote: bool,
+) -> bool ! Alloc
+  requires hlen: slots.len == ns
+  ensures hkept: slots.len == ns
+{
+  let mc = if sids.len < res.len { sids.len } else { res.len }
+  var all_ok = true
+  for mi in 0..mc
+      invariant hslots: slots.len == ns {
+    let sid = sids[mi]
+    let wr = res[mi]
+    ws.record_action_metrics(wr, &any_built, &any_remote)
+    if wr.status != 0 {
+      record_scc_fail(&ws, lbl, phase, wr)
+      all_ok = false
+    } else if sid < ns and wr.outputs.len > 0 {
+      @[allow(loop_clone)]
+      slots[sid] = Some(wr.outputs[0].clone())
+    }
+  }
+  all_ok
+}
+
+/// Prepared module-SCC graph, upstream `GodelLib` artifact reuse tables, and target parameters.
+pub struct BzlSccTargetPrep {
+  scc_g: BzlSccGraph
+  out_base: String
+  target_triple: String
+  unchk: bool
+  prune_to_entry: bool
+  pre_rmetas: IndexMap<String, BzlOutArtifact>
+  pre_objs: IndexMap<String, BzlOutArtifact>
+  pre_proves: IndexMap<String, BzlOutArtifact>
+}
+
+/// Insert `art` into the matching `.grmeta`/`.o`/`.gprove` map when absent (or unconditionally when
+/// `overwrite` is true).
+fn record_scc_artifact(
+  mut pre_rm: IndexMap<String, BzlOutArtifact>,
+  mut pre_ob: IndexMap<String, BzlOutArtifact>,
+  mut pre_pr: IndexMap<String, BzlOutArtifact>,
+  art: BzlOutArtifact,
+  overwrite: bool,
+) ! Alloc {
+  if art.rel_path.ends_with(".grmeta") {
+    if overwrite or not pre_rm.contains(art.rel_path) {
+      let _ = pre_rm.insert(art.rel_path.clone(), art.clone())
+    }
+  } else if art.rel_path.ends_with(".o") {
+    if overwrite or not pre_ob.contains(art.rel_path) {
+      let _ = pre_ob.insert(art.rel_path.clone(), art.clone())
+    }
+  } else if art.rel_path.ends_with(".gprove") and (overwrite or not pre_pr.contains(art.rel_path)) {
+    let _ = pre_pr.insert(art.rel_path.clone(), art.clone())
+  }
+}
+
+/// Walk transitive target dependencies of `tidx` via DFS (`visited` set over
+/// `g.targets[d].dep_indices`)
+/// and partition all upstream `GodelLib` `.grmeta`, `.o`, and `.gprove` artifacts by sandbox
+/// `rel_path`.
+fn collect_transitive_godel_lib_artifacts(
+  g: BzlGraph,
+  tidx: usize,
+  target_outs: Vec<Vec<BzlOutArtifact>>,
+) -> (IndexMap<String, BzlOutArtifact>, IndexMap<String, BzlOutArtifact>, IndexMap<String, BzlOutArtifact>) ! Alloc {
+  let tgts = g.targets.as_slice
+  let n = tgts.len
+  var pre_rm: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  var pre_ob: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  var pre_pr: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  if tidx >= n {
+    return (pre_rm, pre_ob, pre_pr)
+  }
+  var visited: BitColumn<usize> = BitColumn.with_capacity(n)
+  var stack: Vec<usize> = Vec.with_capacity(n)
+  let _ = visited.insert_idx(tidx)
+  tgts[tidx]
+    .dep_indices
+    .for_each(d => if d < n and visited.insert_idx(d) and stack.len < n { stack.push(d) })
+  var fuel: usize = n
+  while stack.len > 0 and fuel > 0
+      decreases fuel {
+    fuel = fuel - 1
+    let Some(cur) = stack.pop else {
+      break
+    }
+    if cur < target_outs.len {
+      target_outs[cur].for_each(art => record_scc_artifact(&pre_rm, &pre_ob, &pre_pr, art, false))
+    }
+    if cur < n {
+      tgts[cur]
+        .dep_indices
+        .for_each(nxt => {
+          if nxt < n and visited.insert_idx(nxt) {
+            if stack.len < n { stack.push(nxt) }
+          }
+        })
+    }
+  }
+  (pre_rm, pre_ob, pre_pr)
+}
+
+/// Partition upstream `GodelLib` artifacts into `(rmeta_map, obj_map, prove_map)` keyed by sandbox
+/// `rel_path`.
+pub fn collect_upstream_scc_artifacts(
+  up_outs: Vec<BzlOutArtifact>,
+) -> (IndexMap<String, BzlOutArtifact>, IndexMap<String, BzlOutArtifact>, IndexMap<String, BzlOutArtifact>) ! Alloc {
+  var pre_rm: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  var pre_ob: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  var pre_pr: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  up_outs.for_each(art => record_scc_artifact(&pre_rm, &pre_ob, &pre_pr, art, true))
+  (pre_rm, pre_ob, pre_pr)
+}
+
+fn scc_prep_hygiene_flags(opts: BzlExecOpts, t: BzlTarget) -> u32 {
+  var fl: u32 = 0
+  if opts.release_mode {
+    fl = fl | 1
+  }
+  if opts.prove_only {
+    fl = fl | 2
+  }
+  if opts.check_only {
+    fl = fl | 4
+  }
+  if t.is_proved {
+    fl = fl | 8
+  }
+  if t.is_unchecked {
+    fl = fl | 16
+  }
+  let sm: u32 = match opts.scc_mode {
+    SccMode.Auto => 0
+    SccMode.ForceOn => 1
+    SccMode.ForceOff => 2
+  }
+  let lm: u32 = opts.lto_mode.to_wire_u8 as u32
+  fl | (sm << 8) | (lm << 12)
+}
+
+@[allow(loop_clone)]
+fn collect_prep_discovered_stats(
+  t: BzlTarget,
+  std_host_paths: Vec<String>,
+) -> Vec<BzlPrepFileStat> ! {IO, Alloc} {
+  var seen: IndexSet<String> = IndexSet.new()
+  var out: Vec<BzlPrepFileStat> = Vec.with_capacity(t.srcs.len +% std_host_paths.len +% 1)
+  for src in t.srcs {
+    let host_p = bzl_join_path(t.pkg_dir, src)
+    if not seen.contains(host_p) {
+      let _ = seen.insert(host_p.clone())
+      if let Some(st) = gmk_stat_meta(host_p.as_bytes) {
+        out.push(BzlPrepFileStat {
+          host_path: host_p,
+          ino: st.ino,
+          size: st.size,
+          mtime_sec: st.mtime_sec,
+          mtime_nsec: st.mtime_nsec,
+        })
+      }
+    }
+  }
+  if not t.main_file.is_empty and
+    not t.main_file.starts_with("//") and not t.main_file.starts_with(":") {
+    let host_p = bzl_join_path(t.pkg_dir, t.main_file)
+    if not seen.contains(host_p) {
+      let _ = seen.insert(host_p.clone())
+      if let Some(st) = gmk_stat_meta(host_p.as_bytes) {
+        out.push(BzlPrepFileStat {
+          host_path: host_p,
+          ino: st.ino,
+          size: st.size,
+          mtime_sec: st.mtime_sec,
+          mtime_nsec: st.mtime_nsec,
+        })
+      }
+    }
+  }
+  for hp in std_host_paths {
+    if not seen.contains(hp) {
+      let _ = seen.insert(hp.clone())
+      if let Some(st) = gmk_stat_meta(hp.as_bytes) {
+        out.push(BzlPrepFileStat {
+          host_path: hp.clone(),
+          ino: st.ino,
+          size: st.size,
+          mtime_sec: st.mtime_sec,
+          mtime_nsec: st.mtime_nsec,
+        })
+      }
+    }
+  }
+  out
+}
+
+/// Prepare the module-SCC graph for Gödel target `tidx`, reusing upstream `GodelLib`
+/// `.grmeta`/`.o`
+/// artifacts and resolving missing transitive `std.*` modules on-demand without staging unused
+/// `std/` files.
+pub fn prepare_godel_target_scc_graph(
+  mut st: BzlServerState,
+  cas_root: String,
+  g: BzlGraph,
+  tidx: usize,
+  target_outs: Vec<Vec<BzlOutArtifact>>,
+  mut target_staged_srcs: Vec<Vec<BzlStagedInput>>,
+  tc_sysroot_inputs: Vec<BzlStagedInput>,
+  salt: String,
+  scc_enabled: bool,
+  opts: BzlExecOpts,
+) -> Result<BzlSccTargetPrep, String> ! {IO, Alloc}
+  requires tidx_ok: tidx < g.targets.as_slice.len
+{
+  let t = g.targets.as_slice[tidx]
+  let spkg = sbx_pkg_dir(t.label)
+  let out_base = out_rel_base(t.label)
+  let (up_outs, up_srcs, _) = collect_dep_artifacts(g, tidx, target_outs, target_staged_srcs)
+  let unchk = t.is_unchecked
+  let prune_to_entry = t.kind is TargetKind.GodelBin or
+    t.kind is TargetKind.GodelTest or t.kind is TargetKind.GodelBench
+  let eff_lto = opts.lto_mode.resolve(opts.release_mode, false)
+  let obj_cfg_tag =
+    scc_obj_cfg_tag(opts.release_mode, unchk, opts.target_os, opts.target_arch, eff_lto)
+  let target_triple_v = opts.target_triple.to_string()
+  let is_proved_elide = t.is_proved and not unchk and (opts.prove_only or opts.release_mode)
+  let hygiene_flags = scc_prep_hygiene_flags(opts, t)
+  let prep_key_opt = if not opts.no_cache {
+    compute_scc_prep_cache_key(
+      t,
+      salt,
+      scc_enabled,
+      hygiene_flags,
+      obj_cfg_tag,
+      is_proved_elide,
+      prune_to_entry,
+      up_srcs,
+      up_outs,
+      tc_sysroot_inputs,
+    )
+  } else {
+    None
+  }
+  if let Some(pkey) = prep_key_opt {
+    if let Some((cached_own, cached_scc_g)) = load_cached_scc_prep(cas_root, pkey) {
+      if tidx < target_staged_srcs.len {
+        var propagated: Vec<BzlStagedInput> = Vec.new()
+        @[allow(loop_clone)]
+        up_srcs.for_each(u => push_staged_uniq(&propagated, u.clone()))
+        @[allow(loop_clone)]
+        cached_own.for_each(o => push_staged_uniq(&propagated, o.clone()))
+        target_staged_srcs[tidx] = propagated
+      }
+      let (pre_rmetas, pre_objs, pre_proves) =
+        collect_transitive_godel_lib_artifacts(g, tidx, target_outs)
+      return Ok(BzlSccTargetPrep {
+        scc_g: cached_scc_g,
+        out_base,
+        target_triple: target_triple_v,
+        unchk,
+        prune_to_entry,
+        pre_rmetas,
+        pre_objs,
+        pre_proves,
+      })
+    }
+  }
+  let (own_srcs, sbx_srcs) =
+    stage_target_own_srcs(&st, cas_root, g, tidx, spkg, up_outs, up_srcs, &target_staged_srcs)?
+  let main_f = t.main_file
+  let entry_gl = if t.kind is TargetKind.GodelLib {
+    if sbx_srcs.len > 0 {
+      sbx_srcs[0].clone()
+    } else {
+      let lbl = t.label.format
+      return Err(String {
+        bytes: format(f"{lbl}: godel_lib requires at least one .gl file in srcs"),
+      })
+    }
+  } else if not main_f.is_empty {
+    bzl_join_path(spkg, main_f)
+  } else if sbx_srcs.len > 0 {
+    sbx_srcs[0].clone()
+  } else {
+    let lbl = t.label.format
+    return Err(String { bytes: format(f"{lbl}: requires srcs or main") })
+  }
+  var all_gl: Vec<BzlStagedInput> = Vec.new()
+  up_srcs.for_each(u => push_staged_uniq(&all_gl, u.clone()))
+  own_srcs.for_each(o => push_staged_uniq(&all_gl, o.clone()))
+  up_outs.for_each(a => {
+    if bzl_is_gl_rel(a.rel_path) {
+      push_staged_uniq(
+        &all_gl,
+        { rel_path: a.rel_path.clone(), digest: a.digest, is_exec: a.is_exec },
+      )
+    }
+  })
+  let std_discovered = st.stage_missing_std_deps_tracked(cas_root, &all_gl, tc_sysroot_inputs)
+  let own_rels: Vec<String> = own_srcs.map(s => s.rel_path.clone()).to_vec
+  let scc_g = bzl_build_module_scc_graph_ex(
+    cas_root,
+    all_gl,
+    tc_sysroot_inputs,
+    entry_gl,
+    prune_to_entry,
+    obj_cfg_tag,
+    own_rels,
+    is_proved_elide,
+  )
+  if let Some(pkey) = prep_key_opt {
+    let disc_stats = collect_prep_discovered_stats(t, std_discovered)
+    save_cached_scc_prep(cas_root, pkey, own_srcs, scc_g, disc_stats)
+  }
+  let (pre_rmetas, pre_objs, pre_proves) =
+    collect_transitive_godel_lib_artifacts(g, tidx, target_outs)
+  Ok(BzlSccTargetPrep {
+    scc_g,
+    out_base,
+    target_triple: target_triple_v,
+    unchk,
+    prune_to_entry,
+    pre_rmetas,
+    pre_objs,
+    pre_proves,
+  })
+}
+
+/// Construct a `BzlExecSummary` snapshotting current wave counters and logs.
+fn make_exec_summary(
+  ws: BzlWaveRunState,
+  ok: bool,
+  tested_count: usize,
+  test_cached_count: usize,
+  own primary_out_path: String,
+) -> BzlExecSummary ! Alloc {
+  BzlExecSummary {
+    ok,
+    built_count: ws.built_count,
+    cached_count: ws.cached_count,
+    remote_count: ws.remote_count,
+    tested_count,
+    test_cached_count,
+    primary_out_path,
+    stdout_buf: ws.out_log.clone(),
+    stderr_buf: ws.err_log.clone(),
+  }
+}
+
+test "build_scc_link_action emits deterministic deduplicated link-objs args and outputs" {
+  var d0: [u8; 32] = [0; 32]
+  d0[0] = 1
+  var d1: [u8; 32] = [0; 32]
+  d1[0] = 2
+  var objs: Vec<BzlOutArtifact?> = Vec.new()
+  objs.push(Some({ rel_path: "scc/a.o".to_string(), digest: d0, is_exec: false }))
+  objs.push(None)
+  objs.push(Some({ rel_path: "scc/a.o".to_string(), digest: d0, is_exec: false }))
+  objs.push(Some({ rel_path: "scc/b.o".to_string(), digest: d1, is_exec: false }))
+  let spec = build_scc_link_action(
+    objs,
+    "gmk.main".to_string(),
+    true,
+    LtoMode.Disabled,
+    "aarch64-linux".to_string(),
+    "out/gmk/gmk".to_string(),
+    "salt".to_string(),
+  )
+  assert_eq(spec.program, "$GODEL".to_string())
+  assert_eq(spec.inputs.len, 2)
+  assert_eq(spec.output_paths.len, 1)
+  assert_eq(spec.output_paths[0], "out/gmk/gmk".to_string())
+  assert_eq(spec.args[0], "link-objs".to_string())
+}
+
+test "wave result accounting counts failed actions and subsequent completed wave results" {
+  let opts = BzlExecOpts { remote_ep: String.new(), remote_token: String.new(), .. }
+  var ws = BzlWaveRunState.new(String.new(), opts)
+  let lbl = BzlLabel.new("".to_string(), "app".to_string(), "gen".to_string())
+  var objs: Vec<BzlOutArtifact?> = Vec.new()
+  objs.push(None)
+  objs.push(None)
+  var res: Vec<BzlActionResult> = Vec.new()
+  res.push({
+    status: 1,
+    cached: false,
+    remote_exec: false,
+    outputs: Vec.new(),
+    stdout: Vec.new(),
+    stderr: format(f"genrule failed\n"),
+  })
+  res.push({
+    status: 0,
+    cached: true,
+    remote_exec: false,
+    outputs: Vec.new(),
+    stdout: Vec.new(),
+    stderr: Vec.new(),
+  })
+  var any_b = false
+  var any_r = false
+  let ok = apply_scc_wave_results(
+    &ws,
+    lbl,
+    "compile-scc",
+    2,
+    (0..2).to_vec,
+    res,
+    &objs,
+    &any_b,
+    &any_r,
+  )
+  assert_eq(ok, false)
+  assert_eq(ws.built_count, 1)
+  assert_eq(ws.cached_count, 1)
+  assert_eq(any_b, true)
+  let sum = make_exec_summary(ws, false, 0, 0, String.new())
+  assert_eq(sum.total_actions, 2)
+  assert_eq(sum.total_cached_actions, 1)
+  assert_eq(sum.total_executed_actions, 1)
+  assert_eq(
+    sum.format_gmk_summary(250),
+    "[gbuild] 2 actions (1 cached, 1 executed) in 0.25s\n".to_string(),
+  )
+}
+
+test "collect_transitive_godel_lib_artifacts walks C -> A -> B and collects grandparent artifacts" {
+  let mk_t = (nm: str, deps: Vec<usize>) => {
+    BzlTarget {
+      label: BzlLabel.new("".to_string(), "".to_string(), nm.to_string()),
+      pkg_dir: ".".to_string(),
+      kind: TargetKind.GodelLib,
+      vis: TargetVisibility.Public,
+      spec: TargetSpec.Filegroup,
+      srcs: Vec.new(),
+      deps_raw: Vec.new(),
+      data_tools: Vec.new(),
+      def_digest: [0; 32],
+      dep_indices: deps,
+    }
+  }
+  var tgts: Vec<BzlTarget> = Vec.new()
+  tgts.push(mk_t("b", Vec.new()))
+  tgts.push(mk_t("a", Vec.new().push(0 as usize)))
+  tgts.push(mk_t("c", Vec.new().push(1 as usize)))
+  let g = BzlGraph.from_vecs(
+    ".".to_string(),
+    BzlWorkspaceCfg.empty(),
+    tgts,
+    Vec.new(),
+    Vec.new().push(2 as usize),
+    Vec.new(),
+    Vec.new(),
+  )
+  var b_outs: Vec<BzlOutArtifact> = Vec.new()
+  b_outs.push({ rel_path: "out/__scc/b_111.grmeta".to_string(), digest: [1; 32], is_exec: false })
+  b_outs.push({ rel_path: "out/__scc/b_111.dbg.o".to_string(), digest: [2; 32], is_exec: false })
+  var a_outs: Vec<BzlOutArtifact> = Vec.new()
+  a_outs.push({ rel_path: "out/__scc/a_222.grmeta".to_string(), digest: [3; 32], is_exec: false })
+  a_outs.push({ rel_path: "out/__scc/a_222.dbg.o".to_string(), digest: [4; 32], is_exec: false })
+  var all_outs: Vec<Vec<BzlOutArtifact>> = Vec.new()
+  all_outs.push(b_outs)
+  all_outs.push(a_outs)
+  all_outs.push(Vec.new())
+  let (rm, ob, _) = collect_transitive_godel_lib_artifacts(g, 2, all_outs)
+  assert rm.contains("out/__scc/b_111.grmeta")
+  assert ob.contains("out/__scc/b_111.dbg.o")
+  assert rm.contains("out/__scc/a_222.grmeta")
+  assert ob.contains("out/__scc/a_222.dbg.o")
+  let (up_rm, up_ob, up_pr) = collect_upstream_scc_artifacts(all_outs[0])
+  assert up_rm.contains("out/__scc/b_111.grmeta")
+  assert up_ob.contains("out/__scc/b_111.dbg.o")
+  assert_eq(up_pr.len, 0)
+}

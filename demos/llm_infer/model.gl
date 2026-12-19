@@ -1,0 +1,794 @@
+//! Llama-2-style transformer model config, BPE tokenizer, KV-cache `RunState`,
+//! zero-copy `.gllm` weight loader, and autoregressive forward pass.
+module demos.llm_infer.model
+import std.float.{FiniteF64, Float32.is_finite, Float32.qnan_bits}
+import std.math.{Math.cos, Math.sqrt}
+import std.rand.{Rng, Rng.from_seed, Rng.next_f64}
+import std.simd_vec.{axpy_f32, axpy_f32_neon, dot_f32, dot_f32_neon}
+import std.slice
+import std.task.{Task}
+import std.text
+import std.vec
+import std.wire.{LeU32.from_le, Wire.read_le32, Wire.write_le32}
+import demos.llm_infer.kernels.{
+  argmax_f32_lawful,
+  f32_to_f64,
+  f64_of_usize,
+  f64_to_f32,
+  matvec_f32_neon,
+  matvec_f32_par,
+  matvec_f32_scalar,
+  rmsnorm_f32,
+  rope_apply_f32,
+  sample_f32,
+  silu_mul_f32,
+  slice_all_finite_f32,
+  softmax_f32,
+  to_finite_f64,
+}
+import demos.llm_infer.spec.{
+  GLLM_HDR_SIZE,
+  ModelHeader,
+  ModelHeader.dim_le,
+  ModelHeader.hidden_dim_le,
+  ModelHeader.is_valid,
+  ModelHeader.make,
+  ModelHeader.max_seq_len_le,
+  ModelHeader.n_heads_le,
+  ModelHeader.n_layers_le,
+  ModelHeader.read_at,
+  ModelHeader.vocab_size_le,
+  kv_cache_offset,
+}
+
+// 1. Execution Mode Constants & Model Configuration
+pub const MODE_SCALAR: u8 = 0
+pub const MODE_NEON: u8 = 1
+pub const MODE_NEON_PAR: u8 = 2
+
+pub struct ModelConfig {
+  dim: usize
+  hidden_dim: usize
+  n_layers: usize
+  n_heads: usize
+  head_dim: usize
+  vocab_size: usize
+  max_seq_len: usize
+} deriving(Eq)
+
+impl ModelConfig {
+  pub fn from_header(h: ModelHeader) -> ModelConfig? {
+    if not ModelHeader.is_valid(h) {
+      return None
+    }
+    let d = LeU32.from_le(ModelHeader.dim_le(h)) as usize
+    let hd = LeU32.from_le(ModelHeader.hidden_dim_le(h)) as usize
+    let nl = LeU32.from_le(ModelHeader.n_layers_le(h)) as usize
+    let nh = LeU32.from_le(ModelHeader.n_heads_le(h)) as usize
+    let vs = LeU32.from_le(ModelHeader.vocab_size_le(h)) as usize
+    let ms = LeU32.from_le(ModelHeader.max_seq_len_le(h)) as usize
+    Some({
+      dim: d,
+      hidden_dim: hd,
+      n_layers: nl,
+      n_heads: nh,
+      head_dim: d / nh,
+      vocab_size: vs,
+      max_seq_len: ms,
+    })
+  }
+
+  pub fn to_header(self) -> ModelHeader {
+    ModelHeader.make(
+      self.dim as% u32,
+      self.hidden_dim as% u32,
+      self.n_layers as% u32,
+      self.n_heads as% u32,
+      self.vocab_size as% u32,
+      self.max_seq_len as% u32,
+    )
+  }
+
+  /// Total number of `f32` weight scalars in a Llama-2 model of configuration `c`.
+  pub fn weight_count(self) -> usize {
+    let emb = self.vocab_size * self.dim
+    let rms_l = self.n_layers * self.dim
+    let qkvo = 4 * self.n_layers * self.dim * self.dim
+    let ffn = 3 * self.n_layers * self.hidden_dim * self.dim
+    emb + rms_l + qkvo + rms_l + ffn + self.dim + emb
+  }
+
+  /// Approximate floating-point operations (2 * MACs) per single-token forward step.
+  pub fn flops_per_token(self) -> u64 {
+    let qkvo_macs = 4 * self.n_layers * self.dim * self.dim as u64
+    let ffn_macs = 3 * self.n_layers * self.hidden_dim * self.dim as u64
+    let cls_macs = self.vocab_size * self.dim as u64
+    (qkvo_macs + ffn_macs + cls_macs) * 2
+  }
+}
+
+// 2. Clean 128-Token Byte-Pair Encoding (BPE) Tokenizer
+pub struct BpeMerge {
+  left: usize
+  right: usize
+  merged: usize
+} deriving(Eq)
+
+pub struct BpeTokenizer {
+  merges: Vec<BpeMerge>
+}
+
+/// Base byte -> token ID (`0` = `'\n'`, `1..95` = printable ASCII `32..126`, `96` = fallback).
+fn bpe_byte_to_id(b: u8) -> usize {
+  if b == 10 { 0 } else if b >= 32 and b <= 126 { b - 31 as usize } else { 96 }
+}
+
+fn bpe_id_to_byte(id: usize) -> u8 {
+  if id == 0 { 10 } else if id >= 1 and id <= 95 { id + 31 as% u8 } else { b'?' }
+}
+
+fn bpe_char_id(c: u8) -> usize = bpe_byte_to_id(c)
+
+impl BpeTokenizer {
+  /// Build the default 128-token BPE tokenizer (96 base ASCII tokens + 31 BPE merges).
+  pub fn default() -> BpeTokenizer ! Alloc {
+    var ms: Vec<BpeMerge> = Vec.with_capacity(31)
+    let c_g = bpe_char_id(b'g')
+    let c_o = bpe_char_id(b'o')
+    let c_d = bpe_char_id(b'd')
+    let c_e = bpe_char_id(b'e')
+    let c_l = bpe_char_id(b'l')
+    let c_n = bpe_char_id(b'n')
+    let c_a = bpe_char_id(b'a')
+    let c_z = bpe_char_id(b'z')
+    let c_r = bpe_char_id(b'r')
+    let c_t = bpe_char_id(b't')
+    let c_h = bpe_char_id(b'h')
+    let c_i = bpe_char_id(b'i')
+    let c_f = bpe_char_id(b'f')
+    let c_v = bpe_char_id(b'v')
+    let c_s = bpe_char_id(b's')
+    let c_m = bpe_char_id(b'm')
+    let c_sp = bpe_char_id(b' ')
+    ms.push({ left: c_t, right: c_h, merged: 97 })
+    ms.push({ left: c_h, right: c_e, merged: 98 })
+    ms.push({ left: c_i, right: c_n, merged: 99 })
+    ms.push({ left: c_e, right: c_r, merged: 100 })
+    ms.push({ left: c_a, right: c_n, merged: 101 })
+    ms.push({ left: c_o, right: c_n, merged: 102 })
+    ms.push({ left: c_g, right: c_o, merged: 103 })
+    ms.push({ left: c_d, right: c_e, merged: 104 })
+    ms.push({ left: c_n, right: c_e, merged: 105 })
+    ms.push({ left: c_z, right: c_e, merged: 106 })
+    ms.push({ left: c_r, right: c_o, merged: 107 })
+    ms.push({ left: c_n, right: c_a, merged: 108 })
+    ms.push({ left: c_v, right: c_e, merged: 109 })
+    ms.push({ left: c_f, right: c_i, merged: 110 })
+    ms.push({ left: c_e, right: c_d, merged: 111 })
+    ms.push({ left: 97, right: c_e, merged: 112 })
+    ms.push({ left: 103, right: 104, merged: 113 })
+    ms.push({ left: 113, right: c_l, merged: 114 })
+    ms.push({ left: 105, right: 102, merged: 115 })
+    ms.push({ left: 106, right: 107, merged: 116 })
+    ms.push({ left: 108, right: c_n, merged: 117 })
+    ms.push({ left: 109, right: c_r, merged: 118 })
+    ms.push({ left: 118, right: c_i, merged: 119 })
+    ms.push({ left: 110, right: 111, merged: 120 })
+    ms.push({ left: 119, right: 120, merged: 121 })
+    ms.push({ left: c_f, right: 100, merged: 122 })
+    ms.push({ left: 99, right: 122, merged: 123 })
+    ms.push({ left: c_s, right: c_i, merged: 124 })
+    ms.push({ left: c_m, right: c_d, merged: 125 })
+    ms.push({ left: 124, right: 125, merged: 126 })
+    ms.push({ left: c_sp, right: 114, merged: 127 })
+    { merges: ms }
+  }
+
+  /// Encode UTF-8/ASCII bytes into BPE token IDs using greedy priority-ordered merges.
+  pub fn encode(tok: BpeTokenizer, text: Slice<u8>) -> Vec<usize> ! Alloc {
+    var ids: Vec<usize> = Vec.with_capacity(text.len)
+    for elem in text { ids.push(bpe_byte_to_id(elem)) }
+    for m_idx in 0..tok.merges.len {
+      let m = tok.merges[m_idx]
+      if ids.len >= 2 {
+        var next: Vec<usize> = Vec.with_capacity(ids.len)
+        var i: usize = 0
+        while i < ids.len
+            decreases ids.len - i {
+          if i + 1 < ids.len and ids[i] == m.left and ids[i + 1] == m.right {
+            next.push(m.merged)
+            i = i + 2
+          } else {
+            next.push(ids[i])
+            i = i + 1
+          }
+        }
+        ids = next
+      }
+    }
+    ids
+  }
+
+  /// Decode BPE token IDs back to exact UTF-8/ASCII bytes.
+  pub fn decode(self, ids: Slice<usize>) -> Vec<u8> ! Alloc {
+    var out: Vec<u8> = Vec.with_capacity(ids.len * 4)
+    for id in ids { bpe_expand_token(self, id, &out) }
+    out
+  }
+}
+
+/// Iteratively expand one BPE token ID into output bytes (zero recursion, bounded stack).
+fn bpe_expand_token(tok: BpeTokenizer, id: usize, mut out: Vec<u8>) ! Alloc {
+  var stack: [usize; 32] = [0; 32]
+  var sp: usize = 1
+  stack[0] = id
+  var steps: usize = 0
+  while sp > 0 and steps < 64
+      decreases 64 - steps {
+    sp = sp - 1
+    let cur = stack[sp]
+    if cur <= 96 {
+      out.push(bpe_id_to_byte(cur))
+    } else {
+      let m_idx = cur - 97
+      if m_idx < tok.merges.len and sp + 2 <= 32 {
+        let m = tok.merges[m_idx]
+        stack[sp] = m.right
+        stack[sp + 1] = m.left
+        sp = sp + 2
+      } else {
+        out.push(b'?')
+      }
+    }
+    steps = steps + 1
+  }
+}
+
+// 3. Transformer Weights, Flat KV-Cache RunState & `.gllm` Binary Codec
+pub struct TransformerWeights {
+  tok_emb: Vec<f32>
+  rms_att: Vec<f32>
+  wq: Vec<f32>
+  wk: Vec<f32>
+  wv: Vec<f32>
+  wo: Vec<f32>
+  rms_ffn: Vec<f32>
+  w1: Vec<f32>
+  w2: Vec<f32>
+  w3: Vec<f32>
+  rms_final: Vec<f32>
+  w_cls: Vec<f32>
+}
+
+pub struct RunState {
+  x: Vec<f32>
+  xb: Vec<f32>
+  xb2: Vec<f32>
+  q: Vec<f32>
+  k: Vec<f32>
+  v: Vec<f32>
+  att: Vec<f32>
+  hb: Vec<f32>
+  hb2: Vec<f32>
+  logits: Vec<f32>
+  key_cache: Vec<f32>
+  val_cache: Vec<f32>
+  row_io: Vec<u64>
+}
+
+impl RunState {
+  /// Pre-allocate all inference scratch buffers and flat KV-cache (zero per-token allocs).
+  pub fn new(c: ModelConfig) -> RunState ! Alloc {
+    let kv_len = c.n_layers * c.max_seq_len * c.dim
+    let max_rows0 = if c.hidden_dim > c.dim { c.hidden_dim } else { c.dim }
+    let max_rows = if c.vocab_size > max_rows0 { c.vocab_size } else { max_rows0 }
+    {
+      x: Vec.filled(c.dim, 0.0),
+      xb: Vec.filled(c.dim, 0.0),
+      xb2: Vec.filled(c.dim, 0.0),
+      q: Vec.filled(c.dim, 0.0),
+      k: Vec.filled(c.dim, 0.0),
+      v: Vec.filled(c.dim, 0.0),
+      att: Vec.filled(c.n_heads * c.max_seq_len, 0.0),
+      hb: Vec.filled(c.hidden_dim, 0.0),
+      hb2: Vec.filled(c.hidden_dim, 0.0),
+      logits: Vec.filled(c.vocab_size, 0.0),
+      key_cache: Vec.filled(kv_len, 0.0),
+      val_cache: Vec.filled(kv_len, 0.0),
+      row_io: Vec.filled(max_rows, 0),
+    }
+  }
+
+  /// Zero the KV-cache between independent inference runs.
+  pub fn reset_cache(mut self) -> Unit {
+    for i in 0..self.key_cache.len {
+      self.key_cache[i] = 0.0
+      self.val_cache[i] = 0.0
+    }
+  }
+}
+
+/// Deterministic uniform `f32` in `[-scale, +scale)` from `Xoshiro256++`.
+fn rand_weight_f32(mut rng: Rng, scale: f64) -> f32 {
+  let u = Rng.next_f64(&rng)
+  f64_to_f32((u * 2.0 - 1.0) * scale)
+}
+
+pub fn fill_rand_f32(n: usize, scale: f64, mut rng: Rng) -> Vec<f32> ! Alloc {
+  var out: Vec<f32> = Vec.with_capacity(n)
+  for _ in 0..n { out.push(rand_weight_f32(&rng, scale)) }
+  out
+}
+
+/// Procedurally initialize a deterministic, finite Llama-2 transformer whose weights
+/// combine dense Xavier-scaled `Xoshiro256++` attention/FFN projections with structured
+/// next-token transition embeddings (zero external weight downloads required!).
+pub fn init_procedural_model(c: ModelConfig, seed: u64) -> TransformerWeights ! Alloc {
+  var rng = Rng.from_seed(seed)
+  let inv_sq_d = 1.0 / Math.sqrt(to_finite_f64(f64_of_usize(c.dim), 1.0))
+  let inv_sq_h = 1.0 / Math.sqrt(to_finite_f64(f64_of_usize(c.hidden_dim), 1.0))
+  let att_scale = 0.25 * inv_sq_d
+  let ffn_scale = 0.20 * inv_sq_h
+  var tok_emb = Vec.filled(c.vocab_size * c.dim, 0.0)
+  var w_cls = Vec.filled(c.vocab_size * c.dim, 0.0)
+  for t in 0..c.vocab_size {
+    let tf = f64_of_usize(t + 1)
+    let next_t = (t + 1) % c.vocab_size
+    for d in 0..c.dim {
+      let df = f64_of_usize(d + 1)
+      let ang: FiniteF64 = to_finite_f64(tf * df * 0.137, 0.0)
+      let emb_v = f64_to_f32(Math.cos(ang) * 0.5)
+      tok_emb[t * c.dim + d] = emb_v
+      w_cls[next_t * c.dim + d] =
+        f64_to_f32(f32_to_f64(emb_v) * 0.8 + (Rng.next_f64(&rng) - 0.5) * 0.1)
+    }
+  }
+  {
+    tok_emb,
+    rms_att: Vec.filled(c.n_layers * c.dim, 1.0),
+    wq: fill_rand_f32(c.n_layers * c.dim * c.dim, att_scale, &rng),
+    wk: fill_rand_f32(c.n_layers * c.dim * c.dim, att_scale, &rng),
+    wv: fill_rand_f32(c.n_layers * c.dim * c.dim, att_scale, &rng),
+    wo: fill_rand_f32(c.n_layers * c.dim * c.dim, att_scale, &rng),
+    rms_ffn: Vec.filled(c.n_layers * c.dim, 1.0),
+    w1: fill_rand_f32(c.n_layers * c.hidden_dim * c.dim, ffn_scale, &rng),
+    w2: fill_rand_f32(c.n_layers * c.dim * c.hidden_dim, ffn_scale, &rng),
+    w3: fill_rand_f32(c.n_layers * c.hidden_dim * c.dim, ffn_scale, &rng),
+    rms_final: Vec.filled(c.dim, 1.0),
+    w_cls,
+  }
+}
+
+/// Append a `Slice f32` tensor to a binary `.gllm` byte buffer in LE IEEE-754 order.
+fn push_f32_slice_le(mut buf: Vec<u8>, xs: Slice<f32>) ! Alloc {
+  var tmp: [u8; 4] = [0; 4]
+  for elem in xs {
+    Wire.write_le32(&tmp[..], 0, f32.bits(elem))
+    buf.extend_from_slice(tmp)
+  }
+}
+
+/// Read `count` finite `f32` weights from `buf` at `*off` into `out`, rejecting any `NaN`/`Inf`
+/// weight!
+fn read_f32_into_checked(
+  buf: Slice<u8>,
+  mut off: usize,
+  count: usize,
+  mut out: Vec<f32>,
+) -> bool ! Alloc {
+  if count * 4 > buf.len - off {
+    return false
+  }
+  for _ in 0..count {
+    let bits = Wire.read_le32(buf, off)
+    let v = f32.of_bits(bits)
+    if not Float32.is_finite(v) {
+      return false
+    }
+    out.push(v)
+    off = off + 4
+  }
+  true
+}
+
+/// Serialize `(cfg, weights)` into a `.gllm` binary buffer (`@[repr(C)] ModelHeader` + LE `f32`s).
+pub fn save_gllm_bytes(c: ModelConfig, w: TransformerWeights) -> Vec<u8> ! Alloc {
+  let total_w = ModelConfig.weight_count(c)
+  let total_bytes = GLLM_HDR_SIZE + 4 * total_w
+  var buf: Vec<u8> = Vec.with_capacity(total_bytes)
+  var hbytes: [u8; 32] = [0; 32]
+  let hdr = ModelConfig.to_header(c)
+  hdr.write_at(&hbytes[..], 0)
+  buf.extend_from_slice(hbytes)
+  push_f32_slice_le(&buf, w.tok_emb)
+  push_f32_slice_le(&buf, w.rms_att)
+  push_f32_slice_le(&buf, w.wq)
+  push_f32_slice_le(&buf, w.wk)
+  push_f32_slice_le(&buf, w.wv)
+  push_f32_slice_le(&buf, w.wo)
+  push_f32_slice_le(&buf, w.rms_ffn)
+  push_f32_slice_le(&buf, w.w1)
+  push_f32_slice_le(&buf, w.w2)
+  push_f32_slice_le(&buf, w.w3)
+  push_f32_slice_le(&buf, w.rms_final)
+  push_f32_slice_le(&buf, w.w_cls)
+  buf
+}
+
+impl TransformerWeights {
+  /// Construct an empty `TransformerWeights` container (zero allocations).
+  pub fn empty() -> TransformerWeights {
+    {
+      tok_emb: Vec.new(),
+      rms_att: Vec.new(),
+      wq: Vec.new(),
+      wk: Vec.new(),
+      wv: Vec.new(),
+      wo: Vec.new(),
+      rms_ffn: Vec.new(),
+      w1: Vec.new(),
+      w2: Vec.new(),
+      w3: Vec.new(),
+      rms_final: Vec.new(),
+      w_cls: Vec.new(),
+    }
+  }
+}
+
+/// Zero-copy `.gllm` header validation & finiteness-checked binary weight loader.
+/// Rejects bad magic, invalid dimensions, truncated buffers, and any `NaN`/`Inf` weight!
+pub fn load_gllm_into(buf: Slice<u8>, mut w: TransformerWeights) -> ModelConfig? ! Alloc {
+  if buf.len < GLLM_HDR_SIZE {
+    return None
+  }
+  let hdr = ModelHeader.read_at(buf, 0)
+  let c = ModelConfig.from_header(hdr)?
+  let total_w = ModelConfig.weight_count(c)
+  if buf.len != GLLM_HDR_SIZE + 4 * total_w {
+    return None
+  }
+  var off: usize = GLLM_HDR_SIZE
+  w.tok_emb.truncate(0)
+  w.rms_att.truncate(0)
+  w.wq.truncate(0)
+  w.wk.truncate(0)
+  w.wv.truncate(0)
+  w.wo.truncate(0)
+  w.rms_ffn.truncate(0)
+  w.w1.truncate(0)
+  w.w2.truncate(0)
+  w.w3.truncate(0)
+  w.rms_final.truncate(0)
+  w.w_cls.truncate(0)
+  if not read_f32_into_checked(buf, &off, c.vocab_size * c.dim, &w.tok_emb) {
+    return None
+  }
+  if not read_f32_into_checked(buf, &off, c.n_layers * c.dim, &w.rms_att) {
+    return None
+  }
+  if not read_f32_into_checked(buf, &off, c.n_layers * c.dim * c.dim, &w.wq) {
+    return None
+  }
+  if not read_f32_into_checked(buf, &off, c.n_layers * c.dim * c.dim, &w.wk) {
+    return None
+  }
+  if not read_f32_into_checked(buf, &off, c.n_layers * c.dim * c.dim, &w.wv) {
+    return None
+  }
+  if not read_f32_into_checked(buf, &off, c.n_layers * c.dim * c.dim, &w.wo) {
+    return None
+  }
+  if not read_f32_into_checked(buf, &off, c.n_layers * c.dim, &w.rms_ffn) {
+    return None
+  }
+  if not read_f32_into_checked(buf, &off, c.n_layers * c.hidden_dim * c.dim, &w.w1) {
+    return None
+  }
+  if not read_f32_into_checked(buf, &off, c.n_layers * c.dim * c.hidden_dim, &w.w2) {
+    return None
+  }
+  if not read_f32_into_checked(buf, &off, c.n_layers * c.hidden_dim * c.dim, &w.w3) {
+    return None
+  }
+  if not read_f32_into_checked(buf, &off, c.dim, &w.rms_final) {
+    return None
+  }
+  if not read_f32_into_checked(buf, &off, c.vocab_size * c.dim, &w.w_cls) {
+    return None
+  }
+  Some(c)
+}
+
+// 4. Llama-2 Transformer Forward Pass & Autoregressive Generation
+fn dispatch_matvec(
+  mode: u8,
+  w: Slice<f32>,
+  x: Slice<f32>,
+  mut out: Slice<f32>,
+  mut row_io: Slice<u64>,
+) -> Unit ! {Task, FFI} {
+  if mode == MODE_SCALAR {
+    matvec_f32_scalar(w, x, &out)
+  } else if mode == MODE_NEON {
+    matvec_f32_neon(w, x, &out)
+  } else {
+    matvec_f32_par(w, x, &out, &row_io)
+  }
+}
+
+/// Effect-polymorphic Llama-2 transformer forward step at `(token, pos)`, updating KV-cache and
+/// `st.logits`.
+inline fn forward_step_with(
+  c: ModelConfig,
+  w: TransformerWeights,
+  mut st: RunState,
+  token: usize,
+  pos: usize,
+  use_neon: bool,
+  mv: Slice<f32> -> Slice<f32> -> (mut out: Slice<f32>) -> (mut row_io: Slice<u64>) -> Unit ! e,
+) -> Unit ! e {
+  if token >= c.vocab_size or pos >= c.max_seq_len {
+    return ()
+  }
+  let dim = c.dim
+  let hdim = c.hidden_dim
+  let hd = c.head_dim
+  let inv_sqrt_hd: f64 = 1.0 / Math.sqrt(to_finite_f64(f64_of_usize(hd), 1.0))
+  let emb_off = token * dim
+  for i in 0..dim {
+    st.x[i] = w.tok_emb[emb_off + i]
+  }
+  for l in 0..c.n_layers {
+    let l_dim = l * dim
+    let l_dd = l * dim * dim
+    let l_hd = l * hdim * dim
+    rmsnorm_f32(st.x, w.rms_att[l_dim..l_dim + dim], 1.0e-5, use_neon, &st.xb[..])
+    mv(w.wq[l_dd..l_dd + dim * dim], st.xb, &st.q[..], &st.row_io[..])
+    mv(w.wk[l_dd..l_dd + dim * dim], st.xb, &st.k[..], &st.row_io[..])
+    mv(w.wv[l_dd..l_dd + dim * dim], st.xb, &st.v[..], &st.row_io[..])
+    rope_apply_f32(&st.q[..], c.n_heads, hd, pos)
+    rope_apply_f32(&st.k[..], c.n_heads, hd, pos)
+    let kv_pos_off = kv_cache_offset(l, pos, 0, 0, c.n_layers, c.max_seq_len, c.n_heads, hd)
+    for i in 0..dim {
+      st.key_cache[kv_pos_off + i] = st.k[i]
+      st.val_cache[kv_pos_off + i] = st.v[i]
+    }
+    for i in 0..dim {
+      st.xb[i] = 0.0
+    }
+    for h in 0..c.n_heads {
+      let q_off = h * hd
+      let att_off = h * c.max_seq_len
+      for t in 0..pos + 1 {
+        let k_off = kv_cache_offset(l, t, h, 0, c.n_layers, c.max_seq_len, c.n_heads, hd)
+        let score_f32: f32 = {
+          if use_neon {
+            dot_f32_neon(st.q[q_off..q_off + hd], st.key_cache[k_off..k_off + hd])
+          } else {
+            dot_f32(st.q[q_off..q_off + hd], st.key_cache[k_off..k_off + hd])
+          }
+        }
+        st.att[att_off + t] = f64_to_f32(f32_to_f64(score_f32) * inv_sqrt_hd)
+      }
+      softmax_f32(&st.att[att_off..att_off + pos + 1], pos + 1)
+      for t in 0..pos + 1 {
+        let v_off = kv_cache_offset(l, t, h, 0, c.n_layers, c.max_seq_len, c.n_heads, hd)
+        let a_w = st.att[att_off + t]
+        if use_neon {
+          axpy_f32_neon(a_w, st.val_cache[v_off..v_off + hd], &st.xb[q_off..q_off + hd])
+        } else {
+          axpy_f32(a_w, st.val_cache[v_off..v_off + hd], &st.xb[q_off..q_off + hd])
+        }
+      }
+    }
+    mv(w.wo[l_dd..l_dd + dim * dim], st.xb, &st.xb2[..], &st.row_io[..])
+    for i in 0..dim {
+      st.x[i] = st.x[i] + st.xb2[i]
+    }
+    rmsnorm_f32(st.x, w.rms_ffn[l_dim..l_dim + dim], 1.0e-5, use_neon, &st.xb[..])
+    mv(w.w1[l_hd..l_hd + hdim * dim], st.xb, &st.hb[..], &st.row_io[..])
+    mv(w.w3[l_hd..l_hd + hdim * dim], st.xb, &st.hb2[..], &st.row_io[..])
+    silu_mul_f32(&st.hb[..], st.hb2)
+    mv(w.w2[l_hd..l_hd + dim * hdim], st.hb, &st.xb2[..], &st.row_io[..])
+    for i in 0..dim {
+      st.x[i] = st.x[i] + st.xb2[i]
+    }
+  }
+  rmsnorm_f32(st.x, w.rms_final, 1.0e-5, use_neon, &st.xb[..])
+  mv(w.w_cls, st.xb, &st.logits[..], &st.row_io[..])
+}
+
+/// Pure single-threaded Llama-2 forward step (scalar or NEON, zero `! Task` effect).
+fn forward_step_seq(
+  c: ModelConfig,
+  w: TransformerWeights,
+  mut st: RunState,
+  token: usize,
+  pos: usize,
+  use_neon: bool,
+) -> Unit ! FFI {
+  if use_neon {
+    forward_step_with(
+      c,
+      w,
+      &st,
+      token,
+      pos,
+      true,
+      (wm, xm, mut om: Slice<f32>, mut _r: Slice<u64>) => matvec_f32_neon(wm, xm, &om),
+    )
+  } else {
+    forward_step_with(
+      c,
+      w,
+      &st,
+      token,
+      pos,
+      false,
+      (wm, xm, mut om: Slice<f32>, mut _r: Slice<u64>) => matvec_f32_scalar(wm, xm, &om),
+    )
+  }
+}
+
+/// Full Llama-2 forward step supporting scalar, NEON, and multicore `Task.par_for_mut`.
+fn forward_step(
+  c: ModelConfig,
+  w: TransformerWeights,
+  mut st: RunState,
+  token: usize,
+  pos: usize,
+  mode: u8,
+) -> Unit ! {Task, FFI} {
+  forward_step_with(
+    c,
+    w,
+    &st,
+    token,
+    pos,
+    mode != MODE_SCALAR,
+    (wm, xm, mut om: Slice<f32>, mut r: Slice<u64>) => dispatch_matvec(mode, wm, xm, &om, &r),
+  )
+}
+
+/// Select the next token during autoregressive decoding: prompt teacher-forcing during
+/// prefill, lawful `FiniteF64` greedy `argmax` when `temp <= 0.0`, or temperature-scaled
+/// zero-`NaN` softmax + `Xoshiro256++` sampling.
+fn pick_next_token(
+  logits: Slice<f32>,
+  prompt: Slice<usize>,
+  pos: usize,
+  vocab_size: usize,
+  temp: f64,
+  mut rng: Rng,
+) -> usize ! Alloc {
+  if pos + 1 < prompt.len {
+    prompt[pos + 1] % vocab_size
+  } else if temp <= 0.0 {
+    argmax_f32_lawful(logits)
+  } else {
+    var probs = Vec.from_slice(logits)
+    let inv_t = 1.0 / temp
+    for i in 0..probs.len {
+      probs[i] = f64_to_f32(f32_to_f64(probs[i]) * inv_t)
+    }
+    softmax_f32(&probs[..], probs.len)
+    sample_f32(probs, &rng)
+  }
+}
+
+/// Pure single-threaded autoregressive token generation (zero `! Task` effect).
+pub fn generate_tokens_seq(
+  c: ModelConfig,
+  w: TransformerWeights,
+  mut st: RunState,
+  prompt: Slice<usize>,
+  n_steps: usize,
+  use_neon: bool,
+  temp: f64,
+  seed: u64,
+) -> Vec<usize> ! {Alloc, FFI} {
+  RunState.reset_cache(&st)
+  var out: Vec<usize> = Vec.with_capacity(n_steps)
+  if prompt.is_empty or n_steps == 0 {
+    return out
+  }
+  var rng = Rng.from_seed(seed)
+  var tok: usize = prompt[0] % c.vocab_size
+  var pos: usize = 0
+  let limit = if n_steps < c.max_seq_len { n_steps } else { c.max_seq_len }
+  while pos < limit
+      decreases limit - pos {
+    forward_step_seq(c, w, &st, tok, pos, use_neon)
+    let next_tok = pick_next_token(st.logits, prompt, pos, c.vocab_size, temp, &rng)
+    out.push(next_tok)
+    tok = next_tok
+    pos = pos + 1
+  }
+  out
+}
+
+/// Autoregressively generate `n_steps` tokens starting from `prompt` (greedy when `temp <= 0.0`,
+/// otherwise deterministic temperature-scaled `Xoshiro256++` sampling).
+pub fn generate_tokens(
+  c: ModelConfig,
+  w: TransformerWeights,
+  mut st: RunState,
+  prompt: Slice<usize>,
+  n_steps: usize,
+  mode: u8,
+  temp: f64,
+  seed: u64,
+) -> Vec<usize> ! {Alloc, Task, FFI} {
+  RunState.reset_cache(&st)
+  var out: Vec<usize> = Vec.with_capacity(n_steps)
+  if prompt.is_empty or n_steps == 0 {
+    return out
+  }
+  var rng = Rng.from_seed(seed)
+  var tok: usize = prompt[0] % c.vocab_size
+  var pos: usize = 0
+  let limit = if n_steps < c.max_seq_len { n_steps } else { c.max_seq_len }
+  while pos < limit
+      decreases limit - pos {
+    forward_step(c, w, &st, tok, pos, mode)
+    let next_tok = pick_next_token(st.logits, prompt, pos, c.vocab_size, temp, &rng)
+    out.push(next_tok)
+    tok = next_tok
+    pos = pos + 1
+  }
+  out
+}
+
+// Built-in `godel test` verification suite for `model.gl`
+test "BPE tokenizer lossless round-trip and subword merge compression" {
+  let tok = BpeTokenizer.default()
+  let msg = "godel neon zero nan verified"
+  let ids = BpeTokenizer.encode(tok, msg.as_bytes)
+  assert_eq(ids.len < msg.as_bytes.len, true)
+  let dec = BpeTokenizer.decode(tok, ids)
+  assert_eq(dec.len, msg.as_bytes.len)
+  for i in 0..dec.len { assert_eq(dec[i], msg.as_bytes[i]) }
+}
+
+test ".gllm binary save/load round-trip and corrupt/NaN weight rejection" {
+  let cfg: ModelConfig =
+    { dim: 8, hidden_dim: 16, n_layers: 1, n_heads: 2, head_dim: 4, vocab_size: 16, max_seq_len: 8 }
+  let w = init_procedural_model(cfg, 42)
+  var raw = save_gllm_bytes(cfg, w)
+  assert_eq(raw.len, GLLM_HDR_SIZE + 4 * ModelConfig.weight_count(cfg))
+  var w2 = TransformerWeights.empty()
+  let ok_load = match load_gllm_into(raw, &w2) {
+    Some(cfg2) => {
+      cfg2 == cfg and w2.tok_emb.len == w.tok_emb.len and w2.tok_emb[0].bits == w.tok_emb[0].bits
+    }
+    None => false
+  }
+  assert_eq(ok_load, true)
+  Wire.write_le32(&raw[..], GLLM_HDR_SIZE, Float32.qnan_bits)
+  let nan_rejected = match load_gllm_into(raw, &w2) {
+    Some(_) => false
+    None => true
+  }
+  assert_eq(nan_rejected, true)
+  raw[0] = 0
+  let magic_rejected = match load_gllm_into(raw, &w2) {
+    Some(_) => false
+    None => true
+  }
+  assert_eq(magic_rejected, true)
+}
+
+test "Llama-2 micro-model forward pass produces finite deterministic logits" {
+  let cfg: ModelConfig =
+    { dim: 8, hidden_dim: 16, n_layers: 1, n_heads: 2, head_dim: 4, vocab_size: 16, max_seq_len: 8 }
+  let w = init_procedural_model(cfg, 7)
+  var st_s = RunState.new(cfg)
+  var st_n = RunState.new(cfg)
+  let prompt: [usize; 2] = [1, 2]
+  let g_s = generate_tokens_seq(cfg, w, &st_s, prompt, 4, false, 0.0, 99)
+  let g_n = generate_tokens_seq(cfg, w, &st_n, prompt, 4, true, 0.0, 99)
+  assert_eq(slice_all_finite_f32(st_s.logits), true)
+  assert_eq(slice_all_finite_f32(st_n.logits), true)
+  assert_eq(g_s.len == 4 and g_n.len == 4, true)
+  for i in 0..4 { assert_eq(g_s[i], g_n[i]) }
+}

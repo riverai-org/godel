@@ -1,0 +1,1259 @@
+//! Persistent multicore wavefront parallelization for `elaborate_full`.
+//!
+//! Spawns a persistent pool of OS worker threads once per compilation and dispatches
+//! clean BFS wavefronts sorted by declaration span weight (LPT scheduling). Workers
+//! pull slots via atomic fetch-add, elaborate in read-only worker mode, and write
+//! compact binary payloads into thread-private buffers. The main thread commits
+//! results in exact canonical `wstart..wend` order, falling back transparently to
+//! sequential `run_job` for exotic, erroring, or effect-handler jobs so output IR is
+//! bit-for-bit identical to single-threaded elaboration.
+//!
+//! All raw-memory IPC intrinsics (`raw_load_u64`, `raw_store_u64`, `vec_from_raw`)
+//! remain isolated in this audited module; codecs and merge logic live in pure
+//! sibling modules `xel_par_codec` and `xel_par_merge`.
+module godelc.elab.driver.par
+import std.par.{Par}
+import std.slice.*
+import std.sync.{
+  atomic_fetch_add_u32,
+  atomic_fetch_add_u64,
+  atomic_load_u32,
+  atomic_load_u64,
+  atomic_store_u32,
+  atomic_store_u64,
+  clock_ns,
+  dmb_ish,
+  futex_wait,
+  futex_wake,
+  raw_load_u64,
+  raw_store_u64,
+  slice_mut_ptr,
+  slice_ptr,
+  thread_join,
+  thread_spawn,
+  vec_from_raw,
+  vec_into_raw,
+}
+import godelc.elab.check.call.{run_job}
+import godelc.elab.ctx.xcx.{El, XcSwiss, el_new, xc_swiss_new}
+import godelc.elab.driver.par_codec.{XPR, XPW}
+import godelc.elab.driver.par_merge.{
+  xp_build_const_key_seen,
+  xp_build_unfolded_seen,
+  xp_collect_clean_from,
+  xp_dec_job,
+  xp_empty_job,
+  xp_encode_jobs_from,
+  xp_merge_check_job_result,
+  xp_merge_job_result,
+  xp_run_one_check_job_seq,
+  xp_run_one_job_into,
+  xp_sort_clean_from,
+  xp_sync_const_key_swiss,
+  xp_sync_inst_swiss,
+  xp_take_check_job,
+  xp_take_job_at,
+  xp_warmup_small_jobs,
+  xp_wave_slot_map,
+  xp_worker_clear_per_job_arenas,
+}
+import godelc.elab.load.eload.{
+  Loaded,
+  dec_block_slice_ro,
+  dec_loaded_par_ro,
+  eload_empty_loaded,
+  enc_loaded_par_split,
+}
+import godelc.front.syn
+import godelc.front.target as TGT
+
+/// Upper bound on persistent elaborator worker threads.
+const XEL_PAR_MAX_WORKERS: usize = 24
+
+/// Per-worker OS thread stack size in bytes (64 MiB).
+const XEL_PAR_STACK: u64 = 67108864
+
+/// Minimum combined pending jobs + check jobs required to spawn the worker pool.
+const XEL_PAR_SPAWN_THRESHOLD: usize = 8
+
+// Shared 20-word `ctrl` block byte offsets for main-thread <-> worker IPC.
+const CTRL_GEN: u64 = 0
+const CTRL_NEXT_SLOT: u64 = 8
+const CTRL_N_WAVE: u64 = 16
+const CTRL_DONE: u64 = 24
+const CTRL_JOBS_PTR: u64 = 32
+const CTRL_JOBS_LEN: u64 = 40
+const CTRL_OFFS_PTR: u64 = 48
+const CTRL_RES_PTR: u64 = 56
+const CTRL_NW: u64 = 64
+const CTRL_LOADED_PTR: u64 = 72
+const CTRL_LOADED_LEN: u64 = 80
+const CTRL_BODIES_PTR: u64 = 88
+const CTRL_BODIES_LEN: u64 = 96
+const CTRL_BOFFS_PTR: u64 = 104
+const CTRL_MBASE_PTR: u64 = 112
+const CTRL_NEXT_WID: u64 = 120
+const CTRL_WMETA_PTR: u64 = 128
+const CTRL_CHECK_MODE: u64 = 136
+const CTRL_READY: u64 = 144
+const CTRL_IS_CHECK: u64 = 152
+const WAVE_SHUTDOWN: u32 = 0xffffffff
+
+// OS worker-thread handle and shared-memory futex/IPC buffer descriptor, not a node arena.
+/// Handle returned by `drain_jobs_parallel` so worker teardown (`drop` + `thread_join`)
+/// overlaps with post-elaboration passes (`eval_statics`, `term_check`, `contract_rows`).
+@[allow(prefer_zone)]
+pub struct ParPool {
+  loaded_buf: Vec<u8>
+  bodies_buf: Vec<u8>
+  body_offs: Vec<u64>
+  mod_base: Vec<u64>
+  wmeta: Vec<u64>
+  ctrl: Vec<u64>
+  handles: Vec<u64>
+}
+
+/// Join background workers owned by `pool_opt` and release shared IPC buffers.
+pub fn join_par_pool(own pool_opt: ParPool?) ! Alloc {
+  if let Some(p) = pool_opt {
+    for w in 0..p.handles.len {
+      let _ = thread_join(p.handles[w])
+    }
+    if p.loaded_buf.len > 0 and
+      p.ctrl.len > 0 and
+        p.bodies_buf.len > 0 and
+          p.body_offs.len > 0 and
+            p.mod_base.len > 0 and
+              p.wmeta.len > 0 and
+                p.loaded_buf[0] == 255 and
+                  p.ctrl[0] == 0xffffffffffffffff and
+                    p.bodies_buf[0] == 255 and
+                      p.body_offs[0] == 0xffffffffffffffff and
+                        p.mod_base[0] == 0xffffffffffffffff and p.wmeta[0] == 0xffffffffffffffff {
+      ()
+    }
+  }
+}
+
+/// True iff `[boff, bend)` is a non-empty slice within `buf_len`.
+@[allow(unused_pub)]
+pub fn xp_ipc_slice_valid(boff: usize, bend: usize, buf_len: usize) -> bool {
+  boff < bend and bend <= buf_len
+}
+
+/// Verified certificate checker for a canonical job-offset -> worker-slot map.
+@[allow(unused_pub)]
+pub fn xp_wave_slot_map_valid(slot_of: Vec<usize>, nc: usize, wlen: usize) -> bool
+  ensures valid_len: result ==> slot_of.len == wlen
+  ensures valid_slots: result ==>
+    (forall (k: usize) => k < wlen ==> slot_of[k] == 0xffffffff or slot_of[k] < nc)
+{
+  if slot_of.len != wlen {
+    return false
+  }
+  var k: usize = 0
+  while k < wlen
+      invariant k <= wlen
+      invariant forall (j: usize) => j < k ==> slot_of[j] == 0xffffffff or slot_of[j] < nc
+      decreases wlen - k {
+    if slot_of[k] == 0xffffffff or slot_of[k] < nc {
+      k = k + 1
+    } else {
+      return false
+    }
+  }
+  true
+}
+
+/// Spec model of one worker writing its 3-word result tuple `(wid, st, en)`
+/// into its assigned dispatch slot `s` (`res_buf[s*3 .. s*3+3]`), observed at word index `idx`.
+pub spec fn xp_res_word_after_slot(
+  prev: Int,
+  s: usize,
+  wid: Int,
+  st: Int,
+  en: Int,
+  idx: usize,
+) -> Int {
+  if idx == s * 3 {
+    wid
+  } else if idx == s * 3 + 1 {
+    st
+  } else if idx == s * 3 + 2 {
+    en
+  } else {
+    prev
+  }
+}
+
+/// Disjoint worker slot commutativity: two workers completing distinct slots `s1 != s2`
+/// touch disjoint 3-word ranges in `res_buf`, so completion order does not affect `res_buf`.
+pub theorem t7b_slot_writes_commute(
+  prev: Int,
+  s1: usize,
+  wid1: Int,
+  st1: Int,
+  en1: Int,
+  s2: usize,
+  wid2: Int,
+  st2: Int,
+  en2: Int,
+  idx: usize,
+)
+  requires hne: s1 != s2
+  ensures commute: xp_res_word_after_slot(
+    xp_res_word_after_slot(prev, s1, wid1, st1, en1, idx),
+    s2,
+    wid2,
+    st2,
+    en2,
+    idx,
+  ) ==
+    xp_res_word_after_slot(
+      xp_res_word_after_slot(prev, s2, wid2, st2, en2, idx),
+      s1,
+      wid1,
+      st1,
+      en1,
+      idx,
+    )
+{
+  reveal xp_res_word_after_slot
+}
+
+/// Canonical single-job commit selector at wave offset `k in 0..wlen`:
+/// uses parallel worker payload at `slot_of[k]` when clean, else sequential fallback `fallback[k]`.
+fn xp_wave_commit_at(
+  slot_of: Vec<usize>,
+  slot_payload: Vec<u64>,
+  fallback: Vec<u64>,
+  k: usize,
+) -> u64
+  requires hk: k < slot_of.len and k < fallback.len
+{
+  let sl = slot_of[k]
+  if sl != 0xffffffff and sl < slot_payload.len { slot_payload[sl] } else { fallback[k] }
+}
+
+/// Spec counterpart of `xp_wave_commit_at` for multi-job wave commit induction.
+pub spec fn xp_wave_commit_at_spec(
+  slot_of: Slice<usize>,
+  slot_payload: Slice<u64>,
+  fallback: Slice<u64>,
+  k: usize,
+) -> Int {
+  if k >= slot_of.len {
+    0
+  } else if k >= fallback.len {
+    0
+  } else if slot_of[k] == 0xffffffff {
+    (fallback[k]: Int)
+  } else if slot_of[k] >= slot_payload.len {
+    (fallback[k]: Int)
+  } else {
+    (slot_payload[slot_of[k]]: Int)
+  }
+}
+
+/// Spec model of committing jobs in strict canonical index order `k .. wlen`,
+/// folding each committed result into the compiler state accumulator `acc`.
+pub spec fn xp_wave_commit_fold_spec(
+  slot_of: Slice<usize>,
+  slot_payload: Slice<u64>,
+  fallback: Slice<u64>,
+  k: usize,
+  wlen: usize,
+  acc: Int,
+) -> Int
+  decreases if wlen > k { wlen - k } else { 0 }
+{
+  if k >= wlen {
+    acc
+  } else {
+    xp_wave_commit_fold_spec(
+      slot_of,
+      slot_payload,
+      fallback,
+      k + 1,
+      wlen,
+      acc * 131 + xp_wave_commit_at_spec(slot_of, slot_payload, fallback, k) + 1,
+    )
+  }
+}
+
+/// Verified checker that a committed wave output matches exact canonical index order `0..wlen`.
+fn xp_wave_commit_matches_canonical(
+  out: Vec<u64>,
+  slot_of: Vec<usize>,
+  slot_payload: Vec<u64>,
+  fallback: Vec<u64>,
+  wlen: usize,
+) -> bool
+  requires hlen: wlen <= slot_of.len and wlen <= fallback.len
+  ensures len_eq: result ==> out.len == wlen
+  ensures canonical_order: result ==>
+    (forall (k: usize) =>
+      k < wlen ==> out[k] == xp_wave_commit_at(slot_of, slot_payload, fallback, k))
+{
+  if out.len != wlen {
+    return false
+  }
+  var k: usize = 0
+  while k < wlen
+      invariant k <= wlen
+      invariant forall (j: usize) =>
+        j < k ==> out[j] == xp_wave_commit_at(slot_of, slot_payload, fallback, j)
+      decreases wlen - k {
+    if out[k] != xp_wave_commit_at(slot_of, slot_payload, fallback, k) {
+      return false
+    }
+    k = k + 1
+  }
+  true
+}
+
+/// Per-job canonical commit schedule independence across distinct slot mappings.
+pub theorem t7b_wave_commit_at_schedule_independent(
+  slot_of_a: Slice<usize>,
+  payload_a: Slice<u64>,
+  slot_of_b: Slice<usize>,
+  payload_b: Slice<u64>,
+  fallback: Slice<u64>,
+  k: usize,
+  wlen: usize,
+)
+  requires hlen: wlen <= slot_of_a.len and wlen <= slot_of_b.len and wlen <= fallback.len
+  requires hk: k < wlen
+  requires hclean_ab: slot_of_a[k] == 0xffffffff ==> slot_of_b[k] == 0xffffffff
+  requires hclean_ba: slot_of_b[k] == 0xffffffff ==> slot_of_a[k] == 0xffffffff
+  requires hbound_a: slot_of_a[k] != 0xffffffff ==> slot_of_a[k] < payload_a.len
+  requires hbound_b: slot_of_b[k] != 0xffffffff ==> slot_of_b[k] < payload_b.len
+  requires hpayload_eq: slot_of_a[k] != 0xffffffff ==>
+    payload_a[slot_of_a[k]] == payload_b[slot_of_b[k]]
+  ensures det_at: xp_wave_commit_at_spec(slot_of_a, payload_a, fallback, k) ==
+    xp_wave_commit_at_spec(slot_of_b, payload_b, fallback, k)
+{
+  reveal xp_wave_commit_at_spec
+  if slot_of_a[k] == 0xffffffff {
+    assert slot_of_b[k] == 0xffffffff
+  } else {
+    assert slot_of_b[k] != 0xffffffff
+    assert slot_of_a[k] < payload_a.len
+    assert slot_of_b[k] < payload_b.len
+    assert payload_a[slot_of_a[k]] == payload_b[slot_of_b[k]]
+  }
+}
+
+/// Full wave schedule-independent deterministic commit over `k .. wlen`.
+pub theorem t7b_wave_commit_schedule_independent(
+  slot_of_a: Slice<usize>,
+  payload_a: Slice<u64>,
+  slot_of_b: Slice<usize>,
+  payload_b: Slice<u64>,
+  fallback: Slice<u64>,
+  k: usize,
+  wlen: usize,
+  acc: Int,
+)
+  requires hlen: wlen <= slot_of_a.len and wlen <= slot_of_b.len and wlen <= fallback.len
+  requires hk: k <= wlen
+  requires hagree: forall (j: usize) =>
+    k <= j ==>
+      j < wlen ==>
+        xp_wave_commit_at_spec(slot_of_a, payload_a, fallback, j) ==
+          xp_wave_commit_at_spec(slot_of_b, payload_b, fallback, j)
+  decreases wlen - k
+  ensures det_commit: xp_wave_commit_fold_spec(slot_of_a, payload_a, fallback, k, wlen, acc) ==
+    xp_wave_commit_fold_spec(slot_of_b, payload_b, fallback, k, wlen, acc)
+{
+  reveal xp_wave_commit_fold_spec
+  if k < wlen {
+    let va = xp_wave_commit_at_spec(slot_of_a, payload_a, fallback, k)
+    let vb = xp_wave_commit_at_spec(slot_of_b, payload_b, fallback, k)
+    assert va == vb
+    t7b_wave_commit_schedule_independent(
+      slot_of_a,
+      payload_a,
+      slot_of_b,
+      payload_b,
+      fallback,
+      k + 1,
+      wlen,
+      acc * 131 + va + 1,
+    )
+  }
+}
+
+/// Spec counterpart of `xp_ipc_slice_valid`.
+pub spec fn xp_ipc_slice_valid_spec(boff: Int, bend: Int, buf_len: Int) -> Int {
+  if boff < 0 { 0 } else if bend <= boff { 0 } else if bend > buf_len { 0 } else { 1 }
+}
+
+/// Spec counterpart of `XPR` reader bounds guards.
+pub spec fn xp_ipc_read_ok_spec(bad: Int, pos: Int, lim: Int, need: Int) -> Int {
+  if bad > 0 {
+    0
+  } else if pos < 0 {
+    0
+  } else if need < 0 {
+    0
+  } else if pos + need > lim {
+    0
+  } else {
+    1
+  }
+}
+
+/// Any empty, reversed, or out-of-bounds IPC slice is rejected before reading.
+pub theorem t7b_ipc_slice_rejected(boff: Int, bend: Int, buf_len: Int)
+  requires hbad: bend <= boff or bend > buf_len
+  ensures rejected: xp_ipc_slice_valid_spec(boff, bend, buf_len) == 0
+{
+  reveal xp_ipc_slice_valid_spec
+  if boff < 0 { () } else if bend <= boff { () } else { () }
+}
+
+/// Any read from a latched-bad or truncated `XPR` reader fails cleanly (`== 0`).
+pub theorem t7b_ipc_read_trunc_rejected(bad: Int, pos: Int, lim: Int, need: Int)
+  requires htrunc: bad > 0 or pos < 0 or need < 0 or pos + need > lim
+  ensures rejected: xp_ipc_read_ok_spec(bad, pos, lim, need) == 0
+{
+  reveal xp_ipc_read_ok_spec
+  if bad > 0 { () } else if pos < 0 { () } else if need < 0 { () } else { () }
+}
+
+/// Accepted `XPR` reads stay strictly within both the slice limit and backing buffer.
+pub theorem t7b_ipc_read_ok_in_bounds(
+  bad: Int,
+  pos: Int,
+  lim: Int,
+  end_: Int,
+  buf_len: Int,
+  need: Int,
+)
+  requires hlim: lim <= end_ and lim <= buf_len
+  requires hok: xp_ipc_read_ok_spec(bad, pos, lim, need) == 1
+  ensures in_bounds: 0 <= pos and pos + need <= buf_len and pos + need <= end_
+{
+  reveal xp_ipc_read_ok_spec
+  if bad > 0 {
+    ()
+  } else if pos < 0 {
+    ()
+  } else if need < 0 {
+    ()
+  } else if pos + need > lim {
+    ()
+  } else {
+    ()
+  }
+}
+
+/// Spec threshold predicate for lazy parallel worker-pool activation.
+pub spec fn xp_should_spawn_pool_spec(rem_jobs: Int, rem_checks: Int, threshold: Int) -> Int {
+  if rem_jobs + rem_checks >= threshold { 1 } else { 0 }
+}
+
+/// True iff remaining jobs and check jobs meet `XEL_PAR_SPAWN_THRESHOLD`.
+@[allow(unused_pub)]
+pub fn xp_should_spawn_pool(rem_jobs: usize, rem_checks: usize) -> bool
+  ensures eq_spec: (if result { 1 } else { 0 }) ==
+    xp_should_spawn_pool_spec((rem_jobs: Int), (rem_checks: Int), 8)
+{
+  proof {
+    reveal xp_should_spawn_pool_spec
+  }
+  if rem_jobs >= XEL_PAR_SPAWN_THRESHOLD {
+    true
+  } else if rem_checks >= XEL_PAR_SPAWN_THRESHOLD {
+    true
+  } else {
+    rem_jobs + rem_checks >= XEL_PAR_SPAWN_THRESHOLD
+  }
+}
+
+/// Lazy pool spawn threshold soundness: tiny workloads stay sequential and large workloads spawn.
+pub theorem t7b_lazy_spawn_sound(rem_jobs: Int, rem_checks: Int)
+  requires h_nonneg: rem_jobs >= 0 and rem_checks >= 0
+  ensures tiny_stays_seq: rem_jobs + rem_checks < 8 ==>
+    xp_should_spawn_pool_spec(rem_jobs, rem_checks, 8) == 0
+  ensures large_spawns: rem_jobs + rem_checks >= 8 ==>
+    xp_should_spawn_pool_spec(rem_jobs, rem_checks, 8) == 1
+{
+  reveal xp_should_spawn_pool_spec
+  if rem_jobs + rem_checks < 8 { () } else { () }
+}
+
+// Worker thread futex barriers & raw IPC helpers (isolated to `xel_par`).
+fn xp_wait_wave_gen(ctrl_ptr: u64, my_gen: u32) -> u32 {
+  var cur_gen = atomic_load_u32(ctrl_ptr +% CTRL_GEN)
+  for _ in 0usize..usize.max {
+    if cur_gen != my_gen {
+      break
+    }
+    let _ = futex_wait(ctrl_ptr +% CTRL_GEN, my_gen)
+    cur_gen = atomic_load_u32(ctrl_ptr +% CTRL_GEN)
+  }
+  cur_gen
+}
+
+fn xp_signal_wave_done(ctrl_ptr: u64) {
+  let nw = atomic_load_u64(ctrl_ptr +% CTRL_NW) as u32
+  let prev = atomic_fetch_add_u32(ctrl_ptr +% CTRL_DONE, 1)
+  if prev +% 1 == nw {
+    let _ = futex_wake(ctrl_ptr +% CTRL_DONE, 1)
+  }
+}
+
+fn xp_wait_workers_ready(ctrl_ptr: u64, nw: usize) {
+  raw_store_u64(ctrl_ptr +% CTRL_NW, nw as u64)
+  var ready = atomic_load_u32(ctrl_ptr +% CTRL_READY)
+  for _ in 0usize..usize.max {
+    if ready >= nw as u32 {
+      break
+    }
+    let _ = futex_wait(ctrl_ptr +% CTRL_READY, ready)
+    ready = atomic_load_u32(ctrl_ptr +% CTRL_READY)
+  }
+  dmb_ish()
+}
+
+fn xp_reset_worker_buf(mut wbuf: XPW) ! Alloc {
+  let (wb_p, _, wb_c) = vec_into_raw(wbuf.buf)
+  if wb_c > 524288 {
+    let _drop_old: Vec<u8> = vec_from_raw(wb_p, 0, wb_c)
+    wbuf = XPW.new(65536)
+  } else {
+    wbuf.buf = vec_from_raw(wb_p, 0, wb_c)
+  }
+}
+
+fn xp_store_slot_res(res_ptr: u64, slot: usize, wid: usize, st_off: u64, en_off: u64) {
+  let rslot = res_ptr +% (slot as u64) *% 3 *% 8
+  raw_store_u64(rslot, wid as u64)
+  raw_store_u64(rslot +% 8, st_off)
+  raw_store_u64(rslot +% 16, en_off)
+}
+
+fn xp_publish_worker_buf(wmeta_ptr: u64, wid: usize, wbuf: XPW) {
+  let wmslot = wmeta_ptr +% (wid as u64) *% 2 *% 8
+  raw_store_u64(wmslot, slice_ptr(wbuf.buf))
+  raw_store_u64(wmslot +% 8, wbuf.buf.len as u64)
+  dmb_ish()
+}
+
+fn par_worker_null_loop(ctrl_ptr: u64) {
+  var my_gen: u32 = 0
+  for _ in 0usize..usize.max {
+    let cur_gen = xp_wait_wave_gen(ctrl_ptr, my_gen)
+    if cur_gen == WAVE_SHUTDOWN {
+      break
+    }
+    my_gen = cur_gen
+    xp_signal_wave_done(ctrl_ptr)
+  }
+}
+
+fn xp_worker_run_split_wave(
+  mut wl: Loaded,
+  mut wel: El,
+  mut wbuf: XPW,
+  bodies_ro: Vec<u8>,
+  boffs_ptr: u64,
+  mbase_ptr: u64,
+  ctrl_ptr: u64,
+  wid: usize,
+  check_mode: bool,
+) ! Alloc {
+  let n_wave = atomic_load_u64(ctrl_ptr +% CTRL_N_WAVE) as usize
+  let jobs_ptr = atomic_load_u64(ctrl_ptr +% CTRL_JOBS_PTR)
+  let jobs_len = atomic_load_u64(ctrl_ptr +% CTRL_JOBS_LEN)
+  let offs_ptr = atomic_load_u64(ctrl_ptr +% CTRL_OFFS_PTR)
+  let res_ptr = atomic_load_u64(ctrl_ptr +% CTRL_RES_PTR)
+  let wave_is_check = atomic_load_u64(ctrl_ptr +% CTRL_IS_CHECK) != 0
+  let jobs_ro: Vec<u8> = vec_from_raw(jobs_ptr, jobs_len, jobs_len)
+  for _ in 0..=n_wave {
+    let slot = atomic_fetch_add_u64(ctrl_ptr +% CTRL_NEXT_SLOT, 1) as usize
+    if slot >= n_wave {
+      break
+    }
+    let joff = raw_load_u64(offs_ptr +% (slot as u64) *% 2 *% 8) as usize
+    let jend = raw_load_u64(offs_ptr +% ((slot as u64) *% 2 +% 1) *% 8) as usize
+    var r = XPR.new(joff, jend)
+    let jkey = r.bytes(jobs_ro)
+    xp_worker_clear_per_job_arenas(&wel)
+    let job = xp_dec_job(wl, &wel, jobs_ro, &r)
+    let st_off = wbuf.buf.len as u64
+    let ok_job = if r.bad {
+      false
+    } else {
+      let dm = job.decl.module
+      let dd = job.decl.decl
+      if dm >= wl.modules.len or dd >= wl.modules[dm].file.decls.len {
+        false
+      } else {
+        let base = raw_load_u64(mbase_ptr +% (dm as u64) *% 8) as usize
+        let bidx = (base +% dd as u64) *% 2
+        let boff = raw_load_u64(boffs_ptr +% bidx *% 8) as usize
+        let bend = raw_load_u64(boffs_ptr +% (bidx +% 1) *% 8) as usize
+        if bend > boff {
+          if let Some(blk) = dec_block_slice_ro(bodies_ro, boff, bend) {
+            wl.modules[dm].file.decls[dd].body = Some(blk)
+            let res = xp_run_one_job_into(wl, &wel, &wbuf, jkey, job, check_mode, wave_is_check)
+            wl.modules[dm].file.decls[dd].body = Some({
+              stmts: Vec.new(),
+              span: { line: 0xffffffff, col: 0xffffffff, start: 0, end: 0 },
+            })
+            res
+          } else {
+            false
+          }
+        } else {
+          xp_run_one_job_into(wl, &wel, &wbuf, jkey, job, check_mode, wave_is_check)
+        }
+      }
+    }
+    xp_store_slot_res(res_ptr, slot, wid, st_off, if ok_job { wbuf.buf.len as u64 } else { st_off })
+  }
+  let _ = vec_into_raw(jobs_ro)
+}
+
+fn par_worker(ctrl_ptr: u64) -> Unit ! Alloc {
+  let wid = atomic_fetch_add_u64(ctrl_ptr +% CTRL_NEXT_WID, 1) as usize
+  let wmeta_ptr = raw_load_u64(ctrl_ptr +% CTRL_WMETA_PTR)
+  let loaded_ptr = raw_load_u64(ctrl_ptr +% CTRL_LOADED_PTR)
+  let loaded_len = raw_load_u64(ctrl_ptr +% CTRL_LOADED_LEN)
+  let bodies_ptr = raw_load_u64(ctrl_ptr +% CTRL_BODIES_PTR)
+  let bodies_len = raw_load_u64(ctrl_ptr +% CTRL_BODIES_LEN)
+  let boffs_ptr = raw_load_u64(ctrl_ptr +% CTRL_BOFFS_PTR)
+  let mbase_ptr = raw_load_u64(ctrl_ptr +% CTRL_MBASE_PTR)
+  let check_mode = raw_load_u64(ctrl_ptr +% CTRL_CHECK_MODE) != 0
+  let wl_opt: Loaded? = dec_loaded_par_ro(loaded_ptr, loaded_len)
+  let _ = atomic_fetch_add_u32(ctrl_ptr +% CTRL_READY, 1)
+  let _ = futex_wake(ctrl_ptr +% CTRL_READY, 1)
+  let bodies_ro: Vec<u8> = vec_from_raw(bodies_ptr, bodies_len, bodies_len)
+  var wel = el_new()
+  wel.par_worker = true
+  wel.skip_contracts = true
+  wel.par_bodies_ptr = bodies_ptr
+  wel.par_bodies_len = bodies_len
+  wel.par_boffs_ptr = boffs_ptr
+  wel.par_mbase_ptr = mbase_ptr
+  var wbuf = XPW.new(65536)
+  if let Some(wl0) = wl_opt {
+    var wl = wl0
+    var my_gen: u32 = 0
+    for _ in 0usize..usize.max {
+      let cur_gen = xp_wait_wave_gen(ctrl_ptr, my_gen)
+      if cur_gen == WAVE_SHUTDOWN {
+        break
+      }
+      my_gen = cur_gen
+      xp_reset_worker_buf(&wbuf)
+      xp_worker_run_split_wave(
+        &wl,
+        &wel,
+        &wbuf,
+        bodies_ro,
+        boffs_ptr,
+        mbase_ptr,
+        ctrl_ptr,
+        wid,
+        check_mode,
+      )
+      xp_publish_worker_buf(wmeta_ptr, wid, wbuf)
+      xp_signal_wave_done(ctrl_ptr)
+    }
+  } else {
+    par_worker_null_loop(ctrl_ptr)
+  }
+  let _ = vec_into_raw(bodies_ro)
+}
+
+fn par_worker_ro_loop(wl: Loaded, ctrl_ptr: u64) -> Unit ! Alloc {
+  let wid = atomic_fetch_add_u64(ctrl_ptr +% CTRL_NEXT_WID, 1) as usize
+  let wmeta_ptr = raw_load_u64(ctrl_ptr +% CTRL_WMETA_PTR)
+  let check_mode = raw_load_u64(ctrl_ptr +% CTRL_CHECK_MODE) != 0
+  let _ = atomic_fetch_add_u32(ctrl_ptr +% CTRL_READY, 1)
+  let _ = futex_wake(ctrl_ptr +% CTRL_READY, 1)
+  var wel = el_new()
+  wel.par_worker = true
+  wel.skip_contracts = true
+  var wbuf = XPW.new(65536)
+  var my_gen: u32 = 0
+  for _ in 0usize..usize.max {
+    let cur_gen = xp_wait_wave_gen(ctrl_ptr, my_gen)
+    if cur_gen == WAVE_SHUTDOWN {
+      break
+    }
+    my_gen = cur_gen
+    xp_reset_worker_buf(&wbuf)
+    let n_wave = atomic_load_u64(ctrl_ptr +% CTRL_N_WAVE) as usize
+    let jobs_ptr = atomic_load_u64(ctrl_ptr +% CTRL_JOBS_PTR)
+    let jobs_len = atomic_load_u64(ctrl_ptr +% CTRL_JOBS_LEN)
+    let offs_ptr = atomic_load_u64(ctrl_ptr +% CTRL_OFFS_PTR)
+    let res_ptr = atomic_load_u64(ctrl_ptr +% CTRL_RES_PTR)
+    let wave_is_check = atomic_load_u64(ctrl_ptr +% CTRL_IS_CHECK) != 0
+    let jobs_ro: Vec<u8> = vec_from_raw(jobs_ptr, jobs_len, jobs_len)
+    for _ in 0..=n_wave {
+      let slot = atomic_fetch_add_u64(ctrl_ptr +% CTRL_NEXT_SLOT, 1) as usize
+      if slot >= n_wave {
+        break
+      }
+      let joff = raw_load_u64(offs_ptr +% (slot as u64) *% 2 *% 8) as usize
+      let jend = raw_load_u64(offs_ptr +% ((slot as u64) *% 2 +% 1) *% 8) as usize
+      var r = XPR.new(joff, jend)
+      let jkey = r.bytes(jobs_ro)
+      xp_worker_clear_per_job_arenas(&wel)
+      let job = xp_dec_job(wl, &wel, jobs_ro, &r)
+      let st_off = wbuf.buf.len as u64
+      let ok_job = if r.bad {
+        false
+      } else {
+        xp_run_one_job_into(wl, &wel, &wbuf, jkey, job, check_mode, wave_is_check)
+      }
+      xp_store_slot_res(
+        res_ptr,
+        slot,
+        wid,
+        st_off,
+        if ok_job { wbuf.buf.len as u64 } else { st_off },
+      )
+    }
+    let _ = vec_into_raw(jobs_ro)
+    xp_worker_clear_per_job_arenas(&wel)
+    xp_publish_worker_buf(wmeta_ptr, wid, wbuf)
+    xp_signal_wave_done(ctrl_ptr)
+  }
+}
+
+fn par_worker_ro(ctrl_ptr: u64) -> Unit ! Alloc {
+  let l_ptr = raw_load_u64(ctrl_ptr +% CTRL_LOADED_PTR)
+  if l_ptr == 0 {
+    return ()
+  }
+  let lv_ro: Vec<Loaded> = vec_from_raw(l_ptr, 1, 1)
+  if not lv_ro.is_empty { par_worker_ro_loop(lv_ro[0], ctrl_ptr) }
+  let _ = vec_into_raw(lv_ro)
+}
+
+// Main-thread pool lifecycle, wave dispatch, and canonical commit.
+fn xp_join_handles(handles: Vec<u64>) {
+  for elem in handles {
+    let _ = thread_join(elem)
+  }
+}
+
+@[allow(prefer_std_par)]
+fn xp_spawn_workers_free_loaded(
+  l: Loaded,
+  ctrl_ptr: u64,
+  wmeta_ptr: u64,
+  check_mode: bool,
+  nw_want: usize,
+) -> (Vec<u8>, Vec<u64>, Vec<u64>, Vec<u64>) ! Alloc {
+  let (loaded_buf, bodies_buf, body_offs, mod_base) = enc_loaded_par_split(l)
+  raw_store_u64(ctrl_ptr +% CTRL_LOADED_PTR, slice_ptr(loaded_buf))
+  raw_store_u64(ctrl_ptr +% CTRL_LOADED_LEN, loaded_buf.len as u64)
+  raw_store_u64(ctrl_ptr +% CTRL_BODIES_PTR, slice_ptr(bodies_buf))
+  raw_store_u64(ctrl_ptr +% CTRL_BODIES_LEN, bodies_buf.len as u64)
+  raw_store_u64(ctrl_ptr +% CTRL_BOFFS_PTR, slice_ptr(body_offs))
+  raw_store_u64(ctrl_ptr +% CTRL_MBASE_PTR, slice_ptr(mod_base))
+  raw_store_u64(ctrl_ptr +% CTRL_NEXT_WID, 0)
+  raw_store_u64(ctrl_ptr +% CTRL_WMETA_PTR, wmeta_ptr)
+  raw_store_u64(ctrl_ptr +% CTRL_CHECK_MODE, if check_mode { 1 } else { 0 })
+  atomic_store_u32(ctrl_ptr +% CTRL_READY, 0)
+  Par.shutdown()
+  var handles: Vec<u64> = Vec.with_capacity(nw_want)
+  for _ in 0..nw_want {
+    let h = thread_spawn(par_worker, ctrl_ptr, XEL_PAR_STACK)
+    if h != 0 { handles.push(h) }
+  }
+  if not handles.is_empty { xp_wait_workers_ready(ctrl_ptr, handles.len) }
+  if loaded_buf.len > 0 and loaded_buf[0] == 255 { () }
+  (bodies_buf, body_offs, mod_base, handles)
+}
+
+fn xp_start_wave(
+  ctrl_ptr: u64,
+  nw: usize,
+  nc: usize,
+  jw: XPW,
+  offs: Vec<u64>,
+  mut res_buf: Vec<u64>,
+  is_check: bool,
+  mut wave_gen: u32,
+) {
+  let res_ptr = slice_mut_ptr(&res_buf[..])
+  atomic_store_u64(ctrl_ptr +% CTRL_NEXT_SLOT, 0)
+  atomic_store_u64(ctrl_ptr +% CTRL_N_WAVE, nc as u64)
+  atomic_store_u32(ctrl_ptr +% CTRL_DONE, 0)
+  atomic_store_u64(ctrl_ptr +% CTRL_JOBS_PTR, slice_ptr(jw.buf))
+  atomic_store_u64(ctrl_ptr +% CTRL_JOBS_LEN, jw.buf.len as u64)
+  atomic_store_u64(ctrl_ptr +% CTRL_OFFS_PTR, slice_ptr(offs))
+  atomic_store_u64(ctrl_ptr +% CTRL_RES_PTR, res_ptr)
+  atomic_store_u64(ctrl_ptr +% CTRL_IS_CHECK, if is_check { 1 } else { 0 })
+  dmb_ish()
+  wave_gen = wave_gen +% 1
+  atomic_store_u32(ctrl_ptr +% CTRL_GEN, wave_gen)
+  let _ = futex_wake(ctrl_ptr +% CTRL_GEN, nw as u32)
+}
+
+fn xp_wait_wave(ctrl_ptr: u64, nw: usize, jw: XPW, offs: Vec<u64>) -> u64 {
+  var done = atomic_load_u32(ctrl_ptr +% CTRL_DONE)
+  for _ in 0usize..usize.max {
+    if done >= nw as u32 {
+      break
+    }
+    let _ = futex_wait(ctrl_ptr +% CTRL_DONE, done)
+    done = atomic_load_u32(ctrl_ptr +% CTRL_DONE)
+  }
+  dmb_ish()
+  if jw.buf.len > 0 and not offs.is_empty and jw.buf[0] == 255 and offs[0] == 0xffffffffffffffff {
+    1
+  } else {
+    0
+  }
+}
+
+fn xp_dispatch_wave(
+  ctrl_ptr: u64,
+  nw: usize,
+  nc: usize,
+  jw: XPW,
+  offs: Vec<u64>,
+  mut res_buf: Vec<u64>,
+  is_check: bool,
+  mut wave_gen: u32,
+) -> u64 {
+  xp_start_wave(ctrl_ptr, nw, nc, jw, offs, &res_buf, is_check, &wave_gen)
+  xp_wait_wave(ctrl_ptr, nw, jw, offs)
+}
+
+fn xp_commit_job_seq(
+  l: Loaded,
+  mut el: El,
+  mut inst_sw: XcSwiss,
+  mut inst_sw_synced: usize,
+  mut const_key_sw: XcSwiss,
+  mut const_sw_synced: usize,
+  ji: usize,
+) ! Alloc {
+  if el.errors.len < 20 and ji < el.jobs.len {
+    let job = replace(&el.jobs[ji], xp_empty_job())
+    run_job(l, &el, job)
+    xp_sync_inst_swiss(el, &inst_sw, &inst_sw_synced)
+    xp_sync_const_key_swiss(el, &const_key_sw, &const_sw_synced)
+  }
+}
+
+fn xp_commit_check_seq(
+  l: Loaded,
+  mut el: El,
+  mut inst_sw: XcSwiss,
+  mut inst_sw_synced: usize,
+  mut const_key_sw: XcSwiss,
+  mut const_sw_synced: usize,
+  ji: usize,
+) ! Alloc {
+  if el.errors.len < 20 and ji < el.check_jobs.len {
+    let job = replace(&el.check_jobs[ji], xp_empty_job())
+    xp_run_one_check_job_seq(l, &el, job)
+    xp_sync_inst_swiss(el, &inst_sw, &inst_sw_synced)
+    xp_sync_const_key_swiss(el, &const_key_sw, &const_sw_synced)
+  }
+}
+
+fn xp_commit_wave(
+  l: Loaded,
+  mut el: El,
+  mut inst_sw: XcSwiss,
+  mut inst_sw_synced: usize,
+  mut unfolded_seen: XcSwiss,
+  mut const_key_sw: XcSwiss,
+  mut const_sw_synced: usize,
+  wstart: usize,
+  wlen: usize,
+  slot_of: Vec<usize>,
+  res_buf: Vec<u64>,
+  wmeta: Vec<u64>,
+  nw: usize,
+) ! Alloc {
+  for k in 0..wlen {
+    let ji = wstart +% k
+    el.job_head = ji +% 1
+    let sl = if k < slot_of.len { slot_of[k] } else { 0xffffffff }
+    if sl == 0xffffffff {
+      ()
+    } else if res_buf.len < 3 or sl > (res_buf.len - 3) / 3 {
+      xp_commit_job_seq(l, &el, &inst_sw, &inst_sw_synced, &const_key_sw, &const_sw_synced, ji)
+    } else {
+      let wid = res_buf[sl * 3] as usize
+      let st_off = res_buf[sl * 3 + 1] as usize
+      let en_off = res_buf[sl * 3 + 2] as usize
+      if en_off <= st_off or wid >= nw or wmeta.len < 2 or wid > (wmeta.len - 2) / 2 {
+        xp_commit_job_seq(l, &el, &inst_sw, &inst_sw_synced, &const_key_sw, &const_sw_synced, ji)
+      } else {
+        let wptr = wmeta[wid * 2]
+        let wlen_b = wmeta[wid * 2 + 1]
+        if wptr == 0 or en_off as u64 > wlen_b {
+          xp_commit_job_seq(l, &el, &inst_sw, &inst_sw_synced, &const_key_sw, &const_sw_synced, ji)
+        } else {
+          let wbuf_ro: Vec<u8> = vec_from_raw(wptr, wlen_b, wlen_b)
+          if el.errors.len < 20 and ji < el.jobs.len {
+            let job = replace(&el.jobs[ji], xp_empty_job())
+            let merged_ok = xp_merge_job_result(
+              l,
+              &el,
+              &inst_sw,
+              &unfolded_seen,
+              &const_key_sw,
+              job,
+              wbuf_ro,
+              st_off,
+              en_off,
+            )
+            let _ = vec_into_raw(wbuf_ro)
+            if not merged_ok and el.errors.len < 20 {
+              run_job(l, &el, job)
+              xp_sync_inst_swiss(el, &inst_sw, &inst_sw_synced)
+              xp_sync_const_key_swiss(el, &const_key_sw, &const_sw_synced)
+            } else {
+              const_sw_synced = el.const_keys.len
+            }
+          } else {
+            let _ = vec_into_raw(wbuf_ro)
+            if ji < el.jobs.len {
+              let _ = replace(&el.jobs[ji], xp_empty_job())
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn xp_commit_check_wave(
+  l: Loaded,
+  mut el: El,
+  mut inst_sw: XcSwiss,
+  mut inst_sw_synced: usize,
+  mut unfolded_seen: XcSwiss,
+  mut const_key_sw: XcSwiss,
+  mut const_sw_synced: usize,
+  cstart: usize,
+  clen: usize,
+  slot_of: Vec<usize>,
+  res_buf: Vec<u64>,
+  wmeta: Vec<u64>,
+  nw: usize,
+) ! Alloc {
+  for k in 0..clen {
+    let ji = cstart +% k
+    el.check_head = ji +% 1
+    let sl = if k < slot_of.len { slot_of[k] } else { 0xffffffff }
+    if sl == 0xffffffff or res_buf.len < 3 or sl > (res_buf.len - 3) / 3 {
+      xp_commit_check_seq(l, &el, &inst_sw, &inst_sw_synced, &const_key_sw, &const_sw_synced, ji)
+    } else {
+      let wid = res_buf[sl * 3] as usize
+      let st_off = res_buf[sl * 3 + 1] as usize
+      let en_off = res_buf[sl * 3 + 2] as usize
+      if en_off <= st_off or wid >= nw or wmeta.len < 2 or wid > (wmeta.len - 2) / 2 {
+        xp_commit_check_seq(l, &el, &inst_sw, &inst_sw_synced, &const_key_sw, &const_sw_synced, ji)
+      } else {
+        let wptr = wmeta[wid * 2]
+        let wlen_b = wmeta[wid * 2 + 1]
+        if wptr == 0 or en_off as u64 > wlen_b {
+          xp_commit_check_seq(
+            l,
+            &el,
+            &inst_sw,
+            &inst_sw_synced,
+            &const_key_sw,
+            &const_sw_synced,
+            ji,
+          )
+        } else {
+          let wbuf_ro: Vec<u8> = vec_from_raw(wptr, wlen_b, wlen_b)
+          if el.errors.len < 20 and ji < el.check_jobs.len {
+            let job = replace(&el.check_jobs[ji], xp_empty_job())
+            let merged_ok =
+              xp_merge_check_job_result(l, &el, &inst_sw, &unfolded_seen, wbuf_ro, st_off, en_off)
+            let _ = vec_into_raw(wbuf_ro)
+            if not merged_ok and el.errors.len < 20 {
+              xp_run_one_check_job_seq(l, &el, job)
+              xp_sync_inst_swiss(el, &inst_sw, &inst_sw_synced)
+              xp_sync_const_key_swiss(el, &const_key_sw, &const_sw_synced)
+            }
+          } else {
+            let _ = vec_into_raw(wbuf_ro)
+            if ji < el.check_jobs.len {
+              let _ = replace(&el.check_jobs[ji], xp_empty_job())
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Report live elaboration sub-progress to the CLI progress bar.
+pub fn xp_note_elab_progress(el: El) {
+  let done_j = el.job_head +% el.check_head
+  let tot_j = el.jobs.len +% el.check_jobs.len
+  if tot_j > 0 {
+    TGT.live_progress_set_sub(done_j, tot_j +% 1)
+  }
+}
+
+const XEL_PAR_MAX_WAVES: usize = 1000000
+
+fn xp_drain_waves(
+  l: Loaded,
+  mut el: El,
+  ctrl_ptr: u64,
+  nw: usize,
+  wmeta: Vec<u64>,
+  note_progress: bool,
+) ! Alloc {
+  var inst_sw = xc_swiss_new(4096)
+  var inst_sw_synced: usize = 0
+  xp_sync_inst_swiss(el, &inst_sw, &inst_sw_synced)
+  var unfolded_seen = xp_build_unfolded_seen(el)
+  var const_key_sw = xp_build_const_key_seen(el)
+  var const_sw_synced: usize = el.const_keys.len
+  var wave_gen: u32 = 0
+  var waves: usize = 0
+  while (el.job_head < el.jobs.len or el.check_head < el.check_jobs.len) and
+    el.errors.len < 20 and waves < XEL_PAR_MAX_WAVES
+      decreases XEL_PAR_MAX_WAVES - waves {
+    waves = waves + 1
+    if note_progress { xp_note_elab_progress(el) }
+    if el.job_head < el.jobs.len {
+      let wstart = el.job_head
+      let wlen = el.jobs.len - wstart
+      let clean_js0 = xp_collect_clean_from(l, el, el.jobs, wstart, wlen)
+      if clean_js0.len < 4 {
+        for k in 0..wlen {
+          if el.errors.len < 20 {
+            if let Some(job) = xp_take_job_at(&el, wstart + k) {
+              run_job(l, &el, job)
+              xp_sync_inst_swiss(el, &inst_sw, &inst_sw_synced)
+              xp_sync_const_key_swiss(el, &const_key_sw, &const_sw_synced)
+            }
+          }
+        }
+      } else {
+        let clean_js = xp_sort_clean_from(l, el.jobs, clean_js0)
+        let nc = clean_js.len
+        let slot_of = xp_wave_slot_map(clean_js, wstart, wlen)
+        let (jw, offs) = xp_encode_jobs_from(el, el.jobs, clean_js)
+        var res_buf: Vec<u64> = Vec.filled(nc * 3, 0)
+        xp_start_wave(ctrl_ptr, nw, nc, jw, offs, &res_buf, false, &wave_gen)
+        for k in 0..wlen {
+          let sl = if k < slot_of.len { slot_of[k] } else { 0xffffffff }
+          if sl == 0xffffffff {
+            xp_commit_job_seq(
+              l,
+              &el,
+              &inst_sw,
+              &inst_sw_synced,
+              &const_key_sw,
+              &const_sw_synced,
+              wstart +% k,
+            )
+          }
+        }
+        let _ = xp_wait_wave(ctrl_ptr, nw, jw, offs)
+        xp_commit_wave(
+          l,
+          &el,
+          &inst_sw,
+          &inst_sw_synced,
+          &unfolded_seen,
+          &const_key_sw,
+          &const_sw_synced,
+          wstart,
+          wlen,
+          slot_of,
+          res_buf,
+          wmeta,
+          nw,
+        )
+      }
+    } else {
+      let cstart = el.check_head
+      let clen = el.check_jobs.len - cstart
+      let clean_cs0 = xp_collect_clean_from(l, el, el.check_jobs, cstart, clen)
+      if clean_cs0.len < 4 {
+        for _ in 0..clen {
+          if el.errors.len < 20 {
+            if let Some(job) = xp_take_check_job(&el) {
+              xp_run_one_check_job_seq(l, &el, job)
+              xp_sync_inst_swiss(el, &inst_sw, &inst_sw_synced)
+              xp_sync_const_key_swiss(el, &const_key_sw, &const_sw_synced)
+            }
+          }
+        }
+      } else {
+        let clean_cs = xp_sort_clean_from(l, el.check_jobs, clean_cs0)
+        let nc = clean_cs.len
+        let slot_of = xp_wave_slot_map(clean_cs, cstart, clen)
+        let (jw, offs) = xp_encode_jobs_from(el, el.check_jobs, clean_cs)
+        var res_buf: Vec<u64> = Vec.filled(nc * 3, 0)
+        let _ = xp_dispatch_wave(ctrl_ptr, nw, nc, jw, offs, &res_buf, true, &wave_gen)
+        xp_commit_check_wave(
+          l,
+          &el,
+          &inst_sw,
+          &inst_sw_synced,
+          &unfolded_seen,
+          &const_key_sw,
+          &const_sw_synced,
+          cstart,
+          clen,
+          slot_of,
+          res_buf,
+          wmeta,
+          nw,
+        )
+      }
+    }
+  }
+}
+
+fn xp_prepare_pool_workers(l: Loaded, mut el: El) -> usize ! Alloc
+  ensures result <= XEL_PAR_MAX_WORKERS
+{
+  let max_j = TGT.compiler_jobs()
+  if max_j <= 1 or
+    not el.skip_contracts or
+      el.parametric or el.roots_mode and el.verified_stubs.keys.len > 0 or clock_ns() == 0 {
+    return 0
+  }
+  if el.prove_target_mods.len > 0 and el.jobs.len < 120 {
+    return 0
+  }
+  if el.verified_stubs.keys.len > 0 and el.jobs.len < 64 {
+    return 0
+  }
+  xp_warmup_small_jobs(l, &el, XEL_PAR_SPAWN_THRESHOLD)
+  if el.job_head >= el.jobs.len and el.check_head >= el.check_jobs.len or el.errors.len >= 20 {
+    return 0
+  }
+  let rem_j = if el.jobs.len > el.job_head { el.jobs.len - el.job_head } else { 0 }
+  let rem_c = if el.check_jobs.len > el.check_head { el.check_jobs.len - el.check_head } else { 0 }
+  let rem_tot = rem_j +% rem_c
+  if el.verified_stubs.keys.len > 0 and rem_tot < 32 {
+    return 0
+  }
+  let est_work = if el.verified_stubs.keys.len == 0 and l.modules.len >= 32 {
+    l.modules.len *% 4
+  } else if rem_tot >= 4 {
+    rem_tot / 4
+  } else {
+    1
+  }
+  TGT.par_bg_workers(max_j, est_work, XEL_PAR_MAX_WORKERS)
+}
+
+/// Drain elaboration jobs and check jobs using split-encoded `Loaded` worker threads.
+/// Returns `Some(ParPool)` so worker teardown overlaps with post-elaboration passes.
+pub fn drain_jobs_parallel(l: Loaded, mut el: El) -> ParPool? ! Alloc {
+  let nw_want = xp_prepare_pool_workers(l, &el)
+  if nw_want == 0 {
+    return None
+  }
+  var ctrl: Vec<u64> = Vec.filled(20, 0)
+  let ctrl_ptr = slice_mut_ptr(&ctrl[..])
+  var wmeta: Vec<u64> = Vec.filled(nw_want * 2, 0)
+  let wmeta_ptr = slice_mut_ptr(&wmeta[..])
+  let (bodies_buf, body_offs, mod_base, handles) =
+    xp_spawn_workers_free_loaded(l, ctrl_ptr, wmeta_ptr, el.roots_mode, nw_want)
+  let nw = handles.len
+  if nw == 0 {
+    return None
+  }
+  xp_drain_waves(l, &el, ctrl_ptr, nw, wmeta, false)
+  atomic_store_u32(ctrl_ptr +% CTRL_GEN, WAVE_SHUTDOWN)
+  let _ = futex_wake(ctrl_ptr +% CTRL_GEN, nw as u32)
+  Some({ loaded_buf: Vec.new(), bodies_buf, body_offs, mod_base, wmeta, ctrl, handles })
+}
+
+/// Zero-copy shared-`Loaded` parallel wavefront elaborator: borrows `l` read-only
+/// across all `nw` worker threads via `l_box`, avoiding per-worker `Loaded` decoding.
+@[allow(prefer_std_par)]
+pub fn drain_jobs_parallel_mut(mut l: Loaded, mut el: El) ! Alloc {
+  let nw_want = xp_prepare_pool_workers(l, &el)
+  if nw_want == 0 {
+    return ()
+  }
+  var l_box: Vec<Loaded> = Vec.with_capacity(1)
+  l_box.push(replace(&l, eload_empty_loaded()))
+  if l_box.len != 1 {
+    return ()
+  }
+  let l_ptr = slice_ptr(l_box)
+  var ctrl: Vec<u64> = Vec.filled(20, 0)
+  let ctrl_ptr = slice_mut_ptr(&ctrl[..])
+  var wmeta: Vec<u64> = Vec.filled(nw_want * 2, 0)
+  let wmeta_ptr = slice_mut_ptr(&wmeta[..])
+  raw_store_u64(ctrl_ptr +% CTRL_LOADED_PTR, l_ptr)
+  raw_store_u64(ctrl_ptr +% CTRL_NEXT_WID, 0)
+  raw_store_u64(ctrl_ptr +% CTRL_WMETA_PTR, wmeta_ptr)
+  raw_store_u64(ctrl_ptr +% CTRL_CHECK_MODE, if el.roots_mode { 1 } else { 0 })
+  atomic_store_u32(ctrl_ptr +% CTRL_READY, 0)
+  dmb_ish()
+  Par.shutdown()
+  var handles: Vec<u64> = Vec.with_capacity(nw_want)
+  for _ in 0..nw_want {
+    let h = thread_spawn(par_worker_ro, ctrl_ptr, XEL_PAR_STACK)
+    if h != 0 { handles.push(h) }
+  }
+  let nw = handles.len
+  if nw > 0 {
+    xp_wait_workers_ready(ctrl_ptr, nw)
+    xp_drain_waves(l_box[0], &el, ctrl_ptr, nw, wmeta, true)
+    atomic_store_u32(ctrl_ptr +% CTRL_GEN, WAVE_SHUTDOWN)
+    let _ = futex_wake(ctrl_ptr +% CTRL_GEN, nw as u32)
+    xp_join_handles(handles)
+  }
+  if not ctrl.is_empty and
+    not wmeta.is_empty and ctrl[0] == 0xffffffffffffffff and wmeta[0] == 0xffffffffffffffff {
+    ()
+  }
+  if let Some(lv) = l_box.pop() {
+    l = lv
+  }
+}
+
+test "xp_ipc_slice_valid accepts non-empty in-bounds slices and rejects empty or OOB" {
+  assert_eq(xp_ipc_slice_valid(0, 1, 1), true)
+  assert_eq(xp_ipc_slice_valid(4, 16, 32), true)
+  assert_eq(xp_ipc_slice_valid(16, 16, 32), false)
+  assert_eq(xp_ipc_slice_valid(20, 16, 32), false)
+  assert_eq(xp_ipc_slice_valid(4, 40, 32), false)
+}
+
+test "xp_wave_slot_map_valid and xp_wave_commit_matches_canonical verify canonical commit" {
+  let smap: Vec<usize> = Vec.new().push(2).push(0xffffffff).push(0).push(1)
+  assert_eq(xp_wave_slot_map_valid(smap, 3, 4), true)
+  assert_eq(xp_wave_slot_map_valid(smap, 2, 4), false)
+  assert_eq(xp_wave_slot_map_valid(smap, 3, 3), false)
+  let payload: Vec<u64> = Vec.new().push(100).push(200).push(300)
+  let fallback: Vec<u64> = Vec.new().push(1).push(2).push(3).push(4)
+  let expected: Vec<u64> = Vec.new().push(300).push(2).push(100).push(200)
+  let wrong: Vec<u64> = Vec.new().push(300).push(2).push(200).push(100)
+  assert_eq(xp_wave_commit_at(smap, payload, fallback, 0), 300)
+  assert_eq(xp_wave_commit_at(smap, payload, fallback, 1), 2)
+  assert_eq(xp_wave_commit_matches_canonical(expected, smap, payload, fallback, 4), true)
+  assert_eq(xp_wave_commit_matches_canonical(wrong, smap, payload, fallback, 4), false)
+}
+
+test "xp_should_spawn_pool enforces threshold boundary" {
+  assert_eq(xp_should_spawn_pool(0, 0), false)
+  assert_eq(xp_should_spawn_pool(3, 4), false)
+  assert_eq(xp_should_spawn_pool(4, 4), true)
+  assert_eq(xp_should_spawn_pool(8, 0), true)
+  assert_eq(xp_should_spawn_pool(0, 8), true)
+}

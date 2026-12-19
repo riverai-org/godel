@@ -1,0 +1,3850 @@
+//! View-borrow and exclusivity checking for slices and view structs
+//! (spec ch. 5.4 rule B2, ch. 5.6 rules V2/V4).
+//!
+//! Precomputes a 16-way NEON `SpSwiss` index (`VcIndex`) of view-holding structs and
+//! view-returning functions so common declarations without views run with zero `Decl`
+//! cloning, then verifies:
+//! - Rule B2 (`borrow.overlap`): disjointness of multiple `&` `mut` arguments in one call.
+//! - Rule V4 (`borrow.shared-view`): no stores, `&` reborrows, or view-writing `mut` calls
+//!   through a shared (read-only) view.
+//! - Rule V4 (`borrow.view-overlap` / `borrow.source-in-use`): no overlapping exclusive
+//!   view creation or source-container access while an active exclusive view is still live.
+module godelc.elab.spec.view
+import std.classes
+import std.format.{format}
+import std.hashmap.{HashSet}
+import std.seq
+import std.slice.*
+import std.text
+import std.vec.*
+import godelc.elab.ctx.xfree.{root_name}
+import godelc.elab.load.eload.{
+  DRef,
+  ItCtor,
+  ItData,
+  ItDef,
+  ItStruct,
+  LSource,
+  Loaded,
+  load_units,
+  lookup_bare,
+  names_of,
+  sees,
+}
+import godelc.elab.spec.core.{
+  SpSwiss,
+  SpecDiag,
+  sp_checked_modules,
+  sp_swiss_contains,
+  sp_swiss_insert,
+  sp_swiss_new,
+  sp_text,
+}
+import godelc.elab.spec.sig.{sp_strip}
+import godelc.elab.spec.task_core.{
+  WpWhole,
+  WritePart,
+  sk_call_qname_fast,
+  sk_decl_at,
+  sk_has_dot_suffix,
+  sk_matching_method_decls,
+  sk_usize_at,
+  tc_call_qname,
+  tc_pat_names,
+  tc_slice_text,
+}
+import godelc.front.syn.{
+  BkExplicit,
+  Block,
+  CaBinder,
+  CaField,
+  Ctor,
+  CtorArg,
+  Decl,
+  DkData,
+  DkDef,
+  DkStruct,
+  DkTest,
+  DkType,
+  EkApp,
+  EkArr,
+  EkAscribe,
+  EkBin,
+  EkBlock,
+  EkDot,
+  EkFtype,
+  EkFun,
+  EkId,
+  EkIf,
+  EkIndex,
+  EkList,
+  EkLit,
+  EkMatch,
+  EkNamed,
+  EkParen,
+  EkRange,
+  EkRecord,
+  EkSubset,
+  EkTuple,
+  EkUn,
+  EkUnit,
+  EkUpdate,
+  Expr,
+  ExprKind,
+  FieldInit,
+  LkStr,
+  MMut,
+  MOwn,
+  MbIndex,
+  MbName,
+  Pattern,
+  PkVar,
+  SkAssign,
+  SkExpr,
+  SkFor,
+  SkLet,
+  SkReturn,
+  SkVar,
+  SkWhile,
+  Span,
+  Stmt,
+}
+
+/// Maximum call depth for interprocedural view-write propagation.
+const WRITE_DEPTH: usize = 64
+
+/// Provenance of a local variable holding a slice or view struct.
+enum ViewOrigin {
+  VoNone
+  VoShared(src: Vec<u8>)
+  VoExcl(root: Vec<u8>, part: WritePart)
+} deriving(Clone)
+
+impl ViewOrigin {
+  /// True iff this origin represents a shared (read-only) view borrow.
+  fn is_shared(self) -> bool = self is VoShared(_)
+}
+
+/// Backing-storage lifetime of a local variable or parameter.
+enum VLife {
+  VlCaller
+  VlLocal
+} deriving(Copy, Eq, Clone)
+
+/// Tracked local binding inside a view-borrow block walk.
+struct VLocal {
+  name: Vec<u8>
+  writable: bool
+  is_slice: bool
+  is_array: bool = false
+  is_param: bool = false
+  ty_name: Vec<u8>?
+  origin: ViewOrigin
+  life: VLife = VlLocal
+} deriving(Clone)
+
+/// Active exclusive view borrow whose source cannot be accessed through `last_use`.
+struct VExclBorrow {
+  holder: Vec<u8>
+  root: Vec<u8>
+  part: WritePart
+  decl_idx: usize
+  last_use: usize
+} deriving(Clone)
+
+/// Single projection step along a static place expression.
+enum VPlaceStep {
+  VsField(name: Vec<u8>)
+  VsIndex(text: Vec<u8>)
+  VsRange(lo: Vec<u8>?, hi: Vec<u8>?)
+} deriving(Clone)
+
+/// Precomputed 16-way NEON SwissTable index for `sp_check_view_borrows` (zero `Decl` cloning).
+pub struct VcIndex {
+  struct_view: SpSwiss
+  adt_owns: SpSwiss
+  ret_view: SpSwiss
+  has_struct_view: bool
+  has_ret_view: bool
+}
+
+/// Construct a view-borrow diagnostic anchored at `sp` in `module`.
+fn vc_diag(module: usize, code: str, sp: Span, own msg: Vec<u8>, rule: str) -> SpecDiag ! Alloc {
+  {
+    code: Vec.from_slice(code.as_bytes()),
+    module,
+    span: sp,
+    message: msg,
+    rule: Vec.from_slice(rule.as_bytes()),
+    labels: Vec.new(),
+    fixes: Vec.new(),
+  }
+}
+
+/// Extract the leading type constructor identifier from type expression `te0`.
+fn vc_ty_head_name(te0: Expr) -> Vec<u8>? ! Alloc {
+  match te0.kind {
+    EkParen(inner) | EkFtype(inner, _) => vc_ty_head_name(inner)
+    EkId(n) => Some(n.clone())
+    EkApp(h, _) => vc_ty_head_name(h)
+    EkDot(_, MbName(m)) => Some(m.name.clone())
+    EkBin(op, lhs, _) if op.eq(b"!") => vc_ty_head_name(lhs)
+    _ => None
+  }
+}
+
+/// Extract the leading type constructor name of optional type hint `ty_hint`.
+fn vc_ty_hint_name(ty_hint: Expr?) -> Vec<u8>? ! Alloc {
+  if let Some(tx) = ty_hint { vc_ty_head_name(tx) } else { None }
+}
+
+/// True iff type expression `te` has head `Slice`.
+fn vc_ty_is_slice_expr(te: Expr) -> bool ! Alloc {
+  if let Some(n) = vc_ty_head_name(te) { n.eq(b"Slice") } else { false }
+}
+
+/// True iff optional type annotation `te_opt` has head `Slice`.
+fn vc_ty_is_slice(te_opt: Expr?) -> bool ! Alloc {
+  if let Some(te) = te_opt { vc_ty_is_slice_expr(te) } else { false }
+}
+
+/// True iff type expression `te0` denotes a fixed-size array `[T; N]`.
+fn vc_ty_is_array_expr(te0: Expr) -> bool {
+  match te0.kind {
+    EkParen(inner) | EkFtype(inner, _) | EkSubset(_, inner, _) => vc_ty_is_array_expr(inner)
+    EkBin(op, lhs, _) if op.eq(b"!") => vc_ty_is_array_expr(lhs)
+    EkArr(_, _) => true
+    _ => false
+  }
+}
+
+/// True iff optional type annotation `te_opt` is a fixed-size array `[T; N]`.
+fn vc_ty_is_array(te_opt: Expr?) -> bool {
+  if let Some(te) = te_opt { vc_ty_is_array_expr(te) } else { false }
+}
+
+/// True iff type expression `te0` contains `Slice` or any indexed view struct (for `VcIndex`
+/// precomputation).
+fn vc_ty_holds_view_sv(te0: Expr, sv: SpSwiss, has_sv: bool) -> bool {
+  match te0.kind {
+    EkParen(inner) | EkFtype(inner, _) | EkSubset(_, inner, _) => {
+      vc_ty_holds_view_sv(inner, sv, has_sv)
+    }
+    EkBin(op, lhs, _) if op.eq(b"!") => vc_ty_holds_view_sv(lhs, sv, has_sv)
+    EkUn(op, inner) if op.eq(b"?") => vc_ty_holds_view_sv(inner, sv, has_sv)
+    EkTuple(es) => es.any(e => vc_ty_holds_view_sv(e, sv, has_sv))
+    EkArr(elem, _) => vc_ty_holds_view_sv(elem, sv, has_sv)
+    EkId(n) => n.eq(b"Slice") or has_sv and sp_swiss_contains(sv, n)
+    EkDot(_, MbName(m)) => m.name.eq(b"Slice") or has_sv and sp_swiss_contains(sv, m.name)
+    EkApp(h, args) => {
+      vc_ty_holds_view_sv(h, sv, has_sv) or args.any(a => vc_ty_holds_view_sv(a, sv, has_sv))
+    }
+    _ => false
+  }
+}
+
+/// True iff type expression `te0` recursively contains `Slice` or any view-holding struct.
+fn vc_ty_expr_holds_view_ix(l: Loaded, ix: VcIndex, mod_idx: usize, te0: Expr) -> bool ! Alloc {
+  match te0.kind {
+    EkParen(inner) | EkFtype(inner, _) | EkSubset(_, inner, _) => {
+      vc_ty_expr_holds_view_ix(l, ix, mod_idx, inner)
+    }
+    EkBin(op, lhs, _) if op.eq(b"!") => vc_ty_expr_holds_view_ix(l, ix, mod_idx, lhs)
+    EkUn(op, inner) if op.eq(b"?") => vc_ty_expr_holds_view_ix(l, ix, mod_idx, inner)
+    EkTuple(es) => es.any(e => vc_ty_expr_holds_view_ix(l, ix, mod_idx, e))
+    EkArr(elem, _) => vc_ty_expr_holds_view_ix(l, ix, mod_idx, elem)
+    EkId(n) => vc_ty_name_holds_view_ix(l, ix, mod_idx, n)
+    EkDot(_, MbName(m)) => vc_ty_name_holds_view_ix(l, ix, mod_idx, m.name)
+    EkApp(h, args) => {
+      vc_ty_expr_holds_view_ix(l, ix, mod_idx, h) or
+        args.any(a => vc_ty_expr_holds_view_ix(l, ix, mod_idx, a))
+    }
+    _ => false
+  }
+}
+
+/// True iff `n` names a primitive scalar type whose values never own heap or stack-array storage.
+fn vc_is_scalar_ty_name(n: Slice<u8>) -> bool {
+  n.eq(b"u8") or
+    n.eq(b"u16") or
+      n.eq(b"u32") or
+        n.eq(b"u64") or
+          n.eq(b"usize") or
+            n.eq(b"i8") or
+              n.eq(b"i16") or
+                n.eq(b"i32") or
+                  n.eq(b"i64") or
+                    n.eq(b"isize") or
+                      n.eq(b"f32") or
+                        n.eq(b"f64") or
+                          n.eq(b"bool") or
+                            n.eq(b"char") or
+                              n.eq(b"Unit") or n.eq(b"Nat") or n.eq(b"Int") or n.eq(b"str")
+}
+
+/// True iff `n` names a heap-owning container whose buffer is freed on drop.
+fn vc_is_owning_container_name(n: Slice<u8>) -> bool {
+  n.eq(b"Vec") or n.eq(b"String") or n.eq(b"Box") or n.eq(b"SmallVec") or n.eq(b"ArrayBuf")
+}
+
+/// Extract the leading type constructor identifier slice without heap allocation.
+fn vc_ty_head_slice(te0: Expr) -> Slice<u8>? {
+  match te0.kind {
+    EkParen(inner) | EkFtype(inner, _) | EkSubset(_, inner, _) => vc_ty_head_slice(inner)
+    EkId(n) => Some(n)
+    EkApp(h, _) => vc_ty_head_slice(h)
+    EkDot(_, MbName(m)) => Some(m.name)
+    EkBin(op, lhs, _) if op.eq(b"!") => vc_ty_head_slice(lhs)
+    _ => None
+  }
+}
+
+/// Trailing identifier slice after the last `.` in `s` (or `s` itself when unqualified).
+fn vc_tail_after_dot(s: Slice<u8>) -> Slice<u8> {
+  var i: usize = s.len
+  while i > 0
+      invariant i <= s.len
+      decreases i {
+    i = i - 1
+    if s[i] == b'.' {
+      return s[i + 1..s.len]
+    }
+  }
+  s
+}
+
+/// Ownership lattice rank (`0` never owns, `1` forwards type-param ownership, `2` owns backing).
+fn vc_ty_owns_rank(te0: Expr, pnames: Slice<Vec<u8>>, ao: SpSwiss) -> u64 {
+  match te0.kind {
+    EkUnit => 0u64
+    EkParen(inner) | EkFtype(inner, _) | EkSubset(_, inner, _) => vc_ty_owns_rank(inner, pnames, ao)
+    EkBin(op, lhs, _) if op.eq(b"!") => vc_ty_owns_rank(lhs, pnames, ao)
+    EkUn(op, inner) if op.eq(b"?") => vc_ty_owns_rank(inner, pnames, ao)
+    EkArr(elem, _) => vc_ty_owns_rank(elem, pnames, ao)
+    EkTuple(es) => {
+      var mx: u64 = 0u64
+      for i in 0..es.len {
+        let r = vc_ty_owns_rank(es[i], pnames, ao)
+        if r > mx {
+          mx = r
+        }
+      }
+      mx
+    }
+    EkId(n) => {
+      let ns: Slice<u8> = n
+      if vc_is_scalar_ty_name(ns) or ns.eq(b"Slice") {
+        0u64
+      } else if vc_is_owning_container_name(ns) {
+        2u64
+      } else if pnames.any(p => p.eq(ns)) {
+        1u64
+      } else {
+        ao.get(ns) ?: 2u64
+      }
+    }
+    EkDot(_, MbName(m)) => {
+      let ns: Slice<u8> = m.name
+      if vc_is_scalar_ty_name(ns) or ns.eq(b"Slice") {
+        0u64
+      } else if vc_is_owning_container_name(ns) {
+        2u64
+      } else {
+        ao.get(ns) ?: 2u64
+      }
+    }
+    EkApp(h, args) => {
+      let Some(hns) = vc_ty_head_slice(h) else {
+        return 2u64
+      }
+      if hns.eq(b"Slice") {
+        return 0u64
+      }
+      if vc_is_owning_container_name(hns) {
+        return 2u64
+      }
+      let hrank = if hns.eq(b"Option") or hns.eq(b"Result") { 1u64 } else { ao.get(hns) ?: 2u64 }
+      if hrank == 0u64 or hrank >= 2u64 {
+        return hrank
+      }
+      var mx: u64 = 0u64
+      for i in 0..args.len {
+        let r = vc_ty_owns_rank(args[i], pnames, ao)
+        if r > mx {
+          mx = r
+        }
+      }
+      mx
+    }
+    _ => 0u64
+  }
+}
+
+/// True iff dropping or leaving the scope of a value of type `te0` can free slice backing storage.
+fn vc_ty_owns_backing_ix(ix: VcIndex, te0: Expr) -> bool {
+  vc_ty_owns_rank(te0, [][..], ix.adt_owns) > 0u64
+}
+
+/// True iff `base.fname` accesses a non-owning view/scalar field on a caller parameter (`own self`
+/// safe).
+fn vc_is_caller_param_non_owning_field(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  base: Expr,
+  fname: Slice<u8>,
+) -> bool ! Alloc {
+  let EkId(x) = sp_strip(base).kind else {
+    return false
+  }
+  let Some(idx) = vc_lookup_local_idx(locals, x) else {
+    return false
+  }
+  if not locals[idx].is_param {
+    return false
+  }
+  let Some(sn) = locals[idx].ty_name else {
+    return false
+  }
+  let Some(sd) = vc_resolve_struct(l, mod_idx, sn) else {
+    return false
+  }
+  let Some(fty) = vc_struct_field_ty(sd, fname) else {
+    return false
+  }
+  not vc_ty_owns_backing_ix(ix, fty)
+}
+
+/// Look up the declared type expression of the `pi`-th explicit parameter on `cd` with zero loop
+/// cloning.
+fn vc_decl_nth_param_ty(cd: Decl, pi: usize) -> Expr? ! Alloc {
+  var cur: usize = 0
+  var hit: usize? = None
+  for bi in 0..cd.binders.len {
+    let b = cd.binders[bi]
+    if b.kind == BkExplicit {
+      if cur <= pi and pi - cur < b.names.len {
+        hit = Some(bi)
+        break
+      }
+      cur = cur +% b.names.len
+    }
+  }
+  if let Some(j) = hit {
+    if j < cd.binders.len {
+      return cd.binders[j].ty.clone()
+    }
+  }
+  None
+}
+
+/// True iff call argument `arg_idx` (excluding method receiver if dot-call) can carry view backing
+/// storage.
+fn vc_call_arg_can_back_view(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  h: Expr,
+  arg_idx: usize,
+) -> bool ! Alloc {
+  let Some(r) = vc_resolve_call_decl(l, mod_idx, locals, h) else {
+    return true
+  }
+  let Some(cd) = sk_decl_at(l, r) else {
+    return true
+  }
+  let recv_off: usize = if let EkDot(recv, MbName(_)) = sp_strip(h).kind {
+    if vc_is_value_recv(locals, recv) { 1usize } else { 0usize }
+  } else {
+    0usize
+  }
+  let Some(pty) = vc_decl_nth_param_ty(cd, arg_idx +% recv_off) else {
+    return true
+  }
+  vc_ty_expr_holds_view_ix(l, ix, r.module, pty) or vc_ty_owns_backing_ix(ix, pty)
+}
+
+/// True iff `d` is a `view struct` declaration.
+fn vc_decl_is_view_struct(d: Decl) -> bool = d.kind is DkStruct and d.mods.any(m => m.eq(b"view"))
+
+/// True iff constructor argument `ca` carries a view type under current index `sv`.
+fn vc_ctor_arg_holds_view_sv(ca: CtorArg, sv: SpSwiss, has_sv: bool) -> bool {
+  match ca {
+    CaField(te) => vc_ty_holds_view_sv(te, sv, has_sv)
+    CaBinder(b) => if let Some(te) = b.ty { vc_ty_holds_view_sv(te, sv, has_sv) } else { false }
+  }
+}
+
+/// True iff `d` is a struct or enum declaration carrying a view under current index `sv`.
+fn vc_decl_holds_view_sv(d: Decl, sv: SpSwiss, has_sv: bool) -> bool {
+  match d.kind {
+    DkStruct => {
+      vc_decl_is_view_struct(d) or d.field_decls.any(fd => vc_ty_holds_view_sv(fd.ty, sv, has_sv))
+    }
+    DkData => d.ctors.any(ct => ct.args.any(ca => vc_ctor_arg_holds_view_sv(ca, sv, has_sv)))
+    _ => false
+  }
+}
+
+/// Compute ownership lattice rank (`0`, `1`, or `2`) of constructor argument `ca`.
+fn vc_ctor_arg_owns_rank(ca: CtorArg, pnames: Slice<Vec<u8>>, ao: SpSwiss) -> u64 {
+  match ca {
+    CaField(te) => vc_ty_owns_rank(te, pnames, ao)
+    CaBinder(b) => {
+      if b.kind == BkExplicit {
+        if let Some(te) = b.ty { vc_ty_owns_rank(te, pnames, ao) } else { 0u64 }
+      } else {
+        0u64
+      }
+    }
+  }
+}
+
+/// Compute ownership lattice rank (`0`, `1`, or `2`) of struct, enum, or type alias `d`.
+fn vc_decl_owns_rank(d: Decl, ao: SpSwiss) -> u64 ! Alloc {
+  let pnames = vc_decl_ty_param_names(d)
+  let ps = pnames
+  match d.kind {
+    DkStruct => {
+      var mx: u64 = 0u64
+      for i in 0..d.field_decls.len {
+        let r = vc_ty_owns_rank(d.field_decls[i].ty, ps, ao)
+        if r > mx {
+          mx = r
+        }
+      }
+      mx
+    }
+    DkData => {
+      var mx: u64 = 0u64
+      for ci in 0..d.ctors.len {
+        let args = d.ctors[ci].args
+        for ai in 0..args.len {
+          let r = vc_ctor_arg_owns_rank(args[ai], ps, ao)
+          if r > mx {
+            mx = r
+          }
+        }
+      }
+      mx
+    }
+    DkType => if let Some(eb) = d.expr_body { vc_ty_owns_rank(eb, ps, ao) } else { 2u64 }
+    _ => 0u64
+  }
+}
+
+/// Monotonically raise `key`'s ownership rank in `ao` to `max(cur, r)`.
+fn vc_raise_owns_rank(mut ao: SpSwiss, key: Slice<u8>, r: u64) -> bool ! Alloc {
+  let cur = ao.get(key) ?: 0u64
+  if r > cur {
+    sp_swiss_insert(&ao, key, r)
+    true
+  } else {
+    false
+  }
+}
+
+/// Precompute `VcIndex` across all loaded modules of `l`.
+pub fn vc_build_index(l: Loaded) -> VcIndex ! Alloc {
+  var sv = sp_swiss_new(64)
+  var ao = sp_swiss_new(256)
+  var rv = sp_swiss_new(128)
+  var has_sv = false
+  var has_rv = false
+  for mi in 0..l.modules.len {
+    let ds = l.modules[mi].file.decls
+    for di in 0..ds.len {
+      let dd = ds[di]
+      if dd.kind is DkStruct or dd.kind is DkData or dd.kind is DkType {
+        if let Some(nm) = dd.name {
+          if not sp_swiss_contains(ao, nm) { sp_swiss_insert(&ao, nm, 0u64) }
+          let tail = vc_tail_after_dot(nm)
+          if not sp_swiss_contains(ao, tail) { sp_swiss_insert(&ao, tail, 0u64) }
+        }
+      }
+    }
+  }
+  for _ in 0..8 {
+    var changed = false
+    for mi in 0..l.modules.len {
+      let ds = l.modules[mi].file.decls
+      for di in 0..ds.len {
+        let dd = ds[di]
+        if dd.kind is DkStruct or dd.kind is DkData or dd.kind is DkType {
+          if let Some(nm) = dd.name {
+            if (dd.kind is DkStruct or dd.kind is DkData) and
+              not (has_sv and sp_swiss_contains(sv, nm)) and vc_decl_holds_view_sv(dd, sv, has_sv) {
+              sp_swiss_insert(&sv, nm, 1)
+              has_sv = true
+              changed = true
+            }
+            let r = vc_decl_owns_rank(dd, ao)
+            if vc_raise_owns_rank(&ao, nm, r) {
+              changed = true
+            }
+            let tail = vc_tail_after_dot(nm)
+            if vc_raise_owns_rank(&ao, tail, r) {
+              changed = true
+            }
+          }
+        }
+      }
+    }
+    if not changed {
+      break
+    }
+  }
+  for mi in 0..l.modules.len {
+    let ds = l.modules[mi].file.decls
+    for di in 0..ds.len {
+      let dd = ds[di]
+      if dd.kind is DkDef {
+        if let Some(rt) = dd.ty {
+          if vc_ty_holds_view_sv(rt, sv, has_sv) {
+            if let Some(nm) = dd.name {
+              sp_swiss_insert(&rv, nm, 1)
+              has_rv = true
+            }
+          }
+        }
+      }
+    }
+  }
+  VcIndex {
+    struct_view: sv,
+    adt_owns: ao,
+    ret_view: rv,
+    has_struct_view: has_sv,
+    has_ret_view: has_rv,
+  }
+}
+
+/// Indexed check for whether type name `name` resolves in `mod_idx` to `Slice` or a view-holding
+/// struct/enum.
+fn vc_ty_name_holds_view_ix(l: Loaded, ix: VcIndex, mod_idx: usize, name: Vec<u8>) -> bool ! Alloc {
+  if name.eq(b"Slice") {
+    return true
+  }
+  if not ix.has_struct_view or not sp_swiss_contains(ix.struct_view, name) {
+    return false
+  }
+  let Some(k) = names_of(l, name) else {
+    return false
+  }
+  if k < 0 or k >= l.names.len {
+    return false
+  }
+  let es = l.names[k]
+  for i in 0..es.len {
+    if sees(l, mod_idx, es[i].module) {
+      match es[i].item {
+        ItStruct(r) | ItData(r) => {
+          if r.module < l.modules.len and
+            r.decl < l.modules[r.module].file.decls.len and
+              vc_decl_holds_view_sv(
+                l.modules[r.module].file.decls[r.decl],
+                ix.struct_view,
+                ix.has_struct_view,
+              ) {
+            return true
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+/// Indexed check for whether optional type expression `te_opt` denotes a view type.
+fn vc_ty_holds_view_ix(l: Loaded, ix: VcIndex, mod_idx: usize, te_opt: Expr?) -> bool ! Alloc {
+  let Some(n) = vc_ty_hint_name(te_opt) else {
+    return false
+  }
+  vc_ty_name_holds_view_ix(l, ix, mod_idx, n)
+}
+
+/// Determine whether calling `h` returns a view type and, if so, its head type name.
+fn sk_app_ret_view_info_ix(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  h: Expr,
+  ty_hint: Expr?,
+  own hint_name: Vec<u8>?,
+) -> (bool, Vec<u8>?) ! Alloc {
+  let Some(qn) = sk_call_qname_fast(h) else {
+    let rv = vc_ty_holds_view_ix(l, ix, mod_idx, ty_hint)
+    return (rv, if rv { hint_name } else { None })
+  }
+  if not ix.has_ret_view or not sp_swiss_contains(ix.ret_view, qn) {
+    return (false, None)
+  }
+  let Some(r) = vc_resolve_def(l, mod_idx, qn) else {
+    let rv = vc_ty_holds_view_ix(l, ix, mod_idx, ty_hint)
+    return (rv, if rv { hint_name } else { None })
+  }
+  if r.module >= l.modules.len or r.decl >= l.modules[r.module].file.decls.len {
+    return (false, None)
+  }
+  let cd = l.modules[r.module].file.decls[r.decl]
+  if not vc_ty_holds_view_ix(l, ix, r.module, cd.ty) {
+    return (false, None)
+  }
+  let ret_ty_name = if let Some(rt) = cd.ty { vc_ty_head_name(rt) } else { hint_name }
+  (true, ret_ty_name)
+}
+
+/// Innermost index of local `name` in `locals` (zero cloning).
+fn vc_lookup_local_idx(locals: Slice<VLocal>, name: Slice<u8>) -> usize?
+  ensures bounds: match result {
+    Some(j) => j < locals.len
+    None => True
+  }
+{
+  var i: usize = locals.len
+  while i > 0
+      invariant i <= locals.len
+      decreases i {
+    i = i - 1
+    if locals[i].name.eq(name) {
+      return Some(i)
+    }
+  }
+  None
+}
+
+/// True iff local `start_idx` has local backing storage directly or transitively via `ViewOrigin`.
+fn vc_local_has_local_origin(locals: Slice<VLocal>, start_idx: usize) -> bool
+  requires start_idx < locals.len
+{
+  var cur = start_idx
+  while true
+      invariant cur < locals.len
+      decreases cur {
+    let loc = locals[cur]
+    if loc.life == VlLocal {
+      return true
+    }
+    let next_name: Slice<u8>? = match loc.origin {
+      VoShared(src) => Some(src)
+      VoExcl(root, _) => Some(root)
+      VoNone => None
+    }
+    let Some(nm) = next_name else {
+      return false
+    }
+    let Some(nidx) = vc_lookup_local_idx(locals[0..cur], nm) else {
+      return false
+    }
+    cur = nidx
+  }
+  false
+}
+
+/// Resolve struct declaration `name` visible from `mod_idx`.
+fn vc_resolve_struct(l: Loaded, mod_idx: usize, name: Vec<u8>) -> Decl? ! Alloc {
+  let k = names_of(l, name)?
+  if k < 0 or k >= l.names.len {
+    return None
+  }
+  let es = l.names[k]
+  var hit: DRef? = None
+  for i in 0..es.len {
+    if sees(l, mod_idx, es[i].module) {
+      if let ItStruct(r) = es[i].item {
+        if r.module < l.modules.len and r.decl < l.modules[r.module].file.decls.len {
+          hit = Some(r)
+          break
+        }
+      }
+    }
+  }
+  if let Some(r) = hit {
+    if r.module < l.modules.len and r.decl < l.modules[r.module].file.decls.len {
+      return Some(l.modules[r.module].file.decls[r.decl].clone())
+    }
+  }
+  None
+}
+
+/// Resolve enum (`DkData`) declaration `name` visible from `mod_idx`.
+fn vc_resolve_data(l: Loaded, mod_idx: usize, name: Vec<u8>) -> Decl? ! Alloc {
+  let k = names_of(l, name)?
+  if k < 0 or k >= l.names.len {
+    return None
+  }
+  let es = l.names[k]
+  var hit: DRef? = None
+  for i in 0..es.len {
+    if sees(l, mod_idx, es[i].module) {
+      if let ItData(r) = es[i].item {
+        if r.module < l.modules.len and r.decl < l.modules[r.module].file.decls.len {
+          hit = Some(r)
+          break
+        }
+      }
+    }
+  }
+  if let Some(r) = hit {
+    if r.module < l.modules.len and r.decl < l.modules[r.module].file.decls.len {
+      return Some(l.modules[r.module].file.decls[r.decl].clone())
+    }
+  }
+  None
+}
+
+/// Resolve constructor expression `h` (bare `Hold` or qualified `Holder.Hold`) to
+/// `(data_decl, ctor_idx)`.
+fn vc_resolve_ctor(l: Loaded, mod_idx: usize, h: Expr) -> (Decl, usize)? ! Alloc {
+  var hit: (DRef, usize)? = None
+  if let Some(qn) = sk_call_qname_fast(h) {
+    if let Some(k) = names_of(l, qn) {
+      if k >= 0 and k < l.names.len {
+        let es = l.names[k]
+        for i in 0..es.len {
+          if sees(l, mod_idx, es[i].module) {
+            if let ItCtor(r, ci) = es[i].item {
+              hit = Some((r, ci))
+              break
+            }
+          }
+        }
+      }
+    }
+  }
+  if hit is None {
+    if let EkId(cn) = sp_strip(h).kind {
+      let bes = lookup_bare(l, mod_idx, cn)
+      for i in 0..bes.len {
+        if let ItCtor(r, ci) = bes[i].item {
+          hit = Some((r, ci))
+          break
+        }
+      }
+    }
+  }
+  if let Some((r, ci)) = hit {
+    if r.module < l.modules.len and r.decl < l.modules[r.module].file.decls.len {
+      let dd = l.modules[r.module].file.decls[r.decl]
+      if ci < dd.ctors.len {
+        return Some((dd.clone(), ci))
+      }
+    }
+  }
+  None
+}
+
+/// Extract leaf constructor name from `h` (`Hold`, `Holder.Hold`, or ascribed form).
+fn vc_ctor_leaf_name(h: Expr) -> Vec<u8>? ! Alloc {
+  match h.kind {
+    EkParen(inner) | EkAscribe(inner, _) => vc_ctor_leaf_name(inner)
+    EkId(n) => Some(n.clone())
+    EkDot(_, MbName(m)) => Some(m.name.clone())
+    _ => None
+  }
+}
+
+/// Push explicit argument types of constructor `ct` into `out`.
+fn vc_push_ctor_arg_ty(mut out: Vec<Expr>, te: Expr) ! Alloc = out.push(te.clone())
+
+/// Extract explicit positional argument types of constructor `ct`.
+fn vc_ctor_arg_tys(ct: Ctor) -> Vec<Expr> ! Alloc {
+  var out: Vec<Expr> = Vec.new()
+  for i in 0..ct.args.len {
+    match ct.args[i] {
+      CaField(te) => vc_push_ctor_arg_ty(&out, te)
+      CaBinder(b) => {
+        if b.kind == BkExplicit {
+          if let Some(te) = b.ty {
+            let cnt = if b.names.len == 0 { 1usize } else { b.names.len }
+            for _ in 0..cnt { vc_push_ctor_arg_ty(&out, te) }
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+/// Push a cloned type parameter name into `out`.
+fn vc_push_name_clone(mut out: Vec<Vec<u8>>, nm: Vec<u8>) ! Alloc = out.push(nm.clone())
+
+/// Collect explicit type parameter names declared on struct/enum `d`.
+fn vc_decl_ty_param_names(d: Decl) -> Vec<Vec<u8>> ! Alloc {
+  var out: Vec<Vec<u8>> = Vec.new()
+  for i in 0..d.binders.len {
+    let b = d.binders[i]
+    if b.kind == BkExplicit {
+      for j in 0..b.names.len { vc_push_name_clone(&out, b.names[j].name) }
+    }
+  }
+  out
+}
+
+/// Substitute type parameter names `pnames` with `targs` inside type expression `te0`.
+fn vc_subst_ty_params_go(pnames: Slice<Vec<u8>>, targs: Slice<Expr>, te0: Expr) -> Expr ! Alloc {
+  let sp = te0.span
+  match te0.kind {
+    EkId(n) => {
+      var hit: usize? = None
+      for i in 0..pnames.len {
+        if i < targs.len and pnames[i].eq(n) {
+          hit = Some(i)
+          break
+        }
+      }
+      if let Some(j) = hit {
+        if j < targs.len {
+          return targs[j].clone()
+        }
+      }
+      te0.clone()
+    }
+    EkParen(inner) => { kind: EkParen(vc_subst_ty_params_go(pnames, targs, inner)), span: sp }
+    EkFtype(inner, cs) => {
+      { kind: EkFtype(vc_subst_ty_params_go(pnames, targs, inner), cs.clone()), span: sp }
+    }
+    EkSubset(id, inner, p) => {
+      {
+        kind: EkSubset(id.clone(), vc_subst_ty_params_go(pnames, targs, inner), p.clone()),
+        span: sp,
+      }
+    }
+    EkUn(op, inner) => {
+      { kind: EkUn(op.clone(), vc_subst_ty_params_go(pnames, targs, inner)), span: sp }
+    }
+    EkBin(op, a, b) => {
+      {
+        kind: EkBin(
+          op.clone(),
+          vc_subst_ty_params_go(pnames, targs, a),
+          vc_subst_ty_params_go(pnames, targs, b),
+        ),
+        span: sp,
+      }
+    }
+    EkArr(elem, n) => {
+      { kind: EkArr(vc_subst_ty_params_go(pnames, targs, elem), n.clone()), span: sp }
+    }
+    EkTuple(es) => {
+      let nes = es.map(x => vc_subst_ty_params_go(pnames, targs, x)).to_vec()
+      { kind: EkTuple(nes), span: sp }
+    }
+    EkApp(h, args) => {
+      let nh = vc_subst_ty_params_go(pnames, targs, h)
+      let nargs = args.map(a => vc_subst_ty_params_go(pnames, targs, a)).to_vec()
+      { kind: EkApp(nh, nargs), span: sp }
+    }
+    _ => te0.clone()
+  }
+}
+
+/// Clone a `Slice<VLocal>` into an owned `Vec<VLocal>`.
+fn vc_clone_locals(locals: Slice<VLocal>) -> Vec<VLocal> ! Alloc {
+  locals.map(x => x.clone()).to_vec()
+}
+
+/// Wrap a cloned type expression in `Some`.
+fn vc_some_ty(te: Expr) -> Expr? ! Alloc = Some(te.clone())
+
+/// Instantiate type parameters of `d` in `te` using optional `exp_ty_opt` (or clone `te`).
+fn vc_subst_ty_opt(d: Decl, exp_ty_opt: Expr?, te: Expr) -> Expr ! Alloc {
+  if let Some(et) = exp_ty_opt { vc_subst_ty_params(d, et, te) } else { te.clone() }
+}
+
+/// Instantiate type parameters of struct/enum `d` in `te` using type arguments from `exp_ty`.
+fn vc_subst_ty_params(d: Decl, exp_ty: Expr, te: Expr) -> Expr ! Alloc {
+  if d.binders.len == 0 {
+    return te.clone()
+  }
+  if let EkApp(_, targs) = vc_strip_ty(exp_ty).kind {
+    if targs.len > 0 {
+      let pnames = vc_decl_ty_param_names(d)
+      if not pnames.is_empty {
+        return vc_subst_ty_params_go(pnames, targs, te)
+      }
+    }
+  }
+  te.clone()
+}
+
+/// Look up declared type expression of field `fname` on struct declaration `sd`.
+fn vc_struct_field_ty(sd: Decl, fname: Slice<u8>) -> Expr? ! Alloc {
+  var hit: usize? = None
+  for i in 0..sd.field_decls.len {
+    if sd.field_decls[i].name.name.eq(fname) {
+      hit = Some(i)
+      break
+    }
+  }
+  if let Some(j) = hit {
+    if j < sd.field_decls.len {
+      return Some(sd.field_decls[j].ty.clone())
+    }
+  }
+  None
+}
+
+/// Resolve definition `qname` visible from `mod_idx`.
+fn vc_resolve_def(l: Loaded, mod_idx: usize, qname: Vec<u8>) -> DRef? ! Alloc {
+  let k = names_of(l, qname)?
+  if k < 0 or k >= l.names.len {
+    return None
+  }
+  let es = l.names[k]
+  for i in 0..es.len {
+    if sees(l, mod_idx, es[i].module) {
+      if let ItDef(r) = es[i].item {
+        return Some(r)
+      }
+    }
+  }
+  None
+}
+
+/// Resolve method `ty_name.mname` (or an unambiguous `*.mname` in `mod_idx`).
+fn vc_resolve_method(
+  l: Loaded,
+  mod_idx: usize,
+  ty_name: Vec<u8>?,
+  mname: Vec<u8>,
+) -> DRef? ! Alloc {
+  if let Some(tn) = ty_name {
+    return vc_resolve_def(l, mod_idx, format(f"{tn}.{mname}"))
+  }
+  if mod_idx >= l.modules.len {
+    return None
+  }
+  let ds = l.modules[mod_idx].file.decls
+  var found: DRef? = None
+  var count: usize = 0
+  for di in 0..ds.len {
+    if let Some(dn) = ds[di].name {
+      if sk_has_dot_suffix(dn, mname) {
+        if count < ds.len {
+          count = count + 1
+        }
+        if count == 1 {
+          found = Some({ module: mod_idx, decl: di })
+        }
+      }
+    }
+  }
+  if count == 1 { found } else { None }
+}
+
+/// True iff LHS `e0` stores through an indexed view rooted at parameter `pname`.
+fn vc_is_view_store_lhs(e0: Expr, pname: Slice<u8>) -> bool ! Alloc {
+  match e0.kind {
+    EkParen(inner) => vc_is_view_store_lhs(inner, pname)
+    EkIndex(base, _) => if let Some(r) = root_name(base) { r.eq(pname) } else { false }
+    EkDot(base, _) => vc_is_view_store_lhs(base, pname)
+    _ => false
+  }
+}
+
+/// True iff `e0` is an `&` mutable reborrow of a projection (not bare `pname`) rooted at `pname`.
+fn vc_is_mut_view_borrow(e0: Expr, pname: Slice<u8>) -> bool ! Alloc {
+  let EkUn(op, inner) = sp_strip(e0).kind else {
+    return false
+  }
+  if not op.eq(b"&") {
+    return false
+  }
+  let x = sp_strip(inner)
+  if x.kind is EkId(_) {
+    return false
+  }
+  if let Some(r) = root_name(x) { r.eq(pname) } else { false }
+}
+
+/// Extract bare identifier `nm` from `&nm`, if `a` has that form.
+fn sk_strip_mut_ident(a: Expr) -> Vec<u8>? ! Alloc {
+  let EkUn(op, inner) = sp_strip(a).kind else {
+    return None
+  }
+  if not op.eq(b"&") {
+    return None
+  }
+  if let EkId(nm) = sp_strip(inner).kind { Some(nm.clone()) } else { None }
+}
+
+/// Return the parameter name at explicit position `want_idx` of `d` iff it is `mut` and
+/// non-wildcard.
+fn sk_explicit_mut_param_name(d: Decl, want_idx: usize) -> Vec<u8>? ! Alloc {
+  var cur: usize = 0
+  for bi in 0..d.binders.len {
+    let b = d.binders[bi]
+    if b.kind == BkExplicit {
+      let is_mut = b.mode is Some(MMut)
+      if b.names.len == 0 {
+        if cur == want_idx {
+          return None
+        }
+        cur = cur +% 1
+      } else {
+        for ni in 0..b.names.len {
+          if cur == want_idx {
+            let nm = b.names[ni].name
+            return if is_mut and not nm.eq(b"_") { Some(nm.clone()) } else { None }
+          }
+          cur = cur +% 1
+        }
+      }
+    }
+  }
+  None
+}
+
+/// Look up declaration `r` and its `mut` parameter name at `param_idx`.
+fn sk_decl_writes_view_param_pre(l: Loaded, r: DRef, param_idx: usize) -> (Decl, Vec<u8>)? ! Alloc {
+  let cd = sk_decl_at(l, r)?
+  let pname = sk_explicit_mut_param_name(cd, param_idx)?
+  Some((cd, pname))
+}
+
+/// True iff application `h(args...)` directly writes through a view held by `pname`,
+/// recording any interprocedural `mut` forwarding calls into `next_calls`.
+fn sk_app_writes_view_step(
+  l: Loaded,
+  mod_idx: usize,
+  h: Expr,
+  args: Vec<Expr>,
+  pname: Slice<u8>,
+  mut next_calls: Vec<(DRef, usize)>,
+) -> bool ! Alloc {
+  for arg in args {
+    if vc_is_mut_view_borrow(arg, pname) or
+      sk_expr_writes_view_step(l, mod_idx, arg, pname, &next_calls) {
+      return true
+    }
+  }
+  if let Some(qn) = tc_call_qname(h) {
+    if let Some(cd) = vc_resolve_def(l, mod_idx, qn) {
+      for i in 0..args.len {
+        if let Some(nm) = sk_strip_mut_ident(args[i]) {
+          if nm.eq(pname) { next_calls.push((cd, i)) }
+        }
+      }
+    }
+  }
+  if let EkDot(recv, MbName(m)) = sp_strip(h).kind {
+    if let EkId(nm) = sp_strip(recv).kind {
+      if nm.eq(pname) {
+        let dis = sk_matching_method_decls(l, mod_idx, m.name)
+        for k in 0..dis.len {
+          next_calls.push(({ module: mod_idx, decl: dis[k] }, 0))
+        }
+        if let Some(cd) = vc_resolve_method(l, mod_idx, Some(b"Slice".to_vec()), m.name) {
+          next_calls.push((cd, 0))
+        }
+      }
+    }
+  }
+  false
+}
+
+/// True iff expression `e0` directly writes through a view held by `pname`,
+/// recording any interprocedural `mut` forwarding calls into `next_calls`.
+fn sk_expr_writes_view_step(
+  l: Loaded,
+  mod_idx: usize,
+  e0: Expr,
+  pname: Slice<u8>,
+  mut next_calls: Vec<(DRef, usize)>,
+) -> bool ! Alloc {
+  match e0.kind {
+    EkParen(a) | EkUn(_, a) => sk_expr_writes_view_step(l, mod_idx, a, pname, &next_calls)
+    EkApp(h, args) => sk_app_writes_view_step(l, mod_idx, h, args, pname, &next_calls)
+    EkIf(_, c, thn, els, _) => {
+      sk_expr_writes_view_step(l, mod_idx, c, pname, &next_calls) or
+        sk_block_writes_view_step(l, mod_idx, thn, pname, &next_calls) or
+          (if let Some(eb) = els {
+            sk_block_writes_view_step(l, mod_idx, eb, pname, &next_calls)
+          } else {
+            false
+          })
+    }
+    EkMatch(ss, alts, _) => {
+      for i in 0..ss.len {
+        if sk_expr_writes_view_step(l, mod_idx, ss[i], pname, &next_calls) {
+          return true
+        }
+      }
+      for i in 0..alts.len {
+        if sk_block_writes_view_step(l, mod_idx, alts[i].body, pname, &next_calls) {
+          return true
+        }
+      }
+      false
+    }
+    EkBlock(b) => sk_block_writes_view_step(l, mod_idx, b, pname, &next_calls)
+    EkBin(_, a, b) => {
+      sk_expr_writes_view_step(l, mod_idx, a, pname, &next_calls) or
+        sk_expr_writes_view_step(l, mod_idx, b, pname, &next_calls)
+    }
+    EkTuple(xs) => {
+      for i in 0..xs.len {
+        if sk_expr_writes_view_step(l, mod_idx, xs[i], pname, &next_calls) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+/// True iff statement `st` directly writes through a view held by `pname`,
+/// recording any interprocedural `mut` forwarding calls into `next_calls`.
+fn sk_stmt_writes_view_step(
+  l: Loaded,
+  mod_idx: usize,
+  st: Stmt,
+  pname: Slice<u8>,
+  mut next_calls: Vec<(DRef, usize)>,
+) -> bool ! Alloc {
+  match st.kind {
+    SkAssign(lhs, _, rhs) => {
+      vc_is_view_store_lhs(lhs, pname) or
+        sk_expr_writes_view_step(l, mod_idx, rhs, pname, &next_calls)
+    }
+    SkExpr(e) | SkLet(_, _, e) | SkVar(_, _, e) | SkReturn(Some(e)) => {
+      sk_expr_writes_view_step(l, mod_idx, e, pname, &next_calls)
+    }
+    SkWhile(c, _, body) | SkFor(_, _, c, _, body) => {
+      sk_expr_writes_view_step(l, mod_idx, c, pname, &next_calls) or
+        sk_block_writes_view_step(l, mod_idx, body, pname, &next_calls)
+    }
+    _ => false
+  }
+}
+
+/// True iff any statement in block `b` directly writes through a view held by `pname`,
+/// recording any interprocedural `mut` forwarding calls into `next_calls`.
+fn sk_block_writes_view_step(
+  l: Loaded,
+  mod_idx: usize,
+  b: Block,
+  pname: Slice<u8>,
+  mut next_calls: Vec<(DRef, usize)>,
+) -> bool ! Alloc {
+  for i in 0..b.stmts.len {
+    if sk_stmt_writes_view_step(l, mod_idx, b.stmts[i], pname, &next_calls) {
+      return true
+    }
+  }
+  false
+}
+
+/// Propagate view-write reachability across up to `max_depth` call hops from `init_frontier`.
+/// Uses O(V + E) visited-node deduplication on enqueue and fails closed (`true`) when unvisited
+/// callees remain at depth exhaustion.
+fn sk_writes_view_frontier(
+  l: Loaded,
+  own init_frontier: Vec<(DRef, usize)>,
+  max_depth: usize,
+) -> bool ! Alloc {
+  var seen: HashSet<(usize, usize, usize)> = HashSet.new()
+  var frontier: Vec<(DRef, usize)> = Vec.with_capacity(init_frontier.len)
+  for (r, pi) in init_frontier {
+    if seen.insert((r.module, r.decl, pi)) { frontier.push((r, pi)) }
+  }
+  for _ in 0..max_depth {
+    if frontier.is_empty {
+      return false
+    }
+    var raw_next: Vec<(DRef, usize)> = Vec.new()
+    for (cur_r, cur_pi) in frontier {
+      if let Some((cd, pname)) = sk_decl_writes_view_param_pre(l, cur_r, cur_pi) {
+        if let Some(b) = cd.body {
+          if sk_block_writes_view_step(l, cur_r.module, b, pname, &raw_next) {
+            return true
+          }
+        }
+        if let Some(e) = cd.expr_body {
+          if sk_expr_writes_view_step(l, cur_r.module, e, pname, &raw_next) {
+            return true
+          }
+        }
+      }
+    }
+    var next: Vec<(DRef, usize)> = Vec.with_capacity(raw_next.len)
+    for (nr, npi) in raw_next {
+      if seen.insert((nr.module, nr.decl, npi)) { next.push((nr, npi)) }
+    }
+    frontier = next
+  }
+  not frontier.is_empty
+}
+
+/// True iff statement `st` may write through a view held by `pname` (up to `WRITE_DEPTH` hops).
+fn sk_stmt_writes_view(l: Loaded, mod_idx: usize, st: Stmt, pname: Slice<u8>) -> bool ! Alloc {
+  var next: Vec<(DRef, usize)> = Vec.new()
+  if sk_stmt_writes_view_step(l, mod_idx, st, pname, &next) {
+    return true
+  }
+  sk_writes_view_frontier(l, next, WRITE_DEPTH - 1)
+}
+
+/// True iff declaration `r`'s `param_idx`-th `mut` parameter may store through a view.
+fn sk_decl_writes_view(l: Loaded, r: DRef, param_idx: usize) -> bool ! Alloc {
+  var init: Vec<(DRef, usize)> = Vec.new()
+  init.push((r, param_idx))
+  sk_writes_view_frontier(l, init, WRITE_DEPTH)
+}
+
+/// Decompose a static place expression into `(root_name, projection_steps)`.
+fn vc_place_steps(l: Loaded, mod_idx: usize, e0: Expr) -> (Vec<u8>, Vec<VPlaceStep>)? ! Alloc {
+  match e0.kind {
+    EkParen(inner) => vc_place_steps(l, mod_idx, inner)
+    EkId(n) => Some((n.clone(), Vec.new()))
+    EkDot(base, m) => {
+      let (r, steps0) = vc_place_steps(l, mod_idx, base)?
+      var steps = steps0
+      match m {
+        MbName(fnm) => steps.push(VsField(fnm.name.clone()))
+        MbIndex(ix) => steps.push(VsField(ix.clone()))
+      }
+      Some((r, steps))
+    }
+    EkIndex(base, idx) => {
+      let (r, steps0) = vc_place_steps(l, mod_idx, base)?
+      var steps = steps0
+      let idx1 = sp_strip(idx)
+      match idx1.kind {
+        EkRange(lo, hi) => {
+          steps.push(VsRange(tc_slice_text(l, mod_idx, lo), tc_slice_text(l, mod_idx, hi)))
+        }
+        EkBin(op, lo, hi) if op.eq(b"..") => {
+          steps.push(
+            VsRange(Some(sp_text(l, mod_idx, lo.span)), Some(sp_text(l, mod_idx, hi.span))),
+          )
+        }
+        _ => steps.push(VsIndex(sp_text(l, mod_idx, idx1.span)))
+      }
+      Some((r, steps))
+    }
+    _ => None
+  }
+}
+
+/// True iff index literal `ti` statically falls within half-open range `[lo..hi)`.
+fn vc_index_in_range(ti: Slice<u8>, lo: Vec<u8>?, hi: Vec<u8>?) -> bool {
+  if lo is None and hi is None {
+    return true
+  }
+  let (Some(iv), Some(a), Some(b)) = (ti.parse_u64(), lo, hi) else {
+    return false
+  }
+  if let (Some(u), Some(v)) = (a.parse_u64(), b.parse_u64()) { iv >= u and iv < v } else { false }
+}
+
+/// True iff two static place expressions `e1` and `e2` statically overlap (rule B2).
+fn vc_places_statically_overlap(l: Loaded, mod_idx: usize, e1: Expr, e2: Expr) -> bool ! Alloc {
+  let (Some((r1, s1)), Some((r2, s2))) = (
+    vc_place_steps(l, mod_idx, e1),
+    vc_place_steps(l, mod_idx, e2),
+  ) else {
+    return false
+  }
+  if not r1.eq(r2) {
+    return false
+  }
+  var k: usize = 0
+  while k < s1.len and k < s2.len
+      decreases s1.len - k {
+    match s1[k], s2[k] {
+      VsField(f1), VsField(f2) => {
+        if not f1.eq(f2) {
+          return false
+        }
+        k = k + 1
+      }
+      VsIndex(t1), VsIndex(t2) => {
+        if t1.eq(t2) {
+          k = k + 1
+        } else {
+          return false
+        }
+      }
+      VsRange(lo1, hi1), VsRange(lo2, hi2) => {
+        if WritePart.slices_disjoint(lo1, hi1, lo2, hi2) {
+          return false
+        }
+        if lo1 is None and hi1 is None or lo2 is None and hi2 is None {
+          return true
+        }
+        if lo1 == lo2 and hi1 == hi2 {
+          k = k + 1
+        } else {
+          return match lo1, hi1, lo2, hi2 {
+            Some(a1), Some(b1), Some(a2), Some(b2) => {
+              match a1.parse_u64(), b1.parse_u64(), a2.parse_u64(), b2.parse_u64() {
+                Some(u1), Some(v1), Some(u2), Some(v2) => u2 < v1 and u1 < v2
+                _, _, _, _ => false
+              }
+            }
+            _, _, _, _ => false
+          }
+        }
+      }
+      VsIndex(ti), VsRange(lo, hi) => {
+        return vc_index_in_range(ti, lo, hi)
+      }
+      VsRange(lo, hi), VsIndex(ti) => {
+        return vc_index_in_range(ti, lo, hi)
+      }
+      _, _ => {
+        return false
+      }
+    }
+  }
+  true
+}
+
+/// True iff expression `e0` syntactically mentions identifier `target`.
+fn sk_expr_mentions(e0: Expr, target: Slice<u8>) -> bool ! Alloc {
+  match e0.kind {
+    EkId(n) => n.eq(target)
+    EkApp(h, args) => sk_expr_mentions(h, target) or args.any(a => sk_expr_mentions(a, target))
+    EkParen(b) | EkDot(b, _) | EkUn(_, b) | EkNamed(_, b) => sk_expr_mentions(b, target)
+    EkIndex(a, b) | EkBin(_, a, b) | EkArr(a, b) => {
+      sk_expr_mentions(a, target) or sk_expr_mentions(b, target)
+    }
+    EkRange(lo, hi) => {
+      (if let Some(x) = lo { sk_expr_mentions(x, target) } else { false }) or
+        (if let Some(x) = hi { sk_expr_mentions(x, target) } else { false })
+    }
+    EkTuple(xs) | EkList(xs) => xs.any(x => sk_expr_mentions(x, target))
+    EkRecord(fs) => fs.any(f => sk_expr_mentions(f.value, target))
+    EkUpdate(b, fs) => sk_expr_mentions(b, target) or fs.any(f => sk_expr_mentions(f.value, target))
+    EkIf(_, c, thn, els, _) => {
+      sk_expr_mentions(c, target) or
+        sk_block_mentions(thn, target) or
+          (if let Some(eb) = els { sk_block_mentions(eb, target) } else { false })
+    }
+    EkMatch(ss, alts, _) => {
+      ss.any(s => sk_expr_mentions(s, target)) or alts.any(a => sk_block_mentions(a.body, target))
+    }
+    EkBlock(b) | EkFun(_, b) => sk_block_mentions(b, target)
+    _ => false
+  }
+}
+
+/// True iff statement `st` syntactically mentions identifier `target`.
+fn sk_stmt_mentions(st: Stmt, target: Slice<u8>) -> bool ! Alloc {
+  match st.kind {
+    SkLet(_, _, v) | SkVar(_, _, v) | SkExpr(v) | SkReturn(Some(v)) => sk_expr_mentions(v, target)
+    SkAssign(lhs, _, rhs) => sk_expr_mentions(lhs, target) or sk_expr_mentions(rhs, target)
+    SkWhile(c, _, body) | SkFor(_, _, c, _, body) => {
+      sk_expr_mentions(c, target) or sk_block_mentions(body, target)
+    }
+    _ => false
+  }
+}
+
+/// True iff any statement in block `b` syntactically mentions `target`.
+fn sk_block_mentions(b: Block, target: Slice<u8>) -> bool ! Alloc {
+  b.stmts.any(st => sk_stmt_mentions(st, target))
+}
+
+/// Return the span of the first access inside `e0` that overlaps `(root, borrowed_part)`.
+fn vc_expr_uses_root_overlapping(
+  l: Loaded,
+  mod_idx: usize,
+  e0: Expr,
+  root: Slice<u8>,
+  borrowed_part: WritePart,
+) -> Span? ! Alloc {
+  match e0.kind {
+    EkParen(a) | EkUn(_, a) | EkNamed(_, a) => {
+      vc_expr_uses_root_overlapping(l, mod_idx, a, root, borrowed_part)
+    }
+    EkId(n) => if n.eq(root) { Some(e0.span) } else { None }
+    EkIndex(base, idx) => {
+      if let Some(sp) = vc_expr_uses_root_overlapping(l, mod_idx, idx, root, borrowed_part) {
+        return Some(sp)
+      }
+      match WritePart.from_place(l, mod_idx, e0) {
+        Some((r, p)) if r.eq(root) => if p.disjoint(borrowed_part) { None } else { Some(e0.span) }
+        _ => vc_expr_uses_root_overlapping(l, mod_idx, base, root, borrowed_part)
+      }
+    }
+    EkDot(base, _) => {
+      match WritePart.from_place(l, mod_idx, e0) {
+        Some((r, p)) if r.eq(root) => if p.disjoint(borrowed_part) { None } else { Some(e0.span) }
+        _ => vc_expr_uses_root_overlapping(l, mod_idx, base, root, borrowed_part)
+      }
+    }
+    EkBin(_, a, b) => {
+      if let Some(sp) = vc_expr_uses_root_overlapping(l, mod_idx, a, root, borrowed_part) {
+        Some(sp)
+      } else {
+        vc_expr_uses_root_overlapping(l, mod_idx, b, root, borrowed_part)
+      }
+    }
+    EkApp(h, args) => {
+      if let Some(sp) = vc_expr_uses_root_overlapping(l, mod_idx, h, root, borrowed_part) {
+        return Some(sp)
+      }
+      for i in 0..args.len {
+        if let Some(sp) = vc_expr_uses_root_overlapping(l, mod_idx, args[i], root, borrowed_part) {
+          return Some(sp)
+        }
+      }
+      None
+    }
+    EkTuple(xs) | EkList(xs) => {
+      for i in 0..xs.len {
+        if let Some(sp) = vc_expr_uses_root_overlapping(l, mod_idx, xs[i], root, borrowed_part) {
+          return Some(sp)
+        }
+      }
+      None
+    }
+    EkRecord(fs) => {
+      for i in 0..fs.len {
+        if let Some(sp) = vc_expr_uses_root_overlapping(
+          l,
+          mod_idx,
+          fs[i].value,
+          root,
+          borrowed_part,
+        ) {
+          return Some(sp)
+        }
+      }
+      None
+    }
+    EkUpdate(b, fs) => {
+      if let Some(sp) = vc_expr_uses_root_overlapping(l, mod_idx, b, root, borrowed_part) {
+        return Some(sp)
+      }
+      for i in 0..fs.len {
+        if let Some(sp) = vc_expr_uses_root_overlapping(
+          l,
+          mod_idx,
+          fs[i].value,
+          root,
+          borrowed_part,
+        ) {
+          return Some(sp)
+        }
+      }
+      None
+    }
+    EkIf(_, c, thn, els, _) => {
+      if let Some(sp) = vc_expr_uses_root_overlapping(l, mod_idx, c, root, borrowed_part) {
+        return Some(sp)
+      }
+      if let Some(sp) = vc_block_uses_root_overlapping(l, mod_idx, thn, root, borrowed_part) {
+        return Some(sp)
+      }
+      if let Some(eb) = els {
+        vc_block_uses_root_overlapping(l, mod_idx, eb, root, borrowed_part)
+      } else {
+        None
+      }
+    }
+    EkBlock(b) => vc_block_uses_root_overlapping(l, mod_idx, b, root, borrowed_part)
+    _ => None
+  }
+}
+
+/// Return the span of the first access inside statement `st` overlapping `(root, borrowed_part)`.
+fn vc_stmt_uses_root_overlapping(
+  l: Loaded,
+  mod_idx: usize,
+  st: Stmt,
+  root: Slice<u8>,
+  borrowed_part: WritePart,
+) -> Span? ! Alloc {
+  match st.kind {
+    SkLet(_, _, v) | SkVar(_, _, v) | SkExpr(v) | SkReturn(Some(v)) => {
+      vc_expr_uses_root_overlapping(l, mod_idx, v, root, borrowed_part)
+    }
+    SkAssign(lhs, _, rhs) => {
+      if let Some(sp) = vc_expr_uses_root_overlapping(l, mod_idx, lhs, root, borrowed_part) {
+        Some(sp)
+      } else {
+        vc_expr_uses_root_overlapping(l, mod_idx, rhs, root, borrowed_part)
+      }
+    }
+    SkWhile(c, _, body) | SkFor(_, _, c, _, body) => {
+      if let Some(sp) = vc_expr_uses_root_overlapping(l, mod_idx, c, root, borrowed_part) {
+        Some(sp)
+      } else {
+        vc_block_uses_root_overlapping(l, mod_idx, body, root, borrowed_part)
+      }
+    }
+    _ => None
+  }
+}
+
+/// Return the span of the first access inside block `b` overlapping `(root, borrowed_part)`.
+fn vc_block_uses_root_overlapping(
+  l: Loaded,
+  mod_idx: usize,
+  b: Block,
+  root: Slice<u8>,
+  borrowed_part: WritePart,
+) -> Span? ! Alloc {
+  for i in 0..b.stmts.len {
+    if let Some(sp) = vc_stmt_uses_root_overlapping(l, mod_idx, b.stmts[i], root, borrowed_part) {
+      return Some(sp)
+    }
+  }
+  None
+}
+
+/// Determine the `ViewOrigin` obtained by mutably borrowing `inner` (`&inner`).
+fn sk_mut_arg_origin(
+  l: Loaded,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  inner: Expr,
+) -> ViewOrigin ! Alloc {
+  let Some((r, part)) = WritePart.from_place(l, mod_idx, inner) else {
+    return VoNone
+  }
+  let Some(idx) = vc_lookup_local_idx(locals, r) else {
+    return VoNone
+  }
+  let loc = locals[idx]
+  match loc.origin {
+    VoShared(s) => VoShared(s.clone())
+    _ => if not loc.writable { VoShared(r) } else { VoExcl(r, part) }
+  }
+}
+
+/// True iff `e0` (after unwrapping parentheses) is a unary `&` mutable-borrow argument.
+fn sk_is_mut_un_expr(e0: Expr) -> bool {
+  match e0.kind {
+    EkParen(inner) => sk_is_mut_un_expr(inner)
+    EkUn(op, _) => op.eq(b"&")
+    _ => false
+  }
+}
+
+/// Unwrap the inner place expression of a unary `&` argument.
+fn sk_mut_un_inner(a: Expr) -> Expr ! Alloc {
+  let s = sp_strip(a)
+  match s.kind {
+    EkUn(op, inner) if op.eq(b"&") => inner.clone()
+    _ => s
+  }
+}
+
+/// Report a rule B2 diagnostic if two `&` `mut` arguments of one call statically overlap.
+fn sk_check_app_mut_overlap(
+  l: Loaded,
+  mod_idx: usize,
+  sp: Span,
+  args: Vec<Expr>,
+  mut diags: Vec<SpecDiag>,
+) ! Alloc {
+  if args.len < 2 {
+    return ()
+  }
+  var mut_idxs: Vec<usize> = Vec.new()
+  for i in 0..args.len {
+    if sk_is_mut_un_expr(args[i]) { mut_idxs.push(i) }
+  }
+  if mut_idxs.len < 2 {
+    return ()
+  }
+  for i in 0..mut_idxs.len {
+    for j in i + 1..mut_idxs.len {
+      let ii = mut_idxs[i]
+      let jj = mut_idxs[j]
+      if ii < args.len and jj < args.len {
+        let ei = sk_mut_un_inner(args[ii])
+        let ej = sk_mut_un_inner(args[jj])
+        if vc_places_statically_overlap(l, mod_idx, ei, ej) {
+          let msg = b"two `mut` arguments of this call name overlapping parts of the same location (ch. 5.4, rule B2: the locations lent to one call are disjoint)".to_vec()
+          diags.push(vc_diag(mod_idx, "borrow.overlap", sp, msg, "B2"))
+          return ()
+        }
+      }
+    }
+  }
+}
+
+/// Classify a `&` argument rooted at a writable local holding a shared view:
+/// `1` for direct reborrow through slice/projection, `2` for passing the whole struct.
+fn sk_shared_view_mut_arg(locals: Slice<VLocal>, a0: Expr) -> (u8, Vec<u8>, Vec<u8>)? ! Alloc {
+  let EkUn(op, inner) = sp_strip(a0).kind else {
+    return None
+  }
+  if not op.eq(b"&") {
+    return None
+  }
+  let inn = sp_strip(inner)
+  let r = root_name(inn)?
+  let idx = vc_lookup_local_idx(locals, r)?
+  let loc = locals[idx]
+  if not loc.writable {
+    return None
+  }
+  let VoShared(src) = loc.origin else {
+    return None
+  }
+  let tag: u8 = if not inn.kind is EkId(_) or loc.is_slice { 1 } else { 2 }
+  Some((tag, r, src.clone()))
+}
+
+/// True iff projected expression `e0` is a struct field access whose declared field type does NOT
+/// hold a view.
+fn vc_is_known_non_view_field(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  e0: Expr,
+) -> bool ! Alloc {
+  let EkDot(base, MbName(f)) = sp_strip(e0).kind else {
+    return false
+  }
+  let Some(sn) = vc_expr_ty_name(l, mod_idx, locals, base) else {
+    return false
+  }
+  let Some(sd) = vc_resolve_struct(l, mod_idx, sn) else {
+    return false
+  }
+  let Some(fty) = vc_struct_field_ty(sd, f.name) else {
+    return false
+  }
+  not vc_ty_expr_holds_view_ix(l, ix, mod_idx, fty)
+}
+
+/// Resolve a method call `recv.m(...)` whose receiver is rooted at a writable local holding a
+/// shared view.
+fn sk_shared_view_method_recv(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  h: Expr,
+) -> (DRef, Vec<u8>, Vec<u8>)? ! Alloc {
+  let EkDot(recv, MbName(m)) = sp_strip(h).kind else {
+    return None
+  }
+  let r_strip = sp_strip(recv)
+  let r = root_name(r_strip)?
+  let idx = vc_lookup_local_idx(locals, r)?
+  let loc = locals[idx]
+  if not loc.writable or not loc.origin.is_shared() {
+    return None
+  }
+  if r_strip.kind is EkId(_) {
+    let cd = if let Some(d) = vc_resolve_method(l, mod_idx, loc.ty_name, m.name) {
+      d
+    } else if loc.is_slice {
+      vc_resolve_method(l, mod_idx, Some(b"Slice".to_vec()), m.name)?
+    } else {
+      return None
+    }
+    return Some((cd, m.name.clone(), r.clone()))
+  }
+  if vc_is_known_non_view_field(l, ix, mod_idx, locals, r_strip) {
+    return None
+  }
+  let proj_ty = vc_expr_ty_name(l, mod_idx, locals, r_strip)
+  let cd = if let Some(d) = vc_resolve_method(l, mod_idx, proj_ty, m.name) {
+    d
+  } else {
+    vc_resolve_method(l, mod_idx, Some(b"Slice".to_vec()), m.name)?
+  }
+  Some((cd, m.name.clone(), r.clone()))
+}
+
+/// Check whether newly created exclusive view `new_excl` overlaps live exclusive borrow `eb`.
+fn sk_check_new_excl_overlap(
+  mod_idx: usize,
+  eb: VExclBorrow,
+  new_excl: (Vec<u8>, Vec<u8>, WritePart, Span)?,
+  mut diags: Vec<SpecDiag>,
+) -> bool ! Alloc {
+  let Some((nh, nr, np, nsp)) = new_excl else {
+    return false
+  }
+  if not nr.eq(eb.root) {
+    return false
+  }
+  if not eb.part.disjoint(np) {
+    let holder = eb.holder
+    let msg = format(
+      f"exclusive view `{nh}` borrows an overlapping part of `{nr}` while exclusive view `{holder}` is still live (ch. 5.6, rules V4/B3)",
+    )
+    diags.push(vc_diag(mod_idx, "borrow.view-overlap", nsp, msg, "V4"))
+  }
+  true
+}
+
+/// Report a rule V4 diagnostic when assigning through an index on a shared-view local.
+fn sk_check_assign_shared_view(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  lhs: Expr,
+  mut diags: Vec<SpecDiag>,
+) ! Alloc {
+  let EkIndex(base, _) = sp_strip(lhs).kind else {
+    return ()
+  }
+  if vc_is_known_non_view_field(l, ix, mod_idx, locals, base) {
+    return ()
+  }
+  let Some(r) = root_name(base) else {
+    return ()
+  }
+  let Some(idx) = vc_lookup_local_idx(locals, r) else {
+    return ()
+  }
+  let loc = locals[idx]
+  if not loc.writable {
+    return ()
+  }
+  if loc.is_array and sp_strip(base).kind is EkId(_) {
+    return ()
+  }
+  if let VoShared(src) = loc.origin {
+    let msg = format(
+      f"cannot store through `{r}` because it holds a shared (read-only) view of `{src}` (ch. 5.6, rule V4)",
+    )
+    diags.push(vc_diag(mod_idx, "borrow.shared-view", lhs.span, msg, "V4"))
+  }
+}
+
+/// Push non-view local bindings for every variable introduced by pattern `pat`.
+fn sk_push_pat_locals(mut locals: Vec<VLocal>, pat: Pattern, life: VLife) ! Alloc {
+  var ns = tc_pat_names(pat, Vec.new())
+  ns.reverse()
+  while ns.len > 0
+      decreases ns.len {
+    if let Some(nm) = ns.pop() {
+      locals.push(VLocal {
+        name: nm,
+        writable: false,
+        is_slice: false,
+        ty_name: None,
+        origin: VoNone,
+        life,
+      })
+    }
+  }
+}
+
+/// Infer view provenance of a range-index slice expression `e0 = base[lo..hi]`.
+fn sk_init_origin_index(
+  l: Loaded,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  e0: Expr,
+  idx: Expr,
+  ty_hint: Expr?,
+) -> (ViewOrigin, bool, Vec<u8>?) ! Alloc {
+  let is_range = match sp_strip(idx).kind {
+    EkRange(_, _) => true
+    EkBin(op, _, _) => op.eq(b"..")
+    _ => false
+  }
+  if not is_range {
+    return (VoNone, false, None)
+  }
+  let hint_name = vc_ty_hint_name(ty_hint)
+  let Some((r, part)) = WritePart.from_place(l, mod_idx, e0) else {
+    return (VoNone, false, hint_name)
+  }
+  let Some(lidx) = vc_lookup_local_idx(locals, r) else {
+    return (VoNone, false, hint_name)
+  }
+  let loc = locals[lidx]
+  let orig = match loc.origin {
+    VoShared(s) => VoShared(s.clone())
+    VoExcl(er, _) => VoExcl(er.clone(), WpWhole)
+    VoNone => if not loc.writable { VoShared(r) } else { VoExcl(r, part) }
+  }
+  (orig, false, hint_name)
+}
+
+/// Infer view provenance of a record literal `{ f1: v1, ... }` initializer.
+fn sk_init_origin_record(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  fs: Vec<FieldInit>,
+  ty_hint: Expr?,
+) -> (ViewOrigin, bool, Vec<u8>?) ! Alloc {
+  let hint_name = vc_ty_hint_name(ty_hint)
+  let sdecl: Decl? = if let Some(sn) = hint_name { vc_resolve_struct(l, mod_idx, sn) } else { None }
+  var shared: Vec<u8>? = None
+  var excl: (Vec<u8>, WritePart)? = None
+  for elem in fs {
+    let fname = elem.name.name
+    if not fname.eq(b"..") {
+      let fty: Expr? = if let Some(sd) = sdecl {
+        if let Some(raw_fty) = vc_struct_field_ty(sd, fname) {
+          if let Some(te) = ty_hint {
+            Some(vc_subst_ty_params(sd, te, raw_fty))
+          } else {
+            Some(raw_fty)
+          }
+        } else {
+          None
+        }
+      } else {
+        None
+      }
+      let (fo, _, _) = sk_init_origin(l, ix, mod_idx, locals, elem.value, fty)
+      match fo {
+        VoShared(s) => {
+          if shared is None {
+            shared = Some(s)
+          }
+        }
+        VoExcl(r, p) => {
+          if excl is None {
+            excl = Some((r, p))
+          }
+        }
+        VoNone => ()
+      }
+    }
+  }
+  if let Some(s) = shared {
+    (VoShared(s), false, hint_name)
+  } else if let Some((r, p)) = excl {
+    (VoExcl(r, p), false, hint_name)
+  } else {
+    (VoNone, false, hint_name)
+  }
+}
+
+/// Unwrap inner element type of `Option<T>` / `T?` or `Result<T, E>` for `Some`/`Ok`/`Err`.
+fn vc_wrapper_inner_ty(h: Expr, ty_hint: Expr?) -> Expr? ! Alloc {
+  let Some(te) = ty_hint else {
+    return None
+  }
+  let s = vc_strip_ty(te)
+  if vc_is_ctor_name(h, b"Some") {
+    match s.kind {
+      EkUn(op, inner) if op.eq(b"?") => Some(inner.clone())
+      EkApp(th, targs) if vc_is_ctor_name(th, b"Option") and targs.len == 1 => {
+        Some(targs[0].clone())
+      }
+      _ => None
+    }
+  } else if vc_is_ctor_name(h, b"Ok") {
+    match s.kind {
+      EkApp(th, targs) if vc_is_ctor_name(th, b"Result") and targs.len == 2 => {
+        Some(targs[0].clone())
+      }
+      _ => None
+    }
+  } else if vc_is_ctor_name(h, b"Err") {
+    match s.kind {
+      EkApp(th, targs) if vc_is_ctor_name(th, b"Result") and targs.len == 2 => {
+        Some(targs[1].clone())
+      }
+      _ => None
+    }
+  } else {
+    None
+  }
+}
+
+/// Handle `Type { ... }` and `Type { ..base, ... }` single-argument struct literal/update calls.
+fn sk_init_origin_app_arg0(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  h: Expr,
+  arg0: Expr,
+) -> (ViewOrigin, bool, Vec<u8>?)? ! Alloc {
+  match arg0.kind {
+    EkParen(inner) => sk_init_origin_app_arg0(l, ix, mod_idx, locals, h, inner)
+    EkRecord(fs) => Some(sk_init_origin_record(l, ix, mod_idx, locals, fs, Some(h.clone())))
+    EkUpdate(base, fs) => {
+      let (bo, _, _) = sk_init_origin(l, ix, mod_idx, locals, base, Some(h.clone()))
+      let (fo, _, tn) = sk_init_origin_record(l, ix, mod_idx, locals, fs, Some(h.clone()))
+      let orig = match fo {
+        VoNone => bo
+        _ => fo
+      }
+      Some((orig, false, tn))
+    }
+    _ => None
+  }
+}
+
+/// Infer view provenance of a function/constructor call initializer `h(args...)`.
+fn sk_init_origin_app(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  h: Expr,
+  args: Vec<Expr>,
+  ty_hint: Expr?,
+  own hint_name: Vec<u8>?,
+) -> (ViewOrigin, bool, Vec<u8>?) ! Alloc {
+  if args.len == 1 {
+    if vc_is_ctor_name(h, b"Some") or vc_is_ctor_name(h, b"Ok") or vc_is_ctor_name(h, b"Err") {
+      let inner_ty = vc_wrapper_inner_ty(h, ty_hint)
+      let (ao, _, _) = sk_init_origin(l, ix, mod_idx, locals, args[0], inner_ty)
+      return (ao, false, hint_name)
+    }
+    if let Some(res) = sk_init_origin_app_arg0(l, ix, mod_idx, locals, h, args[0]) {
+      return res
+    }
+  }
+  if let Some((dd, ci)) = vc_resolve_ctor(l, mod_idx, h) {
+    if ci >= 0 and ci < dd.ctors.len {
+      let ct_tys = vc_ctor_arg_tys(dd.ctors[ci])
+      let tn = if dd.name is Some(_) { dd.name.clone() } else { hint_name }
+      var shared: Vec<u8>? = None
+      var excl: (Vec<u8>, WritePart)? = None
+      for i in 0..args.len {
+        let aty: Expr? = if i < ct_tys.len {
+          Some(vc_subst_ty_opt(dd, ty_hint, ct_tys[i]))
+        } else {
+          None
+        }
+        let (ao, _, _) = sk_init_origin(l, ix, mod_idx, locals, args[i], aty)
+        match ao {
+          VoShared(s) => {
+            if shared is None {
+              shared = Some(s)
+            }
+          }
+          VoExcl(r, p) => {
+            if excl is None {
+              excl = Some((r, p))
+            }
+          }
+          VoNone => ()
+        }
+      }
+      return if let Some(s) = shared {
+        (VoShared(s), false, tn)
+      } else if let Some((r, p)) = excl {
+        (VoExcl(r, p), false, tn)
+      } else {
+        (VoNone, false, tn)
+      }
+    }
+  }
+  let (returns_view, ret_ty_name) = sk_app_ret_view_info_ix(l, ix, mod_idx, h, ty_hint, hint_name)
+  if not returns_view {
+    return (VoNone, false, ret_ty_name)
+  }
+  var found_excl: (Vec<u8>, WritePart)? = None
+  var found_shared: Vec<u8>? = None
+  for arg in args {
+    let a = sp_strip(arg)
+    match a.kind {
+      EkUn(op, inner) if op.eq(b"&") => {
+        match sk_mut_arg_origin(l, mod_idx, locals, inner) {
+          VoShared(s) => {
+            if found_shared is None {
+              found_shared = Some(s)
+            }
+          }
+          VoExcl(r, part) => {
+            if found_excl is None {
+              found_excl = Some((r, part))
+            }
+          }
+          VoNone => ()
+        }
+      }
+      _ => {
+        let (ao, _, _) = sk_init_origin(l, ix, mod_idx, locals, arg, None)
+        if let VoShared(s) = ao {
+          if found_shared is None {
+            found_shared = Some(s)
+          }
+        }
+      }
+    }
+  }
+  if let Some(s) = found_shared {
+    (VoShared(s), false, ret_ty_name)
+  } else if let Some((r, p)) = found_excl {
+    (VoExcl(r, p), true, ret_ty_name)
+  } else {
+    (VoNone, false, ret_ty_name)
+  }
+}
+
+/// Infer `(ViewOrigin, excl_active, ty_name)` for a `let` or `var` initializer expression.
+fn sk_init_origin(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  e0: Expr,
+  ty_hint: Expr?,
+) -> (ViewOrigin, bool, Vec<u8>?) ! Alloc {
+  match e0.kind {
+    EkParen(inner) | EkNamed(_, inner) => sk_init_origin(l, ix, mod_idx, locals, inner, ty_hint)
+    EkAscribe(inner, asc_ty) => {
+      if ty_hint is Some(_) {
+        sk_init_origin(l, ix, mod_idx, locals, inner, ty_hint)
+      } else {
+        sk_init_origin(l, ix, mod_idx, locals, inner, Some(asc_ty.clone()))
+      }
+    }
+    EkId(x) => {
+      let hint_name = vc_ty_hint_name(ty_hint)
+      let Some(idx) = vc_lookup_local_idx(locals, x) else {
+        return (VoNone, false, hint_name)
+      }
+      let loc = locals[idx]
+      let tn = if hint_name is Some(_) { hint_name } else { loc.ty_name.clone() }
+      let orig = match loc.origin {
+        VoShared(s) => VoShared(s.clone())
+        VoExcl(r, p) => VoExcl(r.clone(), p.clone())
+        VoNone => {
+          if loc.is_slice {
+            if not loc.writable { VoShared(x.clone()) } else { VoNone }
+          } else if vc_ty_is_slice(ty_hint) {
+            if not loc.writable { VoShared(x.clone()) } else { VoExcl(x.clone(), WpWhole) }
+          } else {
+            VoNone
+          }
+        }
+      }
+      (orig, false, tn)
+    }
+    EkList(xs) => {
+      let elem_ty: Expr? = if let Some(te) = ty_hint {
+        if let EkArr(et, _) = vc_strip_ty(te).kind { Some(et.clone()) } else { None }
+      } else {
+        None
+      }
+      var shared: Vec<u8>? = None
+      var excl: (Vec<u8>, WritePart)? = None
+      for i in 0..xs.len {
+        let (eo, _, _) = sk_init_origin(l, ix, mod_idx, locals, xs[i], elem_ty)
+        match eo {
+          VoShared(s) => {
+            if shared is None {
+              shared = Some(s)
+            }
+          }
+          VoExcl(r, p) => {
+            if excl is None {
+              excl = Some((r, p))
+            }
+          }
+          VoNone => ()
+        }
+      }
+      let hn = vc_ty_hint_name(ty_hint)
+      if let Some(s) = shared {
+        (VoShared(s), false, hn)
+      } else if let Some((r, p)) = excl {
+        (VoExcl(r, p), false, hn)
+      } else {
+        (VoNone, false, hn)
+      }
+    }
+    EkArr(elem, _) => {
+      let elem_ty: Expr? = if let Some(te) = ty_hint {
+        if let EkArr(et, _) = vc_strip_ty(te).kind { Some(et.clone()) } else { None }
+      } else {
+        None
+      }
+      let (eo, _, _) = sk_init_origin(l, ix, mod_idx, locals, elem, elem_ty)
+      (eo, false, vc_ty_hint_name(ty_hint))
+    }
+    EkIndex(_, idx) => sk_init_origin_index(l, mod_idx, locals, e0, idx, ty_hint)
+    EkRecord(fs) => sk_init_origin_record(l, ix, mod_idx, locals, fs, ty_hint)
+    EkUpdate(base, fs) => {
+      let (bo, _, _) = sk_init_origin(l, ix, mod_idx, locals, base, ty_hint)
+      let (fo, _, tn) = sk_init_origin_record(l, ix, mod_idx, locals, fs, ty_hint)
+      let orig = match fo {
+        VoNone => bo
+        _ => fo
+      }
+      (orig, false, tn)
+    }
+    EkApp(h, args) => {
+      sk_init_origin_app(l, ix, mod_idx, locals, h, args, ty_hint, vc_ty_hint_name(ty_hint))
+    }
+    EkDot(base, _) => {
+      let (bo, _, _) = sk_init_origin(l, ix, mod_idx, locals, base, None)
+      if not bo is VoNone {
+        return (bo, false, vc_ty_hint_name(ty_hint))
+      }
+      if vc_ty_is_slice(ty_hint) {
+        if let Some((r, part)) = WritePart.from_place(l, mod_idx, e0) {
+          if let Some(lidx) = vc_lookup_local_idx(locals, r) {
+            let loc = locals[lidx]
+            let orig = match loc.origin {
+              VoShared(s) => VoShared(s.clone())
+              VoExcl(er, _) => VoExcl(er.clone(), WpWhole)
+              VoNone => if not loc.writable { VoShared(r) } else { VoExcl(r, part) }
+            }
+            return (orig, false, vc_ty_hint_name(ty_hint))
+          }
+        }
+      }
+      (VoNone, false, vc_ty_hint_name(ty_hint))
+    }
+    _ => (VoNone, false, vc_ty_hint_name(ty_hint))
+  }
+}
+
+/// Unwrap parentheses, ascriptions, refinements, and effect annotations on a type expression.
+fn vc_strip_ty(te0: Expr) -> Expr ! Alloc {
+  match te0.kind {
+    EkParen(x) | EkFtype(x, _) | EkSubset(_, x, _) => vc_strip_ty(x)
+    EkBin(op, lhs, _) if op.eq(b"!") => vc_strip_ty(lhs)
+    _ => te0.clone()
+  }
+}
+
+/// Infer the head type name of expression `e0` for method resolution.
+fn vc_expr_ty_name(l: Loaded, mod_idx: usize, locals: Slice<VLocal>, e0: Expr) -> Vec<u8>? ! Alloc {
+  match e0.kind {
+    EkParen(inner) => vc_expr_ty_name(l, mod_idx, locals, inner)
+    EkLit(LkStr, _) => Some(b"str".to_vec())
+    EkAscribe(_, asc_ty) => vc_ty_head_name(asc_ty)
+    EkId(x) => {
+      if let Some(idx) = vc_lookup_local_idx(locals, x) {
+        locals[idx].ty_name.clone()
+      } else {
+        None
+      }
+    }
+    EkDot(base, MbName(f)) => {
+      if let Some(sn) = vc_expr_ty_name(l, mod_idx, locals, base) {
+        if let Some(sd) = vc_resolve_struct(l, mod_idx, sn) {
+          if let Some(fty) = vc_struct_field_ty(sd, f.name) {
+            return vc_ty_head_name(fty)
+          }
+        }
+      }
+      None
+    }
+    EkApp(h, _) => {
+      if let Some(r) = vc_resolve_call_decl(l, mod_idx, locals, h) {
+        if let Some(cd) = sk_decl_at(l, r) {
+          vc_ty_hint_name(vc_effective_call_ret_ty(cd, locals, h))
+        } else {
+          None
+        }
+      } else if let Some((dd, _)) = vc_resolve_ctor(l, mod_idx, h) {
+        dd.name.clone()
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+/// Resolve call head `h` (static `Mod.fn` or receiver method `recv.m`) to its `DRef`.
+fn vc_resolve_call_decl(
+  l: Loaded,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  h: Expr,
+) -> DRef? ! Alloc {
+  if let Some(qn) = sk_call_qname_fast(h) {
+    if let Some(r) = vc_resolve_def(l, mod_idx, qn) {
+      return Some(r)
+    }
+  }
+  match h.kind {
+    EkParen(inner) => vc_resolve_call_decl(l, mod_idx, locals, inner)
+    EkDot(recv, MbName(m)) => {
+      if let Some(tn) = vc_expr_ty_name(l, mod_idx, locals, recv) {
+        if let Some(r) = vc_resolve_method(l, mod_idx, Some(tn), m.name) {
+          return Some(r)
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+/// True iff `recv` in `recv.m(...)` evaluates a runtime value (not a module/type qualifier).
+fn vc_is_value_recv(locals: Slice<VLocal>, recv: Expr) -> bool ! Alloc {
+  match sp_strip(recv).kind {
+    EkId(x) => vc_lookup_local_idx(locals, x) is Some(_)
+    EkLit(LkStr, _) | EkApp(_, _) | EkIndex(_, _) | EkDot(_, _) | EkList(_) | EkArr(_, _) => true
+    _ => false
+  }
+}
+
+/// True iff type expression `te` denotes `Unit` (possibly under `! Eff`).
+fn vc_ty_is_unit_expr(te: Expr) -> bool {
+  match te.kind {
+    EkUnit => true
+    EkId(n) => n.eq(b"Unit")
+    EkParen(inner) | EkFtype(inner, _) => vc_ty_is_unit_expr(inner)
+    EkBin(op, lhs, _) if op.eq(b"!") => vc_ty_is_unit_expr(lhs)
+    _ => false
+  }
+}
+
+/// True iff optional type expression `te_opt` denotes `Unit` (possibly under `! Eff`).
+fn vc_ty_is_unit(te_opt: Expr?) -> bool {
+  if let Some(te) = te_opt { vc_ty_is_unit_expr(te) } else { true }
+}
+
+/// Return the type of `cd`'s first explicit parameter when it is declared `mut`.
+fn vc_decl_first_mut_param_ty(cd: Decl) -> Expr? ! Alloc {
+  var hit: usize? = None
+  for bi in 0..cd.binders.len {
+    if cd.binders[bi].kind == BkExplicit and cd.binders[bi].names.len > 0 {
+      hit = Some(bi)
+      break
+    }
+  }
+  if let Some(j) = hit {
+    if j < cd.binders.len and cd.binders[j].mode is Some(MMut) {
+      return cd.binders[j].ty.clone()
+    }
+  }
+  None
+}
+
+/// Effective value return type of call `h` resolved to `cd`, accounting for rvalue `mut`-method
+/// chaining (`Vec.new().push(x)`).
+fn vc_effective_call_ret_ty(cd: Decl, locals: Slice<VLocal>, h: Expr) -> Expr? ! Alloc {
+  if let EkDot(recv, MbName(_)) = sp_strip(h).kind {
+    if vc_is_value_recv(locals, recv) and vc_ty_is_unit(cd.ty) {
+      if let Some(p0_ty) = vc_decl_first_mut_param_ty(cd) {
+        return Some(p0_ty)
+      }
+    }
+  }
+  cd.ty.clone()
+}
+
+/// Classify a call head `h`'s return type: `1` view, `2` scalar, `3` container/owned, `0` unknown.
+fn vc_call_ret_class(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  h: Expr,
+) -> u8 ! Alloc {
+  let Some(r) = vc_resolve_call_decl(l, mod_idx, locals, h) else {
+    return 0u8
+  }
+  let Some(cd) = sk_decl_at(l, r) else {
+    return 0u8
+  }
+  let Some(rt) = vc_effective_call_ret_ty(cd, locals, h) else {
+    return 0u8
+  }
+  if vc_ty_expr_holds_view_ix(l, ix, r.module, rt) {
+    1u8
+  } else if not vc_ty_owns_backing_ix(ix, rt) {
+    2u8
+  } else {
+    3u8
+  }
+}
+
+/// True iff `h` names single-argument wrapper constructor `want` (bare or `Qual.want`).
+fn vc_is_ctor_name(h: Expr, want: Slice<u8>) -> bool ! Alloc {
+  match sp_strip(h).kind {
+    EkId(n) => n.eq(want)
+    EkDot(_, MbName(m)) => m.name.eq(want)
+    _ => false
+  }
+}
+
+/// Compute backing-storage lifetime of record fields `fs` given optional struct type `ty_opt`.
+fn vc_record_fields_life(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  fs: Vec<FieldInit>,
+  ty_opt: Expr?,
+) -> VLife ! Alloc {
+  let sdecl: Decl? = if let Some(sn) = vc_ty_hint_name(ty_opt) {
+    vc_resolve_struct(l, mod_idx, sn)
+  } else {
+    None
+  }
+  for elem in fs {
+    let fname = elem.name.name
+    if not fname.eq(b"..") {
+      if let Some(sd) = sdecl {
+        if let Some(raw_fty) = vc_struct_field_ty(sd, fname) {
+          let fty = if let Some(te) = ty_opt {
+            vc_subst_ty_params(sd, te, raw_fty)
+          } else {
+            raw_fty
+          }
+          if vc_ty_expr_holds_view_ix(l, ix, mod_idx, fty) and
+            vc_expr_life(l, ix, mod_idx, locals, elem.value, Some(fty)) == VlLocal {
+            return VlLocal
+          }
+        }
+      } else if vc_expr_life(l, ix, mod_idx, locals, elem.value, None) == VlLocal {
+        return VlLocal
+      }
+    }
+  }
+  VlCaller
+}
+
+/// Update `locals` lifetime on assignment `lhs = rhs` when the target index is at least `min_idx`.
+fn vc_record_assign_life(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  lhs: Expr,
+  rhs: Expr,
+  min_idx: usize,
+) ! Alloc {
+  let s_lhs = sp_strip(lhs)
+  match s_lhs.kind {
+    EkId(lnm) => {
+      if let Some(lidx) = vc_lookup_local_idx(locals, lnm) {
+        if lidx >= min_idx and vc_expr_life(l, ix, mod_idx, locals, rhs, None) == VlLocal {
+          locals[lidx].life = VlLocal
+        }
+      }
+    }
+    EkDot(_, _) => {
+      if not vc_is_known_non_view_field(l, ix, mod_idx, locals, s_lhs) {
+        if let Some(r) = root_name(s_lhs) {
+          if let Some(lidx) = vc_lookup_local_idx(locals, r) {
+            if lidx >= min_idx and vc_expr_life(l, ix, mod_idx, locals, rhs, None) == VlLocal {
+              locals[lidx].life = VlLocal
+            }
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+/// Push or update local bindings for one non-tail statement `st` inside a block escape/lifetime
+/// walk.
+fn vc_step_block_local(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  st: Stmt,
+  mark: usize,
+) ! Alloc {
+  match st.kind {
+    SkVar(vn, ty_opt, v) => {
+      let (orig, _, init_tn) = sk_init_origin(l, ix, mod_idx, locals, v, ty_opt)
+      let lf = vc_expr_life(l, ix, mod_idx, locals, v, ty_opt)
+      let tn = if init_tn is Some(_) { init_tn } else { vc_expr_ty_name(l, mod_idx, locals, v) }
+      let is_arr_lit = not vc_ty_is_slice(ty_opt) and
+        (vc_ty_is_array(ty_opt) or sp_strip(v).kind is EkArr(_, _) or sp_strip(v).kind is EkList(_))
+      locals.push(VLocal {
+        name: vn.name.clone(),
+        writable: true,
+        is_slice: vc_ty_is_slice(ty_opt),
+        is_array: is_arr_lit,
+        ty_name: tn,
+        origin: orig,
+        life: lf,
+        ..
+      })
+    }
+    SkLet(pat, ty_opt, v) => {
+      let (orig, _, init_tn) = sk_init_origin(l, ix, mod_idx, locals, v, ty_opt)
+      let lf = vc_expr_life(l, ix, mod_idx, locals, v, ty_opt)
+      if let PkVar(nm) = pat.kind {
+        let tn = if init_tn is Some(_) { init_tn } else { vc_expr_ty_name(l, mod_idx, locals, v) }
+        let is_arr_lit = not vc_ty_is_slice(ty_opt) and
+          (vc_ty_is_array(ty_opt) or
+            sp_strip(v).kind is EkArr(_, _) or sp_strip(v).kind is EkList(_))
+        locals.push(VLocal {
+          name: nm.clone(),
+          writable: false,
+          is_slice: vc_ty_is_slice(ty_opt),
+          is_array: is_arr_lit,
+          ty_name: tn,
+          origin: orig,
+          life: lf,
+          ..
+        })
+      } else {
+        sk_push_pat_locals(&locals, pat, lf)
+      }
+    }
+    SkAssign(lhs, _, rhs) => vc_record_assign_life(l, ix, mod_idx, &locals, lhs, rhs, mark)
+    _ => ()
+  }
+}
+
+/// Compute backing-storage lifetime of a tuple literal `es`, narrowing to view-bearing elements
+/// when an expected tuple type `ty_opt` is available.
+fn vc_tuple_life(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  es: Vec<Expr>,
+  ty_opt: Expr?,
+) -> VLife ! Alloc {
+  if let Some(te) = ty_opt {
+    if let EkTuple(ts) = vc_strip_ty(te).kind {
+      if ts.len == es.len and vc_ty_expr_holds_view_ix(l, ix, mod_idx, te) {
+        for i in 0..es.len {
+          if vc_ty_expr_holds_view_ix(l, ix, mod_idx, ts[i]) and
+            vc_expr_life(l, ix, mod_idx, locals, es[i], vc_some_ty(ts[i])) == VlLocal {
+            return VlLocal
+          }
+        }
+        return VlCaller
+      }
+    }
+  }
+  if es.any(x => vc_expr_life(l, ix, mod_idx, locals, x, None) == VlLocal) {
+    VlLocal
+  } else {
+    VlCaller
+  }
+}
+
+/// Compute backing-storage lifetime of a struct update `ek = EkUpdate(base, fs)`.
+fn vc_update_life(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  ek: ExprKind,
+  sp: Span,
+  ty_opt: Expr?,
+) -> VLife ! Alloc {
+  let EkUpdate(base, fs) = ek else {
+    return VlCaller
+  }
+  if vc_expr_life(l, ix, mod_idx, locals, base, ty_opt) == VlLocal {
+    return VlLocal
+  }
+  if let Some(te) = ty_opt {
+    if not vc_ty_expr_holds_view_ix(l, ix, mod_idx, te) and not vc_ty_owns_backing_ix(ix, te) {
+      VlCaller
+    } else {
+      vc_record_fields_life(l, ix, mod_idx, locals, fs, ty_opt)
+    }
+  } else if let Some(sn) = vc_expr_ty_name(l, mod_idx, locals, base) {
+    let inf_ty: Expr = { kind: EkId(sn), span: sp }
+    if not vc_ty_expr_holds_view_ix(l, ix, mod_idx, inf_ty) and
+      not vc_ty_owns_backing_ix(ix, inf_ty) {
+      VlCaller
+    } else {
+      vc_record_fields_life(l, ix, mod_idx, locals, fs, Some(inf_ty))
+    }
+  } else {
+    vc_record_fields_life(l, ix, mod_idx, locals, fs, None)
+  }
+}
+
+/// Compute backing-storage lifetime (`VlCaller` vs `VlLocal`) of expression `e0`.
+fn vc_expr_life(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  e0: Expr,
+  ty_opt: Expr?,
+) -> VLife ! Alloc {
+  if vc_ty_is_array(ty_opt) {
+    return VlLocal
+  }
+  match e0.kind {
+    EkParen(inner) | EkNamed(_, inner) => {
+      return vc_expr_life(l, ix, mod_idx, locals, inner, ty_opt)
+    }
+    _ => ()
+  }
+  if let Some(te) = ty_opt {
+    if not e0.kind is EkId(_) and
+      not vc_ty_expr_holds_view_ix(l, ix, mod_idx, te) and vc_ty_owns_backing_ix(ix, te) {
+      return VlLocal
+    }
+  }
+  match e0.kind {
+    EkLit(_, _) | EkUnit => VlCaller
+    EkList(_) | EkArr(_, _) => VlLocal
+    EkId(x) => {
+      if let Some(idx) = vc_lookup_local_idx(locals, x) {
+        if vc_local_has_local_origin(locals, idx) { VlLocal } else { VlCaller }
+      } else {
+        VlCaller
+      }
+    }
+    EkAscribe(inner, asc_ty) => {
+      if ty_opt is Some(_) {
+        vc_expr_life(l, ix, mod_idx, locals, inner, ty_opt)
+      } else {
+        vc_expr_life(l, ix, mod_idx, locals, inner, Some(asc_ty.clone()))
+      }
+    }
+    EkFtype(inner, _) | EkUn(_, inner) => vc_expr_life(l, ix, mod_idx, locals, inner, ty_opt)
+    EkIndex(base, _) => vc_expr_life(l, ix, mod_idx, locals, base, None)
+    EkDot(base, m) => {
+      if let MbName(id) = m {
+        if vc_is_caller_param_non_owning_field(l, ix, mod_idx, locals, base, id.name) {
+          return VlCaller
+        }
+      }
+      vc_expr_life(l, ix, mod_idx, locals, base, None)
+    }
+    EkBin(op, a, b) => {
+      if op.eq(b"?:") {
+        if vc_expr_life(l, ix, mod_idx, locals, a, ty_opt) == VlLocal or
+          vc_expr_life(l, ix, mod_idx, locals, b, ty_opt) == VlLocal {
+          VlLocal
+        } else {
+          VlCaller
+        }
+      } else {
+        VlCaller
+      }
+    }
+    EkTuple(es) => vc_tuple_life(l, ix, mod_idx, locals, es, ty_opt)
+    EkRecord(fs) => {
+      if let Some(te) = ty_opt {
+        if not vc_ty_expr_holds_view_ix(l, ix, mod_idx, te) and not vc_ty_owns_backing_ix(ix, te) {
+          return VlCaller
+        }
+      }
+      vc_record_fields_life(l, ix, mod_idx, locals, fs, ty_opt)
+    }
+    EkUpdate(_, _) => vc_update_life(l, ix, mod_idx, locals, e0.kind, e0.span, ty_opt)
+    EkApp(_, _) => vc_app_life(l, ix, mod_idx, locals, e0.kind, ty_opt)
+    EkIf(_, _, thn, els, _) => {
+      let tl = vc_block_tail_life(l, ix, mod_idx, locals, thn, ty_opt)
+      let el = if let Some(eb) = els {
+        vc_block_tail_life(l, ix, mod_idx, locals, eb, ty_opt)
+      } else {
+        VlCaller
+      }
+      if tl == VlLocal or el == VlLocal { VlLocal } else { VlCaller }
+    }
+    EkMatch(ss, alts, _) => {
+      let slife = if ss.len > 0 and
+        ss.any(s => vc_expr_life(l, ix, mod_idx, locals, s, None) == VlLocal) {
+        VlLocal
+      } else {
+        VlCaller
+      }
+      for i in 0..alts.len {
+        var locs = vc_clone_locals(locals)
+        for pi in 0..alts[i].pats.len {
+          sk_push_pat_locals(&locs, alts[i].pats[pi], slife)
+        }
+        if vc_block_tail_life(l, ix, mod_idx, locs, alts[i].body, ty_opt) == VlLocal {
+          return VlLocal
+        }
+      }
+      VlCaller
+    }
+    EkBlock(b) => vc_block_tail_life(l, ix, mod_idx, locals, b, ty_opt)
+    _ => VlCaller
+  }
+}
+
+/// Compute lifetime for a `Type { ... }` or `Type { ..base, ... }` single-argument struct call.
+fn vc_app_arg0_record_life(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  h: Expr,
+  arg0: Expr,
+) -> VLife? ! Alloc {
+  match arg0.kind {
+    EkParen(inner) => vc_app_arg0_record_life(l, ix, mod_idx, locals, h, inner)
+    EkRecord(fs) => {
+      if not vc_ty_expr_holds_view_ix(l, ix, mod_idx, h) and not vc_ty_owns_backing_ix(ix, h) {
+        return Some(VlCaller)
+      }
+      Some(vc_record_fields_life(l, ix, mod_idx, locals, fs, Some(h.clone())))
+    }
+    EkUpdate(base, fs) => {
+      if not vc_ty_expr_holds_view_ix(l, ix, mod_idx, h) and not vc_ty_owns_backing_ix(ix, h) {
+        return Some(VlCaller)
+      }
+      if vc_expr_life(l, ix, mod_idx, locals, base, Some(h.clone())) == VlLocal {
+        return Some(VlLocal)
+      }
+      Some(vc_record_fields_life(l, ix, mod_idx, locals, fs, Some(h.clone())))
+    }
+    _ => None
+  }
+}
+
+/// Compute lifetime of a value-receiver method call head `recv.m` (or `None` when not a method).
+fn vc_dot_recv_life(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  h: Expr,
+  check_temp_methods: bool,
+) -> VLife? ! Alloc {
+  match h.kind {
+    EkParen(inner) => vc_dot_recv_life(l, ix, mod_idx, locals, inner, check_temp_methods)
+    EkDot(recv, MbName(m)) => {
+      if not vc_is_value_recv(locals, recv) {
+        return None
+      }
+      if check_temp_methods {
+        let mn = m.name
+        if mn.eq(b"push") or
+          mn.eq(b"clone") or mn.eq(b"to_vec") or mn.eq(b"to_string") or mn.eq(b"into_bytes") {
+          return Some(VlLocal)
+        }
+      }
+      Some(vc_expr_life(l, ix, mod_idx, locals, recv, None))
+    }
+    _ => None
+  }
+}
+
+/// Compute backing-storage lifetime of a call/constructor/struct-literal `ek = EkApp(h, args)`.
+fn vc_app_life(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  ek: ExprKind,
+  ty_opt: Expr?,
+) -> VLife ! Alloc {
+  let EkApp(h, args) = ek else {
+    return VlCaller
+  }
+  if args.len == 1 {
+    if vc_is_ctor_name(h, b"Some") or vc_is_ctor_name(h, b"Ok") or vc_is_ctor_name(h, b"Err") {
+      let inner_ty = vc_wrapper_inner_ty(h, ty_opt)
+      if let (Some(te), Some(it)) = (ty_opt, inner_ty) {
+        if vc_ty_expr_holds_view_ix(l, ix, mod_idx, te) and
+          not vc_ty_expr_holds_view_ix(l, ix, mod_idx, it) {
+          return VlCaller
+        }
+      }
+      return vc_expr_life(l, ix, mod_idx, locals, args[0], inner_ty)
+    }
+    if let Some(rl) = vc_app_arg0_record_life(l, ix, mod_idx, locals, h, args[0]) {
+      return rl
+    }
+  }
+  if let Some((dd, ci)) = vc_resolve_ctor(l, mod_idx, h) {
+    if ci >= 0 and ci < dd.ctors.len {
+      let decl_view = vc_decl_holds_view_sv(dd, ix.struct_view, ix.has_struct_view)
+      let ty_view = if let Some(te) = ty_opt {
+        vc_ty_expr_holds_view_ix(l, ix, mod_idx, te)
+      } else {
+        false
+      }
+      if decl_view or ty_view {
+        let ct_tys = vc_ctor_arg_tys(dd.ctors[ci])
+        for i in 0..args.len {
+          if i < ct_tys.len {
+            let aty = vc_subst_ty_opt(dd, ty_opt, ct_tys[i])
+            if vc_ty_expr_holds_view_ix(l, ix, mod_idx, aty) and
+              vc_expr_life(l, ix, mod_idx, locals, args[i], Some(aty)) == VlLocal {
+              return VlLocal
+            }
+          }
+        }
+        return VlCaller
+      }
+      return if args.any(a => vc_expr_life(l, ix, mod_idx, locals, a, None) == VlLocal) {
+        VlLocal
+      } else {
+        VlCaller
+      }
+    }
+  }
+  match vc_call_ret_class(l, ix, mod_idx, locals, h) {
+    3u8 => VlLocal
+    2u8 => VlCaller
+    1u8 => {
+      if let Some(rl) = vc_dot_recv_life(l, ix, mod_idx, locals, h, false) {
+        return rl
+      }
+      for ai in 0..args.len {
+        if vc_call_arg_can_back_view(l, ix, mod_idx, locals, h, ai) and
+          vc_expr_life(l, ix, mod_idx, locals, args[ai], None) == VlLocal {
+          return VlLocal
+        }
+      }
+      VlCaller
+    }
+    _ => vc_dot_recv_life(l, ix, mod_idx, locals, h, true) ?: VlCaller
+  }
+}
+
+/// Compute backing-storage lifetime of a block's tail expression, accounting for block-local
+/// bindings.
+fn vc_block_tail_life(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  b: Block,
+  ty_opt: Expr?,
+) -> VLife ! Alloc {
+  if b.stmts.len == 0 {
+    return VlCaller
+  }
+  if b.stmts.len == 1 {
+    return match b.stmts[0].kind {
+      SkExpr(e) => vc_expr_life(l, ix, mod_idx, locals, e, ty_opt)
+      _ => VlCaller
+    }
+  }
+  var locs = vc_clone_locals(locals)
+  let mark = locs.len
+  for si in 0..b.stmts.len - 1 {
+    vc_step_block_local(l, ix, mod_idx, &locs, b.stmts[si], mark)
+  }
+  match b.stmts[b.stmts.len - 1].kind {
+    SkExpr(e) => vc_expr_life(l, ix, mod_idx, locs, e, ty_opt)
+    _ => VlCaller
+  }
+}
+
+/// Emit a rule V2 diagnostic for a view escaping its backing storage on return.
+fn vc_emit_escape(mod_idx: usize, sp: Span, own msg: Vec<u8>, mut diags: Vec<SpecDiag>) ! Alloc {
+  diags.push(vc_diag(mod_idx, "borrow.view-escape", sp, msg, "V2"))
+}
+
+/// Check a returned block's tail expression as a direct slice/view value.
+fn vc_check_escape_slice_block(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  b: Block,
+  mut diags: Vec<SpecDiag>,
+) ! Alloc {
+  if b.stmts.len == 0 {
+    return ()
+  }
+  let mark = locals.len
+  for si in 0..b.stmts.len - 1 {
+    vc_step_block_local(l, ix, mod_idx, &locals, b.stmts[si], mark)
+  }
+  if let SkExpr(tail) = b.stmts[b.stmts.len - 1].kind {
+    vc_check_escape_slice(l, ix, mod_idx, &locals, tail, &diags)
+  }
+  locals.truncate(mark)
+}
+
+/// Check a value-receiver method call head `recv.m` during slice escape checking.
+/// Returns `true` iff `h` was a value-receiver `EkDot`.
+fn vc_check_escape_slice_recv(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  h: Expr,
+  call_span: Span,
+  check_temp_methods: bool,
+  mut diags: Vec<SpecDiag>,
+) -> bool ! Alloc {
+  match h.kind {
+    EkParen(inner) => {
+      vc_check_escape_slice_recv(
+        l,
+        ix,
+        mod_idx,
+        &locals,
+        inner,
+        call_span,
+        check_temp_methods,
+        &diags,
+      )
+    }
+    EkDot(recv, MbName(m)) => {
+      if not vc_is_value_recv(locals, recv) {
+        return false
+      }
+      if check_temp_methods {
+        let mn = m.name
+        if mn.eq(b"push") or
+          mn.eq(b"clone") or mn.eq(b"to_vec") or mn.eq(b"to_string") or mn.eq(b"into_bytes") {
+          vc_emit_escape(
+            mod_idx,
+            call_span,
+            b"cannot return a view borrowing a temporary value: it would outlive its backing storage (ch. 5.6, rule V2)".to_vec(),
+            &diags,
+          )
+          return true
+        }
+      }
+      vc_check_escape_slice(l, ix, mod_idx, &locals, recv, &diags)
+      true
+    }
+    _ => false
+  }
+}
+
+/// Check that a direct `Slice` / view expression `e0` returned from a function does not borrow
+/// callee-local or temporary storage.
+fn vc_check_escape_slice(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  e0: Expr,
+  mut diags: Vec<SpecDiag>,
+) ! Alloc {
+  match e0.kind {
+    EkParen(inner) | EkAscribe(inner, _) | EkFtype(inner, _) | EkNamed(_, inner) => {
+      vc_check_escape_slice(l, ix, mod_idx, &locals, inner, &diags)
+    }
+    EkIf(_, _, thn, els, _) => {
+      vc_check_escape_slice_block(l, ix, mod_idx, &locals, thn, &diags)
+      if let Some(eb) = els {
+        vc_check_escape_slice_block(l, ix, mod_idx, &locals, eb, &diags)
+      }
+    }
+    EkMatch(ss, alts, _) => {
+      let slife = if ss.len > 0 and
+        ss.any(s => vc_expr_life(l, ix, mod_idx, locals, s, None) == VlLocal) {
+        VlLocal
+      } else {
+        VlCaller
+      }
+      for i in 0..alts.len {
+        let mark = locals.len
+        for pi in 0..alts[i].pats.len {
+          sk_push_pat_locals(&locals, alts[i].pats[pi], slife)
+        }
+        vc_check_escape_slice_block(l, ix, mod_idx, &locals, alts[i].body, &diags)
+        locals.truncate(mark)
+      }
+    }
+    EkBlock(b) => vc_check_escape_slice_block(l, ix, mod_idx, &locals, b, &diags)
+    EkId(x) => {
+      if let Some(idx) = vc_lookup_local_idx(locals, x) {
+        if vc_local_has_local_origin(locals, idx) {
+          vc_emit_escape(
+            mod_idx,
+            e0.span,
+            format(
+              f"cannot return a view borrowing local `{x}`: it would outlive its backing storage (ch. 5.6, rule V2)",
+            ),
+            &diags,
+          )
+        }
+      }
+    }
+    EkList(_) | EkArr(_, _) => {
+      vc_emit_escape(
+        mod_idx,
+        e0.span,
+        b"cannot return a slice of a temporary array literal: it would outlive its stack frame (ch. 5.6, rule V2)".to_vec(),
+        &diags,
+      )
+    }
+    EkIndex(base, _) => vc_check_escape_slice(l, ix, mod_idx, &locals, base, &diags)
+    EkDot(base, m) => {
+      if let MbName(id) = m {
+        if vc_is_caller_param_non_owning_field(l, ix, mod_idx, locals, base, id.name) {
+          return ()
+        }
+      }
+      if not sp_strip(base).kind is EkLit(LkStr, _) {
+        vc_check_escape_slice(l, ix, mod_idx, &locals, base, &diags)
+      }
+    }
+    EkUn(op, inner) if op.eq(b"?") => vc_check_escape_slice(l, ix, mod_idx, &locals, inner, &diags)
+    EkBin(op, a, b) if op.eq(b"?:") => {
+      vc_check_escape_slice(l, ix, mod_idx, &locals, a, &diags)
+      vc_check_escape_slice(l, ix, mod_idx, &locals, b, &diags)
+    }
+    EkApp(h, args) => {
+      match vc_call_ret_class(l, ix, mod_idx, locals, h) {
+        3u8 => {
+          vc_emit_escape(
+            mod_idx,
+            e0.span,
+            b"cannot return a view borrowing a temporary value: it would outlive its backing storage (ch. 5.6, rule V2)".to_vec(),
+            &diags,
+          )
+        }
+        1u8 => {
+          if vc_check_escape_slice_recv(l, ix, mod_idx, &locals, h, e0.span, false, &diags) {
+            return ()
+          }
+          for i in 0..args.len {
+            if vc_call_arg_can_back_view(l, ix, mod_idx, locals, h, i) and
+              vc_expr_life(l, ix, mod_idx, locals, args[i], None) == VlLocal {
+              vc_emit_escape(
+                mod_idx,
+                args[i].span,
+                b"cannot return a view derived from a local or temporary value: it would outlive its backing storage (ch. 5.6, rule V2)".to_vec(),
+                &diags,
+              )
+              return ()
+            }
+          }
+        }
+        0u8 => {
+          let _ = vc_check_escape_slice_recv(l, ix, mod_idx, &locals, h, e0.span, true, &diags)
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+/// Check returned record fields `fs` against view-holding fields of struct `sd`.
+fn vc_check_escape_record(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  fs: Vec<FieldInit>,
+  sd: Decl,
+  exp_ty: Expr,
+  mut diags: Vec<SpecDiag>,
+) ! Alloc {
+  for elem in fs {
+    let fname = elem.name.name
+    if not fname.eq(b"..") {
+      if let Some(raw_fty) = vc_struct_field_ty(sd, fname) {
+        let fty = vc_subst_ty_params(sd, exp_ty, raw_fty)
+        if vc_ty_expr_holds_view_ix(l, ix, mod_idx, fty) {
+          vc_check_escape_at_ty(l, ix, mod_idx, &locals, elem.value, fty, &diags)
+        }
+      }
+    }
+  }
+}
+
+/// Check returned enum constructor application `ek` against view-holding constructor arguments of
+/// `dd`.
+/// Returns `true` iff `ek` matched a constructor of `dd`.
+fn vc_check_escape_ctor(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  ek: ExprKind,
+  dd: Decl,
+  exp_ty: Expr,
+  mut diags: Vec<SpecDiag>,
+) -> bool ! Alloc {
+  match ek {
+    EkApp(h, args) => {
+      let Some(cname) = vc_ctor_leaf_name(h) else {
+        return false
+      }
+      var cidx: usize? = None
+      for ci in 0..dd.ctors.len {
+        if dd.ctors[ci].name.name.eq(cname) {
+          cidx = Some(ci)
+          break
+        }
+      }
+      let Some(ci) = cidx else {
+        return false
+      }
+      if ci >= dd.ctors.len {
+        return false
+      }
+      let ct_tys = vc_ctor_arg_tys(dd.ctors[ci])
+      for i in 0..args.len {
+        if i < ct_tys.len {
+          let aty = vc_subst_ty_params(dd, exp_ty, ct_tys[i])
+          if vc_ty_expr_holds_view_ix(l, ix, mod_idx, aty) {
+            vc_check_escape_at_ty(l, ix, mod_idx, &locals, args[i], aty, &diags)
+          }
+        }
+      }
+      true
+    }
+    EkId(cn) => {
+      if vc_lookup_local_idx(locals, cn) is Some(_) {
+        return false
+      }
+      dd.ctors.any(ct => ct.args.len == 0 and ct.name.name.eq(cn))
+    }
+    EkDot(_, MbName(m)) => dd.ctors.any(ct => ct.args.len == 0 and ct.name.name.eq(m.name))
+    _ => false
+  }
+}
+
+/// Check a returned block's tail expression with its local bindings pushed onto `locals`.
+fn vc_check_escape_block_tail(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  b: Block,
+  exp_ty: Expr,
+  mut diags: Vec<SpecDiag>,
+) ! Alloc {
+  if b.stmts.len == 0 {
+    return ()
+  }
+  let mark = locals.len
+  for si in 0..b.stmts.len - 1 {
+    vc_step_block_local(l, ix, mod_idx, &locals, b.stmts[si], mark)
+  }
+  if let SkExpr(tail) = b.stmts[b.stmts.len - 1].kind {
+    vc_check_escape_at_ty(l, ix, mod_idx, &locals, tail, exp_ty, &diags)
+  }
+  locals.truncate(mark)
+}
+
+/// Type-directed check that returned expression `e0` at view-holding type `exp_ty0` does not escape
+/// local storage.
+fn vc_check_escape_at_ty(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  e0: Expr,
+  exp_ty0: Expr,
+  mut diags: Vec<SpecDiag>,
+) ! Alloc {
+  let exp_ty = vc_strip_ty(exp_ty0)
+  match e0.kind {
+    EkParen(inner) | EkAscribe(inner, _) | EkFtype(inner, _) | EkNamed(_, inner) => {
+      vc_check_escape_at_ty(l, ix, mod_idx, &locals, inner, exp_ty, &diags)
+      return ()
+    }
+    EkIf(_, _, thn, els, _) => {
+      vc_check_escape_block_tail(l, ix, mod_idx, &locals, thn, exp_ty, &diags)
+      if let Some(eb) = els {
+        vc_check_escape_block_tail(l, ix, mod_idx, &locals, eb, exp_ty, &diags)
+      }
+      return ()
+    }
+    EkMatch(ss, alts, _) => {
+      let slife = if ss.len > 0 and
+        ss.any(s => vc_expr_life(l, ix, mod_idx, locals, s, None) == VlLocal) {
+        VlLocal
+      } else {
+        VlCaller
+      }
+      for i in 0..alts.len {
+        let mark = locals.len
+        for pi in 0..alts[i].pats.len {
+          sk_push_pat_locals(&locals, alts[i].pats[pi], slife)
+        }
+        vc_check_escape_block_tail(l, ix, mod_idx, &locals, alts[i].body, exp_ty, &diags)
+        locals.truncate(mark)
+      }
+      return ()
+    }
+    EkBlock(b) => {
+      vc_check_escape_block_tail(l, ix, mod_idx, &locals, b, exp_ty, &diags)
+      return ()
+    }
+    EkBin(op, a, b) if op.eq(b"?:") => {
+      vc_check_escape_at_ty(l, ix, mod_idx, &locals, a, exp_ty, &diags)
+      vc_check_escape_at_ty(l, ix, mod_idx, &locals, b, exp_ty, &diags)
+      return ()
+    }
+    _ => ()
+  }
+  match exp_ty.kind {
+    EkUn(op, inner) if op.eq(b"?") => {
+      if let EkApp(h, args) = e0.kind {
+        if args.len == 1 and vc_is_ctor_name(h, b"Some") {
+          vc_check_escape_at_ty(l, ix, mod_idx, &locals, args[0], inner, &diags)
+          return ()
+        }
+      }
+      if vc_is_ctor_name(e0, b"None") {
+        return ()
+      }
+      vc_check_escape_slice(l, ix, mod_idx, &locals, e0, &diags)
+    }
+    EkApp(th, targs) => {
+      if vc_is_ctor_name(th, b"Option") and targs.len == 1 {
+        if let EkApp(h, args) = e0.kind {
+          if args.len == 1 and vc_is_ctor_name(h, b"Some") {
+            vc_check_escape_at_ty(l, ix, mod_idx, &locals, args[0], targs[0], &diags)
+            return ()
+          }
+        }
+        if vc_is_ctor_name(e0, b"None") {
+          return ()
+        }
+        vc_check_escape_slice(l, ix, mod_idx, &locals, e0, &diags)
+      } else if vc_is_ctor_name(th, b"Result") and targs.len == 2 {
+        if let EkApp(h, args) = e0.kind {
+          if args.len == 1 and vc_is_ctor_name(h, b"Ok") {
+            if vc_ty_expr_holds_view_ix(l, ix, mod_idx, targs[0]) {
+              vc_check_escape_at_ty(l, ix, mod_idx, &locals, args[0], targs[0], &diags)
+            }
+            return ()
+          }
+          if args.len == 1 and vc_is_ctor_name(h, b"Err") {
+            if vc_ty_expr_holds_view_ix(l, ix, mod_idx, targs[1]) {
+              vc_check_escape_at_ty(l, ix, mod_idx, &locals, args[0], targs[1], &diags)
+            }
+            return ()
+          }
+        }
+        vc_check_escape_slice(l, ix, mod_idx, &locals, e0, &diags)
+      } else if vc_is_ctor_name(th, b"Slice") {
+        vc_check_escape_slice(l, ix, mod_idx, &locals, e0, &diags)
+      } else {
+        vc_check_escape_struct_or_val(l, ix, mod_idx, &locals, e0, e0.kind, exp_ty, &diags)
+      }
+    }
+    EkTuple(ts) => {
+      if let EkTuple(es) = e0.kind {
+        if es.len == ts.len {
+          for i in 0..ts.len {
+            if vc_ty_expr_holds_view_ix(l, ix, mod_idx, ts[i]) {
+              vc_check_escape_at_ty(l, ix, mod_idx, &locals, es[i], ts[i], &diags)
+            }
+          }
+          return ()
+        }
+      }
+      vc_check_escape_slice(l, ix, mod_idx, &locals, e0, &diags)
+    }
+    _ => {
+      vc_check_escape_struct_or_val(l, ix, mod_idx, &locals, e0, e0.kind, exp_ty, &diags)
+    }
+  }
+}
+
+/// Check a single-argument struct literal/update call `Type { ... }` during escape checking.
+fn vc_check_escape_struct_arg0(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  arg0: Expr,
+  sd: Decl,
+  exp_ty: Expr,
+  mut diags: Vec<SpecDiag>,
+) -> bool ! Alloc {
+  match arg0.kind {
+    EkParen(inner) => {
+      vc_check_escape_struct_arg0(l, ix, mod_idx, &locals, inner, sd, exp_ty, &diags)
+    }
+    EkRecord(fs) => {
+      vc_check_escape_record(l, ix, mod_idx, &locals, fs, sd, exp_ty, &diags)
+      true
+    }
+    EkUpdate(base, fs) => {
+      vc_check_escape_at_ty(l, ix, mod_idx, &locals, base, exp_ty, &diags)
+      vc_check_escape_record(l, ix, mod_idx, &locals, fs, sd, exp_ty, &diags)
+      true
+    }
+    _ => false
+  }
+}
+
+/// Handle view-struct record literals/updates, enum constructors, or fall back to direct slice
+/// escape checking.
+fn vc_check_escape_struct_or_val(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  e: Expr,
+  ek: ExprKind,
+  exp_ty: Expr,
+  mut diags: Vec<SpecDiag>,
+) ! Alloc {
+  if let Some(sn) = vc_ty_head_name(exp_ty) {
+    if let Some(sd) = vc_resolve_struct(l, mod_idx, sn) {
+      match ek {
+        EkRecord(fs) => {
+          vc_check_escape_record(l, ix, mod_idx, &locals, fs, sd, exp_ty, &diags)
+          return ()
+        }
+        EkUpdate(base, fs) => {
+          vc_check_escape_at_ty(l, ix, mod_idx, &locals, base, exp_ty, &diags)
+          vc_check_escape_record(l, ix, mod_idx, &locals, fs, sd, exp_ty, &diags)
+          return ()
+        }
+        EkApp(_, args) if args.len == 1 => {
+          if vc_check_escape_struct_arg0(l, ix, mod_idx, &locals, args[0], sd, exp_ty, &diags) {
+            return ()
+          }
+        }
+        _ => ()
+      }
+    } else if let Some(dd) = vc_resolve_data(l, mod_idx, sn) {
+      if vc_check_escape_ctor(l, ix, mod_idx, &locals, ek, dd, exp_ty, &diags) {
+        return ()
+      }
+    }
+  }
+  vc_check_escape_slice(l, ix, mod_idx, &locals, e, &diags)
+}
+
+/// Check expression `e0` for B2 overlapping `mut` arguments and V4 shared-view violations.
+fn vc_check_expr(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  shared_cnt: usize,
+  ret_ty: Expr?,
+  e0: Expr,
+  mut diags: Vec<SpecDiag>,
+) ! Alloc {
+  match e0.kind {
+    EkParen(inner) | EkAscribe(inner, _) | EkFtype(inner, _) | EkNamed(_, inner) => {
+      vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, inner, &diags)
+    }
+    EkApp(h, args) => {
+      sk_check_app_mut_overlap(l, mod_idx, e0.span, args, &diags)
+      if shared_cnt > 0 {
+        let direct_callee = if let Some(qn) = sk_call_qname_fast(h) {
+          vc_resolve_def(l, mod_idx, qn)
+        } else {
+          None
+        }
+        for i in 0..args.len {
+          match sk_shared_view_mut_arg(locals, args[i]) {
+            Some((1, r, src)) => {
+              let msg = format(
+                f"cannot mutably borrow through `{r}` because it holds a shared (read-only) view of `{src}` (ch. 5.6, rule V4)",
+              )
+              diags.push(vc_diag(mod_idx, "borrow.shared-view", args[i].span, msg, "V4"))
+            }
+            Some((2, r, _)) => {
+              if let Some(cd) = direct_callee {
+                if sk_decl_writes_view(l, cd, i) {
+                  let msg = format(
+                    f"cannot pass `{r}` to a `mut` parameter that stores through its view: `{r}` holds a shared (read-only) view (ch. 5.6, rule V4)",
+                  )
+                  diags.push(vc_diag(mod_idx, "borrow.shared-view", args[i].span, msg, "V4"))
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+        if let Some((cd, mn, r)) = sk_shared_view_method_recv(l, ix, mod_idx, locals, h) {
+          if sk_decl_writes_view(l, cd, 0) {
+            let msg = format(
+              f"cannot call `{mn}` on `{r}`: it holds a shared (read-only) view and this method stores through that view (ch. 5.6, rule V4)",
+            )
+            diags.push(vc_diag(mod_idx, "borrow.shared-view", e0.span, msg, "V4"))
+          }
+        }
+      }
+      vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, h, &diags)
+      for i in 0..args.len {
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, args[i], &diags)
+      }
+    }
+    EkIf(_, c, thn, els, _) => {
+      vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, c, &diags)
+      vc_check_block(l, ix, mod_idx, &locals, shared_cnt, ret_ty, false, thn, &diags)
+      if let Some(eb) = els {
+        vc_check_block(l, ix, mod_idx, &locals, shared_cnt, ret_ty, false, eb, &diags)
+      }
+    }
+    EkMatch(ss, alts, _) => {
+      for i in 0..ss.len {
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, ss[i], &diags)
+      }
+      let slife = if ss.len > 0 and
+        ss.any(s => vc_expr_life(l, ix, mod_idx, locals, s, None) == VlLocal) {
+        VlLocal
+      } else {
+        VlCaller
+      }
+      for i in 0..alts.len {
+        let mark = locals.len
+        for pi in 0..alts[i].pats.len {
+          sk_push_pat_locals(&locals, alts[i].pats[pi], slife)
+        }
+        vc_check_block(l, ix, mod_idx, &locals, shared_cnt, ret_ty, false, alts[i].body, &diags)
+        locals.truncate(mark)
+      }
+    }
+    EkBlock(b) => vc_check_block(l, ix, mod_idx, &locals, shared_cnt, ret_ty, false, b, &diags)
+    EkBin(_, a, b) | EkIndex(a, b) => {
+      vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, a, &diags)
+      vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, b, &diags)
+    }
+    EkUn(_, a) | EkDot(a, _) => {
+      vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, a, &diags)
+    }
+    EkTuple(xs) | EkList(xs) => {
+      for i in 0..xs.len {
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, xs[i], &diags)
+      }
+    }
+    EkRecord(fs) => {
+      for i in 0..fs.len {
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, fs[i].value, &diags)
+      }
+    }
+    EkUpdate(b, fs) => {
+      vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, b, &diags)
+      for i in 0..fs.len {
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, fs[i].value, &diags)
+      }
+    }
+    _ => ()
+  }
+}
+
+/// True iff statement `st` shadows `name` via `var` or `let`.
+fn vc_stmt_binds_name(st: Stmt, name: Slice<u8>) -> bool ! Alloc {
+  match st.kind {
+    SkVar(vn, _, _) => vn.name.eq(name)
+    SkLet(pat, _, _) => tc_pat_names(pat, Vec.new()).any(n => n.eq(name))
+    _ => false
+  }
+}
+
+/// Statement index of the last mention of `name` after `start` in block `b` (stopping at
+/// rebinding).
+fn sk_last_use_in_block(b: Block, start: usize, name: Slice<u8>) -> usize ! Alloc {
+  var last = start
+  if start < b.stmts.len {
+    for j in start + 1..b.stmts.len {
+      if sk_stmt_mentions(b.stmts[j], name) {
+        last = j
+      }
+      if vc_stmt_binds_name(b.stmts[j], name) {
+        return last
+      }
+    }
+  }
+  last
+}
+
+/// True iff `holder` is written through any view in block `b` after statement `start`.
+fn sk_holder_written_in_block(
+  l: Loaded,
+  mod_idx: usize,
+  b: Block,
+  start: usize,
+  holder: Vec<u8>,
+) -> bool ! Alloc {
+  if start < b.stmts.len {
+    for j in start + 1..b.stmts.len {
+      if sk_stmt_writes_view(l, mod_idx, b.stmts[j], holder) {
+        return true
+      }
+      if vc_stmt_binds_name(b.stmts[j], holder) {
+        return false
+      }
+    }
+  }
+  false
+}
+
+/// Compute any new exclusive borrow, `ViewOrigin`, and type name introduced by statement `st`.
+fn sk_stmt_excl_init(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  locals: Slice<VLocal>,
+  b: Block,
+  si: usize,
+  st: Stmt,
+) -> ((Vec<u8>, Vec<u8>, WritePart, Span)?, ViewOrigin, Vec<u8>?) ! Alloc {
+  match st.kind {
+    SkVar(vn, ty_opt, v) => {
+      let (orig, active0, tn) = sk_init_origin(l, ix, mod_idx, locals, v, ty_opt)
+      var new_excl: (Vec<u8>, Vec<u8>, WritePart, Span)? = None
+      if let VoExcl(r, part) = orig {
+        if active0 or sk_holder_written_in_block(l, mod_idx, b, si, vn.name) {
+          new_excl = Some((vn.name.clone(), r.clone(), part.clone(), st.span))
+        }
+      }
+      (new_excl, orig, tn)
+    }
+    SkLet(pat, ty_opt, v) => {
+      let (orig, active0, tn) = sk_init_origin(l, ix, mod_idx, locals, v, ty_opt)
+      var new_excl: (Vec<u8>, Vec<u8>, WritePart, Span)? = None
+      if let PkVar(nm) = pat.kind {
+        if let VoExcl(r, part) = orig {
+          if active0 {
+            new_excl = Some((nm.clone(), r.clone(), part.clone(), st.span))
+          }
+        }
+      }
+      (new_excl, orig, tn)
+    }
+    _ => (None, VoNone, None)
+  }
+}
+
+/// Register a newly activated exclusive borrow in `active` with its computed `last_use`.
+fn sk_push_new_excl(
+  b: Block,
+  si: usize,
+  own new_excl: (Vec<u8>, Vec<u8>, WritePart, Span)?,
+  mut active: Vec<VExclBorrow>,
+) ! Alloc {
+  if let Some((nh, nr, np, _)) = new_excl {
+    let lu = sk_last_use_in_block(b, si, nh)
+    active.push(VExclBorrow { holder: nh, root: nr, part: np, decl_idx: si, last_use: lu })
+  }
+}
+
+/// Push a `let`/`var` local binding into `locals`, updating `shared_cnt` when read-only view.
+fn vc_push_bind_local(
+  mut locals: Vec<VLocal>,
+  mut shared_cnt: usize,
+  name: Vec<u8>,
+  writable: bool,
+  ty_opt: Expr?,
+  own ty_name: Vec<u8>?,
+  own origin: ViewOrigin,
+  life: VLife,
+) ! Alloc {
+  if origin.is_shared() {
+    shared_cnt = shared_cnt +% 1
+  }
+  locals.push(VLocal {
+    name: name.clone(),
+    writable,
+    is_slice: vc_ty_is_slice(ty_opt),
+    is_array: not vc_ty_is_slice(ty_opt) and vc_ty_is_array(ty_opt),
+    ty_name,
+    origin,
+    life,
+    ..
+  })
+}
+
+/// Check block `b` for view-borrow exclusivity, shared-view mutability, and return-escape
+/// violations.
+fn vc_check_block(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  mut locals: Vec<VLocal>,
+  shared_in: usize,
+  ret_ty: Expr?,
+  check_tail: bool,
+  b: Block,
+  mut diags: Vec<SpecDiag>,
+) ! Alloc {
+  let loc_mark = locals.len
+  var shared_cnt = shared_in
+  var active: Vec<VExclBorrow> = Vec.new()
+  for si in 0..b.stmts.len {
+    let st = b.stmts[si]
+    let (new_excl, init_orig, init_tn) = sk_stmt_excl_init(l, ix, mod_idx, locals, b, si, st)
+    for ai in 0..active.len {
+      let eb = active[ai]
+      if si <= eb.last_use and not sk_check_new_excl_overlap(mod_idx, eb, new_excl, &diags) {
+        if let Some(usp) = vc_stmt_uses_root_overlapping(l, mod_idx, st, eb.root, eb.part) {
+          let root = eb.root
+          let holder = eb.holder
+          let msg = format(
+            f"`{root}` cannot be used while exclusive view `{holder}` borrowing it is still live (ch. 5.6, rule V4)",
+          )
+          diags.push(vc_diag(mod_idx, "borrow.source-in-use", usp, msg, "V4"))
+        }
+      }
+    }
+    match st.kind {
+      SkVar(vn, ty_opt, v) => {
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, v, &diags)
+        let lf = vc_expr_life(l, ix, mod_idx, locals, v, ty_opt)
+        let tn = if init_tn is Some(_) { init_tn } else { vc_expr_ty_name(l, mod_idx, locals, v) }
+        vc_push_bind_local(&locals, &shared_cnt, vn.name, true, ty_opt, tn, init_orig, lf)
+      }
+      SkLet(pat, ty_opt, v) => {
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, v, &diags)
+        let lf = vc_expr_life(l, ix, mod_idx, locals, v, ty_opt)
+        if let PkVar(nm) = pat.kind {
+          let tn = if init_tn is Some(_) { init_tn } else { vc_expr_ty_name(l, mod_idx, locals, v) }
+          vc_push_bind_local(&locals, &shared_cnt, nm, false, ty_opt, tn, init_orig, lf)
+        } else {
+          sk_push_pat_locals(&locals, pat, lf)
+        }
+      }
+      SkAssign(lhs, _, rhs) => {
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, rhs, &diags)
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, lhs, &diags)
+        vc_record_assign_life(l, ix, mod_idx, &locals, lhs, rhs, 0)
+        if shared_cnt > 0 {
+          sk_check_assign_shared_view(l, ix, mod_idx, locals, lhs, &diags)
+        }
+      }
+      SkReturn(Some(e)) => {
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, e, &diags)
+        if let Some(rt) = ret_ty {
+          vc_check_escape_at_ty(l, ix, mod_idx, &locals, e, rt, &diags)
+        }
+      }
+      SkExpr(e) => {
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, e, &diags)
+        if check_tail and si + 1 == b.stmts.len {
+          if let Some(rt) = ret_ty {
+            vc_check_escape_at_ty(l, ix, mod_idx, &locals, e, rt, &diags)
+          }
+        }
+      }
+      SkWhile(c, _, body) => {
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, c, &diags)
+        vc_check_block(l, ix, mod_idx, &locals, shared_cnt, ret_ty, false, body, &diags)
+      }
+      SkFor(_, pat, iter, _, body) => {
+        vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_ty, iter, &diags)
+        let fmark = locals.len
+        let ilife = vc_expr_life(l, ix, mod_idx, locals, iter, None)
+        sk_push_pat_locals(&locals, pat, ilife)
+        vc_check_block(l, ix, mod_idx, &locals, shared_cnt, ret_ty, false, body, &diags)
+        locals.truncate(fmark)
+      }
+      _ => ()
+    }
+    sk_push_new_excl(b, si, new_excl, &active)
+  }
+  locals.truncate(loc_mark)
+}
+
+/// Push one explicit parameter local into `locals`, updating `shared_cnt` when read-only view.
+fn vc_push_param_local(
+  mut locals: Vec<VLocal>,
+  mut shared_cnt: usize,
+  nm: Vec<u8>,
+  is_mut: bool,
+  is_sl: bool,
+  holds_v: bool,
+  tn: Vec<u8>?,
+  life: VLife,
+) ! Alloc {
+  if nm.eq(b"_") {
+    return ()
+  }
+  let is_sh = not is_mut and holds_v
+  if is_sh {
+    shared_cnt = shared_cnt +% 1
+  }
+  let orig = if is_sh { VoShared(nm.clone()) } else { VoNone }
+  locals.push(VLocal {
+    name: nm.clone(),
+    writable: is_mut,
+    is_slice: is_sl,
+    is_param: true,
+    ty_name: tn.clone(),
+    origin: orig,
+    life,
+    ..
+  })
+}
+
+/// Check one declaration `(mod_idx, di)` for view-borrow, exclusivity, and return-escape rules
+/// using precomputed `ix`.
+pub fn vc_check_decl_ix(
+  l: Loaded,
+  ix: VcIndex,
+  mod_idx: usize,
+  di: usize,
+  mut out: Vec<SpecDiag>,
+) ! Alloc {
+  if mod_idx >= l.modules.len or di >= l.modules[mod_idx].file.decls.len {
+    return ()
+  }
+  let dd = l.modules[mod_idx].file.decls[di]
+  if not (dd.kind is DkDef or dd.kind is DkTest) {
+    return ()
+  }
+  let is_inline = dd.mods.any(m => m.eq(b"inline"))
+  var locals: Vec<VLocal> = Vec.with_capacity(if dd.binders.len < 4 { 4 } else { dd.binders.len })
+  var shared_cnt: usize = 0
+  for bi in 0..dd.binders.len {
+    let b = dd.binders[bi]
+    if b.kind == BkExplicit {
+      let is_mut = b.mode is Some(MMut)
+      let is_own = b.mode is Some(MOwn)
+      let is_arr = vc_ty_is_array(b.ty)
+      let owns_b = if let Some(bt) = b.ty { vc_ty_owns_backing_ix(ix, bt) } else { true }
+      let life = if is_own and owns_b or not is_inline and not is_mut and is_arr {
+        VlLocal
+      } else {
+        VlCaller
+      }
+      let tn = vc_ty_hint_name(b.ty)
+      let is_sl = if let Some(n) = tn { n.eq(b"Slice") } else { false }
+      let holds_v = if let Some(n) = tn {
+        is_sl or vc_ty_name_holds_view_ix(l, ix, mod_idx, n)
+      } else {
+        false
+      }
+      for ni in 0..b.names.len {
+        vc_push_param_local(
+          &locals,
+          &shared_cnt,
+          b.names[ni].name,
+          is_mut,
+          is_sl,
+          holds_v,
+          tn,
+          life,
+        )
+      }
+    }
+  }
+  let ret_view_ty: Expr? = if dd.kind is DkDef {
+    if let Some(rt) = dd.ty {
+      if vc_ty_expr_holds_view_ix(l, ix, mod_idx, rt) { Some(rt.clone()) } else { None }
+    } else {
+      None
+    }
+  } else {
+    None
+  }
+  if let Some(b) = dd.body {
+    vc_check_block(l, ix, mod_idx, &locals, shared_cnt, ret_view_ty, true, b, &out)
+  }
+  if let Some(e) = dd.expr_body {
+    vc_check_expr(l, ix, mod_idx, &locals, shared_cnt, ret_view_ty, e, &out)
+    if let Some(rt) = ret_view_ty {
+      vc_check_escape_at_ty(l, ix, mod_idx, &locals, e, rt, &out)
+    }
+  }
+}
+
+/// Run view-borrow and exclusivity checking across all checked modules of `l`.
+pub fn sp_check_view_borrows(l: Loaded) -> Vec<SpecDiag> ! Alloc {
+  var out: Vec<SpecDiag> = Vec.new()
+  let ix = vc_build_index(l)
+  let ms = sp_checked_modules(l)
+  for mi in 0..ms.len {
+    let m = sk_usize_at(ms, mi)
+    if m < l.modules.len {
+      let n = l.modules[m].file.decls.len
+      for di in 0..n { vc_check_decl_ix(l, ix, m, di, &out) }
+    }
+  }
+  out
+}
+
+test "vc_index_in_range and ViewOrigin.is_shared" {
+  assert_eq(vc_index_in_range(b"3", Some(b"2".to_vec()), Some(b"5".to_vec())), true)
+  assert_eq(vc_index_in_range(b"5", Some(b"2".to_vec()), Some(b"5".to_vec())), false)
+  assert_eq(vc_index_in_range(b"i", None, None), true)
+  assert_eq(VoShared(b"xs".to_vec()).is_shared(), true)
+  assert_eq(VoNone.is_shared(), false)
+}
+
+test "sp_check_view_borrows catches borrow.overlap and borrow.shared-view" {
+  var srcs: Vec<LSource> = Vec.new()
+  srcs.push({
+    label: b"main.gl".to_vec(),
+    text: b"module main\nstruct Slice<T> { raw: u64 }\nfn id_s(x: Slice<u64>) -> Slice<u64> = x\nfn swap2(mut a: u64, mut b: u64) -> u64 = 0\nfn bad_overlap(mut x: u64) -> u64 {\n  swap2(&x, &x)\n}\nfn bad_shared(s: Slice<u64>) -> u64 {\n  var w = s\n  w[0] = 1\n  0\n}\n".to_vec(),
+    lib: false,
+  })
+  let res = load_units(srcs, Vec.new())
+  assert_ok(res)
+  if let Ok(l) = res {
+    let ds = sp_check_view_borrows(l)
+    assert_eq(ds.len >= 2, true)
+    assert_eq(ds[0].code.eq(b"borrow.overlap"), true)
+    assert_eq(ds[1].code.eq(b"borrow.shared-view"), true)
+    let ix = vc_build_index(l)
+    let sp = Span { .. }
+    let arg_e: Expr = { kind: EkId(b"s".to_vec()), span: sp }
+    let call_e: Expr =
+      { kind: EkApp({ kind: EkId(b"id_s".to_vec()), span: sp }, Vec.new().push(arg_e)), span: sp }
+    let locs: Vec<VLocal> = Vec.new().push(VLocal {
+      name: b"s".to_vec(),
+      writable: false,
+      is_slice: true,
+      ty_name: Some(b"Slice".to_vec()),
+      origin: VoShared(b"s".to_vec()),
+      life: VlCaller,
+    })
+    assert_eq(sk_init_origin(l, ix, l.entry, locs, call_e, None).0.is_shared(), true)
+  }
+}
+
+test "sp_check_view_borrows catches implicit auto-borrow V4 violations and V2 view escapes" {
+  var srcs: Vec<LSource> = Vec.new()
+  srcs.push({
+    label: b"main.gl".to_vec(),
+    text: b"module main\nstruct Slice<T> { raw: u64 }\nfn bad_shared_arr(x: u64) -> u64 {\n  let a: [u64; 2] = [x, 2]\n  var s: Slice<u64> = a\n  s[0] = 9\n  0\n}\nfn bad_source_arr(x: u64) -> u64 {\n  var a: [u64; 2] = [x, 2]\n  var s: Slice<u64> = a\n  a[0] = 3\n  s[0] = 9\n  0\n}\nfn bad_overlap_arr(x: u64) -> u64 {\n  var a: [u64; 2] = [x, 2]\n  var s1: Slice<u64> = a\n  var s2: Slice<u64> = a\n  s1[0] = 1\n  s2[0] = 2\n  0\n}\nfn bad_arr_escape(a: [u64; 2]) -> Slice<u64> = a\nfn bad_rep_escape(x: u64) -> Slice<u64> { [x; 4] }\n".to_vec(),
+    lib: false,
+  })
+  let res = load_units(srcs, Vec.new())
+  assert_ok(res)
+  if let Ok(l) = res {
+    let ds = sp_check_view_borrows(l)
+    assert_eq(ds.len, 5usize)
+    assert_eq(ds[0].code.eq(b"borrow.shared-view"), true)
+    assert_eq(ds[1].code.eq(b"borrow.source-in-use"), true)
+    assert_eq(ds[2].code.eq(b"borrow.view-overlap"), true)
+    assert_eq(ds[3].code.eq(b"borrow.view-escape"), true)
+    assert_eq(ds[4].code.eq(b"borrow.view-escape"), true)
+  }
+}
+
+test "sp_check_view_borrows catches nested ADT, DkData, transitive V2 escapes, and projected V4" {
+  var srcs: Vec<LSource> = Vec.new()
+  srcs.push({
+    label: b"main.gl".to_vec(),
+    text: b"module main\nstruct Slice<T> { raw: u64 }\nstruct Vec<T> { raw: u64 }\nenum Option<T> { None\n Some(T) }\nenum Result<T, E> { Ok(T)\n Err(E) }\nimpl Vec {\n  fn new(u: u64) -> Vec<u64> = { raw: u }\n  fn push(own self: Vec<u64>, x: u64) -> Vec<u64> = self\n}\nimpl Slice {\n  fn mut_write(mut self: Slice<u64>, k: u64) -> u64 { self[0] = k\n 0 }\n}\nview struct Opts { count: u64 = 0\n deps: Slice<u64> = []\n maybe_deps: Slice<u64>? = None }\nview struct Outer { opts: Opts }\nenum Holder { Hold(Slice<u64>) }\nfn bad_ok_some(u: u64) -> Result<Slice<u64>?, u64> {\n  let v = Vec.new(u).push(7)\n  Ok(Some(v))\n}\nfn bad_some_tuple(a: [u64; 3]) -> (Slice<u64>, u64)? = Some((a, 1))\nfn bad_outer(u: u64) -> Outer {\n  let v = Vec.new(u).push(1)\n  Outer { opts: Opts { deps: v } }\n}\nfn bad_maybe_deps(u: u64) -> Opts {\n  let v = Vec.new(u).push(1)\n  Opts { maybe_deps: Some(v) }\n}\nfn bad_holder_vec(u: u64) -> Holder {\n  let v = Vec.new(u).push(1)\n  Holder.Hold(v)\n}\nfn bad_holder_arr(a: [u64; 2]) -> Holder = Hold(a)\nfn bad_two_step_slice(u: u64) -> Slice<u64> {\n  let v = Vec.new(u).push(1)\n  let s: Slice<u64> = v\n  s\n}\nfn bad_two_step_rval(u: u64) -> Slice<u64> {\n  let s: Slice<u64> = Vec.new(u).push(1)\n  s\n}\nfn bad_two_step_opts(u: u64) -> Opts {\n  let v = Vec.new(u).push(1)\n  let o = Opts { deps: v }\n  o\n}\nfn bad_two_step_holder(u: u64) -> Holder {\n  let v = Vec.new(u).push(1)\n  let h = Hold(v)\n  h\n}\nfn bad_proj_dot(u: u64) -> u64 {\n  let v = Vec.new(u).push(1)\n  var o = Opts { deps: v }\n  o.deps.mut_write(1)\n}\nfn bad_proj_idx(view_in: Slice<Slice<u64>>) -> u64 {\n  var view = view_in\n  view[0].mut_write(1)\n}\nfn good_opts_caller(v: Vec<u64>, n: u64) -> Opts {\n  let o = Opts { count: n + 1, deps: v }\n  o\n}\nfn good_outer_caller(v: Vec<u64>) -> Outer {\n  let o = Outer { opts: Opts { deps: v } }\n  o\n}\nfn good_holder_caller(v: Vec<u64>) -> Holder {\n  let h = Hold(v)\n  h\n}\n".to_vec(),
+    lib: false,
+  })
+  let res = load_units(srcs, Vec.new())
+  assert_ok(res)
+  if let Ok(l) = res {
+    let ds = sp_check_view_borrows(l)
+    assert_eq(ds.len, 12usize)
+    for i in 0usize..10usize {
+      assert_eq(ds[i].code.eq(b"borrow.view-escape"), true)
+    }
+    assert_eq(ds[10].code.eq(b"borrow.shared-view"), true)
+    assert_eq(ds[11].code.eq(b"borrow.shared-view"), true)
+  }
+}
+
+test "sk_writes_view_frontier catches 7-hop view mutation and fails closed on depth cap" {
+  var srcs: Vec<LSource> = Vec.new()
+  srcs.push({
+    label: b"main.gl".to_vec(),
+    text: b"module main\nstruct Slice<T> { raw: u64 }\nfn h7(mut s: Slice<u64>) -> u64 { s[0] = 7\n 0 }\nfn h6(mut s: Slice<u64>) -> u64 = h7(&s)\nfn h5(mut s: Slice<u64>) -> u64 = h6(&s)\nfn h4(mut s: Slice<u64>) -> u64 = h5(&s)\nfn h3(mut s: Slice<u64>) -> u64 = h4(&s)\nfn h2(mut s: Slice<u64>) -> u64 = h3(&s)\nfn h1(mut s: Slice<u64>) -> u64 = h2(&s)\nfn bad_7hop(s: Slice<u64>) -> u64 {\n  var w = s\n  h1(&w)\n}\nfn rec_ro(mut s: Slice<u64>, n: u64) -> u64 {\n  if n == 0 { 0 } else { rec_ro(&s, n - 1) }\n}\nfn good_rec_ro(s: Slice<u64>) -> u64 {\n  var w = s\n  rec_ro(&w, 4)\n}\n".to_vec(),
+    lib: false,
+  })
+  let res = load_units(srcs, Vec.new())
+  assert_ok(res)
+  if let Ok(l) = res {
+    let ds = sp_check_view_borrows(l)
+    assert_eq(ds.len, 1usize)
+    assert_eq(ds[0].code.eq(b"borrow.shared-view"), true)
+    let h1_ref: DRef = { module: l.entry, decl: 7 }
+    var init: Vec<(DRef, usize)> = Vec.new()
+    init.push((h1_ref, 0))
+    assert_eq(sk_writes_view_frontier(l, init, 2), true)
+    let rec_ref: DRef = { module: l.entry, decl: 9 }
+    var rec_init: Vec<(DRef, usize)> = Vec.new()
+    rec_init.push((rec_ref, 0))
+    assert_eq(sk_writes_view_frontier(l, rec_init, 4), false)
+  }
+}

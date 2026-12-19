@@ -1,0 +1,1345 @@
+//! ObjFS content-addressed remote execution client, standalone `remote-server`, and `gbuild login`.
+//!
+//! Coordinates endpoint resolution (`tcp://`, `tls://`, `aead://`, `https://`),
+//! `GROB01`/`GROB02` authenticated RPC transport over TCP and TLS 1.3 HTTPS gateways,
+//! batch action-cache lookup, blob upload/download, the standalone `remote-server`
+//! request dispatcher, and `gbuild login` Cloud Run credential provisioning.
+//!
+//! Wire framing and `RemoteErr` live in `gbuild.remote_wire`; hermetic local sandboxing
+//! lives in `gbuild.remote_exec`; ChaCha20-Poly1305 AEAD, anti-replay, and OIDC config
+//! live in `gbuild.remote_auth`.
+module gbuild.remote
+import std.blake3.{Blake3}
+import std.bytes.{Bytes}
+import std.dns.{Dns}
+import std.env.{Env}
+import std.format.{format, println}
+import std.https_client.{
+  ConnectFailed,
+  Https,
+  HttpsResponse,
+  ParsedUrl,
+  Tls13Client,
+  TlsVerifyPolicy,
+}
+import std.io.{IO}
+import std.path
+import std.sandbox.{Sandbox}
+import std.slice.*
+import std.string.*
+import std.sync.{slice_mut_ptr}
+import std.sys.{sys_getpid, sys_read}
+import std.text.*
+import std.vec.*
+import std.x509.{TrustSource, TrustStore}
+import gbuild.cas.{
+  BzlStagedInput,
+  bzl_digest_eq,
+  bzl_hash_bytes,
+  bzl_hex_encode32,
+  bzl_join_path,
+  bzl_join_str,
+  bzl_read_all_file,
+  bzl_write_atomic,
+  get_bytes,
+  has,
+  put_bytes,
+}
+import gbuild.remote_auth.{
+  GmkAuthConfig,
+  GmkRemoteCfg,
+  GmkReplayWindow,
+  gmk_aead_open_req,
+  gmk_aead_open_resp,
+  gmk_aead_seal_req,
+  gmk_aead_seal_resp,
+  gmk_client_id_token_from_env,
+  gmk_client_token_from_env,
+  gmk_jwt_exp_or_default,
+  gmk_mint_gcloud_id_token,
+  gmk_random_nonce12,
+  gmk_realtime_sec,
+  gmk_remote_cfg_path,
+  gmk_run_gcloud_trimmed,
+  gmk_write_secret_0600,
+}
+import gbuild.remote_exec.{bzl_exec_action_on_cas}
+import gbuild.remote_wire.{
+  BzlActionResult,
+  BzlActionSpec,
+  BzlOutArtifact,
+  ConnectFailed,
+  GROB_FLAG_ALLOW_AC_WRITE,
+  GROB_OP_BATCH_GET_AC,
+  GROB_OP_BATCH_GET_AC_EX,
+  GROB_OP_EXEC,
+  GROB_OP_EXEC_EX,
+  GROB_OP_GET_AC,
+  GROB_OP_GET_AC_EX,
+  GROB_OP_GET_BLOB,
+  GROB_OP_HAS_BLOBS,
+  GROB_OP_HAS_BLOBS_CANON,
+  GROB_OP_PING,
+  GROB_OP_PUT_AC,
+  GROB_OP_PUT_BLOB,
+  GROB_OP_PUT_BLOB_EPHEMERAL,
+  GROB_OP_SHUTDOWN,
+  GmkAuthScope,
+  GmkPlatform,
+  MalformedHttpResponse,
+  PlatformDefault,
+  PlatformUnknown,
+  RemoteErr,
+  ScopeRead,
+  ScopeWrite,
+  SendFailed,
+  TlsHandshakeFailed,
+  ac_entry_path,
+  bzl_ac_lookup,
+  bzl_ac_store,
+  bzl_decode_action_result,
+  bzl_encode_action_result,
+  rem_decode_action_req,
+  rem_decode_action_req_ex,
+  rem_encode_action_req,
+  rem_encode_action_req_ex,
+  rem_get_bytes,
+  rem_get_digest,
+  rem_get_u32,
+  rem_get_u8,
+  rem_put_bytes,
+  rem_put_digest,
+  rem_put_u32,
+  rem_put_u8,
+}
+
+/// Reserved loopback sentinel prefix (`127.254.x.y`) identifying staged HTTPS gateway endpoints.
+inline const GMK_HTTPS_IP_PREFIX: u32 = 0x7ffe0000
+
+/// Parse a decimal TCP port (`0..=65535`); returns `None` on empty, non-digit, or overflow input.
+fn rem_parse_u16(bs: Slice<u8>) -> u16? {
+  let v = bs.parse_u64()?
+  if v <= 65535 { Some(v as% u16) } else { None }
+}
+
+/// Parse `"localhost"` or a strict dotted-quad IPv4 address into host-order `u32`.
+fn rem_parse_ipv4(bs: Slice<u8>) -> u32? {
+  if Bytes.eq_str(bs, "localhost") { Some(0x7f000001) } else { Dns.parse_ipv4(bs) }
+}
+
+/// Strip optional transport scheme prefix (`tls://`, `aead://`, `grob://`, `tcp://`).
+pub fn rem_strip_ep_scheme(ep: Slice<u8>) -> Slice<u8> {
+  if ep.len >= 6 and ep.starts_with("tls://".as_bytes) {
+    ep[6..ep.len]
+  } else if ep.len >= 7 and ep.starts_with("aead://".as_bytes) {
+    ep[7..ep.len]
+  } else if ep.len >= 7 and ep.starts_with("grob://".as_bytes) {
+    ep[7..ep.len]
+  } else if ep.len >= 6 and ep.starts_with("tcp://".as_bytes) {
+    ep[6..ep.len]
+  } else {
+    ep
+  }
+}
+
+/// True iff `ep` uses an authenticated scheme (`tls://`, `aead://`, or `https://`) requiring a
+/// token.
+fn rem_ep_requires_token(ep: Slice<u8>) -> bool {
+  ep.starts_with("tls://".as_bytes) or
+    ep.starts_with("aead://".as_bytes) or ep.starts_with("https://".as_bytes)
+}
+
+/// True iff `(ip_be, port)` is a sentinel handle for a staged HTTPS gateway URL.
+fn gmk_is_https_sentinel(ip_be: u32, port: u16) -> bool {
+  port == 0 and (ip_be & 0xffff0000) == GMK_HTTPS_IP_PREFIX
+}
+
+/// Compute the deterministic sentinel IPv4 tag for an HTTPS gateway URL.
+fn gmk_https_sentinel_tag(url: Slice<u8>) -> u32 {
+  let h = Blake3.hash(url)
+  let lo: u32 = ((h[0] as u32) << 8) | (h[1] as u32)
+  GMK_HTTPS_IP_PREFIX | lo
+}
+
+/// Compute the per-process metadata file path storing the gateway URL for sentinel `ip_be`.
+fn gmk_https_url_cache_path(ip_be: u32) -> String ! {IO, Alloc} {
+  let base = if let Some(td) = Env.get_var("TMPDIR") {
+    if td.len > 0 { String { bytes: td } } else { "/tmp".to_string() }
+  } else {
+    "/tmp".to_string()
+  }
+  let pid_i = sys_getpid()
+  let pid_u: u64 = if pid_i > 0 { pid_i as% u64 } else { 0 }
+  let name = String { bytes: format(f".gmk_ep_{pid_u}_{ip_be}.url") }
+  bzl_join_path(base, name)
+}
+
+/// Normalize `https://host[:port][/path]` so bare origins default to `/grob`.
+fn gmk_normalize_gateway_url(ep: String) -> Result<String, String> ! Alloc {
+  let Ok(u) = Https.parse_url(ep.as_bytes) else {
+    return Err(RemoteErr.InvalidGatewayUrl(ep.clone()).to_string())
+  }
+  if u.path.len == 1 and u.path[0] == b'/' {
+    if ep.ends_with("/") {
+      Ok(String { bytes: format(f"{ep}grob") })
+    } else {
+      Ok(String { bytes: format(f"{ep}/grob") })
+    }
+  } else {
+    Ok(ep.clone())
+  }
+}
+
+/// Parse `"[tls://|aead://]HOST:PORT"` or `"https://HOST[:PORT][/grob]"` into `(ip_be, port)` using
+/// explicit `token`.
+/// Rejects empty `token` fail-closed on `tls://`, `aead://`, and `https://` endpoints.
+pub fn bzl_parse_endpoint_ex(
+  ep0: String,
+  token: String,
+) -> Result<(u32, u16), String> ! {IO, Alloc} {
+  let trimmed = ep0.trim
+  if rem_ep_requires_token(trimmed) and token.is_empty {
+    return Err(RemoteErr.MissingToken.to_string())
+  }
+  if trimmed.starts_with("https://".as_bytes) or trimmed.starts_with("http://".as_bytes) {
+    let norm_url = gmk_normalize_gateway_url(String.from_bytes(trimmed))?
+    let tag_ip = gmk_https_sentinel_tag(norm_url.as_bytes)
+    let cache_p = gmk_https_url_cache_path(tag_ip)
+    if not bzl_write_atomic(cache_p, norm_url.as_bytes, false) {
+      return Err(
+        RemoteErr.ProtocolError("failed to stage HTTPS gateway endpoint metadata".to_string()).to_string(),
+      )
+    }
+    return Ok((tag_ip, 0))
+  }
+  let ep = rem_strip_ep_scheme(trimmed)
+  let Some(colon) = ep.rfind(":".as_bytes) else {
+    return Err(RemoteErr.InvalidEndpoint(ep0.clone()).to_string())
+  }
+  if colon == 0 or colon >= ep.len {
+    return Err(RemoteErr.InvalidEndpoint(ep0.clone()).to_string())
+  }
+  let host_s = ep[0..colon]
+  let port_s = ep[colon + 1..ep.len]
+  let ip = if let Some(v) = rem_parse_ipv4(host_s) {
+    v
+  } else {
+    let Ok(resolved) = Dns.resolve_a(host_s) else {
+      return Err(RemoteErr.DnsFailed(String.from_bytes(host_s)).to_string())
+    }
+    resolved
+  }
+  let Some(port) = rem_parse_u16(port_s) else {
+    return Err(RemoteErr.InvalidPort(String.from_bytes(port_s)).to_string())
+  }
+  Ok((ip, port))
+}
+
+/// Parse `"[tls://|aead://]HOST:PORT"` or `"https://HOST[:PORT][/grob]"` into `(ip_be, port)`.
+/// Rejects empty `GMK_REMOTE_TOKEN` fail-closed on `tls://`, `aead://`, and `https://` endpoints.
+pub fn bzl_parse_endpoint(ep0: String) -> Result<(u32, u16), String> ! {IO, Alloc} {
+  let tok = gmk_client_token_from_env()
+  bzl_parse_endpoint_ex(ep0, tok)
+}
+
+/// Raw length-prefixed TCP RPC frame exchange (used for cluster-internal ObjFS and worker hops).
+fn rem_rpc_call_plain(
+  ip_be: u32,
+  port: u16,
+  req: Slice<u8>,
+) -> Result<Vec<u8>, String> ! {IO, Alloc} {
+  let fd = Sandbox.tcp_connect(ip_be, port)
+  if fd < 0 {
+    return Err(RemoteErr.ConnectFailed.to_string())
+  }
+  defer Sandbox.sock_close(fd)
+  if not Sandbox.sock_write_frame(fd, req) {
+    return Err(RemoteErr.SendFailed.to_string())
+  }
+  let Some(resp) = Sandbox.sock_read_frame(fd) else {
+    return Err(RemoteErr.ConnectionClosed.to_string())
+  }
+  Ok(resp)
+}
+
+fn http_exchange_tls(
+  ip4: u32,
+  u: ParsedUrl,
+  store: TrustStore,
+  req_bytes: Slice<u8>,
+) -> Result<HttpsResponse, RemoteErr> ! {IO, Alloc} {
+  let Ok(conn0) = Tls13Client.connect(
+    ip4,
+    u.port,
+    u.host,
+    "http/1.1".as_bytes,
+    store,
+    TlsVerifyPolicy.WebPki,
+  ) else {
+    return Err(TlsHandshakeFailed)
+  }
+  var conn = conn0
+  if not conn.send(req_bytes) {
+    conn.close()
+    return Err(SendFailed)
+  }
+  let Ok(raw_resp) = conn.recv_all(290000) else {
+    conn.close()
+    return Err(MalformedHttpResponse)
+  }
+  let cipher = conn.cipher
+  let tsrc = conn.trust_source
+  let leaf_cp = Vec.from_slice(conn.leaf_cert_der)
+  conn.close()
+  match Https.parse_http_response(raw_resp, cipher, tsrc, leaf_cp) {
+    Ok(h) => Ok(h)
+    Err(_) => Err(MalformedHttpResponse)
+  }
+}
+
+fn http_exchange_plain(
+  ip4: u32,
+  port: u16,
+  trust_source: TrustSource,
+  req_bytes: Slice<u8>,
+) -> Result<HttpsResponse, RemoteErr> ! {IO, Alloc} {
+  let fd = Https.tcp_connect_ip4(ip4, port)
+  if fd < 0 {
+    return Err(ConnectFailed)
+  }
+  defer Https.tcp_close_fd(fd)
+  if not Https.tcp_write_all(fd, req_bytes) {
+    return Err(SendFailed)
+  }
+  var raw_resp: Vec<u8> = Vec.with_capacity(4096)
+  var chunk: [u8; 4096] = [0; 4096]
+  let cptr = slice_mut_ptr(&chunk[..])
+  var done = false
+  var iters: usize = 0
+  while not done and iters < 16_777_216
+      decreases 16_777_216 - iters {
+    if not Dns.wait_readable(fd, 290000) {
+      done = true
+    } else {
+      let n = sys_read(fd as u64, cptr, 4096)
+      if n == 0 {
+        done = true
+      } else if n < 0 {
+        return Err(MalformedHttpResponse)
+      } else {
+        let take: usize = if n as usize > 4096 { 4096 } else { n as usize }
+        raw_resp.extend_from_slice(chunk[0..take])
+      }
+    }
+    iters = iters + 1
+  }
+  if not done {
+    return Err(MalformedHttpResponse)
+  }
+  match Https.parse_http_response(raw_resp, 0, trust_source, Vec.new()) {
+    Ok(h) => Ok(h)
+    Err(_) => Err(MalformedHttpResponse)
+  }
+}
+
+/// Send an already-sealed `GROB02` AEAD frame over HTTPS/HTTP (`POST /grob`) with optional
+/// `Authorization: Bearer $GMK_REMOTE_ID_TOKEN` and a 290s execution timeout.
+fn rem_rpc_call_https(url: String, wire_req: Slice<u8>) -> Result<Vec<u8>, String> ! {IO, Alloc} {
+  let Ok(u) = Https.parse_url(url.as_bytes) else {
+    return Err(RemoteErr.InvalidGatewayUrl(url.clone()).to_string())
+  }
+  let Ok(ip4) = Dns.resolve_a(u.host) else {
+    return Err(RemoteErr.DnsFailed(String.from_bytes(u.host)).to_string())
+  }
+  let id_tok = gmk_client_id_token_from_env()
+  let hdrs = if not id_tok.is_empty {
+    format(f"Content-Type: application/octet-stream\r\nAuthorization: Bearer {id_tok}\r\n")
+  } else {
+    format(f"Content-Type: application/octet-stream\r\n")
+  }
+  let req_bytes = Https.build_http_req("POST".as_bytes, u, hdrs, wire_req)
+  let store = TrustStore.system_or_embedded()
+  let resp_res = if u.is_https {
+    http_exchange_tls(ip4, u, store, req_bytes)
+  } else {
+    http_exchange_plain(ip4, u.port, store.source, req_bytes)
+  }
+  match resp_res {
+    Err(e) => Err(e.to_string())
+    Ok(hresp) => {
+      if hresp.status != 200 {
+        return Err(RemoteErr.HttpGatewayError(hresp.status).to_string())
+      }
+      Ok(hresp.body)
+    }
+  }
+}
+
+/// Authenticated RPC call: wraps request and response in `GROB02` ChaCha20-Poly1305 AEAD whenever
+/// `token` is non-empty, failing closed on HTTPS gateway endpoints if `token` is empty or
+/// CSPRNG/clock fail.
+pub fn rem_rpc_call_auth(
+  ip_be: u32,
+  port: u16,
+  req: Slice<u8>,
+  token: String,
+) -> Result<Vec<u8>, String> ! {IO, Alloc} {
+  let is_https_ep = gmk_is_https_sentinel(ip_be, port)
+  if is_https_ep and token.is_empty {
+    return Err(RemoteErr.MissingToken.to_string())
+  }
+  if token.is_empty {
+    return rem_rpc_call_plain(ip_be, port, req)
+  }
+  let nonce = gmk_random_nonce12(req.len as u64)?
+  let ts_sec = gmk_realtime_sec()
+  if ts_sec == 0 {
+    return Err(RemoteErr.ClockUnavailable.to_string())
+  }
+  let wire_req = gmk_aead_seal_req(token.as_bytes, nonce, ts_sec, req)
+  let wire_resp = if is_https_ep {
+    let cache_p = gmk_https_url_cache_path(ip_be)
+    let Some(gw_url) = bzl_read_all_file(cache_p) else {
+      return Err(RemoteErr.MissingGatewayMeta.to_string())
+    }
+    rem_rpc_call_https(String { bytes: gw_url }, wire_req)?
+  } else {
+    rem_rpc_call_plain(ip_be, port, wire_req)?
+  }
+  if wire_resp.starts_with("GROB02".as_bytes) {
+    let Some(pt) = gmk_aead_open_resp(token.as_bytes, nonce, wire_resp) else {
+      return Err(RemoteErr.AeadAuthFailed.to_string())
+    }
+    Ok(pt)
+  } else if wire_resp.len >= 1 and wire_resp[0] == 0 {
+    let reason = if wire_resp.len > 1 {
+      String.from_bytes(wire_resp[1..wire_resp.len])
+    } else {
+      "remote: authentication rejected".to_string()
+    }
+    Err(reason)
+  } else {
+    Err(RemoteErr.UnencryptedResponse.to_string())
+  }
+}
+
+/// Authenticated RPC call using `GMK_REMOTE_TOKEN` or `~/.godel/remote.cfg`.
+fn rem_rpc_call(ip_be: u32, port: u16, req: Slice<u8>) -> Result<Vec<u8>, String> ! {IO, Alloc} {
+  let tok = gmk_client_token_from_env()
+  rem_rpc_call_auth(ip_be, port, req, tok)
+}
+
+/// Parse `ep` and send a plain unauthenticated TCP frame.
+pub fn rem_rpc_ep_plain(ep: String, req: Slice<u8>) -> Result<Vec<u8>, String> ! {IO, Alloc} {
+  let (ip_be, port) = bzl_parse_endpoint(ep)?
+  rem_rpc_call_plain(ip_be, port, req)
+}
+
+/// Download a single verified blob from the remote ObjFS store into `local_cas` using explicit
+/// `token`.
+pub fn bzl_remote_fetch_blob_ex(
+  ip_be: u32,
+  port: u16,
+  local_cas: String,
+  d: [u8; 32],
+  is_exec: bool,
+  token: String,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  if has(local_cas, d) {
+    return Ok()
+  }
+  var req = b"GROB01".to_vec()
+  rem_put_u8(&req, GROB_OP_GET_BLOB)
+  rem_put_digest(&req, d)
+  let resp = rem_rpc_call_auth(ip_be, port, req, token)?
+  if resp.len < 1 or resp[0] != 1 {
+    let hx = bzl_hex_encode32(d)
+    return Err(RemoteErr.MissingBlob(hx).to_string())
+  }
+  let payload = resp[1..resp.len]
+  if not bzl_digest_eq(bzl_hash_bytes(payload), d) {
+    return Err(RemoteErr.DigestMismatch.to_string())
+  }
+  let _ = put_bytes(local_cas, payload, is_exec)?
+  Ok()
+}
+
+/// Download all output artifacts in `outs` into `local_cas` using explicit `token`.
+pub fn bzl_remote_download_outputs_ex(
+  ip_be: u32,
+  port: u16,
+  local_cas: String,
+  outs: Vec<BzlOutArtifact>,
+  token: String,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  for art in outs {
+    let _ = bzl_remote_fetch_blob_ex(ip_be, port, local_cas, art.digest, art.is_exec, token)?
+  }
+  Ok()
+}
+
+fn decode_batch_ac_resp(resp: Slice<u8>, total: usize) -> Vec<BzlActionResult?>? ! Alloc {
+  if resp.len < 5 or resp[0] != 1 {
+    return None
+  }
+  var pos: usize = 1
+  let cnt32 = rem_get_u32(resp, &pos)?
+  if cnt32 as usize != total {
+    return None
+  }
+  var out: Vec<BzlActionResult?> = Vec.with_capacity(total)
+  for _ in 0..total {
+    let hit_b = rem_get_u8(resp, &pos)?
+    if hit_b == 0 {
+      out.push(None)
+    } else {
+      let gac = rem_get_bytes(resp, &pos)?
+      out.push(bzl_decode_action_result(gac, true, true))
+    }
+  }
+  if out.len == total { Some(out) } else { None }
+}
+
+/// Query `GAC01` for an entire wave of `K` action digests in 1 RTT with explicit token and
+/// platform.
+pub fn bzl_remote_batch_get_ac_plat(
+  ip_be: u32,
+  port: u16,
+  digests: Vec<[u8; 32]>,
+  token: String,
+  platform: String,
+) -> Result<Vec<BzlActionResult?>, String> ! {IO, Alloc}
+  ensures exact_len: match result {
+    Result.Ok(rs) => rs.len == digests.len
+    Result.Err(_) => true
+  }
+{
+  let total = digests.len
+  if total == 0 {
+    return Result.Ok(Vec.new())
+  }
+  if total <= 4096 {
+    var req = Vec.from_slice("GROB01".as_bytes)
+    if not platform.is_empty {
+      rem_put_u8(&req, GROB_OP_BATCH_GET_AC_EX)
+      rem_put_bytes(&req, platform.as_bytes)
+    } else {
+      rem_put_u8(&req, GROB_OP_BATCH_GET_AC)
+    }
+    rem_put_u32(&req, total as% u32)
+    for d in digests { rem_put_digest(&req, d) }
+    let resp = rem_rpc_call_auth(ip_be, port, req, token)?
+    if let Some(batch) = decode_batch_ac_resp(resp, total) {
+      if batch.len == total {
+        return Result.Ok(batch)
+      }
+    }
+  }
+  var fallback: Vec<BzlActionResult?> = Vec.with_capacity(total)
+  for j in 0..total
+      invariant hj: fallback.len == j {
+    var ac_req = Vec.from_slice("GROB01".as_bytes)
+    if not platform.is_empty {
+      rem_put_u8(&ac_req, GROB_OP_GET_AC_EX)
+      rem_put_bytes(&ac_req, platform.as_bytes)
+    } else {
+      rem_put_u8(&ac_req, GROB_OP_GET_AC)
+    }
+    rem_put_digest(&ac_req, digests[j])
+    let ac_resp = rem_rpc_call_auth(ip_be, port, ac_req, token)?
+    if ac_resp.len > 1 and ac_resp[0] == 1 {
+      fallback.push(bzl_decode_action_result(ac_resp[1..ac_resp.len], true, true))
+    } else {
+      fallback.push(None)
+    }
+  }
+  Result.Ok(fallback)
+}
+
+fn upload_missing_inputs(
+  ip_be: u32,
+  port: u16,
+  local_cas: String,
+  inputs: Vec<BzlStagedInput>,
+  token: String,
+  read_only: bool,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  var local_digests: Vec<([u8; 32], bool)> = Vec.new()
+  for inp in inputs {
+    if has(local_cas, inp.digest) {
+      local_digests.push((inp.digest, inp.is_exec))
+    }
+  }
+  if local_digests.is_empty {
+    return Ok()
+  }
+  var has_req = b"GROB01".to_vec()
+  rem_put_u8(&has_req, if read_only { GROB_OP_HAS_BLOBS } else { GROB_OP_HAS_BLOBS_CANON })
+  rem_put_u32(&has_req, local_digests.len as% u32)
+  for pair in local_digests { rem_put_digest(&has_req, pair.0) }
+  let has_resp = rem_rpc_call_auth(ip_be, port, has_req, token)?
+  if has_resp.len != local_digests.len + 1 or has_resp[0] != 1 {
+    return Err(RemoteErr.ProtocolError("invalid OP_HAS_BLOBS response".to_string()).to_string())
+  }
+  let put_op = if read_only { GROB_OP_PUT_BLOB_EPHEMERAL } else { GROB_OP_PUT_BLOB }
+  for u in 0..local_digests.len
+      invariant hlen: has_resp.len == local_digests.len + 1 {
+    if has_resp[1 + u] == 0 {
+      let (dg, is_exec) = local_digests[u]
+      let Some(blob_bytes) = get_bytes(local_cas, dg) else {
+        let hx = bzl_hex_encode32(dg)
+        return Err(String { bytes: format(f"remote: missing local blob to upload: {hx}") })
+      }
+      var put_req = Vec.from_slice("GROB01".as_bytes)
+      rem_put_u8(&put_req, put_op)
+      rem_put_digest(&put_req, dg)
+      rem_put_u8(&put_req, if is_exec { 1 } else { 0 })
+      rem_put_bytes(&put_req, blob_bytes)
+      let put_resp = rem_rpc_call_auth(ip_be, port, put_req, token)?
+      if put_resp.len < 1 or put_resp[0] != 1 {
+        return Err(
+          RemoteErr.ProtocolError("OP_PUT_BLOB rejected by remote object store".to_string()).to_string(),
+        )
+      }
+    }
+  }
+  Ok()
+}
+
+/// Execute `act` remotely with explicit auth token, target platform, and read-only AC mode.
+pub fn bzl_remote_exec_action_ex(
+  ip_be: u32,
+  port: u16,
+  local_cas: String,
+  act: BzlActionSpec,
+  download_outputs: bool,
+  token: String,
+  platform: String,
+  read_only: bool,
+) -> Result<BzlActionResult, String> ! {IO, Alloc} {
+  var ac_req = b"GROB01".to_vec()
+  if not platform.is_empty {
+    rem_put_u8(&ac_req, GROB_OP_GET_AC_EX)
+    rem_put_bytes(&ac_req, platform.as_bytes)
+  } else {
+    rem_put_u8(&ac_req, GROB_OP_GET_AC)
+  }
+  rem_put_digest(&ac_req, act.action_digest)
+  let ac_resp = rem_rpc_call_auth(ip_be, port, ac_req, token)?
+  if ac_resp.len > 1 and ac_resp[0] == 1 {
+    if let Some(hit) = bzl_decode_action_result(ac_resp[1..ac_resp.len], true, true) {
+      if download_outputs {
+        let _ = bzl_remote_download_outputs_ex(ip_be, port, local_cas, hit.outputs, token)?
+      }
+      return Ok(hit)
+    }
+  }
+  let _ = upload_missing_inputs(ip_be, port, local_cas, act.inputs, token, read_only)?
+  let ex_req = if not platform.is_empty or read_only {
+    rem_encode_action_req_ex(act, platform, not read_only)
+  } else {
+    rem_encode_action_req(act)
+  }
+  let ex_resp = rem_rpc_call_auth(ip_be, port, ex_req, token)?
+  if ex_resp.len < 2 or ex_resp[0] != 1 {
+    let err_msg = if ex_resp.len > 1 {
+      String.from_bytes(ex_resp[1..ex_resp.len])
+    } else {
+      "remote execution failed".to_string()
+    }
+    return Err(err_msg)
+  }
+  let was_cached = ex_resp[1] != 0
+  let Some(res) = bzl_decode_action_result(ex_resp[2..ex_resp.len], was_cached, true) else {
+    return Err(RemoteErr.ProtocolError("malformed OP_EXEC_ACTION payload".to_string()).to_string())
+  }
+  if res.status == 0 and download_outputs {
+    let _ = bzl_remote_download_outputs_ex(ip_be, port, local_cas, res.outputs, token)?
+  }
+  Ok(res)
+}
+
+/// Request graceful shutdown of a running `remote-server` (requires `ac:write` when auth is
+/// enabled).
+pub fn bzl_remote_shutdown(ip_be: u32, port: u16) -> bool ! {IO, Alloc} {
+  var req = b"GROB01".to_vec()
+  rem_put_u8(&req, GROB_OP_SHUTDOWN)
+  match rem_rpc_call(ip_be, port, req) {
+    Ok(r) => r.len > 0 and r[0] == 1
+    Err(_) => false
+  }
+}
+
+/// Copy any canonical CAS blobs needed by `inputs` into `eph_cas_root` for read-only PR sandboxes.
+fn rem_stage_ephemeral_inputs(
+  cas_root: String,
+  eph_cas_root: String,
+  inputs: Vec<BzlStagedInput>,
+) ! {IO, Alloc} {
+  for inp in inputs {
+    let dg = inp.digest
+    if not has(eph_cas_root, dg) {
+      if let Some(bs) = get_bytes(cas_root, dg) {
+        put_bytes(eph_cas_root, bs, inp.is_exec).ignore()
+      }
+    }
+  }
+}
+
+fn err_frame(msg: Slice<u8>) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(msg.len +% 1)
+  out.push(0)
+  out.extend_from_slice(msg)
+  out
+}
+
+fn ok_byte(b: u8) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(1)
+  out.push(b)
+  out
+}
+
+fn parse_req_platform(req: Slice<u8>, mut pos: usize, has_plat: bool) -> GmkPlatform? ! Alloc {
+  if not has_plat {
+    return Some(GmkPlatform.host())
+  }
+  let pb = rem_get_bytes(req, &pos)?
+  let p = GmkPlatform.parse(pb)
+  if p == PlatformUnknown {
+    None
+  } else if p == PlatformDefault {
+    Some(GmkPlatform.host())
+  } else {
+    Some(p)
+  }
+}
+
+fn handle_has_blobs(
+  req: Slice<u8>,
+  mut pos: usize,
+  cas_root: String,
+  eph_cas_root: String,
+  canon_only: bool,
+) -> Vec<u8> ! {IO, Alloc} {
+  let Some(cnt32) = rem_get_u32(req, &pos) else {
+    return ok_byte(0)
+  }
+  let cnt = cnt32 as usize
+  if cnt > 65536 {
+    return ok_byte(0)
+  }
+  var resp: Vec<u8> = Vec.with_capacity(cnt +% 1)
+  resp.push(1)
+  for _ in 0..cnt {
+    let Some(dg) = rem_get_digest(req, &pos) else {
+      return ok_byte(0)
+    }
+    let present = if canon_only {
+      has(cas_root, dg)
+    } else {
+      has(cas_root, dg) or has(eph_cas_root, dg)
+    }
+    resp.push(if present { 1 } else { 0 })
+  }
+  resp
+}
+
+fn handle_put_blob(
+  req: Slice<u8>,
+  mut pos: usize,
+  cas_root: String,
+  eph_cas_root: String,
+  op: u8,
+  scope: GmkAuthScope,
+) -> Vec<u8> ! {IO, Alloc} {
+  let Some(dg) = rem_get_digest(req, &pos) else {
+    return ok_byte(0)
+  }
+  let Some(ex_b) = rem_get_u8(req, &pos) else {
+    return ok_byte(0)
+  }
+  let Some(payload) = rem_get_bytes(req, &pos) else {
+    return ok_byte(0)
+  }
+  if not bzl_digest_eq(bzl_hash_bytes(payload), dg) {
+    return ok_byte(0)
+  }
+  let ok = if op == GROB_OP_PUT_BLOB and scope.can_write_ac() {
+    put_bytes(cas_root, payload, ex_b != 0) is Ok(_)
+  } else {
+    put_bytes(eph_cas_root, payload, ex_b != 0) is Ok(_)
+  }
+  ok_byte(if ok { 1 } else { 0 })
+}
+
+fn handle_get_blob(
+  req: Slice<u8>,
+  mut pos: usize,
+  cas_root: String,
+  eph_cas_root: String,
+) -> Vec<u8> ! {IO, Alloc} {
+  let Some(dg) = rem_get_digest(req, &pos) else {
+    return ok_byte(0)
+  }
+  let bs = if let Some(b) = get_bytes(cas_root, dg) {
+    b
+  } else {
+    let Some(eb) = get_bytes(eph_cas_root, dg) else {
+      return ok_byte(0)
+    }
+    eb
+  }
+  var resp: Vec<u8> = Vec.with_capacity(bs.len +% 1)
+  resp.push(1)
+  resp.extend_from_slice(bs)
+  resp
+}
+
+fn handle_get_ac(
+  req: Slice<u8>,
+  mut pos: usize,
+  cas_root: String,
+  ac_root: String,
+  has_plat: bool,
+) -> Vec<u8> ! {IO, Alloc} {
+  let Some(plat) = parse_req_platform(req, &pos, has_plat) else {
+    return ok_byte(0)
+  }
+  let Some(adg) = rem_get_digest(req, &pos) else {
+    return ok_byte(0)
+  }
+  let Some(hit) = bzl_ac_lookup(ac_root, cas_root, plat.ac_digest(adg), true) else {
+    return ok_byte(0)
+  }
+  let enc = bzl_encode_action_result(hit)
+  var resp: Vec<u8> = Vec.with_capacity(enc.len +% 1)
+  resp.push(1)
+  resp.extend_from_slice(enc)
+  resp
+}
+
+fn handle_batch_get_ac(
+  req: Slice<u8>,
+  mut pos: usize,
+  cas_root: String,
+  ac_root: String,
+  has_plat: bool,
+) -> Vec<u8> ! {IO, Alloc} {
+  let Some(plat) = parse_req_platform(req, &pos, has_plat) else {
+    return ok_byte(0)
+  }
+  let Some(cnt32) = rem_get_u32(req, &pos) else {
+    return ok_byte(0)
+  }
+  let cnt = cnt32 as usize
+  if cnt > 4096 {
+    return ok_byte(0)
+  }
+  var resp: Vec<u8> = Vec.with_capacity(cnt *% 2 +% 5)
+  resp.push(1)
+  rem_put_u32(&resp, cnt as% u32)
+  for _ in 0..cnt {
+    let Some(adg) = rem_get_digest(req, &pos) else {
+      return ok_byte(0)
+    }
+    if let Some(hit) = bzl_ac_lookup(ac_root, cas_root, plat.ac_digest(adg), true) {
+      resp.push(1)
+      let enc = bzl_encode_action_result(hit)
+      rem_put_bytes(&resp, enc)
+    } else {
+      resp.push(0)
+    }
+  }
+  resp
+}
+
+fn handle_put_ac(
+  req: Slice<u8>,
+  mut pos: usize,
+  ac_root: String,
+  scope: GmkAuthScope,
+) -> Vec<u8> ! {IO, Alloc} {
+  if not scope.can_write_ac() {
+    return err_frame("auth: ac:write scope required".as_bytes)
+  }
+  let Some(adg) = rem_get_digest(req, &pos) else {
+    return ok_byte(0)
+  }
+  let Some(gac_bytes) = rem_get_bytes(req, &pos) else {
+    return ok_byte(0)
+  }
+  let p = ac_entry_path(ac_root, GmkPlatform.host().ac_digest(adg))
+  ok_byte(if bzl_write_atomic(p, gac_bytes, false) { 1 } else { 0 })
+}
+
+fn handle_exec(
+  req: Slice<u8>,
+  mut pos: usize,
+  op: u8,
+  cas_root: String,
+  eph_cas_root: String,
+  ac_root: String,
+  sbx_root: String,
+  self_godel: String,
+  seq_id: u64,
+  scope: GmkAuthScope,
+) -> Vec<u8> ! {IO, Alloc} {
+  var req_flags: u8 = GROB_FLAG_ALLOW_AC_WRITE
+  var req_plat: GmkPlatform = PlatformDefault
+  let decoded_act = if op == GROB_OP_EXEC_EX {
+    if let Some((fl, pl, a)) = rem_decode_action_req_ex(req, &pos) {
+      req_flags = fl
+      req_plat = GmkPlatform.parse(pl.as_bytes)
+      Some(a)
+    } else {
+      None
+    }
+  } else {
+    rem_decode_action_req(req, &pos)
+  }
+  let Some(act) = decoded_act else {
+    return err_frame("malformed exec request".as_bytes)
+  }
+  if not req_plat.matches_host() {
+    return err_frame("remote: target platform architecture mismatch".as_bytes)
+  }
+  let eff_plat = if req_plat == PlatformDefault { GmkPlatform.host() } else { req_plat }
+  let ac_key = eff_plat.ac_digest(act.action_digest)
+  if let Some(hit) = bzl_ac_lookup(ac_root, cas_root, ac_key, true) {
+    let enc = bzl_encode_action_result(hit)
+    var resp: Vec<u8> = Vec.with_capacity(enc.len +% 2)
+    resp.push(1)
+    resp.push(1)
+    resp.extend_from_slice(enc)
+    return resp
+  }
+  let allow_ac = scope.effective_ac_write(req_flags)
+  let exec_res = if allow_ac {
+    bzl_exec_action_on_cas(cas_root, sbx_root, self_godel, act, seq_id)
+  } else {
+    rem_stage_ephemeral_inputs(cas_root, eph_cas_root, act.inputs)
+    bzl_exec_action_on_cas(eph_cas_root, sbx_root, self_godel, act, seq_id)
+  }
+  match exec_res {
+    Err(e) => err_frame(e.as_bytes)
+    Ok(res) => {
+      if allow_ac { bzl_ac_store(ac_root, ac_key, res.clone()) }
+      let enc = bzl_encode_action_result(res)
+      var resp: Vec<u8> = Vec.with_capacity(enc.len +% 2)
+      resp.push(1)
+      resp.push(0)
+      resp.extend_from_slice(enc)
+      resp
+    }
+  }
+}
+
+/// Dispatch one `GROB01` RPC request under capability `scope`, returning
+/// `(reply_frame, want_shutdown)`.
+fn rem_handle_request_scoped(
+  req: Slice<u8>,
+  cas_root: String,
+  eph_cas_root: String,
+  ac_root: String,
+  sbx_root: String,
+  self_godel: String,
+  seq_id: u64,
+  scope: GmkAuthScope,
+) -> (Vec<u8>, bool) ! {IO, Alloc} {
+  if req.len < 7 or not req.starts_with("GROB01".as_bytes) {
+    return (ok_byte(0), false)
+  }
+  let op = req[6]
+  if not scope.allows_op(op) {
+    return (err_frame("auth: forbidden for token scope".as_bytes), false)
+  }
+  var pos: usize = 7
+  if op == GROB_OP_PING {
+    var ok = Vec.with_capacity(5)
+    ok.push(1)
+    ok.extend_from_slice("PONG".as_bytes)
+    return (ok, false)
+  }
+  if op == GROB_OP_SHUTDOWN {
+    if not scope.can_write_ac() {
+      return (err_frame("auth: ac:write scope required".as_bytes), false)
+    }
+    return (ok_byte(1), true)
+  }
+  if op == GROB_OP_HAS_BLOBS or op == GROB_OP_HAS_BLOBS_CANON {
+    let canon_only = op == GROB_OP_HAS_BLOBS_CANON or scope.can_write_ac()
+    return (handle_has_blobs(req, &pos, cas_root, eph_cas_root, canon_only), false)
+  }
+  if op == GROB_OP_PUT_BLOB or op == GROB_OP_PUT_BLOB_EPHEMERAL {
+    return (handle_put_blob(req, &pos, cas_root, eph_cas_root, op, scope), false)
+  }
+  if op == GROB_OP_GET_BLOB {
+    return (handle_get_blob(req, &pos, cas_root, eph_cas_root), false)
+  }
+  if op == GROB_OP_GET_AC or op == GROB_OP_GET_AC_EX {
+    return (handle_get_ac(req, &pos, cas_root, ac_root, op == GROB_OP_GET_AC_EX), false)
+  }
+  if op == GROB_OP_BATCH_GET_AC or op == GROB_OP_BATCH_GET_AC_EX {
+    return (handle_batch_get_ac(req, &pos, cas_root, ac_root, op == GROB_OP_BATCH_GET_AC_EX), false)
+  }
+  if op == GROB_OP_PUT_AC {
+    return (handle_put_ac(req, &pos, ac_root, scope), false)
+  }
+  if op == GROB_OP_EXEC or op == GROB_OP_EXEC_EX {
+    return (
+      handle_exec(
+        req,
+        &pos,
+        op,
+        cas_root,
+        eph_cas_root,
+        ac_root,
+        sbx_root,
+        self_godel,
+        seq_id,
+        scope,
+      ),
+      false,
+    )
+  }
+  (ok_byte(0), false)
+}
+
+/// Run the standalone ObjFS and remote execution server loop with optional `GROB02` AEAD auth.
+pub fn bzl_serve_remote_loop_ex(
+  ip_be: u32,
+  port: u16,
+  store_dir: String,
+  self_godel: String,
+  auth_cfg: GmkAuthConfig,
+  port_file: String,
+  max_reqs: usize,
+  quiet: bool,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  let cas_root = bzl_join_str(store_dir, "cas")
+  let eph_cas_root = bzl_join_str(store_dir, "ephemeral_cas")
+  let ac_root = bzl_join_str(store_dir, "ac")
+  let sbx_root = bzl_join_str(store_dir, "sandboxes")
+  let _ = Sandbox.mkdir_p(cas_root.as_bytes)
+  let _ = Sandbox.mkdir_p(eph_cas_root.as_bytes)
+  let _ = Sandbox.mkdir_p(ac_root.as_bytes)
+  let _ = Sandbox.mkdir_p(sbx_root.as_bytes)
+  let (lfd, bound_port) = Sandbox.tcp_listen(ip_be, port)
+  if lfd < 0 {
+    return Err(RemoteErr.ListenerBindFailed.to_string())
+  }
+  defer Sandbox.sock_close(lfd)
+  let addr_line = String { bytes: format(f"127.0.0.1:{bound_port}") }
+  if not port_file.is_empty {
+    let _ = bzl_write_atomic(port_file, addr_line.as_bytes, false)
+  }
+  if not quiet {
+    let auth_tag = if auth_cfg.enabled { "  auth=GROB02-AEAD" } else { "" }
+    println(f"[remote-server] listening on {addr_line}  store={store_dir}{auth_tag}")
+  }
+  let limit_reqs = if max_reqs == 0 { 10000000 } else { max_reqs }
+  var rw = GmkReplayWindow.new()
+  var handled: usize = 0
+  var stop = false
+  var consec_errs: usize = 0
+  var epochs: usize = limit_reqs *% 8 +% 100000
+  while not stop and handled < limit_reqs and epochs > 0
+      decreases epochs {
+    epochs = epochs - 1
+    let cfd = Sandbox.sock_accept(lfd, 500)
+    if cfd >= 0 {
+      consec_errs = 0
+      if let Some(raw_req) = Sandbox.sock_read_frame(cfd) {
+        handled = handled +% 1
+        if auth_cfg.enabled {
+          let now_s = gmk_realtime_sec()
+          if let Some(req) = gmk_aead_open_req(auth_cfg, &rw, now_s, raw_req) {
+            let (resp, want_stop) = rem_handle_request_scoped(
+              req.payload,
+              cas_root,
+              eph_cas_root,
+              ac_root,
+              sbx_root,
+              self_godel,
+              handled as u64,
+              req.scope,
+            )
+            let sealed = gmk_aead_seal_resp(req.aead_key, req.key_id, req.nonce, resp)
+            let _ = Sandbox.sock_write_frame(cfd, sealed)
+            stop = want_stop
+          } else {
+            let err_f = err_frame("auth: invalid or missing GROB02 bearer token".as_bytes)
+            let _ = Sandbox.sock_write_frame(cfd, err_f)
+          }
+        } else {
+          let (resp, want_stop) = rem_handle_request_scoped(
+            raw_req,
+            cas_root,
+            eph_cas_root,
+            ac_root,
+            sbx_root,
+            self_godel,
+            handled as u64,
+            ScopeWrite,
+          )
+          let _ = Sandbox.sock_write_frame(cfd, resp)
+          stop = want_stop
+        }
+      }
+      Sandbox.sock_close(cfd)
+    } else if cfd == -1 {
+      consec_errs = consec_errs +% 1
+      if consec_errs >= 64 {
+        stop = true
+      }
+    } else {
+      consec_errs = 0
+    }
+  }
+  Ok()
+}
+
+/// Options for `gbuild login` Cloud Run and ObjFS credential provisioning.
+pub struct GmkLoginOpts {
+  write_mode: bool
+  verify_conn: bool
+  project: String
+  bucket: String
+  audience: String
+  service_account: String
+} deriving(Eq, Clone)
+
+/// Extract `scheme://host[:port]` origin from an HTTP(S) endpoint URL.
+fn gmk_origin_from_endpoint(ep: String) -> String ! Alloc {
+  let t = ep.trim
+  let pfx_len: usize = if t.len >= 8 and t.starts_with("https://".as_bytes) {
+    8
+  } else if t.len >= 7 and t.starts_with("http://".as_bytes) {
+    7
+  } else {
+    0
+  }
+  if pfx_len == 0 or pfx_len > t.len {
+    return "https://rbe.example.internal".to_string()
+  }
+  let rest = t[pfx_len..t.len]
+  if let Some(rel_slash) = Bytes.find_byte(rest, b'/') {
+    if rel_slash <= rest.len {
+      return String.from_bytes(t[0..pfx_len + rel_slash])
+    }
+  }
+  String.from_bytes(t)
+}
+
+/// Normalize a GCS bucket or URI into the `gs://<bucket>[/subpath]` auth secret prefix.
+fn gmk_normalize_gcs_auth_prefix(bucket_in: String, project: String) -> String ! Alloc {
+  let b = bucket_in.trim
+  if b.len == 0 {
+    return String { bytes: format(f"gs://{project}-godel-objfs/_auth") }
+  }
+  let prefixed = if b.starts_with("gs://".as_bytes) {
+    String.from_bytes(b)
+  } else {
+    String { bytes: format(f"gs://{b}") }
+  }
+  let pbs = prefixed.as_bytes
+  var end = pbs.len
+  while end > 5 and pbs[end - 1] == b'/'
+      decreases end {
+    end = end - 1
+  }
+  let trimmed = pbs[0..end]
+  if trimmed.len > 5 and Bytes.find_byte(trimmed[5..trimmed.len], b'/') is Some(_) {
+    String.from_bytes(trimmed)
+  } else {
+    String { bytes: format(f"{trimmed}/_auth") }
+  }
+}
+
+/// Fetch one trimmed secret object from GCS via `gcloud storage cat`.
+fn gmk_gcs_cat_secret(
+  gcs_prefix: String,
+  obj_name: str,
+  project: String,
+) -> Result<String, String> ! {IO, Alloc} {
+  var args: Vec<String> = Vec.new()
+  args.push("storage".to_string())
+  args.push("cat".to_string())
+  args.push(String { bytes: format(f"{gcs_prefix}/{obj_name}") })
+  if not project.is_empty {
+    args.push(String { bytes: format(f"--project={project}") })
+  }
+  gmk_run_gcloud_trimmed(args)
+}
+
+/// Authenticate via `gcloud`, persist `0600` `~/.godel/remote.cfg`, and optionally verify
+/// `OP_PING`.
+pub fn gmk_run_login_opts(lo: GmkLoginOpts, quiet: bool) -> Result<String, String> ! {IO, Alloc} {
+  let gcs_pfx = gmk_normalize_gcs_auth_prefix(lo.bucket, lo.project)
+  let ep = match gmk_gcs_cat_secret(gcs_pfx, "endpoint", lo.project) {
+    Ok(v) => v
+    Err(e) => {
+      return Err(String { bytes: format(f"gbuild login: failed fetching endpoint from GCS: {e}") })
+    }
+  }
+  let tok_obj = if lo.write_mode { "main_token" } else { "pr_token" }
+  let tok = match gmk_gcs_cat_secret(gcs_pfx, tok_obj, lo.project) {
+    Ok(v) => v
+    Err(e) => {
+      return Err(String { bytes: format(f"gbuild login: failed fetching token from GCS: {e}") })
+    }
+  }
+  let aud = if not lo.audience.is_empty {
+    lo.audience.clone()
+  } else {
+    gmk_origin_from_endpoint(ep)
+  }
+  let sa = if not lo.service_account.is_empty {
+    lo.service_account.clone()
+  } else {
+    let prefix = if lo.write_mode { "godel-ci-main" } else { "godel-ci-pr" }
+    String { bytes: format(f"{prefix}@{lo.project}.iam.gserviceaccount.com") }
+  }
+  let id_tok = match gmk_mint_gcloud_id_token(sa, aud) {
+    Ok(v) => v
+    Err(e) => {
+      return Err(String {
+        bytes: format(f"gbuild login: failed minting Cloud Run OIDC identity token: {e}"),
+      })
+    }
+  }
+  let now_s = gmk_realtime_sec()
+  let exp_s = gmk_jwt_exp_or_default(id_tok.as_bytes, now_s)
+  let cfg: GmkRemoteCfg = {
+    endpoint: ep.clone(),
+    token: tok.clone(),
+    audience: aud,
+    service_account: sa,
+    read_only: not lo.write_mode,
+    id_token: id_tok,
+    id_token_exp: exp_s,
+  }
+  let cfg_p = gmk_remote_cfg_path()
+  let enc = cfg.format_text()
+  if not gmk_write_secret_0600(cfg_p, enc.as_bytes) {
+    return Err(String { bytes: format(f"gbuild login: failed writing 0600 config to {cfg_p}") })
+  }
+  if lo.verify_conn {
+    let (ip_be, port) = bzl_parse_endpoint_ex(ep, tok)?
+    var ping_req = b"GROB01".to_vec()
+    rem_put_u8(&ping_req, GROB_OP_PING)
+    if let Err(re) = rem_rpc_call_auth(ip_be, port, ping_req, tok) {
+      return Err(String { bytes: format(f"gbuild login: connectivity verification failed: {re}") })
+    }
+  }
+  if quiet {
+    return Ok(String.new())
+  }
+  let scope_s = if lo.write_mode { "scope=ac:write" } else { "scope=ac:read" }
+  Ok(String {
+    bytes: format(
+      f"[ok] Authenticated remote execution ({scope_s}) -> {ep}\n     Saved 0600 credentials to {cfg_p}\n",
+    ),
+  })
+}
+
+test "endpoint parsing, scheme stripping, and HTTPS sentinel tags" {
+  assert_eq(rem_parse_u16("0".as_bytes), Some(0 as u16))
+  assert_eq(rem_parse_u16("8080".as_bytes), Some(8080 as u16))
+  assert_eq(rem_parse_u16("65535".as_bytes), Some(65535 as u16))
+  assert_eq(rem_parse_u16("65536".as_bytes), None)
+  assert_eq(rem_parse_u16("".as_bytes), None)
+  assert_eq(rem_parse_u16("abc".as_bytes), None)
+  assert_eq(rem_parse_ipv4("localhost".as_bytes), Some(0x7f000001 as u32))
+  assert_eq(rem_parse_ipv4("127.0.0.1".as_bytes), Some(0x7f000001 as u32))
+  assert_eq(rem_parse_ipv4("999.0.0.1".as_bytes), None)
+  assert_eq(rem_strip_ep_scheme("tls://127.0.0.1:9000".as_bytes), "127.0.0.1:9000".as_bytes)
+  assert_eq(rem_strip_ep_scheme("aead://127.0.0.1:9000".as_bytes), "127.0.0.1:9000".as_bytes)
+  assert_eq(rem_strip_ep_scheme("grob://127.0.0.1:9000".as_bytes), "127.0.0.1:9000".as_bytes)
+  assert_eq(rem_strip_ep_scheme("tcp://127.0.0.1:9000".as_bytes), "127.0.0.1:9000".as_bytes)
+  assert_eq(rem_ep_requires_token("tls://h:1".as_bytes), true)
+  assert_eq(rem_ep_requires_token("aead://h:1".as_bytes), true)
+  assert_eq(rem_ep_requires_token("https://rbe.example.dev".as_bytes), true)
+  assert_eq(rem_ep_requires_token("tcp://127.0.0.1:9000".as_bytes), false)
+  let tag = gmk_https_sentinel_tag("https://rbe.example.dev/grob".as_bytes)
+  assert_eq(gmk_is_https_sentinel(tag, 0), true)
+  assert_eq(gmk_is_https_sentinel(tag, 443), false)
+  assert_eq(gmk_is_https_sentinel(0x7f000001, 0), false)
+  assert_eq(
+    gmk_normalize_gateway_url("https://rbe.example.dev".to_string()),
+    Ok("https://rbe.example.dev/grob".to_string()),
+  )
+  assert_eq(
+    gmk_normalize_gateway_url("https://rbe.example.dev/custom".to_string()),
+    Ok("https://rbe.example.dev/custom".to_string()),
+  )
+  assert_err(gmk_normalize_gateway_url("not-a-url".to_string()))
+  assert_err(bzl_parse_endpoint_ex("https://rbe.example.dev".to_string(), String.new()))
+  assert_err(bzl_parse_endpoint_ex("tls://127.0.0.1:9000".to_string(), String.new()))
+  assert_err(bzl_parse_endpoint_ex("127.0.0.1".to_string(), String.new()))
+  assert_err(bzl_parse_endpoint_ex("127.0.0.1:99999".to_string(), String.new()))
+  assert_eq(
+    bzl_parse_endpoint_ex("127.0.0.1:9000".to_string(), String.new()),
+    Ok((0x7f000001 as u32, 9000 as u16)),
+  )
+}
+
+test "origin extraction and GCS auth prefix normalization" {
+  assert_eq(
+    gmk_origin_from_endpoint("https://rbe.example.dev/grob".to_string()),
+    "https://rbe.example.dev".to_string(),
+  )
+  assert_eq(
+    gmk_origin_from_endpoint("https://rbe.example.dev".to_string()),
+    "https://rbe.example.dev".to_string(),
+  )
+  assert_eq(
+    gmk_origin_from_endpoint("http://localhost:8080/grob".to_string()),
+    "http://localhost:8080".to_string(),
+  )
+  assert_eq(
+    gmk_normalize_gcs_auth_prefix(String.new(), "myproj".to_string()),
+    "gs://myproj-godel-objfs/_auth".to_string(),
+  )
+  assert_eq(
+    gmk_normalize_gcs_auth_prefix("custom-bucket".to_string(), "myproj".to_string()),
+    "gs://custom-bucket/_auth".to_string(),
+  )
+  assert_eq(
+    gmk_normalize_gcs_auth_prefix("gs://custom-bucket///".to_string(), "myproj".to_string()),
+    "gs://custom-bucket/_auth".to_string(),
+  )
+  assert_eq(
+    gmk_normalize_gcs_auth_prefix(
+      "gs://custom-bucket/team/auth/".to_string(),
+      "myproj".to_string(),
+    ),
+    "gs://custom-bucket/team/auth".to_string(),
+  )
+}
+
+test "remote-server request dispatcher enforces scope gates" {
+  let no = "/nonexistent".to_string()
+  var ping = b"GROB01".to_vec()
+  rem_put_u8(&ping, GROB_OP_PING)
+  let (pong, stop_ping) =
+    rem_handle_request_scoped(ping, no, no, no, no, String.new(), 1, ScopeRead)
+  assert_eq(stop_ping, false)
+  assert_eq(pong.len, 5)
+  assert_eq(pong[0], 1 as u8)
+  assert_eq(pong[1..5], "PONG".as_bytes)
+  var shut = b"GROB01".to_vec()
+  rem_put_u8(&shut, GROB_OP_SHUTDOWN)
+  let (shut_ro, stop_ro) =
+    rem_handle_request_scoped(shut, no, no, no, no, String.new(), 2, ScopeRead)
+  assert_eq(stop_ro, false)
+  assert_eq(shut_ro[0], 0 as u8)
+  let (shut_rw, stop_rw) =
+    rem_handle_request_scoped(shut, no, no, no, no, String.new(), 3, ScopeWrite)
+  assert_eq(stop_rw, true)
+  assert_eq(shut_rw[0], 1 as u8)
+  let (bad_hdr, bad_stop) =
+    rem_handle_request_scoped("BAD".as_bytes, no, no, no, no, String.new(), 4, ScopeWrite)
+  assert_eq(bad_stop, false)
+  assert_eq(bad_hdr[0], 0 as u8)
+}

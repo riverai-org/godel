@@ -1,0 +1,597 @@
+//! BLAKE3 content-addressed store (CAS), zero-copy hardlink staging, and Merkle tree hashing.
+//!
+//! Objects live at `<cas_root>/<xx>/<64hex>[.x]`, where `<xx>` is the first
+//! two lowercase hex characters of the 32-byte BLAKE3 digest and `.x` marks
+//! executable mode (`0555` vs `0444`). All writes go through a per-tid temp
+//! file with `defer` cleanup and atomic `chmod` + `renameat(2)` so readers
+//! never observe partial blobs.
+//!
+//! Exports both an object-oriented [`CasStore`] handle and free CAS /
+//! `bzl_*` entry points shared across `gmk` without depending on `godelc`.
+module gbuild.cas
+import std.blake3.{Blake3}
+import std.dir.{Dir}
+import std.format.{format}
+import std.fs.{Fs}
+import std.hex_base64.{Hex}
+import std.io.{IO}
+import std.path.{Path}
+import std.result
+import std.sandbox.{Sandbox}
+import std.seq
+import std.slice.*
+import std.sort
+import std.string.*
+import std.sync.{clock_ns, tcb_self}
+import std.vec.*
+
+/// Encode a 4-bit nibble (`0..15`) as a lowercase ASCII hex byte.
+fn bzl_hex_char(nib: u8) -> u8
+  requires nib < 16
+{ Hex.nibble_lower(nib) }
+
+/// Decode an ASCII hex byte into `0..15`, or `255` on invalid input.
+fn bzl_hex_val(ch: u8) -> u8
+  ensures bound: result <= 15 or result == 255
+{
+  let v = Hex.decode_nibble_raw(ch)
+  if v < 16 { v } else { 255 }
+}
+
+/// Lowercase hex nibble round-trip wrapper delegating to
+/// `std.hex_base64.Hex.nibble_roundtrip_lower`.
+fn bzl_hex_nibble_roundtrip(n: u8) -> u8
+  requires h: n < 16
+{ Hex.nibble_roundtrip_lower(n) }
+
+/// Compute the 32-byte BLAKE3 cryptographic digest of `bs`.
+pub fn bzl_hash_bytes(bs: Slice<u8>) -> [u8; 32] = Blake3.hash(bs)
+
+/// Byte-exact equality of two 32-byte BLAKE3 digests (128-bit SIMD accelerated).
+pub fn bzl_digest_eq(a: [u8; 32], b: [u8; 32]) -> bool = String.bytes_eq(a, b)
+
+/// Encode a 32-byte BLAKE3 digest as a 64-byte lowercase hex `String`.
+pub fn bzl_hex_encode32(d: [u8; 32]) -> String ! Alloc
+  ensures len_64: result.bytes.len == 64
+{
+  let out = Hex.encode(d)
+  String { bytes: if out.len == 64 { out } else { Vec.filled(64, b'0') } }
+}
+
+/// Decode a 64-byte hex slice into a 32-byte BLAKE3 digest, or `None` if malformed.
+fn bzl_hex_decode32(hex: Slice<u8>) -> [u8; 32]? {
+  if hex.len != 64 {
+    return None
+  }
+  var out: [u8; 32] = [0; 32]
+  for i in 0..32 {
+    let Some(hi) = Hex.decode_nibble(hex[i * 2]) else {
+      return None
+    }
+    let Some(lo) = Hex.decode_nibble(hex[i * 2 + 1]) else {
+      return None
+    }
+    out[i] = (hi << 4) | lo
+  }
+  Some(out)
+}
+
+fn join_path_bytes(a: Slice<u8>, b: Slice<u8>) -> String ! Alloc {
+  if a.is_empty {
+    return String.from_bytes(b)
+  }
+  var start: usize = 0
+  while start < b.len and b[start] == b'/'
+      decreases b.len - start {
+    start += 1
+  }
+  String { bytes: Path.join(a, b[start..]) }
+}
+
+/// Join path components `a` and `b`, stripping all leading `'/'` bytes from `b`
+/// when `a` is non-empty so repeated separators can never escape `a`.
+pub fn bzl_join_path(a: String, b: String) -> String ! Alloc {
+  join_path_bytes(a.as_bytes, b.as_bytes)
+}
+
+/// Join path `a` with string literal component `b`, stripping leading `'/'` bytes from `b`
+/// when `a` is non-empty.
+pub fn bzl_join_str(a: String, b: str) -> String ! Alloc = join_path_bytes(a.as_bytes, b.as_bytes)
+
+/// Return the parent directory of `p`, or an empty `String` when none exists.
+pub fn bzl_parent_dir(p: String) -> String ! Alloc {
+  if let Some(par) = Path.parent(p.as_bytes) { String.from_bytes(par) } else { String.new() }
+}
+
+/// Return the final path component of `p`, or an empty `String` for empty or root paths.
+pub fn bzl_file_name(p: String) -> String ! Alloc {
+  if let Some(nm) = Path.file_name(p.as_bytes) { String.from_bytes(nm) } else { String.new() }
+}
+
+/// Return the file stem of `name` (final component without its `.extension`).
+pub fn bzl_stem(name: String) -> String ! Alloc {
+  if let Some(st) = Path.file_stem(name.as_bytes) { String.from_bytes(st) } else { String.new() }
+}
+
+/// Read an entire file into an owned `Vec<u8>`, or `None` if missing or unreadable.
+pub fn bzl_read_all_file(path: String) -> Vec<u8>? ! {IO, Alloc} {
+  Fs.read_bytes(path.as_bytes).to_option
+}
+
+fn atomic_commit_with(
+  write_tmp: () -> bool ! e,
+  chmod_tmp: () -> bool ! e,
+  rename_tmp: () -> bool ! e,
+  unlink_tmp: () -> Unit ! e,
+) -> bool ! e {
+  unlink_tmp()
+  var committed = false
+  defer if not committed { unlink_tmp() }
+  if not write_tmp() {
+    return false
+  }
+  if not chmod_tmp() {
+    return false
+  }
+  committed = rename_tmp()
+  committed
+}
+
+/// Atomically replace `dst_path` with `data` and read-only (`0444`) or executable (`0555`) mode.
+/// Checks `chmod` before `rename` and never unlinks `dst_path`; only the per-tid temp file is
+/// unlinked via `defer` on any failure path.
+pub fn bzl_write_atomic(dst_path: String, data: Slice<u8>, is_exec: bool) -> bool ! {IO, Alloc} {
+  if let Some(parent) = Path.parent(dst_path.as_bytes) {
+    if parent.len > 0 {
+      let _ = Sandbox.mkdir_p(parent)
+    }
+  }
+  let tid = Sandbox.tid()
+  let tcb = tcb_self()
+  let ns = clock_ns()
+  let tmp_p = format(f"{dst_path}.tmp.{tid}.{tcb}.{ns}")
+  let mode: u64 = if is_exec { 0x16d } else { 0x124 }
+  atomic_commit_with(
+    () => Fs.write_mode(tmp_p, data, is_exec) is Ok(()),
+    () => Sandbox.chmod(tmp_p, mode),
+    () => Fs.rename(tmp_p, dst_path.as_bytes) is Ok(()),
+    () => Sandbox.unlink(tmp_p),
+  )
+}
+
+/// True iff `p` is a safe workspace-relative path: non-empty, no leading `'/'`,
+/// no embedded NUL byte, and no `'..'` traversal segment.
+pub fn bzl_is_safe_rel(p: Slice<u8>) -> bool
+  ensures non_empty: result ==> p.len > 0 and p[0] != b'/'
+{
+  if p.len == 0 or p[0] == b'/' { false } else { Path.is_safe_rel(p) }
+}
+
+/// Materialize `src_path` into `dst_path` via zero-copy `linkat(2)`, falling back to a byte copy.
+/// Always copies when running as root (`euid == 0`) so sandbox actions cannot mutate `0444` CAS
+/// blobs.
+pub fn bzl_link_or_copy(src_path: String, dst_path: String, is_exec: bool) -> bool ! {IO, Alloc} {
+  if let Some(parent) = Path.parent(dst_path.as_bytes) {
+    if parent.len > 0 {
+      let _ = Sandbox.mkdir_p(parent)
+    }
+  }
+  if Sandbox.euid() != 0 and Sandbox.hardlink_replace(src_path.as_bytes, dst_path.as_bytes) {
+    return true
+  }
+  let Some(bytes) = bzl_read_all_file(src_path) else {
+    return false
+  }
+  Fs.write_mode(dst_path.as_bytes, bytes, is_exec) is Ok(())
+}
+
+/// Compute the sharded blob path `<cas_root>/<xx>/<64hex>[.x]` for digest `d` and mode `is_exec`.
+pub fn blob_path(cas_root: String, d: [u8; 32], is_exec: bool) -> String ! Alloc {
+  let hex = bzl_hex_encode32(d)
+  let sep = if not cas_root.is_empty and not cas_root.ends_with("/") { "/" } else { "" }
+  let ext = if is_exec { ".x" } else { "" }
+  String { bytes: format(f"{cas_root}{sep}{hex.bytes[0..2]}/{hex}{ext}") }
+}
+
+/// True iff `cas_root` holds digest `d` in either data or executable form.
+pub fn has(cas_root: String, d: [u8; 32]) -> bool ! {IO, Alloc} {
+  let p0 = blob_path(cas_root, d, false)
+  if Fs.path_exists(p0.as_bytes) {
+    return true
+  }
+  let p1 = blob_path(cas_root, d, true)
+  Fs.path_exists(p1.as_bytes)
+}
+
+/// Insert `data` into `cas_root` by BLAKE3 digest and return its 32-byte digest.
+pub fn put_bytes(
+  cas_root: String,
+  data: Slice<u8>,
+  is_exec: bool,
+) -> Result<[u8; 32], String> ! {IO, Alloc} {
+  let d = bzl_hash_bytes(data)
+  let dst = blob_path(cas_root, d, is_exec)
+  if Fs.path_exists(dst.as_bytes) {
+    return Ok(d)
+  }
+  if bzl_write_atomic(dst, data, is_exec) or Fs.path_exists(dst.as_bytes) {
+    Ok(d)
+  } else {
+    Err(String { bytes: format(f"cas: failed to write blob {dst}") })
+  }
+}
+
+/// Hash and ingest host file `path` into `cas_root`, returning `(digest, is_exec)`.
+pub fn put_file(cas_root: String, path: String) -> Result<([u8; 32], bool), String> ! {IO, Alloc} {
+  let is_exec = Sandbox.stat(path.as_bytes)?.is_exec ?: false
+  let Some(bs) = bzl_read_all_file(path) else {
+    return Err(String { bytes: format(f"cas: missing input file '{path}'") })
+  }
+  let d = put_bytes(cas_root, bs, is_exec)?
+  Ok((d, is_exec))
+}
+
+fn read_verified(path: String, expected: [u8; 32]) -> Vec<u8>? ! {IO, Alloc} {
+  let bs = bzl_read_all_file(path)?
+  if bzl_digest_eq(bzl_hash_bytes(bs), expected) { Some(bs) } else { None }
+}
+
+/// Read and BLAKE3-verify bytes for digest `d` from `cas_root`.
+pub fn get_bytes(cas_root: String, d: [u8; 32]) -> Vec<u8>? ! {IO, Alloc} {
+  let p0 = blob_path(cas_root, d, false)
+  if let Some(bs) = read_verified(p0, d) {
+    return Some(bs)
+  }
+  let p1 = blob_path(cas_root, d, true)
+  read_verified(p1, d)
+}
+
+/// Materialize digest `d` into `dst_path` using zero-copy hardlinks from `cas_root`.
+pub fn stage_file(
+  cas_root: String,
+  d: [u8; 32],
+  is_exec: bool,
+  dst_path: String,
+) -> bool ! {IO, Alloc} {
+  let exact = blob_path(cas_root, d, is_exec)
+  if Fs.path_exists(exact.as_bytes) {
+    return bzl_link_or_copy(exact, dst_path, is_exec)
+  }
+  let alt = blob_path(cas_root, d, not is_exec)
+  let Some(bs) = bzl_read_all_file(alt) else {
+    return false
+  }
+  put_bytes(cas_root, bs, is_exec).ignore()
+  bzl_link_or_copy(exact, dst_path, is_exec)
+}
+
+/// Handle to a local sharded BLAKE3 content-addressed object store
+/// (`open`, `blob_path`, `has`, `has_all`, `put_bytes`, `put_file`, `get_bytes`, `stage_file`).
+pub struct CasStore {
+  root: String
+} deriving(Eq, Clone, Show)
+
+impl CasStore {
+  /// Open a `CasStore` handle rooted at directory `root`.
+  pub fn open(root: String) -> CasStore ! Alloc = CasStore { root: root.clone() }
+
+  fn blob_path(self, d: [u8; 32], is_exec: bool) -> String ! Alloc {
+    blob_path(self.root, d, is_exec)
+  }
+
+  /// Return `true` iff the blob with digest `d` is present in this store.
+  pub fn has(self, d: [u8; 32]) -> bool ! {IO, Alloc} = has(self.root, d)
+
+  fn has_all(self, digests: Slice<[u8; 32]>) -> bool ! {IO, Alloc} = digests.all(d => self.has(d))
+
+  /// Insert `data` into the store with executable bit `is_exec`, returning its BLAKE3 digest.
+  pub fn put_bytes(self, data: Slice<u8>, is_exec: bool) -> Result<[u8; 32], String> ! {IO, Alloc} {
+    put_bytes(self.root, data, is_exec)
+  }
+
+  fn put_file(self, path: String) -> Result<([u8; 32], bool), String> ! {IO, Alloc} {
+    put_file(self.root, path)
+  }
+
+  fn get_bytes(self, d: [u8; 32]) -> Vec<u8>? ! {IO, Alloc} = get_bytes(self.root, d)
+
+  fn stage_file(self, d: [u8; 32], is_exec: bool, dst_path: String) -> bool ! {IO, Alloc} {
+    stage_file(self.root, d, is_exec, dst_path)
+  }
+}
+
+/// One staged input file inside an action's hermetic sandbox (`new`, `is_safe`).
+pub struct BzlStagedInput {
+  rel_path: String
+  digest: [u8; 32]
+  is_exec: bool
+} deriving(Eq, Clone, Show)
+
+impl BzlStagedInput {
+  /// Construct a staged sandbox input descriptor for `rel_path`, `digest`, and `is_exec`.
+  pub fn new(own rel_path: String, digest: [u8; 32], is_exec: bool) -> BzlStagedInput {
+    BzlStagedInput { rel_path, digest, is_exec }
+  }
+
+  /// Return `true` iff `self.rel_path` is a safe workspace-relative path.
+  pub fn is_safe(self) -> bool = bzl_is_safe_rel(self.rel_path.as_bytes)
+}
+
+fn is_tracked_tree_entry(nm: Slice<u8>) -> bool {
+  not nm.is_empty and
+    not String.bytes_eq(nm, ".git".as_bytes) and not String.bytes_eq(nm, "__pycache__".as_bytes)
+}
+
+/// Recursively collect relative file paths under `base_dir` (ignoring `.git` and `__pycache__`)
+/// in deterministic sorted order up to directory depth `max_depth`.
+pub fn bzl_collect_tree_entries(
+  base_dir: String,
+  rel_prefix: String,
+  mut rels: Vec<String>,
+  max_depth: usize,
+) ! {IO, Alloc}
+  decreases max_depth
+{
+  if max_depth == 0 {
+    return
+  }
+  let cur_dir = bzl_join_path(base_dir, rel_prefix)
+  let Some(names) = Dir.names(cur_dir.as_bytes) else {
+    return
+  }
+  for nm in names {
+    if is_tracked_tree_entry(nm) {
+      let rel = join_path_bytes(rel_prefix.as_bytes, nm)
+      let full = bzl_join_path(base_dir, rel)
+      if let Some(st) = Sandbox.stat(full.as_bytes) {
+        if st.is_dir {
+          bzl_collect_tree_entries(base_dir, rel, &rels, max_depth - 1)
+        } else {
+          rels.push(rel)
+        }
+      } else if Fs.is_dir(full.as_bytes) {
+        bzl_collect_tree_entries(base_dir, rel, &rels, max_depth - 1)
+      }
+    }
+  }
+}
+
+/// Compute a canonical BLAKE3 Merkle digest and file count over all tracked files in `dir_path`.
+pub fn bzl_hash_tree(dir_path: String) -> Result<([u8; 32], usize), String> ! {IO, Alloc} {
+  if let Some(st) = Sandbox.stat(dir_path.as_bytes) {
+    if not st.is_dir {
+      return Err(String { bytes: format(f"vendor: path is not a directory '{dir_path}'") })
+    }
+  } else if not Fs.is_dir(dir_path.as_bytes) {
+    return Err(String { bytes: format(f"vendor: directory not found '{dir_path}'") })
+  }
+  var rels: Vec<String> = Vec.new()
+  bzl_collect_tree_entries(dir_path, String.new(), &rels, 32)
+  rels.sort
+  var manifest = "GBZLTREE01\n".to_string()
+  for rel in rels {
+    let full = bzl_join_path(dir_path, rel)
+    let Some(bytes) = bzl_read_all_file(full) else {
+      return Err(String { bytes: format(f"vendor: failed reading '{full}'") })
+    }
+    let fd = bzl_hash_bytes(bytes)
+    manifest.bytes.write(f"{fd:x} {rel}\n")
+  }
+  Ok((bzl_hash_bytes(manifest.as_bytes), rels.len))
+}
+
+test "hex nibble and 32-byte digest codec round-trips and errors" {
+  for n in 0u8..16u8 {
+    let ch = bzl_hex_char(n)
+    assert_eq(bzl_hex_val(ch), n)
+  }
+  assert_eq(bzl_hex_val(b'A'), 10u8)
+  assert_eq(bzl_hex_val(b'F'), 15u8)
+  assert_eq(bzl_hex_val(b'z'), 255u8)
+  assert_eq(bzl_hex_nibble_roundtrip(0xau8), 0xau8)
+  assert_eq(Hex.byte_roundtrip(0x5a), 0x5au8)
+  let digest = bzl_hash_bytes("godel-cas-test".as_bytes)
+  let hex = bzl_hex_encode32(digest)
+  assert_eq(hex.len, 64usize)
+  assert_eq(String { bytes: format(f"{digest:x}") }, hex)
+  assert_eq(bzl_hex_decode32(hex.as_bytes), Some(digest))
+  let upper = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF".as_bytes
+  let lower = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".as_bytes
+  assert_eq(bzl_hex_decode32(upper), bzl_hex_decode32(lower))
+  assert_none(bzl_hex_decode32("deadbeef".as_bytes))
+  let bad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg".as_bytes
+  assert_none(bzl_hex_decode32(bad))
+}
+
+test "path helpers preserve safe joining, parent, file name, and stem semantics" {
+  assert_eq(bzl_join_str("/root".to_string(), "a/b"), "/root/a/b".to_string())
+  assert_eq(bzl_join_str("/root/".to_string(), "a"), "/root/a".to_string())
+  assert_eq(bzl_join_str("/root".to_string(), "/sub"), "/root/sub".to_string())
+  assert_eq(bzl_join_str("/sandbox".to_string(), "//etc/passwd"), "/sandbox/etc/passwd".to_string())
+  assert_eq(
+    bzl_join_str("/sandbox".to_string(), "///etc/passwd"),
+    "/sandbox/etc/passwd".to_string(),
+  )
+  assert_eq(bzl_join_str("/sandbox".to_string(), "///"), "/sandbox".to_string())
+  assert_eq(bzl_join_path(String.new(), "rel".to_string()), "rel".to_string())
+  assert_eq(bzl_parent_dir("a/b/c.gl".to_string()), "a/b".to_string())
+  assert_eq(bzl_parent_dir("leaf.gl".to_string()), String.new())
+  assert_eq(bzl_file_name("a/b/c.gl".to_string()), "c.gl".to_string())
+  assert_eq(bzl_stem("hello.tar.gz".to_string()), "hello.tar".to_string())
+  assert_eq(bzl_stem(".gitignore".to_string()), ".gitignore".to_string())
+  assert_eq(bzl_is_safe_rel("src/main.gl".as_bytes), true)
+  assert_eq(bzl_is_safe_rel("".as_bytes), false)
+  assert_eq(bzl_is_safe_rel("/etc/passwd".as_bytes), false)
+  assert_eq(bzl_is_safe_rel("a/../b".as_bytes), false)
+  let nul_path: [u8; 3] = [b'a', 0, b'b']
+  assert_eq(bzl_is_safe_rel(nul_path), false)
+  var names: Vec<String> = Vec.new()
+  names.push("z.gl".to_string())
+  names.push("a.gl".to_string())
+  names.push("m.gl".to_string())
+  names.sort
+  assert_eq(names[0], "a.gl".to_string())
+  assert_eq(names[1], "m.gl".to_string())
+  assert_eq(names[2], "z.gl".to_string())
+}
+
+test "CasStore sharded paths, missing lookups, and BzlStagedInput" {
+  let root = "/nonexistent/gmk_cas_unit/cas".to_string()
+  let store = CasStore.open(root)
+  let store_slash = CasStore.open("/nonexistent/gmk_cas_unit/cas/".to_string())
+  let digest = bzl_hash_bytes("hello blake3 cas".as_bytes)
+  let hex = bzl_hex_encode32(digest)
+  let data_path = store.blob_path(digest, false)
+  let exec_path = store.blob_path(digest, true)
+  assert_eq(data_path, store_slash.blob_path(digest, false))
+  assert_eq(data_path, blob_path(root, digest, false))
+  assert_eq(
+    data_path,
+    String { bytes: format(f"/nonexistent/gmk_cas_unit/cas/{hex.bytes[0..2]}/{hex}") },
+  )
+  assert_eq(
+    exec_path,
+    String { bytes: format(f"/nonexistent/gmk_cas_unit/cas/{hex.bytes[0..2]}/{hex}.x") },
+  )
+  assert_eq(store.has(digest), false)
+  let digests: [[u8; 32]; 1] = [digest]
+  assert_eq(store.has_all(digests), false)
+  assert_none(store.get_bytes(digest))
+  assert_eq(store.stage_file(digest, false, "/nonexistent/gmk_cas_unit/out".to_string()), false)
+  assert_err(store.put_file("/nonexistent/gmk_cas_unit/missing_input".to_string()))
+  let inp = BzlStagedInput.new("src/app.gl".to_string(), digest, false)
+  let inp_exec = BzlStagedInput.new("src/app.gl".to_string(), digest, true)
+  assert_eq(inp.is_safe, true)
+  assert_eq(inp.clone(), inp)
+  assert_ne(inp, inp_exec)
+  assert_eq(BzlStagedInput.new("../escape".to_string(), digest, false).is_safe, false)
+}
+
+test "bzl_hash_tree ignore filter, bounded collection, and filesystem error guards" {
+  assert_eq(is_tracked_tree_entry("main.gl".as_bytes), true)
+  assert_eq(is_tracked_tree_entry("".as_bytes), false)
+  assert_eq(is_tracked_tree_entry(".git".as_bytes), false)
+  assert_eq(is_tracked_tree_entry("__pycache__".as_bytes), false)
+  assert_err(bzl_hash_tree("/nonexistent/gmk_cas_unit/dir".to_string()))
+  assert_err(bzl_hash_tree(String.new()))
+  var rels: Vec<String> = Vec.new()
+  bzl_collect_tree_entries("/nonexistent/gmk_cas_unit/dir".to_string(), String.new(), &rels, 0)
+  assert_eq(rels.len, 0usize)
+  assert_none(bzl_read_all_file("/nonexistent/gmk_cas_unit/file".to_string()))
+  assert_none(bzl_read_all_file(String.new()))
+  assert_eq(bzl_write_atomic(String.new(), "x".as_bytes, false), false)
+  assert_eq(
+    bzl_link_or_copy(
+      "/nonexistent/gmk_cas_unit/src".to_string(),
+      "/nonexistent/gmk_cas_unit/dst".to_string(),
+      false,
+    ),
+    false,
+  )
+}
+
+test "atomic_commit_with replaces atomically and preserves dst on write, chmod, or rename failure" {
+  var dst = "original".to_string()
+  var tmp_present = false
+  var tmp_unlinks: u64 = 0
+  var chmod_calls: u64 = 0
+  var rename_calls: u64 = 0
+  let ok_write_fail = atomic_commit_with(
+    () => {
+      tmp_present = true
+      false
+    },
+    () => {
+      chmod_calls += 1
+      true
+    },
+    () => {
+      rename_calls += 1
+      true
+    },
+    () => {
+      tmp_present = false
+      tmp_unlinks += 1
+    },
+  )
+  assert_eq(ok_write_fail, false)
+  assert_eq(dst, "original".to_string())
+  assert_eq(tmp_present, false)
+  assert_eq(chmod_calls, 0u64)
+  assert_eq(rename_calls, 0u64)
+  assert_eq(tmp_unlinks, 2u64)
+  tmp_unlinks = 0
+  let ok_chmod_fail = atomic_commit_with(
+    () => {
+      tmp_present = true
+      true
+    },
+    () => {
+      chmod_calls += 1
+      false
+    },
+    () => {
+      rename_calls += 1
+      true
+    },
+    () => {
+      tmp_present = false
+      tmp_unlinks += 1
+    },
+  )
+  assert_eq(ok_chmod_fail, false)
+  assert_eq(dst, "original".to_string())
+  assert_eq(tmp_present, false)
+  assert_eq(chmod_calls, 1u64)
+  assert_eq(rename_calls, 0u64)
+  assert_eq(tmp_unlinks, 2u64)
+  tmp_unlinks = 0
+  let ok_rename_fail = atomic_commit_with(
+    () => {
+      tmp_present = true
+      true
+    },
+    () => {
+      chmod_calls += 1
+      true
+    },
+    () => {
+      rename_calls += 1
+      false
+    },
+    () => {
+      tmp_present = false
+      tmp_unlinks += 1
+    },
+  )
+  assert_eq(ok_rename_fail, false)
+  assert_eq(dst, "original".to_string())
+  assert_eq(tmp_present, false)
+  assert_eq(rename_calls, 1u64)
+  assert_eq(tmp_unlinks, 2u64)
+  tmp_unlinks = 0
+  let ok_commit = atomic_commit_with(
+    () => {
+      tmp_present = true
+      true
+    },
+    () => {
+      chmod_calls += 1
+      true
+    },
+    () => {
+      rename_calls += 1
+      dst = "updated".to_string()
+      tmp_present = false
+      true
+    },
+    () => {
+      tmp_present = false
+      tmp_unlinks += 1
+    },
+  )
+  assert_eq(ok_commit, true)
+  assert_eq(dst, "updated".to_string())
+  assert_eq(tmp_present, false)
+  assert_eq(tmp_unlinks, 1u64)
+}

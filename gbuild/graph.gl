@@ -1,0 +1,2331 @@
+//! Workspace discovery, lazy package loading, topological waves, query engine, and exact `affected`
+//! analyzer.
+//!
+//! Coordinates lazy `build.gl` evaluation (via `gbuild.eval`), O(1) `IndexMap`
+//! target resolution, visibility enforcement, topological wave scheduling,
+//! Blaze-style queries (`deps`, `rdeps`, `tests`, `kind`), and per-target
+//! `GDEF01` snapshot-backed `affected` analysis.
+module gbuild.graph
+import std.dir.{Dir}
+import std.format.{format}
+import std.gbuild.{Alloc, IO, build_glob_match}
+import std.graph.{ArenaStore, BitColumn}
+import std.indexmap.{IndexMap}
+import std.io.{IO, file_size_b}
+import std.path.{Path}
+import std.sandbox.{Sandbox}
+import std.seq
+import std.slice.*
+import std.sort
+import std.string.*
+import gbuild.cas.{
+  bzl_digest_eq,
+  bzl_join_path,
+  bzl_join_str,
+  bzl_parent_dir,
+  bzl_read_all_file,
+  bzl_write_atomic,
+}
+import gbuild.deps.{
+  BzlDepDecl,
+  BzlResolvedDep,
+  DepRefAlias,
+  DepRefExplicitLabel,
+  DepRefInlineGit,
+  DepRefInlinePkgVer,
+  DepRefSibling,
+  DepRefWorkspacePkg,
+  bzl_audit_dep_file_effects_and_ffi,
+  bzl_check_ffi_symbol_uniqueness,
+  bzl_classify_dep_ref,
+  bzl_dep_effective_pkg,
+  bzl_locate_dep_src_dir,
+  bzl_mangle_pkg_identity,
+  bzl_merge_workspace_deps,
+  bzl_mvs_unify_versions,
+}
+import gbuild.eval.{
+  bzl_eval_build_file,
+  bzl_eval_workspace_file,
+  bzl_is_build_manifest,
+  bzl_list_pkg_regular_files_scoped,
+}
+import gbuild.label.{
+  BzlLabel,
+  SpecAllWorkspace,
+  SpecBare,
+  SpecCurrentDir,
+  SpecLabel,
+  SpecPkgAll,
+  SpecSubtree,
+  TargetVisibility,
+  bzl_find_byte,
+  bzl_parse_target_spec,
+  bzl_push_usize_uniq,
+  bzl_trim_ascii,
+  bzl_trim_slashes,
+}
+import gbuild.remote_wire.{
+  rem_get_digest,
+  rem_get_string,
+  rem_get_u32,
+  rem_put_bytes,
+  rem_put_digest,
+  rem_put_u32,
+}
+import gbuild.target.{
+  BzlPackage,
+  BzlPkgBinQuery,
+  BzlTarget,
+  BzlWorkspaceCfg,
+  BzlWsCache,
+  TargetKind,
+  TargetSpec,
+}
+import gbuild.toolchain.{gmk_stat_meta}
+import godelc.cli.doc.{DocCache, DocEnv}
+
+/// Locate the workspace root containing `workspace.gl` (or fallback farthest `build.gl`).
+pub fn bzl_find_workspace_root(start_dir: String) -> String? ! {IO, Alloc} {
+  var cur = start_dir.clone()
+  var last_build_dir: String? = None
+  while not cur.is_empty
+      decreases cur.len {
+    let ws_f = bzl_join_str(cur, "workspace.gl")
+    if file_size_b(ws_f.as_bytes) >= 0 {
+      return Some(cur)
+    }
+    let b_f = bzl_join_str(cur, "build.gl")
+    if bzl_is_build_manifest(b_f) {
+      @[allow(loop_clone)]
+      last_build_dir = Some(cur.clone())
+    }
+    if cur.eq_str("/") {
+      return last_build_dir
+    }
+    let next = bzl_parent_dir(cur)
+    if next.len >= cur.len {
+      return last_build_dir
+    }
+    cur = next
+  }
+  last_build_dir
+}
+
+fn rel_pkg_from_cwd(ws_root: String, cwd: String) -> String ! Alloc {
+  if ws_root.eq(cwd) {
+    return String.new()
+  }
+  let wb = ws_root.bytes
+  let cb = cwd.bytes
+  if cb.len > wb.len and cb[0..wb.len].eq(wb) and cb[wb.len] == b'/' {
+    return bzl_trim_slashes(cb[wb.len + 1..cb.len])
+  }
+  String.new()
+}
+
+fn sorted_dir_names(dir_path: String) -> Vec<String>? ! {IO, Alloc} {
+  let names0 = Dir.names(dir_path.as_bytes)?
+  var names = names0.map((v: Vec<u8>) => String.from_bytes(v)).to_vec()
+  names.sort()
+  Some(names)
+}
+
+fn discover_build_pkgs(
+  ws_root: String,
+  rel_dir: String,
+  mut out_pkgs: Vec<String>,
+  max_depth: usize,
+) ! {IO, Alloc}
+  decreases max_depth
+{
+  if max_depth == 0 {
+    return ()
+  }
+  let full_dir = if rel_dir.is_empty { ws_root.clone() } else { bzl_join_path(ws_root, rel_dir) }
+  if not rel_dir.is_empty {
+    let sub_ws = bzl_join_str(full_dir, "workspace.gl")
+    if file_size_b(sub_ws.as_bytes) >= 0 {
+      return ()
+    }
+  }
+  let bf = bzl_join_str(full_dir, "build.gl")
+  if bzl_is_build_manifest(bf) { out_pkgs.push(rel_dir.clone()) }
+  let Some(names) = sorted_dir_names(full_dir) else {
+    return ()
+  }
+  for nm in names {
+    let skip = nm.is_empty or
+      nm.starts_with(".") or
+        nm.eq_str("target") or
+          nm.eq_str("build") or
+            nm.eq_str("build-out") or
+              nm.eq_str("tmp") or
+                nm.eq_str("bin") or nm.eq_str("vendor") or nm.eq_str("__pycache__")
+    if not skip {
+      @[allow(loop_clone)]
+      let sub_rel = if rel_dir.is_empty { nm.clone() } else { bzl_join_path(rel_dir, nm) }
+      let sub_full = bzl_join_path(ws_root, sub_rel)
+      if let Some(st) = Sandbox.stat(sub_full.as_bytes) {
+        if st.is_dir {
+          discover_build_pkgs(ws_root, sub_rel, &out_pkgs, max_depth - 1)
+        }
+      }
+    }
+  }
+}
+
+fn find_cached_pkg(pkgs: Vec<BzlPackage>, repo: String, pkg: String) -> usize?
+  ensures bound: match result {
+    Option.Some(idx) => idx < pkgs.len
+    Option.None => true
+  }
+{
+  for i in 0..pkgs.len {
+    if pkgs[i].repo.eq(repo) and pkgs[i].pkg.eq(pkg) {
+      return Option.Some(i)
+    }
+  }
+  Option.None
+}
+
+fn resolve_repo_pkg_paths(
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+  repo: String,
+  pkg: String,
+) -> Result<(String, String), String> ! Alloc {
+  if repo.is_empty {
+    let pdir = if pkg.is_empty { ws_root.clone() } else { bzl_join_path(ws_root, pkg) }
+    return Ok((pdir.clone(), bzl_join_str(pdir, "build.gl")))
+  }
+  for vr in ws_cfg.repos {
+    if vr.name.eq(repo) {
+      @[allow(loop_clone)]
+      let rroot = if Path.is_abs(vr.path.as_bytes) {
+        vr.path.clone()
+      } else {
+        bzl_join_path(ws_root, vr.path)
+      }
+      let pdir = if pkg.is_empty { rroot } else { bzl_join_path(rroot, pkg) }
+      @[allow(loop_clone)]
+      let bf = if pkg.is_empty and not vr.build_file.is_empty {
+        if Path.is_abs(vr.build_file.as_bytes) {
+          vr.build_file.clone()
+        } else {
+          bzl_join_path(ws_root, vr.build_file)
+        }
+      } else {
+        bzl_join_str(pdir, "build.gl")
+      }
+      return Ok((pdir, bf))
+    }
+  }
+  Err(String {
+    bytes: format(
+      f"unknown external/vendored repository '@{repo}' (declare it with w.vendor_repo in workspace.gl)",
+    ),
+  })
+}
+
+fn ensure_pkg_loaded(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+  mut pkg_cache: Vec<BzlPackage>,
+  repo: String,
+  pkg: String,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+) -> Result<usize, String> ! {IO, Alloc}
+  ensures bound: match result {
+    Result.Ok(idx) => idx < pkg_cache.len
+    Result.Err(_) => true
+  }
+{
+  let (pdir, bfile) = resolve_repo_pkg_paths(ws_root, ws_cfg, repo, pkg)?
+  match find_cached_pkg(pkg_cache, repo, pkg) {
+    Option.Some(idx) => {
+      if let Some(st) = gmk_stat_meta(bfile.as_bytes) {
+        let (_, cur_dhash) = bzl_list_pkg_regular_files_scoped(
+          pdir,
+          pkg_cache[idx].glob_has,
+          pkg_cache[idx].glob_full,
+          pkg_cache[idx].glob_subdirs.clone(),
+        )?
+        if st.ino == pkg_cache[idx].ino and
+          st.size == pkg_cache[idx].file_size and
+            st.mtime_sec == pkg_cache[idx].mtime_sec and
+              st.mtime_nsec == pkg_cache[idx].mtime_nsec and
+                bzl_digest_eq(cur_dhash, pkg_cache[idx].dir_hash) {
+          return Result.Ok(idx)
+        }
+      }
+      let fresh = bzl_eval_build_file(
+        doc_env,
+        &dc,
+        repo,
+        pkg,
+        pdir,
+        bfile,
+        os_code,
+        arch_code,
+        mode_code,
+        flag_keys,
+        flag_vals,
+      )?
+      pkg_cache[idx] = fresh
+      Result.Ok(idx)
+    }
+    Option.None => {
+      let loaded = bzl_eval_build_file(
+        doc_env,
+        &dc,
+        repo,
+        pkg,
+        pdir,
+        bfile,
+        os_code,
+        arch_code,
+        mode_code,
+        flag_keys,
+        flag_vals,
+      )?
+      let idx = pkg_cache.len
+      pkg_cache.push(loaded)
+      Result.Ok(idx)
+    }
+  }
+}
+
+fn eval_workspace_cached(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  ws_file_path: String,
+  mut wc: BzlWsCache,
+) -> Result<BzlWorkspaceCfg, String> ! {IO, Alloc} {
+  match gmk_stat_meta(ws_file_path.as_bytes) {
+    None => {
+      if wc.valid and wc.missing {
+        return Ok(wc.cfg.clone())
+      }
+      let dflt = BzlWorkspaceCfg.empty()
+      wc = BzlWsCache {
+        valid: true,
+        missing: true,
+        ino: 0,
+        size: 0,
+        msec: 0,
+        mnsec: 0,
+        cfg: dflt.clone(),
+      }
+      Ok(dflt)
+    }
+    Some(st) => {
+      if wc.valid and
+        not wc.missing and
+          wc.ino == st.ino and
+            wc.size == st.size and wc.msec == st.mtime_sec and wc.mnsec == st.mtime_nsec {
+        return Ok(wc.cfg.clone())
+      }
+      let fresh = bzl_eval_workspace_file(doc_env, &dc, ws_file_path)?
+      wc = BzlWsCache {
+        valid: true,
+        missing: false,
+        ino: st.ino,
+        size: st.size,
+        msec: st.mtime_sec,
+        mnsec: st.mtime_nsec,
+        cfg: fresh.clone(),
+      }
+      Ok(fresh)
+    }
+  }
+}
+
+fn collect_workspace_pkgs(ws_root: String, ws_cfg: BzlWorkspaceCfg) -> Vec<String> ! {IO, Alloc} {
+  var pkgs: Vec<String> = Vec.new()
+  if not ws_cfg.members.is_empty {
+    let root_bf = bzl_join_str(ws_root, "build.gl")
+    if bzl_is_build_manifest(root_bf) { pkgs.push(String.new()) }
+    for m in ws_cfg.members {
+      let mp = bzl_trim_slashes(m.as_bytes)
+      if not mp.is_empty { pkgs.push(mp) }
+    }
+  } else {
+    discover_build_pkgs(ws_root, String.new(), &pkgs, 32)
+  }
+  pkgs
+}
+
+@[allow(loop_clone)]
+fn append_pkg_labels(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+  mut pkg_cache: Vec<BzlPackage>,
+  pkgs: Vec<String>,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+  mut out: Vec<BzlLabel>,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  for p in pkgs {
+    let pidx = ensure_pkg_loaded(
+      doc_env,
+      &dc,
+      ws_root,
+      ws_cfg,
+      &pkg_cache,
+      String.new(),
+      p,
+      os_code,
+      arch_code,
+      mode_code,
+      flag_keys,
+      flag_vals,
+    )?
+    for tgt in pkg_cache[pidx].targets { out.push(tgt.label.clone()) }
+  }
+  Ok()
+}
+
+@[allow(loop_clone)]
+fn expand_bare_spec_labels(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+  mut pkg_cache: Vec<BzlPackage>,
+  cur_pkg: String,
+  sp: String,
+  is_rel_path: bool,
+  rel_pkg: String,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+  mut out: Vec<BzlLabel>,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  if is_rel_path {
+    let cand_dir = if rel_pkg.is_empty { ws_root.clone() } else { bzl_join_path(ws_root, rel_pkg) }
+    if not bzl_is_build_manifest(bzl_join_str(cand_dir, "build.gl")) {
+      return Err(String { bytes: format(f"no package at '{sp}' (missing build.gl)") })
+    }
+    let pidx = ensure_pkg_loaded(
+      doc_env,
+      &dc,
+      ws_root,
+      ws_cfg,
+      &pkg_cache,
+      String.new(),
+      rel_pkg,
+      os_code,
+      arch_code,
+      mode_code,
+      flag_keys,
+      flag_vals,
+    )?
+    for tgt in pkg_cache[pidx].targets { out.push(tgt.label.clone()) }
+    return Ok()
+  }
+  let cur_dir = if cur_pkg.is_empty { ws_root.clone() } else { bzl_join_path(ws_root, cur_pkg) }
+  if bzl_is_build_manifest(bzl_join_str(cur_dir, "build.gl")) {
+    let cpidx = ensure_pkg_loaded(
+      doc_env,
+      &dc,
+      ws_root,
+      ws_cfg,
+      &pkg_cache,
+      String.new(),
+      cur_pkg,
+      os_code,
+      arch_code,
+      mode_code,
+      flag_keys,
+      flag_vals,
+    )?
+    var matched_local = false
+    for tgt in pkg_cache[cpidx].targets {
+      if tgt.label.name.eq(sp) {
+        out.push(tgt.label.clone())
+        matched_local = true
+      }
+    }
+    if matched_local {
+      return Ok()
+    }
+  }
+  let cand_dir = if rel_pkg.is_empty { ws_root.clone() } else { bzl_join_path(ws_root, rel_pkg) }
+  if bzl_is_build_manifest(bzl_join_str(cand_dir, "build.gl")) {
+    let pidx = ensure_pkg_loaded(
+      doc_env,
+      &dc,
+      ws_root,
+      ws_cfg,
+      &pkg_cache,
+      String.new(),
+      rel_pkg,
+      os_code,
+      arch_code,
+      mode_code,
+      flag_keys,
+      flag_vals,
+    )?
+    for tgt in pkg_cache[pidx].targets { out.push(tgt.label.clone()) }
+    return Ok()
+  }
+  let ws_pkgs = collect_workspace_pkgs(ws_root, ws_cfg)
+  var hits: Vec<BzlLabel> = Vec.new()
+  for wp in ws_pkgs {
+    let wpidx = ensure_pkg_loaded(
+      doc_env,
+      &dc,
+      ws_root,
+      ws_cfg,
+      &pkg_cache,
+      String.new(),
+      wp,
+      os_code,
+      arch_code,
+      mode_code,
+      flag_keys,
+      flag_vals,
+    )?
+    for tgt in pkg_cache[wpidx].targets {
+      if tgt.label.name.eq(sp) { hits.push(tgt.label.clone()) }
+    }
+  }
+  if hits.len == 1 {
+    out.push(hits[0].clone())
+    Ok()
+  } else if hits.len > 1 {
+    Err(format_ambiguous_target_err("target", sp, hits))
+  } else {
+    Err(String { bytes: format(f"no target or package named '{sp}' found in workspace") })
+  }
+}
+
+fn expand_spec_labels(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+  mut pkg_cache: Vec<BzlPackage>,
+  cur_pkg: String,
+  raw_spec: String,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+) -> Result<Vec<BzlLabel>, String> ! {IO, Alloc} {
+  var out: Vec<BzlLabel> = Vec.new()
+  match bzl_parse_target_spec(raw_spec, cur_pkg)? {
+    SpecAllWorkspace => {
+      let pkgs = if not ws_cfg.members.is_empty {
+        collect_workspace_pkgs(ws_root, ws_cfg)
+      } else {
+        var found: Vec<String> = Vec.new()
+        discover_build_pkgs(ws_root, String.new(), &found, 32)
+        found
+      }
+      append_pkg_labels(
+        doc_env,
+        &dc,
+        ws_root,
+        ws_cfg,
+        &pkg_cache,
+        pkgs,
+        os_code,
+        arch_code,
+        mode_code,
+        flag_keys,
+        flag_vals,
+        &out,
+      )?
+      Ok(out)
+    }
+    SpecSubtree(base_rel) => {
+      if not base_rel.is_empty {
+        let sub_full = bzl_join_path(ws_root, base_rel)
+        let dir_ok = match Sandbox.stat(sub_full.as_bytes) {
+          Some(st) => st.is_dir
+          None => false
+        }
+        if not dir_ok {
+          return Err(String {
+            bytes: format(f"no directory '{base_rel}' for target spec '{raw_spec}'"),
+          })
+        }
+      }
+      let pkgs = if base_rel.is_empty and not ws_cfg.members.is_empty {
+        collect_workspace_pkgs(ws_root, ws_cfg)
+      } else {
+        var found: Vec<String> = Vec.new()
+        discover_build_pkgs(ws_root, base_rel, &found, 32)
+        found
+      }
+      append_pkg_labels(
+        doc_env,
+        &dc,
+        ws_root,
+        ws_cfg,
+        &pkg_cache,
+        pkgs,
+        os_code,
+        arch_code,
+        mode_code,
+        flag_keys,
+        flag_vals,
+        &out,
+      )?
+      Ok(out)
+    }
+    SpecCurrentDir(cp) => {
+      if cp.is_empty {
+        let root_bf = bzl_join_str(ws_root, "build.gl")
+        if bzl_is_build_manifest(root_bf) {
+          let pidx = ensure_pkg_loaded(
+            doc_env,
+            &dc,
+            ws_root,
+            ws_cfg,
+            &pkg_cache,
+            String.new(),
+            String.new(),
+            os_code,
+            arch_code,
+            mode_code,
+            flag_keys,
+            flag_vals,
+          )?
+          if not pkg_cache[pidx].targets.is_empty {
+            @[allow(loop_clone)]
+            for tgt in pkg_cache[pidx].targets { out.push(tgt.label.clone()) }
+            return Ok(out)
+          }
+        }
+        let pkgs = if not ws_cfg.members.is_empty {
+          collect_workspace_pkgs(ws_root, ws_cfg)
+        } else {
+          var found: Vec<String> = Vec.new()
+          discover_build_pkgs(ws_root, String.new(), &found, 32)
+          found
+        }
+        append_pkg_labels(
+          doc_env,
+          &dc,
+          ws_root,
+          ws_cfg,
+          &pkg_cache,
+          pkgs,
+          os_code,
+          arch_code,
+          mode_code,
+          flag_keys,
+          flag_vals,
+          &out,
+        )?
+        return Ok(out)
+      }
+      let pidx = ensure_pkg_loaded(
+        doc_env,
+        &dc,
+        ws_root,
+        ws_cfg,
+        &pkg_cache,
+        String.new(),
+        cp,
+        os_code,
+        arch_code,
+        mode_code,
+        flag_keys,
+        flag_vals,
+      )?
+      @[allow(loop_clone)]
+      for tgt in pkg_cache[pidx].targets { out.push(tgt.label.clone()) }
+      Ok(out)
+    }
+    SpecPkgAll(repo_part, pkg_part) => {
+      let pidx = ensure_pkg_loaded(
+        doc_env,
+        &dc,
+        ws_root,
+        ws_cfg,
+        &pkg_cache,
+        repo_part,
+        pkg_part,
+        os_code,
+        arch_code,
+        mode_code,
+        flag_keys,
+        flag_vals,
+      )?
+      @[allow(loop_clone)]
+      for tgt in pkg_cache[pidx].targets { out.push(tgt.label.clone()) }
+      Ok(out)
+    }
+    SpecLabel(lbl) => {
+      out.push(lbl)
+      Ok(out)
+    }
+    SpecBare(sp, is_rel_path, rel_pkg) => {
+      expand_bare_spec_labels(
+        doc_env,
+        &dc,
+        ws_root,
+        ws_cfg,
+        &pkg_cache,
+        cur_pkg,
+        sp,
+        is_rel_path,
+        rel_pkg,
+        os_code,
+        arch_code,
+        mode_code,
+        flag_keys,
+        flag_vals,
+        &out,
+      )?
+      Ok(out)
+    }
+  }
+}
+
+fn compute_topo_waves(
+  targets: Vec<BzlTarget>,
+) -> Result<(Vec<usize>, Vec<Vec<usize>>), String> ! Alloc {
+  let n = targets.len
+  var done: Vec<bool> = Vec.filled(n, false)
+  var topo: Vec<usize> = Vec.with_capacity(n)
+  var waves: Vec<Vec<usize>> = Vec.new()
+  var rem: usize = n
+  var fuel: usize = n +% 1
+  while rem > 0 and fuel > 0
+      invariant hdone: done.len == n
+      decreases fuel {
+    fuel = fuel - 1
+    var wave: Vec<usize> = Vec.new()
+    for i in 0..n
+        invariant hdone2: done.len == n {
+      if not done[i] {
+        let ready = not targets[i].dep_indices.any(dep_i => dep_i < n and not done[dep_i])
+        if ready { wave.push(i) }
+      }
+    }
+    if wave.is_empty {
+      for ci in 0..n {
+        if not done[ci] {
+          let lbl_s = targets[ci].label.format
+          return Err(String {
+            bytes: format(f"dependency cycle detected involving target {lbl_s}"),
+          })
+        }
+      }
+      return Err("dependency cycle detected".to_string())
+    }
+    for wi in 0..wave.len
+        invariant hdone3: done.len == n {
+      let tidx = wave[wi]
+      if tidx < n and not done[tidx] {
+        done[tidx] = true
+        topo.push(tidx)
+        if rem > 0 {
+          rem = rem - 1
+        }
+      }
+    }
+    waves.push(wave)
+  }
+  Ok((topo, waves))
+}
+
+fn is_vendor_repo_name(ws_cfg: BzlWorkspaceCfg, name: String) -> bool {
+  ws_cfg.repos.any(r => r.name.eq(name))
+}
+
+@[allow(loop_clone)]
+fn find_dep_decl_by_alias(deps: Vec<BzlDepDecl>, alias: String) -> BzlDepDecl? ! Alloc {
+  for d in deps {
+    if d.alias.eq(alias) {
+      return Some(d.clone())
+    }
+  }
+  None
+}
+
+@[allow(loop_clone)]
+fn pick_pkg_default_target_name(
+  pkg: BzlPackage,
+  want_pkg: String,
+) -> Result<String, String> ! Alloc {
+  let tail = Path.file_name(want_pkg.as_bytes) ?: want_pkg.as_bytes
+  for t in pkg.targets {
+    if t.label.name.as_bytes.eq(tail) {
+      return Ok(t.label.name.clone())
+    }
+  }
+  for t in pkg.targets {
+    if t.kind is TargetKind.GodelLib {
+      return Ok(t.label.name.clone())
+    }
+  }
+  if pkg.targets.len > 0 {
+    return Ok(pkg.targets[0].label.name.clone())
+  }
+  Err(String { bytes: format(f"workspace package '{want_pkg}' defines no targets") })
+}
+
+fn collect_gl_files_in_dir(
+  base_dir: String,
+  rel_sub: String,
+  mut out: Vec<String>,
+  max_depth: usize,
+) ! {IO, Alloc}
+  decreases max_depth
+{
+  if max_depth == 0 {
+    return ()
+  }
+  let full = if rel_sub.is_empty { base_dir.clone() } else { bzl_join_path(base_dir, rel_sub) }
+  let Some(names) = sorted_dir_names(full) else {
+    return ()
+  }
+  for nm in names {
+    if nm.is_empty or nm.starts_with(".") or nm.eq_str("build.gl") {
+      continue
+    }
+    @[allow(loop_clone)]
+    let sub = if rel_sub.is_empty { nm.clone() } else { bzl_join_path(rel_sub, nm) }
+    let sf = bzl_join_path(base_dir, sub)
+    if let Some(st) = Sandbox.stat(sf.as_bytes) {
+      if st.is_dir {
+        collect_gl_files_in_dir(base_dir, sub, &out, max_depth - 1)
+      } else if sub.ends_with(".gl") {
+        out.push(sub)
+      }
+    }
+  }
+}
+
+fn resolve_or_synth_ext_dep(
+  ws_root: String,
+  d: BzlDepDecl,
+  mut resolved_deps: Vec<BzlResolvedDep>,
+  mut graph_targets: Vec<BzlTarget>,
+  mut target_idx_map: IndexMap<String, usize>,
+) -> Result<BzlLabel, String> ! {IO, Alloc}
+  ensures len_ge: graph_targets.len >= old(graph_targets).len
+{
+  let pkg = bzl_dep_effective_pkg(d)
+  let vtag = if not d.version.is_empty {
+    d.version.clone()
+  } else if not d.rev.is_empty {
+    d.rev.clone()
+  } else {
+    "local".to_string()
+  }
+  let src_dir = bzl_locate_dep_src_dir(ws_root, d)?
+  let id_key = String { bytes: format(f"{d.path}|{d.git}|{d.rev}") }
+  let mangled = bzl_mangle_pkg_identity(pkg, vtag, id_key)
+  let lbl = BzlLabel.new("__ext".to_string(), mangled.clone(), "lib".to_string())
+  var srcs: Vec<String> = Vec.new()
+  collect_gl_files_in_dir(src_dir, String.new(), &srcs, 12)
+  if srcs.len == 0 {
+    return Err(String {
+      bytes: format(f"external dep '{d.alias}' contains no .gl source files in {src_dir}"),
+    })
+  }
+  var c_syms: Vec<String> = Vec.new()
+  for src in srcs {
+    let fpath = bzl_join_path(src_dir, src)
+    if let Some(bs) = bzl_read_all_file(fpath) {
+      bzl_audit_dep_file_effects_and_ffi(d.alias, fpath, bs, d.effects_mask, &c_syms)?
+    }
+  }
+  if not resolved_deps.any(r => r.alias.eq(d.alias)) {
+    resolved_deps.push({
+      alias: d.alias.clone(),
+      package: pkg.clone(),
+      version: vtag,
+      mangled_mod: mangled.clone(),
+      src_dir: src_dir.clone(),
+      effects_mask: d.effects_mask,
+      proved: d.proved,
+    })
+  }
+  let lbl_key = lbl.format
+  match target_idx_map.get(lbl_key) {
+    Some(raw_i) => {
+      let existing_i = raw_i as% usize
+      if existing_i < graph_targets.len and d.proved and not graph_targets[existing_i].is_proved {
+        graph_targets[existing_i] = graph_targets[existing_i].with_proved
+      }
+      return Ok(lbl)
+    }
+    None => ()
+  }
+  let spec = TargetSpec.GodelLib(srcs[0].clone(), d.proved, mangled, pkg, c_syms, d.effects_mask)
+  var ext_tgt = BzlTarget {
+    label: lbl.clone(),
+    pkg_dir: src_dir,
+    kind: TargetKind.GodelLib,
+    vis: TargetVisibility.Public,
+    spec,
+    srcs,
+    deps_raw: Vec.new(),
+    data_tools: Vec.new(),
+    def_digest: [0; 32],
+    dep_indices: Vec.new(),
+  }
+  ext_tgt.def_digest = ext_tgt.compute_def_digest
+  let new_idx = graph_targets.len
+  graph_targets.push(ext_tgt)
+  let _ = target_idx_map.insert(lbl_key, new_idx)
+  Ok(lbl)
+}
+
+fn resolve_one_dep_ref(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+  mut pkg_cache: Vec<BzlPackage>,
+  cur_t: BzlTarget,
+  ref_s: String,
+  mvs_deps: Vec<BzlDepDecl>,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+  mut resolved_deps: Vec<BzlResolvedDep>,
+  mut graph_targets: Vec<BzlTarget>,
+  mut target_idx_map: IndexMap<String, usize>,
+) -> Result<BzlLabel, String> ! {IO, Alloc}
+  ensures len_ge: graph_targets.len >= old(graph_targets).len
+{
+  match bzl_classify_dep_ref(ref_s)? {
+    DepRefSibling(snm) => Ok(BzlLabel.new(cur_t.label.repo.clone(), cur_t.label.pkg.clone(), snm))
+    DepRefExplicitLabel(raw_l) => BzlLabel.parse(raw_l, cur_t.label.repo, cur_t.label.pkg)
+    DepRefWorkspacePkg(wpkg) => {
+      let wp_clean = bzl_trim_slashes(wpkg.as_bytes)
+      let wpidx = ensure_pkg_loaded(
+        doc_env,
+        &dc,
+        ws_root,
+        ws_cfg,
+        &pkg_cache,
+        String.new(),
+        wp_clean,
+        os_code,
+        arch_code,
+        mode_code,
+        flag_keys,
+        flag_vals,
+      )?
+      let dnm = pick_pkg_default_target_name(pkg_cache[wpidx], wp_clean)?
+      Ok(BzlLabel.new(String.new(), wp_clean, dnm))
+    }
+    DepRefAlias(al) => {
+      match find_dep_decl_by_alias(mvs_deps, al) {
+        Some(dd) => {
+          resolve_or_synth_ext_dep(ws_root, dd, &resolved_deps, &graph_targets, &target_idx_map)
+        }
+        None => {
+          if is_vendor_repo_name(ws_cfg, al) {
+            Ok(BzlLabel.new(al.clone(), String.new(), al))
+          } else {
+            Err(String {
+              bytes: format(
+                f"unknown external dependency alias '@{al}' (declare it with dep(\"...\") in build.gl)",
+              ),
+            })
+          }
+        }
+      }
+    }
+    DepRefInlinePkgVer(ipkg, iver) => {
+      let ialias = String { bytes: format(f"{ipkg}@{iver}") }
+      match find_dep_decl_by_alias(mvs_deps, ialias) {
+        Some(dd) => {
+          resolve_or_synth_ext_dep(ws_root, dd, &resolved_deps, &graph_targets, &target_idx_map)
+        }
+        None => {
+          Err(String { bytes: format(f"internal error: missing inline dep {ipkg}@{iver}") })
+        }
+      }
+    }
+    DepRefInlineGit(iurl, irev) => {
+      let ialias = String { bytes: format(f"{iurl}@{irev}") }
+      match find_dep_decl_by_alias(mvs_deps, ialias) {
+        Some(dd) => {
+          resolve_or_synth_ext_dep(ws_root, dd, &resolved_deps, &graph_targets, &target_idx_map)
+        }
+        None => {
+          Err(String { bytes: format(f"internal error: missing inline git dep {iurl}@{irev}") })
+        }
+      }
+    }
+  }
+}
+
+/// Format a diagnostic listing every workspace label matching an ambiguous bare target `name`.
+pub fn format_ambiguous_target_err(noun: str, name: String, hits: Vec<BzlLabel>) -> String ! Alloc {
+  var joined = String.new()
+  hits.for_each(h => {
+    if not joined.is_empty { joined.push_str(", ") }
+    joined.push_string(h.format)
+  })
+  String {
+    bytes: format(
+      f"{noun} '{name}' is ambiguous across multiple workspace packages: {joined} (pass `-p <pkg>` or an explicit `pkg:name` label)",
+    ),
+  }
+}
+
+fn load_effective_ws_cfg(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  mut wc: BzlWsCache,
+  ws_root: String,
+  mut pkg_cache: Vec<BzlPackage>,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+) -> Result<BzlWorkspaceCfg, String> ! {IO, Alloc} {
+  let ws_file = bzl_join_str(ws_root, "workspace.gl")
+  var ws_cfg = eval_workspace_cached(doc_env, &dc, ws_file, &wc)?
+  let root_bf = bzl_join_str(ws_root, "build.gl")
+  if bzl_is_build_manifest(root_bf) {
+    let ridx = ensure_pkg_loaded(
+      doc_env,
+      &dc,
+      ws_root,
+      ws_cfg,
+      &pkg_cache,
+      String.new(),
+      String.new(),
+      os_code,
+      arch_code,
+      mode_code,
+      flag_keys,
+      flag_vals,
+    )?
+    let rp = pkg_cache[ridx]
+    if not rp.ws_name.is_empty {
+      ws_cfg.ws_name = rp.ws_name.clone()
+    }
+    if not rp.members.is_empty {
+      ws_cfg.members = rp.members.clone()
+    }
+    if not rp.remote_endpoint.is_empty and ws_cfg.remote_endpoint.is_empty {
+      ws_cfg.remote_endpoint = rp.remote_endpoint.clone()
+      ws_cfg.remote_toplevel_only = rp.remote_toplevel_only
+    }
+    if not rp.toolchain_spec.is_empty {
+      ws_cfg.toolchain_spec = rp.toolchain_spec.clone()
+    }
+    if not rp.bootstrap_toolchains.is_empty {
+      ws_cfg.bootstrap_toolchains = rp.bootstrap_toolchains.map(bt => bt.clone()).to_vec()
+    }
+    if not rp.registered_toolchains.is_empty {
+      @[allow(loop_clone)]
+      for tc in rp.registered_toolchains {
+        if not ws_cfg.toolchains.any(x => x.eq(tc)) { ws_cfg.toolchains.push(tc.clone()) }
+      }
+    }
+    if not rp.deps_decl.is_empty {
+      ws_cfg.deps_decl = rp.deps_decl.map(d => d.clone()).to_vec()
+    }
+  }
+  Ok(ws_cfg)
+}
+
+fn normalize_pkg_flag(
+  raw_pkg: String,
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+) -> Result<String, String> ! {IO, Alloc} {
+  let clean = bzl_trim_slashes(raw_pkg.as_bytes)
+  if clean.is_empty or clean.eq_str(".") {
+    let rbf = bzl_join_str(ws_root, "build.gl")
+    if bzl_is_build_manifest(rbf) {
+      return Ok(String.new())
+    }
+  }
+  let sub_bf = bzl_join_str(bzl_join_path(ws_root, clean), "build.gl")
+  if bzl_is_build_manifest(sub_bf) {
+    return Ok(clean)
+  }
+  if not ws_cfg.ws_name.is_empty and clean.eq(ws_cfg.ws_name) {
+    let rbf2 = bzl_join_str(ws_root, "build.gl")
+    if bzl_is_build_manifest(rbf2) {
+      return Ok(String.new())
+    }
+  }
+  var base_hits: Vec<String> = Vec.new()
+  for m in ws_cfg.members {
+    let mp = bzl_trim_slashes(m.as_bytes)
+    if not mp.is_empty {
+      if let Some(bn) = Path.file_name(mp.as_bytes) {
+        if bn.eq(clean.as_bytes) and
+          bzl_is_build_manifest(bzl_join_str(bzl_join_path(ws_root, mp), "build.gl")) {
+          base_hits.push(mp)
+        }
+      }
+    }
+  }
+  if base_hits.len == 1 {
+    return Ok(base_hits[0].clone())
+  }
+  if base_hits.len > 1 {
+    var joined = String.new()
+    base_hits.for_each(h => {
+      if not joined.is_empty { joined.push_str(", ") }
+      joined.push_string(h)
+    })
+    return Err(String {
+      bytes: format(
+        f"package name '{raw_pkg}' is ambiguous across workspace members: {joined} (pass full path e.g. `-p {base_hits[0]}`)",
+      ),
+    })
+  }
+  Err(String { bytes: format(f"unknown workspace package '{raw_pkg}' (missing build.gl)") })
+}
+
+/// Resolve `-p/--package` (`<pkg>:all`) and `--bin <name>` selectors into canonical label specs.
+pub fn bzl_resolve_pkg_bin_specs(
+  q: BzlPkgBinQuery,
+  mut dc: DocCache,
+  mut wc: BzlWsCache,
+  mut pkg_cache: Vec<BzlPackage>,
+) -> Result<Vec<String>, String> ! {IO, Alloc} {
+  if q.packages.is_empty and q.bins.is_empty {
+    return Ok(q.specs.clone())
+  }
+  let ws_cfg = load_effective_ws_cfg(
+    q.doc_env,
+    &dc,
+    &wc,
+    q.ws_root,
+    &pkg_cache,
+    q.os_code,
+    q.arch_code,
+    q.mode_code,
+    q.flag_keys,
+    q.flag_vals,
+  )?
+  var sel_pkgs: Vec<String> = Vec.with_capacity(q.packages.len)
+  for pkg_raw in q.packages {
+    sel_pkgs.push(normalize_pkg_flag(pkg_raw, q.ws_root, ws_cfg)?)
+  }
+  var out = q.specs.clone()
+  if q.bins.is_empty {
+    for p in sel_pkgs {
+      out.push(if p.is_empty { "...".to_string() } else { String { bytes: format(f"{p}:all") } })
+    }
+    return Ok(out)
+  }
+  let search_pkgs = if not sel_pkgs.is_empty {
+    sel_pkgs
+  } else {
+    collect_workspace_pkgs(q.ws_root, ws_cfg)
+  }
+  for bnm in q.bins {
+    var hits: Vec<BzlLabel> = Vec.new()
+    for spkg in search_pkgs {
+      let pidx = ensure_pkg_loaded(
+        q.doc_env,
+        &dc,
+        q.ws_root,
+        ws_cfg,
+        &pkg_cache,
+        String.new(),
+        spkg,
+        q.os_code,
+        q.arch_code,
+        q.mode_code,
+        q.flag_keys,
+        q.flag_vals,
+      )?
+      @[allow(loop_clone)]
+      for tgt in pkg_cache[pidx].targets {
+        if tgt.kind.is_bin and tgt.label.name.eq(bnm) { hits.push(tgt.label.clone()) }
+      }
+    }
+    if hits.len == 1 {
+      out.push(hits[0].format)
+    } else if hits.len > 1 {
+      return Err(format_ambiguous_target_err("binary target", bnm, hits))
+    } else {
+      let scope_s = if not q.packages.is_empty { "selected package(s)" } else { "workspace" }
+      return Err(String { bytes: format(f"no binary target named '{bnm}' found in {scope_s}") })
+    }
+  }
+  Ok(out)
+}
+
+fn is_explicit_bzl_spec(sp: String) -> bool {
+  sp.eq_str("...") or
+    sp.eq_str("//...") or
+      sp.eq_str("./...") or
+        sp.eq_str(".") or
+          sp.eq_str("./") or
+            sp.ends_with("/...") or
+              sp.starts_with("//") or
+                sp.starts_with("./") or
+                  sp.starts_with(":") or
+                    sp.starts_with("@") or bzl_find_byte(sp.as_bytes, b':') != None
+}
+
+/// For `gbuild run <pkg>`, narrow a bare package name to `<pkg>`'s matching binary (`<pkg>:<pkg>`).
+pub fn bzl_try_narrow_run_pkg_spec(
+  q: BzlPkgBinQuery,
+  cwd: String,
+  mut dc: DocCache,
+  mut wc: BzlWsCache,
+  mut pkg_cache: Vec<BzlPackage>,
+) -> String? ! {IO, Alloc} {
+  if not q.bins.is_empty or q.specs.len != 1 {
+    return None
+  }
+  let sp = q.specs[0]
+  if is_explicit_bzl_spec(sp) {
+    return None
+  }
+  let Ok(ws_cfg) = load_effective_ws_cfg(
+    q.doc_env,
+    &dc,
+    &wc,
+    q.ws_root,
+    &pkg_cache,
+    q.os_code,
+    q.arch_code,
+    q.mode_code,
+    q.flag_keys,
+    q.flag_vals,
+  ) else {
+    return None
+  }
+  let cur_pkg = rel_pkg_from_cwd(q.ws_root, cwd)
+  let cur_dir = if cur_pkg.is_empty { q.ws_root.clone() } else { bzl_join_path(q.ws_root, cur_pkg) }
+  if bzl_is_build_manifest(bzl_join_str(cur_dir, "build.gl")) {
+    if let Ok(cpidx) = ensure_pkg_loaded(
+      q.doc_env,
+      &dc,
+      q.ws_root,
+      ws_cfg,
+      &pkg_cache,
+      String.new(),
+      cur_pkg,
+      q.os_code,
+      q.arch_code,
+      q.mode_code,
+      q.flag_keys,
+      q.flag_vals,
+    ) {
+      if pkg_cache[cpidx].targets.any(t => t.label.name.eq(sp)) {
+        return None
+      }
+    }
+  }
+  let p_clean = bzl_trim_slashes(sp.as_bytes)
+  if p_clean.is_empty {
+    return None
+  }
+  let cand_bf = bzl_join_str(bzl_join_path(q.ws_root, p_clean), "build.gl")
+  if not bzl_is_build_manifest(cand_bf) {
+    return None
+  }
+  let Ok(pidx) = ensure_pkg_loaded(
+    q.doc_env,
+    &dc,
+    q.ws_root,
+    ws_cfg,
+    &pkg_cache,
+    String.new(),
+    p_clean,
+    q.os_code,
+    q.arch_code,
+    q.mode_code,
+    q.flag_keys,
+    q.flag_vals,
+  ) else {
+    return None
+  }
+  let all_bins =
+    pkg_cache[pidx].targets.filter(t => t.kind.is_bin).map(t => t.label.clone()).to_vec()
+  let name_hits = all_bins.filter(l => l.name.eq(p_clean)).map(l => l.clone()).to_vec()
+  if name_hits.len == 1 {
+    Some(name_hits[0].format)
+  } else if name_hits.is_empty and all_bins.len == 1 {
+    Some(all_bins[0].format)
+  } else {
+    None
+  }
+}
+
+@[allow(loop_clone)]
+fn resolve_root_specs(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+  mut pkg_cache: Vec<BzlPackage>,
+  cur_pkg: String,
+  eff_specs: Vec<String>,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+) -> Result<Vec<BzlLabel>, String> ! {IO, Alloc} {
+  var root_labels: Vec<BzlLabel> = Vec.new()
+  for sp in eff_specs {
+    let exp = expand_spec_labels(
+      doc_env,
+      &dc,
+      ws_root,
+      ws_cfg,
+      &pkg_cache,
+      cur_pkg,
+      sp,
+      os_code,
+      arch_code,
+      mode_code,
+      flag_keys,
+      flag_vals,
+    )?
+    for lbl in exp { root_labels.push(lbl.clone()) }
+  }
+  Ok(root_labels)
+}
+
+fn push_inline_pkg_dep(
+  mut all_deps_decl: Vec<BzlDepDecl>,
+  own ipkg: String,
+  own iver: String,
+) ! Alloc {
+  let ialias = String { bytes: format(f"{ipkg}@{iver}") }
+  if find_dep_decl_by_alias(all_deps_decl, ialias) == None {
+    all_deps_decl.push({
+      alias: ialias,
+      package: ipkg,
+      version: iver,
+      git: String.new(),
+      rev: String.new(),
+      path: String.new(),
+      effects_mask: 2,
+      proved: true,
+      slot_idx: 0,
+    })
+  }
+}
+
+fn push_inline_git_dep(
+  mut all_deps_decl: Vec<BzlDepDecl>,
+  own iurl: String,
+  own irev: String,
+) ! Alloc {
+  let ialias = String { bytes: format(f"{iurl}@{irev}") }
+  if find_dep_decl_by_alias(all_deps_decl, ialias) == None {
+    let fnm = match Path.file_name(iurl.as_bytes) {
+      Some(f) => String.from_bytes(f)
+      None => iurl.clone()
+    }
+    all_deps_decl.push({
+      alias: ialias,
+      package: fnm,
+      version: String.new(),
+      git: iurl,
+      rev: irev,
+      path: String.new(),
+      effects_mask: 2,
+      proved: true,
+      slot_idx: 0,
+    })
+  }
+}
+
+@[allow(loop_clone)]
+fn collect_reachable_targets(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+  mut pkg_cache: Vec<BzlPackage>,
+  root_labels: Vec<BzlLabel>,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+  mut all_deps_decl: Vec<BzlDepDecl>,
+  mut graph_targets: Vec<BzlTarget>,
+  mut target_idx_map: IndexMap<String, usize>,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  var work = root_labels.map(r => r.clone()).to_vec()
+  var w_pos: usize = 0
+  for step in 0..65536 {
+    let Some(lbl) = if step < work.len { Some(work[step].clone()) } else { None } else {
+      break
+    }
+    w_pos = step + 1
+    let lbl_key = lbl.format
+    if target_idx_map.contains(lbl_key) {
+      continue
+    }
+    let pidx = ensure_pkg_loaded(
+      doc_env,
+      &dc,
+      ws_root,
+      ws_cfg,
+      &pkg_cache,
+      lbl.repo,
+      lbl.pkg,
+      os_code,
+      arch_code,
+      mode_code,
+      flag_keys,
+      flag_vals,
+    )?
+    all_deps_decl = bzl_merge_workspace_deps(
+      all_deps_decl,
+      pkg_cache[pidx].deps_decl,
+      pkg_cache[pidx].build_file_path,
+    )?
+    var found_t: BzlTarget? = None
+    for cand in pkg_cache[pidx].targets {
+      if cand.label.name.eq(lbl.name) {
+        found_t = Some(cand.clone())
+      }
+    }
+    let Some(tgt) = found_t else {
+      let bf_s = pkg_cache[pidx].build_file_path
+      return Err(String { bytes: format(f"no such target '{lbl_key}' in '{bf_s}'") })
+    }
+    let refs = tgt.collect_ref_strings
+    for ref_s in refs {
+      match bzl_classify_dep_ref(ref_s)? {
+        DepRefSibling(snm) => {
+          work.push(BzlLabel.new(tgt.label.repo.clone(), tgt.label.pkg.clone(), snm))
+        }
+        DepRefExplicitLabel(raw_l) => {
+          work.push(BzlLabel.parse(raw_l, tgt.label.repo, tgt.label.pkg)?)
+        }
+        DepRefWorkspacePkg(wpkg) => {
+          let wp_clean = bzl_trim_slashes(wpkg.as_bytes)
+          let wpidx = ensure_pkg_loaded(
+            doc_env,
+            &dc,
+            ws_root,
+            ws_cfg,
+            &pkg_cache,
+            String.new(),
+            wp_clean,
+            os_code,
+            arch_code,
+            mode_code,
+            flag_keys,
+            flag_vals,
+          )?
+          let dnm = pick_pkg_default_target_name(pkg_cache[wpidx], wp_clean)?
+          work.push(BzlLabel.new(String.new(), wp_clean, dnm))
+        }
+        DepRefAlias(al) => {
+          if is_vendor_repo_name(ws_cfg, al) {
+            work.push(BzlLabel.new(al.clone(), String.new(), al))
+          }
+        }
+        DepRefInlinePkgVer(ipkg, iver) => push_inline_pkg_dep(&all_deps_decl, ipkg, iver)
+        DepRefInlineGit(iurl, irev) => push_inline_git_dep(&all_deps_decl, iurl, irev)
+      }
+    }
+    let idx = graph_targets.len
+    graph_targets.push(tgt)
+    let _ = target_idx_map.insert(lbl_key, idx)
+  }
+  if w_pos < work.len {
+    return Err("dependency graph exceeded maximum target resolution steps".to_string())
+  }
+  Ok()
+}
+
+@[allow(loop_clone)]
+fn wire_target_edges(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+  mut pkg_cache: Vec<BzlPackage>,
+  mvs_deps: Vec<BzlDepDecl>,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+  mut resolved_deps: Vec<BzlResolvedDep>,
+  mut graph_targets: Vec<BzlTarget>,
+  mut target_idx_map: IndexMap<String, usize>,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  let orig_nt = graph_targets.len
+  var gi: usize = 0
+  while gi < orig_nt
+      invariant hgi: gi <= orig_nt and orig_nt <= graph_targets.len
+      decreases orig_nt - gi {
+    let cur_t = graph_targets[gi].clone()
+    let refs = cur_t.collect_ref_strings
+    var deps_idx: Vec<usize> = Vec.new()
+    var k: usize = 0
+    while k < refs.len
+        invariant hk: k <= refs.len and orig_nt <= graph_targets.len
+        decreases refs.len - k {
+      let dlbl = resolve_one_dep_ref(
+        doc_env,
+        &dc,
+        ws_root,
+        ws_cfg,
+        &pkg_cache,
+        cur_t,
+        refs[k],
+        mvs_deps,
+        os_code,
+        arch_code,
+        mode_code,
+        flag_keys,
+        flag_vals,
+        &resolved_deps,
+        &graph_targets,
+        &target_idx_map,
+      )?
+      let dkey = dlbl.format
+      match target_idx_map.get(dkey) {
+        None => {
+          return Err(String { bytes: format(f"internal error: unresolved target {dkey}") })
+        }
+        Some(raw_i) => {
+          let didx = raw_i as% usize
+          if didx >= graph_targets.len {
+            return Err(String { bytes: format(f"internal error: unresolved target {dkey}") })
+          }
+          graph_targets[didx].vis.check_access(cur_t.label, graph_targets[didx].label)?
+          bzl_push_usize_uniq(&deps_idx, didx)
+        }
+      }
+      k = k + 1
+    }
+    graph_targets[gi] = { ...cur_t, dep_indices: deps_idx }
+    gi = gi + 1
+  }
+  Ok()
+}
+
+/// Compute workspace-relative package path for `cwd`.
+pub fn bzl_rel_pkg_from_cwd(ws_root: String, cwd: String) -> String ! Alloc {
+  rel_pkg_from_cwd(ws_root, cwd)
+}
+
+/// Inspect one workspace directory `rel_dir` for streaming discovery, returning
+/// `(has_build_manifest, sorted_child_rel_dirs)` without recursing.
+pub fn bzl_discover_dir_step(
+  ws_root: String,
+  rel_dir: String,
+) -> (bool, Vec<String>) ! {IO, Alloc} {
+  let full_dir = if rel_dir.is_empty { ws_root.clone() } else { bzl_join_path(ws_root, rel_dir) }
+  if not rel_dir.is_empty {
+    let sub_ws = bzl_join_str(full_dir, "workspace.gl")
+    if file_size_b(sub_ws.as_bytes) >= 0 {
+      return (false, Vec.new())
+    }
+  }
+  let bf = bzl_join_str(full_dir, "build.gl")
+  let has_bf = bzl_is_build_manifest(bf)
+  let Some(names) = sorted_dir_names(full_dir) else {
+    return (has_bf, Vec.new())
+  }
+  var children: Vec<String> = Vec.new()
+  for nm in names {
+    let skip = nm.is_empty or
+      nm.starts_with(".") or
+        nm.eq_str("target") or
+          nm.eq_str("build") or
+            nm.eq_str("build-out") or
+              nm.eq_str("tmp") or
+                nm.eq_str("bin") or nm.eq_str("vendor") or nm.eq_str("__pycache__")
+    if not skip {
+      @[allow(loop_clone)]
+      let sub_rel = if rel_dir.is_empty { nm.clone() } else { bzl_join_path(rel_dir, nm) }
+      let sub_full = bzl_join_path(ws_root, sub_rel)
+      if let Some(st) = Sandbox.stat(sub_full.as_bytes) {
+        if st.is_dir { children.push(sub_rel) }
+      }
+    }
+  }
+  (has_bf, children)
+}
+
+/// Load or reuse cached package `(repo, pkg)` in `pkg_cache`.
+pub fn bzl_ensure_pkg_loaded(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+  mut pkg_cache: Vec<BzlPackage>,
+  repo: String,
+  pkg: String,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+) -> Result<usize, String> ! {IO, Alloc}
+  ensures bound: match result {
+    Result.Ok(idx) => idx < pkg_cache.len
+    Result.Err(_) => true
+  }
+{
+  ensure_pkg_loaded(
+    doc_env,
+    &dc,
+    ws_root,
+    ws_cfg,
+    &pkg_cache,
+    repo,
+    pkg,
+    os_code,
+    arch_code,
+    mode_code,
+    flag_keys,
+    flag_vals,
+  )
+}
+
+/// Load effective workspace configuration from `workspace.gl` and optional root `build.gl`.
+pub fn bzl_load_effective_ws_cfg(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  mut wc: BzlWsCache,
+  ws_root: String,
+  mut pkg_cache: Vec<BzlPackage>,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+) -> Result<BzlWorkspaceCfg, String> ! {IO, Alloc} {
+  load_effective_ws_cfg(
+    doc_env,
+    &dc,
+    &wc,
+    ws_root,
+    &pkg_cache,
+    os_code,
+    arch_code,
+    mode_code,
+    flag_keys,
+    flag_vals,
+  )
+}
+
+/// Collect top-level workspace package paths from `ws_cfg.members` or directory discovery.
+pub fn bzl_collect_workspace_pkgs(
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+) -> Vec<String> ! {IO, Alloc} = collect_workspace_pkgs(ws_root, ws_cfg)
+
+/// Pick the default target name for package `pkg` (matching directory tail, first `GodelLib`, or
+/// first target).
+pub fn bzl_pick_pkg_default_target_name(
+  pkg: BzlPackage,
+  want_pkg: String,
+) -> Result<String, String> ! Alloc = pick_pkg_default_target_name(pkg, want_pkg)
+
+/// Resolve a single dependency reference string `ref_s` on `cur_t` to a canonical `BzlLabel`.
+pub fn bzl_resolve_one_dep_ref(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+  mut pkg_cache: Vec<BzlPackage>,
+  cur_t: BzlTarget,
+  ref_s: String,
+  mvs_deps: Vec<BzlDepDecl>,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+  mut resolved_deps: Vec<BzlResolvedDep>,
+  mut graph_targets: Vec<BzlTarget>,
+  mut target_idx_map: IndexMap<String, usize>,
+) -> Result<BzlLabel, String> ! {IO, Alloc}
+  ensures len_ge: graph_targets.len >= old(graph_targets).len
+{
+  resolve_one_dep_ref(
+    doc_env,
+    &dc,
+    ws_root,
+    ws_cfg,
+    &pkg_cache,
+    cur_t,
+    ref_s,
+    mvs_deps,
+    os_code,
+    arch_code,
+    mode_code,
+    flag_keys,
+    flag_vals,
+    &resolved_deps,
+    &graph_targets,
+    &target_idx_map,
+  )
+}
+
+/// Load and validate the minimal target graph reachable from `raw_specs`, updating `pkg_cache`.
+pub fn bzl_load_graph(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  mut wc: BzlWsCache,
+  ws_root: String,
+  cwd: String,
+  mut pkg_cache: Vec<BzlPackage>,
+  raw_specs: Vec<String>,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+) -> Result<BzlGraph, String> ! {IO, Alloc} {
+  let ws_cfg = load_effective_ws_cfg(
+    doc_env,
+    &dc,
+    &wc,
+    ws_root,
+    &pkg_cache,
+    os_code,
+    arch_code,
+    mode_code,
+    flag_keys,
+    flag_vals,
+  )?
+  let cur_pkg = rel_pkg_from_cwd(ws_root, cwd)
+  let eff_specs = if not raw_specs.is_empty {
+    raw_specs.clone()
+  } else {
+    Vec.with_capacity(1).push(".".to_string())
+  }
+  let root_labels = resolve_root_specs(
+    doc_env,
+    &dc,
+    ws_root,
+    ws_cfg,
+    &pkg_cache,
+    cur_pkg,
+    eff_specs,
+    os_code,
+    arch_code,
+    mode_code,
+    flag_keys,
+    flag_vals,
+  )?
+  var all_deps_decl = ws_cfg.deps_decl.map(d => d.clone()).to_vec()
+  var graph_targets: Vec<BzlTarget> = Vec.new()
+  var target_idx_map: IndexMap<String, usize> = IndexMap.new()
+  var resolved_deps: Vec<BzlResolvedDep> = Vec.new()
+  collect_reachable_targets(
+    doc_env,
+    &dc,
+    ws_root,
+    ws_cfg,
+    &pkg_cache,
+    root_labels,
+    os_code,
+    arch_code,
+    mode_code,
+    flag_keys,
+    flag_vals,
+    &all_deps_decl,
+    &graph_targets,
+    &target_idx_map,
+  )?
+  let mvs_deps = bzl_mvs_unify_versions(all_deps_decl)
+  var requested: Vec<usize> = Vec.new()
+  for rlbl in root_labels {
+    if let Some(idx) = target_idx_map.get(rlbl.format) {
+      bzl_push_usize_uniq(&requested, idx as% usize)
+    }
+  }
+  wire_target_edges(
+    doc_env,
+    &dc,
+    ws_root,
+    ws_cfg,
+    &pkg_cache,
+    mvs_deps,
+    os_code,
+    arch_code,
+    mode_code,
+    flag_keys,
+    flag_vals,
+    &resolved_deps,
+    &graph_targets,
+    &target_idx_map,
+  )?
+  var ffi_pkgs: Vec<String> = Vec.new()
+  var ffi_syms: Vec<Vec<String>> = Vec.new()
+  @[allow(loop_clone)]
+  for gt in graph_targets {
+    if gt.label.is_ext {
+      if let TargetSpec.GodelLib(_, _, ext_mangled, _, c_syms, _) = gt.spec {
+        ffi_pkgs.push(ext_mangled.clone())
+        ffi_syms.push(c_syms.clone())
+      }
+    }
+  }
+  bzl_check_ffi_symbol_uniqueness(ffi_pkgs, ffi_syms)?
+  let (topo, waves) = compute_topo_waves(graph_targets)?
+  Ok(
+    BzlGraph.from_vecs(
+      ws_root.clone(),
+      ws_cfg,
+      graph_targets,
+      resolved_deps,
+      requested,
+      topo,
+      waves,
+    ),
+  )
+}
+
+fn split_top_comma(s: Slice<u8>) -> usize?
+  ensures bound: match result {
+    Option.Some(idx) => idx < s.len
+    Option.None => true
+  }
+{
+  var depth: usize = 0
+  var in_str = false
+  for i in 0..s.len {
+    let c = s[i]
+    if c == b'"' {
+      in_str = not in_str
+    } else if not in_str {
+      if c == b'(' {
+        depth = depth +% 1
+      } else if c == b')' and depth > 0 {
+        depth = depth - 1
+      } else if c == b',' and depth == 0 {
+        return Option.Some(i)
+      }
+    }
+  }
+  Option.None
+}
+
+/// Validated, topologically sorted workspace target graph backed by `std.graph` `ArenaStore` pools.
+pub struct BzlGraph {
+  ws_root: String
+  ws_cfg: BzlWorkspaceCfg
+  targets: ArenaStore<BzlTarget>
+  resolved_deps: ArenaStore<BzlResolvedDep>
+  requested: Vec<usize>
+  topo_order: Vec<usize>
+  waves: Vec<Vec<usize>>
+}
+
+/// Construction, closure, snapshot, and affected-target query methods on `BzlGraph`.
+impl BzlGraph {
+  /// Move target and dependency vectors into flat `ArenaStore` pools, constructing a `BzlGraph`.
+  pub fn from_vecs(
+    own ws_root: String,
+    own ws_cfg: BzlWorkspaceCfg,
+    own raw_targets: Vec<BzlTarget>,
+    own raw_deps: Vec<BzlResolvedDep>,
+    own requested: Vec<usize>,
+    own topo_order: Vec<usize>,
+    own waves: Vec<Vec<usize>>,
+  ) -> BzlGraph ! Alloc {
+    var targets: ArenaStore<BzlTarget> = ArenaStore.with_capacity(raw_targets.len)
+    let _ = targets.push_vec(raw_targets)
+    var resolved_deps: ArenaStore<BzlResolvedDep> = ArenaStore.with_capacity(raw_deps.len)
+    let _ = resolved_deps.push_vec(raw_deps)
+    BzlGraph { ws_root, ws_cfg, targets, resolved_deps, requested, topo_order, waves }
+  }
+
+  fn transitive_deps(self, seeds: Vec<usize>) -> Vec<usize> ! Alloc {
+    bzl_transitive_deps(self, seeds)
+  }
+
+  fn transitive_rdeps(self, universe: Vec<usize>, seeds: Vec<usize>) -> Vec<usize> ! Alloc {
+    bzl_transitive_rdeps(self, universe, seeds)
+  }
+
+  fn save_def_snapshot(self, snap_path: String) ! {IO, Alloc} {
+    bzl_save_def_snapshot(snap_path, self)
+  }
+
+  fn compute_affected(
+    self,
+    changed_files: Vec<String>,
+    snap_path: String,
+    tests_only: bool,
+  ) -> Vec<usize> ! {IO, Alloc} {
+    bzl_compute_affected_indices(self, changed_files, snap_path, tests_only)
+  }
+}
+
+/// Compute the transitive dependency closure (`deps`) of `seeds` in `g`.
+pub fn bzl_transitive_deps(g: BzlGraph, seeds: Vec<usize>) -> Vec<usize> ! Alloc {
+  let tgts = g.targets.as_slice
+  let n = tgts.len
+  var seen: BitColumn<BzlTarget> = BitColumn.with_capacity(n)
+  var q: Vec<usize> = Vec.new()
+  for s in seeds {
+    if s < n and seen.insert_idx(s) { q.push(s) }
+  }
+  var pos: usize = 0
+  var fuel: usize = n +% 1
+  while pos < q.len and fuel > 0
+      decreases fuel {
+    fuel = fuel - 1
+    let cur = q[pos]
+    pos = pos + 1
+    if cur < n {
+      for nxt in tgts[cur].dep_indices {
+        if nxt < n and seen.insert_idx(nxt) { q.push(nxt) }
+      }
+    }
+  }
+  q
+}
+
+/// Compute exact transitive reverse-dependency closure (`rdeps`) within `universe` in `O(V + E)`
+/// using CSR.
+fn bzl_transitive_rdeps(
+  g: BzlGraph,
+  universe: Vec<usize>,
+  seeds: Vec<usize>,
+) -> Vec<usize> ! Alloc {
+  let tgts = g.targets.as_slice
+  let n = tgts.len
+  var allowed: BitColumn<BzlTarget> = BitColumn.with_capacity(n)
+  for u in universe {
+    if u < n {
+      let _ = allowed.insert_idx(u)
+    }
+  }
+  var in_deg: Vec<usize> = Vec.filled(n, 0)
+  for cand in 0..n
+      invariant hdeg: in_deg.len == n {
+    if allowed.contains_idx(cand) {
+      let deps = tgts[cand].dep_indices
+      for d in 0..deps.len
+          invariant hdeg2: in_deg.len == n {
+        let dep_i: usize = deps[d]
+        if dep_i >= 0 and dep_i < n {
+          in_deg[dep_i] = in_deg[dep_i] +% 1
+        }
+      }
+    }
+  }
+  var offsets: Vec<usize> = Vec.with_capacity(n +% 1)
+  var total_edges: usize = 0
+  offsets.push(0)
+  for i in 0..n
+      invariant hoff: offsets.len == i + 1 and in_deg.len == n {
+    total_edges = total_edges +% in_deg[i]
+    offsets.push(total_edges)
+  }
+  var cursor = Vec.from_slice(offsets[0..n])
+  var rev_edges: Vec<usize> = Vec.filled(total_edges, 0)
+  for cand in 0..n
+      invariant hcur: cursor.len == n and rev_edges.len == total_edges {
+    if allowed.contains_idx(cand) {
+      let deps = tgts[cand].dep_indices
+      for d in 0..deps.len
+          invariant hcur2: cursor.len == n and rev_edges.len == total_edges {
+        let dep_i: usize = deps[d]
+        if dep_i >= 0 and dep_i < n {
+          let dst = cursor[dep_i]
+          if dst < total_edges {
+            rev_edges[dst] = cand
+            cursor[dep_i] = dst +% 1
+          }
+        }
+      }
+    }
+  }
+  var seen: BitColumn<BzlTarget> = BitColumn.with_capacity(n)
+  var q: Vec<usize> = Vec.new()
+  for idx in seeds {
+    if idx < n and allowed.contains_idx(idx) and seen.insert_idx(idx) { q.push(idx) }
+  }
+  var pos: usize = 0
+  var fuel: usize = n +% 1
+  while pos < q.len and fuel > 0
+      invariant hoff_w: offsets.len == n + 1 and rev_edges.len == total_edges
+      decreases fuel {
+    fuel = fuel - 1
+    let cur = q[pos]
+    pos = pos + 1
+    if cur < n {
+      let lo = offsets[cur]
+      let hi = offsets[cur + 1]
+      if lo <= hi and hi <= total_edges {
+        for r in lo..hi {
+          let cand = rev_edges[r]
+          if cand < n and seen.insert_idx(cand) { q.push(cand) }
+        }
+      }
+    }
+  }
+  q
+}
+
+struct QueryCtx {
+  g: BzlGraph
+  target_idx_map: IndexMap<String, usize>
+  cur_pkg: String
+  os_code: u32
+  arch_code: u32
+  mode_code: u32
+  flag_keys: Vec<String>
+  flag_vals: Vec<String>
+}
+
+fn eval_query_rec(
+  doc_env: DocEnv,
+  qctx: QueryCtx,
+  mut dc: DocCache,
+  mut pkg_cache: Vec<BzlPackage>,
+  q_raw: Slice<u8>,
+) -> Result<Vec<usize>, String> ! {IO, Alloc}
+  decreases q_raw.len
+{
+  let q = bzl_trim_ascii(q_raw)
+  if q.len > q_raw.len {
+    return Err("query: internal slice length invariant violated".to_string())
+  }
+  if q.len > 6 and q.starts_with("deps(".as_bytes) and q[q.len - 1] == b')' {
+    let inner = eval_query_rec(doc_env, qctx, &dc, &pkg_cache, q[5..q.len - 1])?
+    return Ok(bzl_transitive_deps(qctx.g, inner))
+  }
+  if q.len > 7 and q.starts_with("tests(".as_bytes) and q[q.len - 1] == b')' {
+    let inner = eval_query_rec(doc_env, qctx, &dc, &pkg_cache, q[6..q.len - 1])?
+    let tgts = qctx.g.targets.as_slice
+    return Ok(inner.filter(idx => idx < tgts.len and tgts[idx].kind.is_test).to_vec())
+  }
+  if q.len > 7 and q.starts_with("rdeps(".as_bytes) and q[q.len - 1] == b')' {
+    let args_s = q[6..q.len - 1]
+    let Some(ci) = split_top_comma(args_s) else {
+      return Err("query: rdeps(universe, target) expects 2 arguments".to_string())
+    }
+    if ci >= args_s.len {
+      return Err("query: rdeps(universe, target) expects 2 arguments".to_string())
+    }
+    let univ = eval_query_rec(doc_env, qctx, &dc, &pkg_cache, args_s[0..ci])?
+    let seeds = eval_query_rec(doc_env, qctx, &dc, &pkg_cache, args_s[ci + 1..args_s.len])?
+    return Ok(bzl_transitive_rdeps(qctx.g, univ, seeds))
+  }
+  if q.len > 6 and q.starts_with("kind(".as_bytes) and q[q.len - 1] == b')' {
+    let args_s = q[5..q.len - 1]
+    let Some(ci) = split_top_comma(args_s) else {
+      return Err("query: kind(pattern, expr) expects 2 arguments".to_string())
+    }
+    if ci >= args_s.len {
+      return Err("query: kind(pattern, expr) expects 2 arguments".to_string())
+    }
+    let pat_raw = bzl_trim_ascii(args_s[0..ci])
+    let pat = if pat_raw.len >= 2 and pat_raw[0] == b'"' and pat_raw[pat_raw.len - 1] == b'"' {
+      pat_raw[1..pat_raw.len - 1]
+    } else {
+      pat_raw
+    }
+    let inner = eval_query_rec(doc_env, qctx, &dc, &pkg_cache, args_s[ci + 1..args_s.len])?
+    let tgts = qctx.g.targets.as_slice
+    return Ok(
+      inner
+        .filter(idx => idx < tgts.len and build_glob_match(pat, tgts[idx].kind.name.as_bytes))
+        .to_vec(),
+    )
+  }
+  let lbls = expand_spec_labels(
+    doc_env,
+    &dc,
+    qctx.g.ws_root,
+    qctx.g.ws_cfg,
+    &pkg_cache,
+    qctx.cur_pkg,
+    String.from_bytes(q),
+    qctx.os_code,
+    qctx.arch_code,
+    qctx.mode_code,
+    qctx.flag_keys,
+    qctx.flag_vals,
+  )?
+  var idxs: Vec<usize> = Vec.new()
+  for lbl in lbls {
+    let key = lbl.format
+    match qctx.target_idx_map.get(key) {
+      Some(idx) => bzl_push_usize_uniq(&idxs, idx as% usize)
+      None => {
+        return Err(String { bytes: format(f"query: target not in workspace graph: {key}") })
+      }
+    }
+  }
+  Ok(idxs)
+}
+
+/// Evaluate a query expression (`deps(...)`, `rdeps(...)`, `tests(...)`, `kind(...)`, `...`,
+/// `./...`) over the workspace.
+pub fn bzl_run_query(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  mut wc: BzlWsCache,
+  ws_root: String,
+  cwd: String,
+  mut pkg_cache: Vec<BzlPackage>,
+  query_expr: String,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+) -> Result<Vec<String>, String> ! {IO, Alloc} {
+  let g = bzl_load_graph(
+    doc_env,
+    &dc,
+    &wc,
+    ws_root,
+    cwd,
+    &pkg_cache,
+    Vec.with_capacity(1).push("...".to_string()),
+    os_code,
+    arch_code,
+    mode_code,
+    flag_keys,
+    flag_vals,
+  )?
+  let tgts0 = g.targets.as_slice
+  var target_idx_map: IndexMap<String, usize> = IndexMap.with_capacity(tgts0.len)
+  for i in 0..tgts0.len {
+    let _ = target_idx_map.insert(tgts0[i].label.format, i)
+  }
+  let cur_pkg = rel_pkg_from_cwd(ws_root, cwd)
+  let qctx = QueryCtx {
+    g,
+    target_idx_map,
+    cur_pkg,
+    os_code,
+    arch_code,
+    mode_code,
+    flag_keys: flag_keys.clone(),
+    flag_vals: flag_vals.clone(),
+  }
+  let idxs = eval_query_rec(doc_env, qctx, &dc, &pkg_cache, query_expr.as_bytes)?
+  let qtgts = qctx.g.targets.as_slice
+  var labels: Vec<String> = idxs.filter(i => i < qtgts.len).map(i => qtgts[i].label.format).to_vec()
+  labels.sort()
+  Ok(labels)
+}
+
+/// Save per-target `def_digest` snapshot (`GDEF01`) so `affected` detects exact target edits inside
+/// `build.gl`.
+pub fn bzl_save_def_snapshot(snap_path: String, g: BzlGraph) ! {IO, Alloc} {
+  let tgts = g.targets.as_slice
+  var buf = format(f"GDEF01")
+  rem_put_u32(&buf, tgts.len as% u32)
+  for tgt in tgts {
+    let lbl_s = tgt.label.format
+    rem_put_bytes(&buf, lbl_s.as_bytes)
+    rem_put_digest(&buf, tgt.def_digest)
+  }
+  let _ = bzl_write_atomic(snap_path, buf, false)
+}
+
+fn load_def_snapshot(snap_path: String) -> IndexMap<String, [u8; 32]> ! {IO, Alloc} {
+  var snap: IndexMap<String, [u8; 32]> = IndexMap.new()
+  let Some(bs) = bzl_read_all_file(snap_path) else {
+    return snap
+  }
+  if bs.len < 6 or not bs.starts_with("GDEF01".as_bytes) {
+    return snap
+  }
+  var pos: usize = 6
+  let Some(cnt32) = rem_get_u32(bs, &pos) else {
+    return snap
+  }
+  let cnt = cnt32 as usize
+  if cnt > 65536 {
+    return snap
+  }
+  for _ in 0..cnt {
+    let Some(l) = rem_get_string(bs, &pos) else {
+      return snap
+    }
+    let Some(d) = rem_get_digest(bs, &pos) else {
+      return snap
+    }
+    let _ = snap.insert(l, d)
+  }
+  snap
+}
+
+/// Determine the exact set of targets in `g` affected by workspace-relative `changed_files`.
+pub fn bzl_compute_affected_indices(
+  g: BzlGraph,
+  changed_files: Vec<String>,
+  snap_path: String,
+  tests_only: bool,
+) -> Vec<usize> ! {IO, Alloc} {
+  let tgts = g.targets.as_slice
+  let n = tgts.len
+  let all_univ: Vec<usize> = (0..n).to_vec()
+  let ws_changed = changed_files.any(cf => cf.eq_str("workspace.gl") or cf.eq_str("workspace.lock"))
+  if ws_changed {
+    return if not tests_only {
+      all_univ
+    } else {
+      all_univ.filter(i => i < n and tgts[i].kind.is_test).to_vec()
+    }
+  }
+  let prev_snap = load_def_snapshot(snap_path)
+  let has_snap = not prev_snap.is_empty
+  var direct: Vec<usize> = Vec.new()
+  for cf_raw in changed_files {
+    let cf = bzl_trim_slashes(cf_raw.as_bytes)
+    let cfb = cf.as_bytes
+    let is_bf = match Path.file_name(cfb) {
+      Some(fnm) => fnm.eq("build.gl".as_bytes)
+      None => false
+    }
+    if is_bf {
+      let changed_pkg = Path.parent(cfb) ?: "".as_bytes
+      for ti in 0..n {
+        if tgts[ti].label.repo.is_empty and tgts[ti].label.pkg.as_bytes.eq(changed_pkg) {
+          if not has_snap {
+            bzl_push_usize_uniq(&direct, ti)
+          } else {
+            let ls = tgts[ti].label.format
+            match prev_snap.get(ls) {
+              None => bzl_push_usize_uniq(&direct, ti)
+              Some(old_d) => {
+                if not bzl_digest_eq(old_d, tgts[ti].def_digest) {
+                  bzl_push_usize_uniq(&direct, ti)
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      for ti in 0..n {
+        if tgts[ti].label.repo.is_empty and tgts[ti].owns_rel_file(cf) {
+          bzl_push_usize_uniq(&direct, ti)
+        }
+      }
+    }
+  }
+  let closure = bzl_transitive_rdeps(g, all_univ, direct)
+  if not tests_only {
+    closure
+  } else {
+    closure.filter(idx => idx < n and tgts[idx].kind.is_test).to_vec()
+  }
+}
+
+test "topo waves, cycle detection, deps, rdeps, and query comma splitting" {
+  assert_eq(split_top_comma("deps(//a:b), //c:d".as_bytes), Some(11 as usize))
+  assert_eq(split_top_comma("deps(//a:b)".as_bytes), None)
+  let t0 = BzlTarget {
+    label: BzlLabel.new("".to_string(), "a".to_string(), "lib".to_string()),
+    pkg_dir: "/ws/a".to_string(),
+    kind: TargetKind.GodelLib,
+    vis: TargetVisibility.Public,
+    spec: TargetSpec.Filegroup,
+    srcs: Vec.new(),
+    deps_raw: Vec.new(),
+    data_tools: Vec.new(),
+    def_digest: [0; 32],
+    dep_indices: Vec.new(),
+  }
+  let t1 = BzlTarget {
+    label: BzlLabel.new("".to_string(), "b".to_string(), "bin".to_string()),
+    pkg_dir: "/ws/b".to_string(),
+    kind: TargetKind.GodelBin,
+    vis: TargetVisibility.Private,
+    spec: TargetSpec.Filegroup,
+    srcs: Vec.new(),
+    deps_raw: Vec.new(),
+    data_tools: Vec.new(),
+    def_digest: [0; 32],
+    dep_indices: Vec.new().push(0 as usize),
+  }
+  let targets = Vec.new().push(t0.clone()).push(t1.clone())
+  let tw = compute_topo_waves(targets)
+  assert_ok(tw)
+  if let Ok((topo, waves)) = tw {
+    assert_eq(topo.len, 2 as usize)
+    assert_eq(waves.len, 2 as usize)
+  }
+  let cyc0 = { ...t0.clone(), dep_indices: Vec.new().push(1 as usize) }
+  assert_err(compute_topo_waves(Vec.new().push(cyc0).push(t1.clone())))
+  let t2 = BzlTarget {
+    label: BzlLabel.new("".to_string(), "c".to_string(), "mid".to_string()),
+    pkg_dir: "/ws/c".to_string(),
+    kind: TargetKind.GodelLib,
+    vis: TargetVisibility.Public,
+    spec: TargetSpec.Filegroup,
+    srcs: Vec.new(),
+    deps_raw: Vec.new(),
+    data_tools: Vec.new(),
+    def_digest: [0; 32],
+    dep_indices: Vec.new().push(0 as usize),
+  }
+  let t3 = BzlTarget {
+    label: BzlLabel.new("".to_string(), "d".to_string(), "top".to_string()),
+    pkg_dir: "/ws/d".to_string(),
+    kind: TargetKind.GodelBin,
+    vis: TargetVisibility.Private,
+    spec: TargetSpec.Filegroup,
+    srcs: Vec.new(),
+    deps_raw: Vec.new(),
+    data_tools: Vec.new(),
+    def_digest: [0; 32],
+    dep_indices: Vec.new().push(1 as usize).push(2 as usize),
+  }
+  let g = BzlGraph.from_vecs(
+    String.new(),
+    BzlWorkspaceCfg.empty(),
+    Vec.new().push(t0).push({ ...t1, dep_indices: Vec.new().push(0 as usize) }).push(t2).push(t3),
+    Vec.new(),
+    Vec.new(),
+    Vec.new(),
+    Vec.new(),
+  )
+  assert_eq(bzl_transitive_deps(g, Vec.new().push(3 as usize)).len, 4 as usize)
+  assert_eq(
+    bzl_transitive_rdeps(g, (0..4 as usize).to_vec(), Vec.new().push(0 as usize)).len,
+    4 as usize,
+  )
+  assert_eq(
+    bzl_transitive_rdeps(
+      g,
+      Vec.new().push(0 as usize).push(2 as usize),
+      Vec.new().push(0 as usize),
+    ).len,
+    2 as usize,
+  )
+}

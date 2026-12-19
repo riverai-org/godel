@@ -1,0 +1,1512 @@
+//! Dead-`.clone` erasure pass for Core ANF.
+//!
+//! Computes per-function borrow graphs and transitive borrow closure (`DceInfo`),
+//! runs backward word-packed `BitSet` liveness with loop-backedge fixed-point
+//! iteration, and rewrites provably dead `.clone` calls into zero-cost `RMove`s
+//! without allocating an AST copy when no site qualifies.
+module godelc.anf.pown_dce
+import std.bitset.{BitSet, SparseSet}
+import std.classes
+import std.indexmap.{IndexMap}
+import std.seq
+import std.slice.*
+import std.vec.*
+import godelc.anf.anf.{
+  AConst,
+  ALocal,
+  AeAssign,
+  AeCall,
+  AeDrop,
+  AeFixup,
+  AeIf,
+  AeJoin,
+  AeJump,
+  AeLet,
+  AeMatch,
+  AeRec,
+  AeSet,
+  AeTook,
+  AeTrap,
+  AeUnreach,
+  AeVal,
+  AkCell,
+  AkVal,
+  AnfArm,
+  AnfBind,
+  AnfExpr,
+  AnfFn,
+  AnfKind,
+  AnfProgram,
+  Arg,
+  Atom,
+  FN_FLAG_CLONE,
+  FN_FLAG_ERASABLE_CLONE,
+  GMut,
+  GOwn,
+  GVal,
+  KBool,
+  LocalDecl,
+  LocalId,
+  Param,
+  PjIndex,
+  PjRange,
+  Place,
+  Pos,
+  RArray,
+  RCall,
+  RCtor,
+  RExt,
+  RMove,
+  RPrim,
+  RRead,
+  RRepeat,
+  RStatic,
+  RStruct,
+  RTuple,
+  RUse,
+  Rvalue,
+  anf_fn_is_erasable_clone,
+  lid,
+}
+import godelc.anf.pown_state.{OP_OWNED, empty_lists, is_agg_ty, trackable_projs}
+import godelc.anf.ptypes.{holds_view}
+import godelc.front.ty.{
+  TAdt,
+  TArray,
+  TBool,
+  TBox,
+  TChar,
+  TF32,
+  TF64,
+  TInt,
+  TNever,
+  TParam,
+  TSimd,
+  TSlice,
+  TStr,
+  TTuple,
+  TUnit,
+  TVec,
+  Ty,
+  ty_text,
+}
+
+/// Packed per-local flag in `DceInfo.flags`: local has an owned type.
+pub const DCE_OWNED: u8 = 1u8
+
+/// Packed per-local flag in `DceInfo.flags`: local inherently owns its value.
+const DCE_INHERENT: u8 = 2u8
+
+/// Packed per-local flag in `DceInfo.flags`: local is an owned borrowed parameter.
+pub const DCE_READ_PARAM: u8 = 4u8
+
+/// Packed per-local flag in `DceInfo.flags`: local is an owned `mut` parameter.
+const DCE_MUT_PARAM: u8 = 8u8
+
+/// Packed per-local flag in `DceInfo.flags`: local may hold a borrowed view (`Slice`/`str`/param).
+const DCE_HOLDS_VIEW: u8 = 16u8
+
+/// Packed per-local flag in `DceInfo.flags`: local is mutated or moved from in the function body.
+pub const DCE_MUTATED: u8 = 32u8
+
+/// Precomputed per-function borrow, mutation, alias, and loop-depth summary.
+///
+/// Packs all six per-local booleans (`DCE_OWNED`..`DCE_MUTATED`) into one contiguous
+/// `flags: Vec<u8>` buffer for L1 locality and minimal heap allocation.
+pub struct DceInfo {
+  n: usize
+  flags: Vec<u8>
+  def_loop_depth: Vec<usize>
+  alias_root: Vec<LocalId?>
+  alias_place: Vec<Place?>
+  borrow_roots: Vec<Vec<LocalId>>
+  borrowed_by: Vec<Vec<LocalId>>
+  borrows_closed: bool
+}
+
+struct LiveTarget {
+  is_loop: bool
+  loop_depth: usize
+  params: Vec<LocalId>
+  live: BitSet
+}
+
+struct DceSite {
+  id: usize
+  adj: bool = false
+  y: LocalId
+  root: LocalId
+  pos: Pos? = None
+} deriving(Copy, Eq, Clone)
+
+/// Push `x` onto `xs` if not already present.
+pub fn dce_push_uniq(mut xs: Vec<LocalId>, x: LocalId) ! Alloc {
+  if not xs.contains(x) { xs.push(x) }
+}
+
+fn dce_bs_fill_all(mut s: BitSet) {
+  for i in 0usize..s.limit { s.set(i) }
+}
+
+inline fn dce_bs_union(mut dst: BitSet, src: BitSet) -> bool {
+  if dst.limit == src.limit and dst.words.len == src.words.len {
+    dst.union_with(src)
+  } else {
+    false
+  }
+}
+
+fn dce_has_erasable_clone(p: AnfProgram, e: AnfExpr) -> bool {
+  match e {
+    AeCall(_, g, xs, _, body) => {
+      anf_fn_is_erasable_clone(p, g) and xs.len == 1 or dce_has_erasable_clone(p, body)
+    }
+    AeLet(_, _, rv, _, body) => {
+      let hit = if let RCall(g, xs) = rv {
+        anf_fn_is_erasable_clone(p, g) and xs.len == 1
+      } else {
+        false
+      }
+      hit or dce_has_erasable_clone(p, body)
+    }
+    AeAssign(_, _, _, body) | AeSet(_, _, _, body) | AeDrop(_, body) | AeTook(_, _, body) |
+    AeFixup(_, body) | AeRec(_, _, _, _, body) => dce_has_erasable_clone(p, body)
+    AeIf(_, _, a, b) | AeJoin(_, _, _, a, b) => {
+      dce_has_erasable_clone(p, a) or dce_has_erasable_clone(p, b)
+    }
+    AeMatch(_, _, arms, d) => {
+      for k in 0usize..arms.len {
+        if dce_has_erasable_clone(p, arms[k].anf_body) {
+          return true
+        }
+      }
+      if let Some(ds) = d { dce_has_erasable_clone(p, ds) } else { false }
+    }
+    _ => false
+  }
+}
+
+fn dce_set_usize(mut xs: Vec<usize>, idx: usize, val: usize) {
+  if idx < xs.len { xs.set(idx, val) }
+}
+
+fn dce_add_borrow(mut bf: Vec<Vec<LocalId>>, y: LocalId, u: LocalId) ! Alloc {
+  let yi = y.raw as usize
+  if yi < bf.len and y != u { dce_push_uniq(&bf[yi], u) }
+}
+
+fn dce_add_atom_borrow(mut bf: Vec<Vec<LocalId>>, y: LocalId, a: Atom) ! Alloc {
+  if let ALocal(u) = a { dce_add_borrow(&bf, y, u) }
+}
+
+fn dce_add_args_borrow(mut bf: Vec<Vec<LocalId>>, y: LocalId, xs: Vec<Arg>) ! Alloc {
+  for arg in xs {
+    match arg {
+      GVal(a) | GOwn(a) => dce_add_atom_borrow(&bf, y, a)
+      GMut(pl) => dce_add_borrow(&bf, y, pl.root)
+    }
+  }
+}
+
+inline fn dce_has_flag(flags: Slice<u8>, l: LocalId, mask: u8) -> bool {
+  let i = l.raw as usize
+  i < flags.len and (flags[i] & mask) != 0u8
+}
+
+inline fn dce_set_flag(mut flags: Vec<u8>, l: LocalId, mask: u8) {
+  let i = l.raw as usize
+  if i < flags.len {
+    flags[i] = flags[i] | mask
+  }
+}
+
+fn dce_mark_mut_args(mut flags: Vec<u8>, xs: Vec<Arg>) {
+  for arg in xs {
+    if let GMut(pl) = arg { dce_set_flag(&flags, pl.root, DCE_MUTATED) }
+  }
+}
+
+fn dce_add_mut_arg_borrows(flags: Slice<u8>, mut bf: Vec<Vec<LocalId>>, xs: Vec<Arg>) ! Alloc {
+  for arg in xs {
+    if let GMut(q) = arg {
+      if dce_has_flag(flags, q.root, DCE_HOLDS_VIEW) { dce_add_args_borrow(&bf, q.root, xs) }
+    }
+  }
+}
+
+fn dce_ty_has_str_or_param(t: Ty) -> bool {
+  match t {
+    TStr | TParam(_) => true
+    TVec(e) | TBox(e) | TArray(e, _) | TSlice(e) => dce_ty_has_str_or_param(e)
+    TTuple(ts) => {
+      for i in 0usize..ts.len {
+        if dce_ty_has_str_or_param(ts[i]) {
+          return true
+        }
+      }
+      false
+    }
+    TAdt(_, args) => {
+      for i in 0usize..args.len {
+        if dce_ty_has_str_or_param(args[i]) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn dce_holds_view_fast(p: AnfProgram, t: Ty) -> bool ! Alloc {
+  match t {
+    TInt(_) | TBool | TUnit | TChar | TF32 | TF64 | TNever | TSimd(_, _) => false
+    TSlice(_) | TStr | TParam(_) => true
+    _ => holds_view(p, t) or dce_ty_has_str_or_param(t)
+  }
+}
+
+struct DceCollector {
+  flags: Vec<u8>
+  def_ld: Vec<usize>
+  alias_root: Vec<LocalId?>
+  alias_place: Vec<Place?>
+  need_alias_place: bool
+  bf: Vec<Vec<LocalId>>
+  jparams: Vec<Vec<LocalId>>
+}
+
+impl DceCollector {
+  fn collect_rv(mut self, f: AnfFn, x: LocalId, is_val: bool, rv: Rvalue) ! Alloc {
+    let xo = dce_has_flag(self.flags, x, DCE_OWNED)
+    let xhv = dce_has_flag(self.flags, x, DCE_HOLDS_VIEW)
+    let xi = x.raw as usize
+    let xagg = xi < f.locals.len and is_agg_ty(f.locals[xi].ty)
+    match rv {
+      RUse(a) => {
+        if let ALocal(u) = a {
+          if xo or xhv or xagg { dce_add_borrow(&self.bf, x, u) }
+          if is_val and xi < self.alias_root.len {
+            self.alias_root[xi] = Some(u)
+          }
+          if is_val and self.need_alias_place and xi < self.alias_place.len {
+            self.alias_place[xi] = Some(Place { root: u, projs: Vec.new() })
+          }
+        } else if xo {
+          dce_set_flag(&self.flags, x, DCE_INHERENT)
+        }
+      }
+      RRead(pl) => {
+        if xo or xhv or pl.projs.len == 0usize and xagg { dce_add_borrow(&self.bf, x, pl.root) }
+        if is_val and pl.projs.len == 0usize and xi < self.alias_root.len {
+          self.alias_root[xi] = Some(pl.root)
+        }
+        if is_val and
+          self.need_alias_place and trackable_projs(pl.projs) and xi < self.alias_place.len {
+          self.alias_place[xi] = Some(pl.clone())
+        }
+      }
+      RMove(pl) => {
+        if xo { dce_set_flag(&self.flags, x, DCE_INHERENT) }
+        if xhv or pl.projs.len == 0usize and xagg { dce_add_borrow(&self.bf, x, pl.root) }
+        if not xo and
+          is_val and
+            self.need_alias_place and trackable_projs(pl.projs) and xi < self.alias_place.len {
+          self.alias_place[xi] = Some(pl.clone())
+        }
+        dce_set_flag(&self.flags, pl.root, DCE_MUTATED)
+      }
+      RStatic(_) => if xo { dce_set_flag(&self.flags, x, DCE_INHERENT) }
+      RRepeat(a, _) => {
+        if xo { dce_set_flag(&self.flags, x, DCE_INHERENT) }
+        if xhv { dce_add_atom_borrow(&self.bf, x, a) }
+      }
+      RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => {
+        if xo { dce_set_flag(&self.flags, x, DCE_INHERENT) }
+        if xhv {
+          for a in xs { dce_add_atom_borrow(&self.bf, x, a) }
+        }
+      }
+      RPrim(_, xs) | RExt(_, xs) | RCall(_, xs) => {
+        if xo { dce_set_flag(&self.flags, x, DCE_INHERENT) }
+        dce_mark_mut_args(&self.flags, xs)
+        if xhv { dce_add_args_borrow(&self.bf, x, xs) }
+        dce_add_mut_arg_borrows(self.flags, &self.bf, xs)
+      }
+    }
+  }
+
+  fn collect_expr(mut self, f: AnfFn, e: AnfExpr, ldepth: usize) ! Alloc {
+    match e {
+      AeLet(x, AkCell, RUse(a), _, body) => {
+        dce_set_usize(&self.def_ld, x.raw as usize, ldepth)
+        if dce_has_flag(self.flags, x, DCE_OWNED) { dce_set_flag(&self.flags, x, DCE_INHERENT) }
+        if dce_has_flag(self.flags, x, DCE_HOLDS_VIEW) { dce_add_atom_borrow(&self.bf, x, a) }
+        self.collect_expr(f, body, ldepth)
+      }
+      AeLet(x, ak, rv, _, body) => {
+        dce_set_usize(&self.def_ld, x.raw as usize, ldepth)
+        self.collect_rv(f, x, ak is AkVal, rv)
+        self.collect_expr(f, body, ldepth)
+      }
+      AeCall(x, _, xs, _, body) => {
+        dce_set_usize(&self.def_ld, x.raw as usize, ldepth)
+        if dce_has_flag(self.flags, x, DCE_OWNED) { dce_set_flag(&self.flags, x, DCE_INHERENT) }
+        dce_mark_mut_args(&self.flags, xs)
+        if dce_has_flag(self.flags, x, DCE_HOLDS_VIEW) { dce_add_args_borrow(&self.bf, x, xs) }
+        dce_add_mut_arg_borrows(self.flags, &self.bf, xs)
+        self.collect_expr(f, body, ldepth)
+      }
+      AeAssign(r, a, _, body) => {
+        dce_set_flag(&self.flags, r, DCE_MUTATED)
+        if dce_has_flag(self.flags, r, DCE_HOLDS_VIEW) { dce_add_atom_borrow(&self.bf, r, a) }
+        self.collect_expr(f, body, ldepth)
+      }
+      AeSet(pl, a, _, body) => {
+        dce_set_flag(&self.flags, pl.root, DCE_MUTATED)
+        if dce_has_flag(self.flags, pl.root, DCE_HOLDS_VIEW) {
+          dce_add_atom_borrow(&self.bf, pl.root, a)
+        }
+        self.collect_expr(f, body, ldepth)
+      }
+      AeDrop(_, body) | AeTook(_, _, body) | AeFixup(_, body) => self.collect_expr(f, body, ldepth)
+      AeIf(_, _, a, b) => {
+        self.collect_expr(f, a, ldepth)
+        self.collect_expr(f, b, ldepth)
+      }
+      AeMatch(s, _, arms, d) => {
+        for k in 0usize..arms.len {
+          for bl in arms[k].anf_binds {
+            dce_set_usize(&self.def_ld, bl.raw as usize, ldepth)
+            if dce_has_flag(self.flags, bl, DCE_OWNED | DCE_HOLDS_VIEW) {
+              dce_add_atom_borrow(&self.bf, bl, s)
+            }
+          }
+          self.collect_expr(f, arms[k].anf_body, ldepth)
+        }
+        if let Some(ds) = d { self.collect_expr(f, ds, ldepth) }
+      }
+      AeJoin(_, ps, _, jb, b) => {
+        var plids: Vec<LocalId> = Vec.with_capacity(ps.len)
+        for p_bind in ps {
+          let pl = lid(p_bind.local_id)
+          dce_set_usize(&self.def_ld, pl.raw as usize, ldepth)
+          plids.push(pl)
+        }
+        self.jparams.push(plids)
+        self.collect_expr(f, b, ldepth)
+        let _ = self.jparams.pop()
+        self.collect_expr(f, jb, ldepth)
+      }
+      AeRec(_, ps, inits, _, b) => {
+        let ld2 = ldepth +% 1usize
+        var plids: Vec<LocalId> = Vec.with_capacity(ps.len)
+        for i in 0usize..ps.len {
+          let pl = lid(ps[i].local_id)
+          dce_set_usize(&self.def_ld, pl.raw as usize, ld2)
+          plids.push(pl)
+          if i < inits.len and dce_has_flag(self.flags, pl, DCE_OWNED | DCE_HOLDS_VIEW) {
+            dce_add_atom_borrow(&self.bf, pl, inits[i])
+          }
+        }
+        self.jparams.push(plids)
+        self.collect_expr(f, b, ld2)
+        let _ = self.jparams.pop()
+      }
+      AeJump(j, xs, fall, _) => {
+        if not fall and j < self.jparams.len {
+          let tgt = self.jparams[self.jparams.len - 1 - j]
+          let lim = if xs.len < tgt.len { xs.len } else { tgt.len }
+          for k in 0usize..lim {
+            if dce_has_flag(self.flags, tgt[k], DCE_OWNED | DCE_HOLDS_VIEW) {
+              dce_add_atom_borrow(&self.bf, tgt[k], xs[k])
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+fn dce_close_one(
+  bf: Vec<Vec<LocalId>>,
+  i: usize,
+  cap: usize,
+  mut vis: SparseSet,
+  mut stack: Vec<usize>,
+  mut rev: Vec<Vec<LocalId>>,
+) -> (Vec<LocalId>, bool) ! Alloc {
+  vis.clear()
+  stack.clear()
+  var complete = true
+  for u in bf[i] {
+    let uj = u.raw as usize
+    if uj < cap {
+      if vis.insert(uj) { stack.push(uj) }
+    } else {
+      complete = false
+    }
+  }
+  var steps_left = cap
+  while stack.len > 0 and steps_left > 0
+      decreases steps_left {
+    steps_left = steps_left - 1
+    if let Some(ui) = stack.pop() {
+      if ui < bf.len {
+        for w in bf[ui] {
+          let wi = w.raw as usize
+          if wi < cap {
+            if vis.insert(wi) { stack.push(wi) }
+          } else {
+            complete = false
+          }
+        }
+      }
+    }
+  }
+  if not stack.is_empty {
+    complete = false
+  }
+  let sl = vis.as_slice()
+  var reach: Vec<LocalId> = Vec.with_capacity(sl.len)
+  let li = lid(i as u32)
+  for u in sl {
+    reach.push(lid(u))
+    let ui = u as usize
+    if ui < rev.len { rev[ui].push(li) }
+  }
+  (reach, complete)
+}
+
+fn dce_close_borrows(
+  bf: Vec<Vec<LocalId>>,
+  n: usize,
+) -> (Vec<Vec<LocalId>>, Vec<Vec<LocalId>>, bool) ! Alloc {
+  if not bf.any(xs => xs.len > 0usize) {
+    return (Vec.new(), Vec.new(), true)
+  }
+  if n > 4294967295usize {
+    return (Vec.new(), Vec.new(), false)
+  }
+  var out: Vec<Vec<LocalId>> = Vec.with_capacity(n)
+  var rev = empty_lists(n)
+  var vis = SparseSet.new(n)
+  var stack: Vec<usize> = Vec.new()
+  var complete = true
+  if bf.len > n {
+    for i in n..bf.len {
+      if bf[i].len > 0usize {
+        complete = false
+      }
+    }
+  }
+  for i in 0usize..n {
+    if i >= bf.len or bf[i].len == 0usize {
+      out.push(Vec.new())
+    } else {
+      let (reach, ok) = dce_close_one(bf, i, n, &vis, &stack, &rev)
+      if not ok {
+        complete = false
+      }
+      out.push(reach)
+    }
+  }
+  (out, rev, complete)
+}
+
+impl DceInfo {
+  /// True iff bit `mask` is set for local index `i`.
+  pub inline fn has_flag_i(self, i: usize, mask: u8) -> bool {
+    i < self.flags.len and (self.flags[i] & mask) != 0u8
+  }
+
+  /// True iff bit `mask` is set for local `l`.
+  pub inline fn has_flag(self, l: LocalId, mask: u8) -> bool = self.has_flag_i(l.raw as usize, mask)
+
+  /// Build the borrow-graph, alias, mutation, and loop-depth summary for function `f`.
+  pub fn build(
+    p: AnfProgram,
+    f: AnfFn,
+    owned_flags: Slice<u8>,
+    need_alias_place: bool,
+  ) -> DceInfo ! Alloc {
+    let n: usize = if f.locals.len <= 4294967295usize { f.locals.len } else { 4294967295usize }
+    var flags: Vec<u8> = Vec.with_capacity(n)
+    for i in 0usize..n {
+      let own_bit: u8 = if i < owned_flags.len and (owned_flags[i] & OP_OWNED) != 0u8 {
+        DCE_OWNED
+      } else {
+        0u8
+      }
+      let hv_bit: u8 = if dce_holds_view_fast(p, f.locals[i].ty) { DCE_HOLDS_VIEW } else { 0u8 }
+      flags.push(own_bit | hv_bit)
+    }
+    for pr in f.params {
+      if dce_has_flag(flags, pr.l, DCE_OWNED) {
+        if pr.mode == 0u8 {
+          dce_set_flag(&flags, pr.l, DCE_READ_PARAM)
+        } else if pr.mode == 2u8 {
+          dce_set_flag(&flags, pr.l, DCE_INHERENT)
+        } else {
+          dce_set_flag(&flags, pr.l, DCE_MUT_PARAM)
+        }
+      }
+    }
+    var alias_root: Vec<LocalId?> = Vec.with_capacity(n)
+    for _ in 0usize..n { alias_root.push(None) }
+    var alias_place: Vec<Place?> = if need_alias_place { Vec.with_capacity(n) } else { Vec.new() }
+    if need_alias_place {
+      for _ in 0usize..n { alias_place.push(None) }
+    }
+    var col = DceCollector {
+      flags,
+      def_ld: Vec.filled(n, 0usize),
+      alias_root,
+      alias_place,
+      need_alias_place,
+      bf: empty_lists(n),
+      jparams: Vec.new(),
+    }
+    col.collect_expr(f, f.body, 0usize)
+    let (borrow_roots, borrowed_by, closed) = dce_close_borrows(col.bf, n)
+    let borrows_closed = f.locals.len <= 4294967295usize and closed
+    DceInfo {
+      n,
+      flags: col.flags,
+      def_loop_depth: col.def_ld,
+      alias_root: col.alias_root,
+      alias_place: col.alias_place,
+      borrow_roots,
+      borrowed_by,
+      borrows_closed,
+    }
+  }
+
+  fn mark_live(self, mut live: BitSet, l: LocalId) {
+    let li = l.raw as usize
+    if li < live.limit {
+      live.set(li)
+      if li < self.borrow_roots.len {
+        for b in self.borrow_roots[li] {
+          let bi = b.raw as usize
+          if bi < live.limit { live.set(bi) }
+        }
+      }
+    }
+  }
+
+  fn mark_atom(self, mut live: BitSet, a: Atom) {
+    if let ALocal(l) = a { self.mark_live(&live, l) }
+  }
+
+  fn mark_atoms(self, mut live: BitSet, xs: Vec<Atom>) {
+    for a in xs { self.mark_atom(&live, a) }
+  }
+
+  fn mark_place(self, mut live: BitSet, pl: Place) {
+    self.mark_live(&live, pl.root)
+    for pj in pl.projs {
+      match pj {
+        PjIndex(a) => self.mark_atom(&live, a)
+        PjRange(a, b) => {
+          self.mark_atom(&live, a)
+          self.mark_atom(&live, b)
+        }
+        _ => ()
+      }
+    }
+  }
+
+  fn mark_args(self, mut live: BitSet, xs: Vec<Arg>) {
+    for arg in xs {
+      match arg {
+        GVal(a) | GOwn(a) => self.mark_atom(&live, a)
+        GMut(pl) => self.mark_place(&live, pl)
+      }
+    }
+  }
+
+  /// Mark every local referenced by rvalue `rv` as live in `live`.
+  pub fn mark_rv(self, mut live: BitSet, rv: Rvalue) {
+    match rv {
+      RUse(a) | RRepeat(a, _) => self.mark_atom(&live, a)
+      RRead(pl) | RMove(pl) => self.mark_place(&live, pl)
+      RPrim(_, xs) | RCall(_, xs) | RExt(_, xs) => self.mark_args(&live, xs)
+      RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => self.mark_atoms(&live, xs)
+      RStatic(_) => ()
+    }
+  }
+
+  fn has_live_borrower(self, live: BitSet, r: LocalId) -> bool {
+    let ri = r.raw as usize
+    ri < self.borrowed_by.len and
+      self.borrowed_by[ri].any(w => w != r and live.test(w.raw as usize))
+  }
+
+  fn kill(self, mut live: BitSet, x: LocalId) {
+    let xi = x.raw as usize
+    if xi < live.limit and not self.has_live_borrower(live, x) { live.clear_bit(xi) }
+  }
+
+  fn unmutated_root(self, start: LocalId) -> LocalId {
+    var cur = start
+    var steps: usize = if self.n < 1000000usize { self.n + 1usize } else { 1000000usize }
+    while steps > 0
+        decreases steps {
+      steps = steps - 1
+      let ci = cur.raw as usize
+      if ci >= self.alias_root.len {
+        return cur
+      }
+      let Some(nxt) = self.alias_root[ci] else {
+        return cur
+      }
+      if nxt != cur and not self.has_flag(nxt, DCE_MUTATED) {
+        cur = nxt
+      } else {
+        return cur
+      }
+    }
+    cur
+  }
+
+  fn can_move_root(self, f: AnfFn, r: LocalId, y: LocalId, live_after: BitSet) -> bool ! Alloc {
+    if r == y or not self.has_flag(r, DCE_OWNED) or not self.has_flag(y, DCE_OWNED) {
+      return false
+    }
+    if not self.has_flag(r, DCE_INHERENT) or self.has_flag(r, DCE_READ_PARAM | DCE_MUT_PARAM) {
+      return false
+    }
+    if live_after.test(r.raw as usize) {
+      return false
+    }
+    let ri = r.raw as usize
+    let yi = y.raw as usize
+    if ri >= f.locals.len or yi >= f.locals.len {
+      return false
+    }
+    ty_text(Vec.new(), f.locals[ri].ty).eq(ty_text(Vec.new(), f.locals[yi].ty))
+  }
+}
+
+fn dce_bind_lids(ps: Vec<AnfBind>) -> Vec<LocalId> ! Alloc = ps.map(b => lid(b.local_id)).to_vec()
+
+fn dce_clone_arg_local(p: AnfProgram, g: usize, xs: Vec<Arg>) -> LocalId? {
+  if anf_fn_is_erasable_clone(p, g) and xs.len == 1 {
+    if let GVal(ALocal(l)) = xs[0] { Some(l) } else { None }
+  } else {
+    None
+  }
+}
+
+fn dce_find_site(sites: Vec<DceSite>, id: usize) -> usize? {
+  for i in 0usize..sites.len {
+    if sites[i].id == id {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn dce_live_jump(
+  info: DceInfo,
+  targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  j: usize,
+  xs: Vec<Atom>,
+  fall: bool,
+) {
+  live.clear()
+  if j < targets.len {
+    let fi = targets.len - 1 - j
+    let _ = dce_bs_union(&live, targets[fi].live)
+    if targets[fi].is_loop {
+      let tld = targets[fi].loop_depth
+      for i in 0usize..info.n {
+        if info.has_flag_i(i, DCE_OWNED) and
+          i < info.def_loop_depth.len and info.def_loop_depth[i] < tld {
+          info.mark_live(&live, lid(i as u32))
+        }
+      }
+      if not fall {
+        for p_lid in targets[fi].params { info.kill(&live, p_lid) }
+      }
+    }
+  }
+  if not fall { info.mark_atoms(&live, xs) }
+}
+
+fn dce_live_expr(
+  info: DceInfo,
+  mut targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  e: AnfExpr,
+  ldepth: usize,
+) ! Alloc
+  requires info.n <= 4294967295
+  decreases (e.size, 0)
+{
+  match e {
+    AeVal(a, _) => {
+      live.clear()
+      info.mark_atom(&live, a)
+    }
+    AeLet(x, _, rv, _, body) => {
+      let _ = dce_live_expr(info, &targets, &live, body, ldepth)
+      info.kill(&live, x)
+      info.mark_rv(&live, rv)
+    }
+    AeCall(x, _, xs, _, body) => {
+      let _ = dce_live_expr(info, &targets, &live, body, ldepth)
+      info.kill(&live, x)
+      info.mark_args(&live, xs)
+    }
+    AeAssign(r, a, _, body) => {
+      let _ = dce_live_expr(info, &targets, &live, body, ldepth)
+      info.kill(&live, r)
+      info.mark_atom(&live, a)
+    }
+    AeSet(pl, a, _, body) => {
+      let _ = dce_live_expr(info, &targets, &live, body, ldepth)
+      info.mark_place(&live, pl)
+      info.mark_atom(&live, a)
+    }
+    AeDrop(pl, body) => {
+      let _ = dce_live_expr(info, &targets, &live, body, ldepth)
+      info.mark_place(&live, pl)
+    }
+    AeTook(r, _, body) => {
+      let _ = dce_live_expr(info, &targets, &live, body, ldepth)
+      info.mark_live(&live, r)
+    }
+    AeFixup(_, body) => {
+      let _ = dce_live_expr(info, &targets, &live, body, ldepth)
+    }
+    AeIf(c, _, a, b) => {
+      let _ = dce_live_if(info, &targets, &live, c, a, b, ldepth)
+    }
+    AeMatch(s, _, arms, d) => {
+      let _ = dce_live_match(info, &targets, &live, s, arms, d, ldepth)
+    }
+    AeJoin(_, ps, _, jb, b) => {
+      let _ = dce_live_join(info, &targets, &live, ps, jb, b, ldepth)
+    }
+    AeRec(_, ps, inits, _, b) => {
+      let _ = dce_live_rec(info, &targets, &live, ps, inits, b, ldepth)
+    }
+    AeJump(j, xs, fall, _) => dce_live_jump(info, targets, &live, j, xs, fall)
+    AeUnreach | AeTrap(_, _) => live.clear()
+  }
+}
+
+fn dce_live_if(
+  info: DceInfo,
+  mut targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  c: Atom,
+  a: AnfExpr,
+  b: AnfExpr,
+  ldepth: usize,
+) ! Alloc
+  requires info.n <= 4294967295
+  decreases (a.size + b.size, 1)
+{
+  let _ = dce_live_expr(info, &targets, &live, a, ldepth)
+  var lb = BitSet.new(info.n)
+  let _ = dce_live_expr(info, &targets, &lb, b, ldepth)
+  let _ = dce_bs_union(&live, lb)
+  info.mark_atom(&live, c)
+}
+
+fn dce_live_match(
+  info: DceInfo,
+  mut targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  s: Atom,
+  arms: Vec<AnfArm>,
+  d: AnfExpr?,
+  ldepth: usize,
+) ! Alloc
+  requires info.n <= 4294967295
+  decreases (arms.size + d.size, 1)
+{
+  live.clear()
+  var al = BitSet.new(info.n)
+  for k in 0usize..arms.len {
+    let _ = dce_live_expr(info, &targets, &al, arms[k].anf_body, ldepth)
+    for bl in arms[k].anf_binds { info.kill(&al, bl) }
+    let _ = dce_bs_union(&live, al)
+  }
+  if let Some(ds) = d {
+    let _ = dce_live_expr(info, &targets, &al, ds, ldepth)
+    let _ = dce_bs_union(&live, al)
+  }
+  info.mark_atom(&live, s)
+}
+
+fn dce_live_join(
+  info: DceInfo,
+  mut targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  ps: Vec<AnfBind>,
+  jb: AnfExpr,
+  b: AnfExpr,
+  ldepth: usize,
+) ! Alloc
+  requires info.n <= 4294967295
+  decreases (jb.size + b.size, 1)
+{
+  var jlive = BitSet.new(info.n)
+  let _ = dce_live_expr(info, &targets, &jlive, jb, ldepth)
+  let plids = dce_bind_lids(ps)
+  for p_lid in plids { info.kill(&jlive, p_lid) }
+  targets.push(LiveTarget { is_loop: false, loop_depth: ldepth, params: plids, live: jlive })
+  let _ = dce_live_expr(info, &targets, &live, b, ldepth)
+  let _ = targets.pop()
+}
+
+fn dce_live_rec(
+  info: DceInfo,
+  mut targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  ps: Vec<AnfBind>,
+  inits: Vec<Atom>,
+  b: AnfExpr,
+  ldepth: usize,
+) ! Alloc
+  requires info.n <= 4294967295
+  decreases (b.size, 1)
+{
+  let ld2 = ldepth +% 1usize
+  let ti = targets.len
+  targets.push(LiveTarget {
+    is_loop: true,
+    loop_depth: ld2,
+    params: dce_bind_lids(ps),
+    live: BitSet.new(info.n),
+  })
+  var bl = BitSet.new(info.n)
+  var rounds_left: usize = info.n + 1usize
+  var changed = true
+  while changed and rounds_left > 0
+      decreases rounds_left {
+    rounds_left = rounds_left - 1
+    let _ = dce_live_expr(info, &targets, &bl, b, ld2)
+    changed = if ti < targets.len { dce_bs_union(&targets[ti].live, bl) } else { false }
+  }
+  live.clear()
+  if let Some(tgt) = targets.pop() {
+    let _ = dce_bs_union(&live, tgt.live)
+    if changed { dce_bs_fill_all(&live) }
+    for p_lid in tgt.params { info.kill(&live, p_lid) }
+  } else if changed {
+    dce_bs_fill_all(&live)
+  }
+  info.mark_atoms(&live, inits)
+}
+
+fn dce_try_erase_call(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  mut live: BitSet,
+  mut sites: Vec<DceSite>,
+  id: usize,
+  y: LocalId,
+  g: usize,
+  xs: Vec<Arg>,
+) -> bool ! Alloc {
+  let Some(arg_l) = dce_clone_arg_local(p, g, xs) else {
+    return false
+  }
+  let r = info.unmutated_root(arg_l)
+  if not live.test(arg_l.raw as usize) and info.can_move_root(f, r, y, live) {
+    sites.push(DceSite { id, y, root: r, .. })
+    info.kill(&live, y)
+    info.mark_live(&live, r)
+    true
+  } else {
+    false
+  }
+}
+
+fn dce_find_sites(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  mut targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  mut sites: Vec<DceSite>,
+  mut nid: usize,
+  e: AnfExpr,
+  ldepth: usize,
+) ! Alloc
+  requires info.n <= 4294967295
+  decreases (e.size, 0)
+{
+  match e {
+    AeVal(a, _) => {
+      live.clear()
+      info.mark_atom(&live, a)
+    }
+    AeLet(x, k, rv, _, body) => {
+      let id = nid
+      nid = nid +% 1usize
+      if dce_try_adj_site(p, f, info, &targets, &live, &sites, &nid, id, x, k, rv, body, ldepth) {
+        return
+      }
+      let _ = dce_find_sites(p, f, info, &targets, &live, &sites, &nid, body, ldepth)
+      let erased = if k is AkVal {
+        if let RCall(g, xs) = rv {
+          dce_try_erase_call(p, f, info, &live, &sites, id, x, g, xs)
+        } else {
+          false
+        }
+      } else {
+        false
+      }
+      if not erased {
+        info.kill(&live, x)
+        info.mark_rv(&live, rv)
+      }
+    }
+    AeCall(y, g, xs, _, body) => {
+      let id = nid
+      nid = nid +% 1usize
+      let _ = dce_find_sites(p, f, info, &targets, &live, &sites, &nid, body, ldepth)
+      if not dce_try_erase_call(p, f, info, &live, &sites, id, y, g, xs) {
+        info.kill(&live, y)
+        info.mark_args(&live, xs)
+      }
+    }
+    AeAssign(r, a, _, body) => {
+      let _ = dce_find_sites(p, f, info, &targets, &live, &sites, &nid, body, ldepth)
+      info.kill(&live, r)
+      info.mark_atom(&live, a)
+    }
+    AeSet(pl, a, _, body) => {
+      let _ = dce_find_sites(p, f, info, &targets, &live, &sites, &nid, body, ldepth)
+      info.mark_place(&live, pl)
+      info.mark_atom(&live, a)
+    }
+    AeDrop(pl, body) => {
+      let _ = dce_find_sites(p, f, info, &targets, &live, &sites, &nid, body, ldepth)
+      info.mark_place(&live, pl)
+    }
+    AeTook(r, _, body) => {
+      let _ = dce_find_sites(p, f, info, &targets, &live, &sites, &nid, body, ldepth)
+      info.mark_live(&live, r)
+    }
+    AeFixup(_, body) => {
+      let _ = dce_find_sites(p, f, info, &targets, &live, &sites, &nid, body, ldepth)
+    }
+    AeIf(c, _, a, b) => {
+      let _ = dce_find_if(p, f, info, &targets, &live, &sites, &nid, c, a, b, ldepth)
+    }
+    AeMatch(s, _, arms, d) => {
+      let _ = dce_find_match(p, f, info, &targets, &live, &sites, &nid, s, arms, d, ldepth)
+    }
+    AeJoin(_, ps, _, jb, b) => {
+      let _ = dce_find_join(p, f, info, &targets, &live, &sites, &nid, ps, jb, b, ldepth)
+    }
+    AeRec(_, ps, inits, _, b) => {
+      let _ = dce_find_rec(p, f, info, &targets, &live, &sites, &nid, ps, inits, b, ldepth)
+    }
+    AeJump(j, xs, fall, _) => dce_live_jump(info, targets, &live, j, xs, fall)
+    AeUnreach | AeTrap(_, _) => live.clear()
+  }
+}
+
+fn dce_check_adj_call(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  mut targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  mut sites: Vec<DceSite>,
+  mut nid: usize,
+  id: usize,
+  t0: LocalId,
+  pl: Place,
+  y: LocalId,
+  g: usize,
+  xs: Vec<Arg>,
+  pos1: Pos?,
+  cont: AnfExpr,
+  ldepth: usize,
+) -> bool ! Alloc
+  requires info.n <= 4294967295
+  decreases (cont.size, 1)
+{
+  let Some(arg_l) = dce_clone_arg_local(p, g, xs) else {
+    return false
+  }
+  if arg_l != t0 {
+    return false
+  }
+  nid = nid +% 1
+  let _ = dce_find_sites(p, f, info, &targets, &live, &sites, &nid, cont, ldepth)
+  if not live.test(t0.raw as usize) and info.can_move_root(f, pl.root, y, live) {
+    sites.push(DceSite { id, adj: true, y, root: pl.root, pos: pos1 })
+    info.kill(&live, y)
+    info.mark_live(&live, pl.root)
+    return true
+  }
+  info.kill(&live, y)
+  info.mark_args(&live, xs)
+  info.kill(&live, t0)
+  info.mark_place(&live, pl)
+  true
+}
+
+fn dce_try_adj_site(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  mut targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  mut sites: Vec<DceSite>,
+  mut nid: usize,
+  id: usize,
+  t0: LocalId,
+  k: AnfKind,
+  rv: Rvalue,
+  body: AnfExpr,
+  ldepth: usize,
+) -> bool ! Alloc
+  requires info.n <= 4294967295
+  decreases (body.size, 2)
+{
+  if not k is AkVal {
+    return false
+  }
+  let RRead(pl) = rv else {
+    return false
+  }
+  if pl.projs.len != 0usize {
+    return false
+  }
+  match body {
+    AeCall(y, g, xs, pos1, cont) => {
+      let r = dce_check_adj_call(
+        p,
+        f,
+        info,
+        &targets,
+        &live,
+        &sites,
+        &nid,
+        id,
+        t0,
+        pl,
+        y,
+        g,
+        xs,
+        pos1,
+        cont,
+        ldepth,
+      )
+      r
+    }
+    AeLet(y, AkVal, RCall(g, xs), pos1, cont) => {
+      let r = dce_check_adj_call(
+        p,
+        f,
+        info,
+        &targets,
+        &live,
+        &sites,
+        &nid,
+        id,
+        t0,
+        pl,
+        y,
+        g,
+        xs,
+        pos1,
+        cont,
+        ldepth,
+      )
+      r
+    }
+    _ => false
+  }
+}
+
+fn dce_find_if(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  mut targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  mut sites: Vec<DceSite>,
+  mut nid: usize,
+  c: Atom,
+  a: AnfExpr,
+  b: AnfExpr,
+  ldepth: usize,
+) ! Alloc
+  requires info.n <= 4294967295
+  decreases (a.size + b.size, 1)
+{
+  let _ = dce_find_sites(p, f, info, &targets, &live, &sites, &nid, a, ldepth)
+  var lb = BitSet.new(info.n)
+  let _ = dce_find_sites(p, f, info, &targets, &lb, &sites, &nid, b, ldepth)
+  let _ = dce_bs_union(&live, lb)
+  info.mark_atom(&live, c)
+}
+
+fn dce_find_match(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  mut targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  mut sites: Vec<DceSite>,
+  mut nid: usize,
+  s: Atom,
+  arms: Vec<AnfArm>,
+  d: AnfExpr?,
+  ldepth: usize,
+) ! Alloc
+  requires info.n <= 4294967295
+  decreases (arms.size + d.size, 1)
+{
+  live.clear()
+  var al = BitSet.new(info.n)
+  for k in 0usize..arms.len {
+    let _ = dce_find_sites(p, f, info, &targets, &al, &sites, &nid, arms[k].anf_body, ldepth)
+    for bl in arms[k].anf_binds { info.kill(&al, bl) }
+    let _ = dce_bs_union(&live, al)
+  }
+  if let Some(ds) = d {
+    let _ = dce_find_sites(p, f, info, &targets, &al, &sites, &nid, ds, ldepth)
+    let _ = dce_bs_union(&live, al)
+  }
+  info.mark_atom(&live, s)
+}
+
+fn dce_find_join(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  mut targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  mut sites: Vec<DceSite>,
+  mut nid: usize,
+  ps: Vec<AnfBind>,
+  jb: AnfExpr,
+  b: AnfExpr,
+  ldepth: usize,
+) ! Alloc
+  requires info.n <= 4294967295
+  decreases (jb.size + b.size, 1)
+{
+  var jlive = BitSet.new(info.n)
+  let _ = dce_find_sites(p, f, info, &targets, &jlive, &sites, &nid, jb, ldepth)
+  let plids = dce_bind_lids(ps)
+  for p_lid in plids { info.kill(&jlive, p_lid) }
+  targets.push(LiveTarget { is_loop: false, loop_depth: ldepth, params: plids, live: jlive })
+  let _ = dce_find_sites(p, f, info, &targets, &live, &sites, &nid, b, ldepth)
+  let _ = targets.pop()
+}
+
+fn dce_find_rec(
+  p: AnfProgram,
+  f: AnfFn,
+  info: DceInfo,
+  mut targets: Vec<LiveTarget>,
+  mut live: BitSet,
+  mut sites: Vec<DceSite>,
+  mut nid: usize,
+  ps: Vec<AnfBind>,
+  inits: Vec<Atom>,
+  b: AnfExpr,
+  ldepth: usize,
+) ! Alloc
+  requires info.n <= 4294967295
+  decreases (b.size, 1)
+{
+  let ld2 = ldepth +% 1usize
+  let ti = targets.len
+  targets.push(LiveTarget {
+    is_loop: true,
+    loop_depth: ld2,
+    params: dce_bind_lids(ps),
+    live: BitSet.new(info.n),
+  })
+  var bl = BitSet.new(info.n)
+  var rounds_left: usize = info.n + 1usize
+  var changed = true
+  while changed and rounds_left > 0
+      decreases rounds_left {
+    rounds_left = rounds_left - 1
+    let _ = dce_live_expr(info, &targets, &bl, b, ld2)
+    changed = if ti < targets.len { dce_bs_union(&targets[ti].live, bl) } else { false }
+  }
+  if changed and ti < targets.len { dce_bs_fill_all(&targets[ti].live) }
+  let _ = dce_find_sites(p, f, info, &targets, &live, &sites, &nid, b, ld2)
+  if let Some(tgt) = targets.pop() {
+    for p_lid in tgt.params { info.kill(&live, p_lid) }
+  }
+  info.mark_atoms(&live, inits)
+}
+
+fn dce_apply_sites(own e: AnfExpr, sites: Vec<DceSite>, mut nid: usize) -> AnfExpr ! Alloc
+  decreases (e.size, 0)
+{
+  match e {
+    AeLet(x, k, rv, pos, body) => {
+      let id = nid
+      nid = nid +% 1usize
+      if let Some(si) = dce_find_site(sites, id) {
+        if si < sites.len and sites[si].adj {
+          nid = nid +% 1usize
+          let s = sites[si]
+          let cont2 = match body {
+            AeCall(_, _, _, _, cont) => {
+              let r = dce_apply_sites(cont, sites, &nid)
+              r
+            }
+            AeLet(_, _, _, _, cont) => {
+              let r = dce_apply_sites(cont, sites, &nid)
+              r
+            }
+            other => {
+              let r = dce_apply_sites(other, sites, &nid)
+              r
+            }
+          }
+          return AeLet(s.y, AkVal, RMove(Place { root: s.root, projs: Vec.new() }), s.pos, cont2)
+        }
+        if si < sites.len {
+          let move_root = sites[si].root
+          let b2 = dce_apply_sites(body, sites, &nid)
+          return AeLet(x, AkVal, RMove(Place { root: move_root, projs: Vec.new() }), pos, b2)
+        }
+      }
+      AeLet(x, k, rv, pos, dce_apply_sites(body, sites, &nid))
+    }
+    AeCall(y, g, xs, pos, body) => {
+      let id = nid
+      nid = nid +% 1usize
+      let b2 = dce_apply_sites(body, sites, &nid)
+      if let Some(si) = dce_find_site(sites, id) {
+        if si < sites.len {
+          return AeLet(y, AkVal, RMove(Place { root: sites[si].root, projs: Vec.new() }), pos, b2)
+        }
+      }
+      AeCall(y, g, xs, pos, b2)
+    }
+    AeAssign(r, a, pos, body) => AeAssign(r, a, pos, dce_apply_sites(body, sites, &nid))
+    AeSet(pl, a, pos, body) => AeSet(pl, a, pos, dce_apply_sites(body, sites, &nid))
+    AeDrop(pl, body) => AeDrop(pl, dce_apply_sites(body, sites, &nid))
+    AeTook(r, pos, body) => AeTook(r, pos, dce_apply_sites(body, sites, &nid))
+    AeFixup(id, body) => AeFixup(id, dce_apply_sites(body, sites, &nid))
+    AeIf(c, pos, a, b) => {
+      let a2 = dce_apply_sites(a, sites, &nid)
+      let b2 = dce_apply_sites(b, sites, &nid)
+      AeIf(c, pos, a2, b2)
+    }
+    AeMatch(s, pos, arms, d) => {
+      let r = dce_apply_match(s, pos, arms, d, sites, &nid)
+      r
+    }
+    AeJoin(kind, ps, pos, jb, b) => {
+      let jb2 = dce_apply_sites(jb, sites, &nid)
+      let b2 = dce_apply_sites(b, sites, &nid)
+      AeJoin(kind, ps, pos, jb2, b2)
+    }
+    AeRec(lb, ps, inits, pos, b) => AeRec(lb, ps, inits, pos, dce_apply_sites(b, sites, &nid))
+    other => other
+  }
+}
+
+fn dce_apply_match(
+  own s: Atom,
+  pos: Pos?,
+  own arms: Vec<AnfArm>,
+  own d: AnfExpr?,
+  sites: Vec<DceSite>,
+  mut nid: usize,
+) -> AnfExpr ! Alloc
+  decreases (arms.size + d.size, 1)
+{
+  var src = arms
+  var arms2: Vec<AnfArm> = Vec.with_capacity(src.len)
+  var k: usize = 0
+  while k < src.len
+      invariant k <= src.len
+      invariant src.len == arms.len
+      invariant forall (j: usize) => k <= j and j < src.len ==> src[j] == arms[j]
+      decreases src.len - k {
+    let arm = replace(&src[k], { anf_ctor: 0, anf_binds: Vec.new(), anf_body: AeUnreach })
+    arms2.push(AnfArm {
+      anf_ctor: arm.anf_ctor,
+      anf_binds: arm.anf_binds,
+      anf_body: dce_apply_sites(arm.anf_body, sites, &nid),
+    })
+    k = k + 1
+  }
+  let d2 = if let Some(ds) = d { Some(dce_apply_sites(ds, sites, &nid)) } else { None }
+  AeMatch(s, pos, arms2, d2)
+}
+
+/// Rewrite provably dead `.clone` calls in `f` into zero-cost `RMove`s.
+pub fn pown_erase_dead_clones(p: AnfProgram, mut f: AnfFn, owned_flags: Slice<u8>) ! Alloc {
+  if not dce_has_erasable_clone(p, f.body) {
+    return
+  }
+  let info = DceInfo.build(p, f, owned_flags, false)
+  if info.n > 4294967295usize or not info.borrows_closed {
+    return
+  }
+  var targets: Vec<LiveTarget> = Vec.new()
+  var live = BitSet.new(info.n)
+  var sites: Vec<DceSite> = Vec.new()
+  var nid = 0usize
+  dce_find_sites(p, f, info, &targets, &live, &sites, &nid, f.body, 0usize)
+  if not sites.is_empty {
+    var aid = 0usize
+    let body0 = replace(&f.body, AeUnreach)
+    f.body = dce_apply_sites(body0, sites, &aid)
+  }
+}
+
+test "pown_erase_dead_clones rewrites dead clone to RMove and preserves live clone" {
+  let box_ty = TBox(TInt(4u8))
+  var flags: Vec<u8> = Vec.new()
+  flags.push(FN_FLAG_CLONE | FN_FLAG_ERASABLE_CLONE)
+  flags.push(0u8)
+  let prog = AnfProgram {
+    main: 1usize,
+    files: Vec.new(),
+    adts: Vec.new(),
+    adt_keys: IndexMap.new(),
+    check_ids: Vec.new(),
+    consts: Vec.new(),
+    statics: Vec.new(),
+    aborts: Vec.new(),
+    tail_calls: Vec.new(),
+    fns: Vec.new(),
+    copy_params: Vec.new(),
+    fn_flags: flags,
+  }
+  var locs: Vec<LocalDecl> = Vec.new()
+  locs.push(LocalDecl { name: b"x".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"y".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  var params: Vec<Param> = Vec.new()
+  params.push(Param { l: lid(0u32), mode: 2u8 })
+  let dead_body = AeCall(
+    lid(1u32),
+    0usize,
+    Vec.new().push(GVal(ALocal(lid(0u32)))),
+    None,
+    AeVal(ALocal(lid(1u32)), None),
+  )
+  var f_dead = AnfFn {
+    g: 1usize,
+    name: b"f_dead".to_vec(),
+    display: b"f_dead".to_vec(),
+    params: params.clone(),
+    ret: box_ty.clone(),
+    locals: locs.clone(),
+    pos: Pos { file: 0u32, line: 1u32, col: 1u32, start: 0u32, end: 0u32, ids: 0u32 },
+    consts: Vec.new(),
+    body: dead_body,
+  }
+  pown_erase_dead_clones(prog, &f_dead, Vec.filled(2usize, OP_OWNED))
+  let dead_erased = match f_dead.body {
+    AeLet(y, AkVal, RMove(pl), _, AeVal(ALocal(r), _)) => {
+      y == lid(1u32) and pl.root == lid(0u32) and r == lid(1u32)
+    }
+    _ => false
+  }
+  assert_eq(dead_erased, true)
+  let live_body = AeCall(
+    lid(1u32),
+    0usize,
+    Vec.new().push(GVal(ALocal(lid(0u32)))),
+    None,
+    AeVal(ALocal(lid(0u32)), None),
+  )
+  var f_live = AnfFn {
+    g: 1usize,
+    name: b"f_live".to_vec(),
+    display: b"f_live".to_vec(),
+    params,
+    ret: box_ty,
+    locals: locs,
+    pos: Pos { file: 0u32, line: 1u32, col: 1u32, start: 0u32, end: 0u32, ids: 0u32 },
+    consts: Vec.new(),
+    body: live_body,
+  }
+  pown_erase_dead_clones(prog, &f_live, Vec.filled(2usize, OP_OWNED))
+  assert_eq(f_live.body is AeCall(_, _, _, _, _), true)
+}
+
+test "dce low-fuel budgets preserve baseline conservative cutoff" {
+  let box_ty = TBox(TInt(4u8))
+  let prog = AnfProgram {
+    main: 0usize,
+    files: Vec.new(),
+    adts: Vec.new(),
+    adt_keys: IndexMap.new(),
+    check_ids: Vec.new(),
+    consts: Vec.new(),
+    statics: Vec.new(),
+    aborts: Vec.new(),
+    tail_calls: Vec.new(),
+    fns: Vec.new(),
+    copy_params: Vec.new(),
+    fn_flags: Vec.filled(1usize, 0u8),
+  }
+  var locs: Vec<LocalDecl> = Vec.new()
+  locs.push(LocalDecl { name: b"a".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"b".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  let if_expr = AeIf(
+    AConst(KBool(true), TInt(0u8)),
+    None,
+    AeVal(ALocal(lid(0u32)), None),
+    AeVal(ALocal(lid(0u32)), None),
+  )
+  let f = AnfFn {
+    g: 0usize,
+    name: b"low_fuel".to_vec(),
+    display: b"low_fuel".to_vec(),
+    params: Vec.new(),
+    ret: box_ty,
+    locals: locs,
+    pos: Pos { file: 0u32, line: 1u32, col: 1u32, start: 0u32, end: 0u32, ids: 0u32 },
+    consts: Vec.new(),
+    body: if_expr.clone(),
+  }
+  let info = DceInfo.build(prog, f, Vec.filled(2usize, OP_OWNED), false)
+  var targets: Vec<LiveTarget> = Vec.new()
+  var live = BitSet.new(info.n)
+  dce_live_expr(info, &targets, &live, if_expr, 0usize)
+  assert_eq(live.test(0usize), true)
+  assert_eq(live.test(1usize), false)
+  let arm_body = AeCall(
+    lid(1u32),
+    0usize,
+    Vec.new().push(GVal(ALocal(lid(0u32)))),
+    None,
+    AeVal(ALocal(lid(1u32)), None),
+  )
+  let m_expr = AeMatch(
+    AConst(KBool(true), TInt(0u8)),
+    None,
+    Vec.new().push(AnfArm { anf_ctor: 0usize, anf_binds: Vec.new(), anf_body: arm_body }),
+    None,
+  )
+  let sites = Vec.new().push(DceSite { id: 0usize, y: lid(1u32), root: lid(0u32), .. })
+  var nid = 0usize
+  let out = dce_apply_sites(m_expr, sites, &nid)
+  let erased_to_move = match out {
+    AeMatch(_, _, arms, _) => arms.len == 1 and arms[0].anf_body is AeLet(_, AkVal, RMove(_), _, _)
+    _ => false
+  }
+  assert_eq(erased_to_move, true)
+}

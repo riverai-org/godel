@@ -1,0 +1,1291 @@
+//! RFC 1035 DNS stub resolver over direct OS syscalls (`std.sys`).
+//!
+//! Resolves IPv4/IPv6 hostnames combining `/etc/hosts`, `/etc/resolv.conf`,
+//! UDP queries, and automatic RFC 1035 §4.2.2 TCP retry when `TC=1`. Falls
+//! back to `1.1.1.1` and `8.8.8.8` when `/etc/resolv.conf` is absent.
+//!
+//! Wire-safety invariants:
+//! - Every header, label length, compression pointer, and `RDLENGTH` read is
+//!   bounds-checked with overflow-free arithmetic.
+//! - `Dns.skip_name` tracks up to 16 visited pointer offsets (`<= 128` steps),
+//!   rejecting self-loops, multi-hop cycles, and out-of-bounds pointers.
+//!
+//! ```godel
+//! import std.dns.{Dns}
+//!
+//! var q: [u8; 512] = [0; 512]
+//! assert_ok(Dns.encode_query(0x1234, "example.com".as_bytes, Dns.TYPE_A, &q[..]))
+//! assert_eq(Dns.parse_ipv4("127.0.0.1".as_bytes), Some(0x7f000001))
+//! ```
+module std.dns
+import std.bits
+import std.io
+import std.slice
+import std.sync.{clock_ns, slice_mut_ptr, slice_ptr}
+import std.sys.{
+  sys_close,
+  sys_connect,
+  sys_openat,
+  sys_ppoll,
+  sys_read,
+  sys_recvfrom,
+  sys_sendto,
+  sys_socket,
+  sys_write,
+}
+import std.text.*
+
+/// RFC 1035 DNS packet codec and stub resolver operations.
+pub struct Dns {
+}
+
+impl Dns {
+  /// DNS `A` record type (IPv4 address, RFC 1035 §3.2.2).
+  pub const TYPE_A: u16 = 1
+
+  /// DNS `AAAA` record type (IPv6 address, RFC 3596).
+  const TYPE_AAAA: u16 = 28
+
+  /// DNS `IN` (Internet) record class (RFC 1035 §3.2.4).
+  const CLASS_IN: u16 = 1
+
+  /// Standard DNS UDP/TCP server port (RFC 1035 §4.2).
+  const DEFAULT_PORT: u16 = 53
+}
+
+// Portable Linux socket and openat constants across aarch64 and x86_64.
+const DNS_AF_INET: u64 = 2
+const DNS_SOCK_STREAM: u64 = 1
+const DNS_SOCK_DGRAM: u64 = 2
+const DNS_AT_FDCWD: u64 = 0xffffffffffffff9c
+
+/// Errors returned by DNS query encoding, wire response decoding, and transport I/O.
+pub enum DnsError {
+  InvalidName
+  BufferTooSmall
+  TruncatedPacket
+  PointerLoop
+  PointerOutOfBounds
+  InvalidLabel
+  IdMismatch
+  NotResponse
+  ServerError(rcode: u8)
+  NoAnswer
+  IoFailed
+  Timeout
+} deriving(Eq, Show)
+
+/// Parsed DNS reply containing up to 8 IPv4 (`A`) and 4 IPv6 (`AAAA`) addresses.
+@[large_copy]
+pub struct DnsReply {
+  id: u16
+  truncated: bool
+  addrs4: [u32; 8]
+  count4: usize
+  addrs6: [u8; 64]
+  count6: usize
+  min_ttl: u32
+}
+
+impl Dns {
+  /// Return a zero-initialized 64-byte buffer for IPv6 address storage.
+  pub fn zero64() -> [u8; 64]
+    ensures hlen: result.len == 64
+  {
+    [
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0,
+    ]
+  }
+}
+
+impl DnsReply {
+  /// Construct an empty `DnsReply` for transaction `id` with `truncated` flag.
+  pub fn empty(id: u16, truncated: bool) -> DnsReply
+    ensures wf: result.addrs4.len == 8 and
+      result.addrs6.len == 64 and result.count4 == 0 and result.count6 == 0
+  {
+    {
+      id,
+      truncated,
+      addrs4: [0, 0, 0, 0, 0, 0, 0, 0],
+      count4: 0,
+      addrs6: Dns.zero64(),
+      count6: 0,
+      min_ttl: 0,
+    }
+  }
+}
+
+impl Dns {
+  /// Read an unsigned 16-bit big-endian integer from `buf[off..off + 2]`.
+  pub fn read_be16(buf: Slice<u8>, off: usize) -> u16
+    requires off + 2 <= buf.len
+  {
+    let hi = (buf[off] as u16) << 8
+    let lo = buf[off + 1] as u16
+    hi | lo
+  }
+
+  /// Read an unsigned 32-bit big-endian integer from `buf[off..off + 4]`.
+  pub fn read_be32(buf: Slice<u8>, off: usize) -> u32
+    requires off + 4 <= buf.len
+  {
+    let b0 = (buf[off] as u32) << 24
+    let b1 = (buf[off + 1] as u32) << 16
+    let b2 = (buf[off + 2] as u32) << 8
+    let b3 = buf[off + 3] as u32
+    b0 | b1 | b2 | b3
+  }
+
+  /// Write an unsigned 16-bit integer `v` in big-endian byte order at `out[off..off + 2]`.
+  pub fn write_be16(mut out: Slice<u8>, off: usize, v: u16)
+    requires off + 2 <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    out[off] = v >> 8 as% u8
+    out[off + 1] = v as% u8
+  }
+
+  /// Fold an ASCII uppercase letter (`A`–`Z`) to lowercase; leave all other bytes unchanged.
+  pub fn ascii_lower(b: u8) -> u8 {
+    if 65 <= b and b <= 90 { b + 32 } else { b }
+  }
+
+  fn eq_ascii_ci(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if a.len != b.len {
+      return false
+    }
+    let n = a.len
+    for i in 0..n
+        invariant hi: a.len == n and b.len == n {
+      if Dns.ascii_lower(a[i]) != Dns.ascii_lower(b[i]) {
+        return false
+      }
+    }
+    true
+  }
+
+  fn find_dot(s: Slice<u8>, start: usize, end_pos: usize) -> usize
+    requires start <= end_pos and end_pos <= s.len
+    ensures bound: start <= result and result <= end_pos
+  {
+    var i = start
+    while i < end_pos and s[i] != b'.'
+        invariant hi: start <= i and i <= end_pos and end_pos <= s.len
+        decreases end_pos - i {
+      i += 1
+    }
+    i
+  }
+
+  fn write_query_hdr(id: u16, mut out: Slice<u8>)
+    requires 12 <= out.len
+    ensures len_eq: out.len == old(out).len
+  {
+    let hdr: [u8; 10] = [0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    Dns.write_be16(&out, 0, id)
+    let olen = out.len
+    if hdr.len == 10 {
+      for k in 0..10
+          invariant hk: out.len == olen and 12 <= olen and hdr.len == 10 {
+        out[2 + k] = hdr[k]
+      }
+    }
+  }
+
+  fn put_label(mut out: Slice<u8>, pos: usize, qname: Slice<u8>, start: usize, llen: usize) -> usize
+    requires 1 <= llen and llen <= 63
+    requires start + llen <= qname.len
+    requires pos + 1 + llen <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures res_eq: result == pos + 1 + llen
+  {
+    let olen = out.len
+    out[pos] = llen as% u8
+    let p1 = pos + 1
+    for j in 0..llen
+        invariant hj: out.len == olen and p1 + llen <= olen and start + llen <= qname.len {
+      out[p1 + j] = qname[start + j]
+    }
+    p1 + llen
+  }
+
+  fn write_query_tail(mut out: Slice<u8>, pos: usize, qtype: u16) -> usize
+    requires pos + 5 <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures res_eq: result == pos + 5
+  {
+    out[pos] = 0x00
+    out[pos + 1] = qtype >> 8 as% u8
+    out[pos + 2] = qtype as% u8
+    out[pos + 3] = 0x00
+    out[pos + 4] = 0x01
+    pos + 5
+  }
+
+  fn trimmed_name_len(qname: Slice<u8>) -> usize
+    ensures le: result <= qname.len
+  {
+    if qname.len > 0 and qname[qname.len - 1] == b'.' { qname.len - 1 } else { qname.len }
+  }
+
+  /// Encode a standard recursive DNS query (`RD=1, QDCOUNT=1`) for `qname` and `qtype`
+  /// into `out[0..result)`. Enforces RFC 1035 label (`1..63`) and name (`<= 255`) bounds.
+  pub fn encode_query(
+    id: u16,
+    qname: Slice<u8>,
+    qtype: u16,
+    mut out: Slice<u8>,
+  ) -> Result<usize, DnsError>
+    requires 512 <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures bound: match result {
+      Ok(n) => 17 <= n and n <= 512 and n <= out.len
+      Err(_) => true
+    }
+  {
+    let olen = out.len
+    let name_len = Dns.trimmed_name_len(qname)
+    if name_len == 0 {
+      return Err(DnsError.InvalidName)
+    }
+    if name_len > 253 {
+      return Err(DnsError.InvalidName)
+    }
+    Dns.write_query_hdr(id, &out)
+    var pos: usize = 12
+    var i: usize = 0
+    while i < name_len
+        invariant hi: i <= name_len and name_len <= qname.len and name_len <= 253
+        invariant hp: 12 <= pos and pos <= 512 and out.len == olen and 512 <= olen
+        decreases name_len - i {
+      let dot = Dns.find_dot(qname, i, name_len)
+      let llen = dot - i
+      if llen == 0 or llen > 63 {
+        return Err(DnsError.InvalidName)
+      }
+      if pos + 1 + llen + 5 > 512 {
+        return Err(DnsError.BufferTooSmall)
+      }
+      pos = Dns.put_label(&out, pos, qname, i, llen)
+      if dot < name_len {
+        if dot + 1 == name_len {
+          return Err(DnsError.InvalidName)
+        }
+        i = dot + 1
+      } else {
+        i = name_len
+      }
+    }
+    if pos + 5 > 512 or pos + 5 > out.len {
+      return Err(DnsError.BufferTooSmall)
+    }
+    let end_p = Dns.write_query_tail(&out, pos, qtype)
+    if end_p < 17 {
+      return Err(DnsError.InvalidName)
+    }
+    Ok(end_p)
+  }
+
+  fn has_visited(visited: [usize; 16], hops: usize, ptr: usize) -> bool
+    requires visited.len == 16
+    requires hops <= 16
+  {
+    for v in 0..hops
+        invariant hv: hops <= 16 and visited.len == 16 {
+      if visited[v] == ptr {
+        return true
+      }
+    }
+    false
+  }
+}
+
+struct DnsSkipState {
+  cur: usize
+  end_pos: usize
+  hops: usize
+  done: bool
+  failed: bool
+  err: DnsError
+  visited: [usize; 16]
+}
+
+impl Dns {
+  fn skip_name_step(pkt: Slice<u8>, start: usize, mut st: DnsSkipState)
+    requires start <= pkt.len
+    requires st.cur <= pkt.len
+    requires st.end_pos <= pkt.len
+    requires st.hops <= 16 and st.visited.len == 16
+    ensures wf: st.cur <= pkt.len and
+      st.end_pos <= pkt.len and st.hops <= 16 and st.visited.len == 16
+  {
+    let n = pkt.len
+    if st.cur >= n {
+      st.failed = true
+      st.err = DnsError.TruncatedPacket
+      return
+    }
+    let b = pkt[st.cur]
+    if b == 0 {
+      if st.end_pos == 0 {
+        st.end_pos = st.cur + 1
+      }
+      st.done = true
+      return
+    }
+    if b >= 192 {
+      if n - st.cur < 2 {
+        st.failed = true
+        st.err = DnsError.TruncatedPacket
+        return
+      }
+      let hi_bits: usize = b - 192 as usize
+      let lo_bits: usize = pkt[st.cur + 1] as usize
+      let ptr: usize = hi_bits * 256 + lo_bits
+      if ptr >= n {
+        st.failed = true
+        st.err = DnsError.PointerOutOfBounds
+        return
+      }
+      if ptr == st.cur or Dns.has_visited(st.visited, st.hops, ptr) or st.hops >= 16 {
+        st.failed = true
+        st.err = DnsError.PointerLoop
+        return
+      }
+      st.visited[st.hops] = st.cur
+      st.hops = st.hops + 1
+      if st.end_pos == 0 {
+        st.end_pos = st.cur + 2
+      }
+      st.cur = ptr
+      return
+    }
+    if b >= 64 {
+      st.failed = true
+      st.err = DnsError.InvalidLabel
+      return
+    }
+    let llen: usize = b as usize
+    let next_cur: usize = st.cur + 1 + llen
+    if next_cur >= n {
+      st.failed = true
+      st.err = DnsError.TruncatedPacket
+      return
+    }
+    st.cur = next_cur
+  }
+
+  /// Skip a DNS wire-format domain name starting at `pkt[start..]`, returning the byte offset
+  /// immediately after the name in `pkt`.
+  ///
+  /// Proved Guarantees:
+  /// - Rejects any compression pointer cycle (self-loop, 2-cycle, or multi-hop cycle via `visited[16]`)
+  /// - Rejects out-of-bounds pointers (`ptr >= pkt.len`), truncated labels, and invalid tag bits
+  /// - Guarantees strict forward progress (`start < result <= pkt.len`) on `Ok`.
+  fn skip_name(pkt: Slice<u8>, start: usize) -> Result<usize, DnsError>
+    requires start <= pkt.len
+    ensures bound: match result {
+      Ok(nxt) => start < nxt and nxt <= pkt.len
+      Err(_) => true
+    }
+  {
+    let n = pkt.len
+    if start >= n {
+      return Err(DnsError.TruncatedPacket)
+    }
+    var st: DnsSkipState = {
+      cur: start,
+      end_pos: 0,
+      hops: 0,
+      done: false,
+      failed: false,
+      err: DnsError.PointerLoop,
+      visited: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    }
+    var steps: usize = 0
+    while steps < 128 and not st.done and not st.failed
+        invariant hst: steps <= 128 and
+          st.cur <= n and
+            st.end_pos <= n and st.hops <= 16 and st.visited.len == 16 and pkt.len == n
+        decreases 128 - steps {
+      Dns.skip_name_step(pkt, start, &st)
+      steps += 1
+    }
+    if st.failed {
+      return Err(st.err)
+    }
+    if not st.done {
+      return Err(DnsError.PointerLoop)
+    }
+    if st.end_pos <= start or st.end_pos > n {
+      return Err(DnsError.TruncatedPacket)
+    }
+    Ok(st.end_pos)
+  }
+
+  fn skip_questions(pkt: Slice<u8>, start: usize, qdcount: usize) -> Result<usize, DnsError>
+    requires start <= pkt.len
+    ensures bound: match result {
+      Ok(off) => off <= pkt.len
+      Err(_) => true
+    }
+  {
+    let n = pkt.len
+    let lim: usize = if qdcount < 16 { qdcount } else { 16 }
+    var off: usize = start
+    var q: usize = 0
+    while q < lim
+        invariant hq: off <= n and pkt.len == n and q <= lim
+        decreases lim - q {
+      match Dns.skip_name(pkt, off) {
+        Err(e) => {
+          return Err(e)
+        }
+        Ok(nxt) => {
+          if n - nxt < 4 {
+            return Err(DnsError.TruncatedPacket)
+          }
+          off = nxt + 4
+        }
+      }
+      q += 1
+    }
+    Ok(off)
+  }
+
+  fn copy_aaaa(mut addrs6: [u8; 64], slot: usize, pkt: Slice<u8>, src_off: usize)
+    requires addrs6.len == 64
+    requires slot < 4
+    requires src_off + 16 <= pkt.len
+    ensures len_eq: addrs6.len == 64
+  {
+    let dst_off: usize = slot * 16
+    for k in 0..16
+        invariant hk: addrs6.len == 64 and dst_off + 16 <= 64 and src_off + 16 <= pkt.len {
+      addrs6[dst_off + k] = pkt[src_off + k]
+    }
+  }
+
+  fn set_addr4(mut a4: [u32; 8], idx: usize, v: u32)
+    requires a4.len == 8
+    requires idx < 8
+    ensures len_eq: a4.len == 8
+  {
+    a4[idx] = v
+  }
+
+  fn record_a(reply: DnsReply, ip4: u32, ttl: u32) -> DnsReply
+    requires reply.addrs4.len == 8 and reply.addrs6.len == 64
+    requires reply.count4 <= 8 and reply.count6 <= 4
+    ensures wf: result.addrs4.len == 8 and
+      result.addrs6.len == 64 and result.count4 <= 8 and result.count6 <= 4
+  {
+    if reply.count4 >= 8 {
+      return reply
+    }
+    var a4 = reply.addrs4
+    Dns.set_addr4(&a4, reply.count4, ip4)
+    let nt = if reply.min_ttl == 0 or ttl < reply.min_ttl { ttl } else { reply.min_ttl }
+    { ...reply, addrs4: a4, count4: reply.count4 + 1, min_ttl: nt }
+  }
+
+  fn record_aaaa(reply: DnsReply, pkt: Slice<u8>, rdata_start: usize, ttl: u32) -> DnsReply
+    requires rdata_start + 16 <= pkt.len
+    requires reply.addrs4.len == 8 and reply.addrs6.len == 64
+    requires reply.count4 <= 8 and reply.count6 <= 4
+    ensures wf: result.addrs4.len == 8 and
+      result.addrs6.len == 64 and result.count4 <= 8 and result.count6 <= 4
+  {
+    if reply.count6 >= 4 {
+      return reply
+    }
+    var a6 = reply.addrs6
+    Dns.copy_aaaa(&a6, reply.count6, pkt, rdata_start)
+    let nt = if reply.min_ttl == 0 or ttl < reply.min_ttl { ttl } else { reply.min_ttl }
+    { ...reply, addrs6: a6, count6: reply.count6 + 1, min_ttl: nt }
+  }
+
+  fn parse_answer_step(pkt: Slice<u8>, off: usize, reply: DnsReply) -> (usize, DnsReply)
+    requires off <= pkt.len
+    requires reply.addrs4.len == 8 and reply.addrs6.len == 64
+    requires reply.count4 <= 8 and reply.count6 <= 4
+    ensures wf: result.1.addrs4.len == 8 and
+      result.1.addrs6.len == 64 and result.1.count4 <= 8 and result.1.count6 <= 4
+    ensures bound: result.0 <= pkt.len + 1
+  {
+    let n = pkt.len
+    match Dns.skip_name(pkt, off) {
+      Err(_) => (n + 1, reply)
+      Ok(nxt) => {
+        if n - nxt < 10 {
+          return (n + 1, reply)
+        }
+        let rtype = Dns.read_be16(pkt, nxt)
+        let rclass = Dns.read_be16(pkt, nxt + 2)
+        let ttl = Dns.read_be32(pkt, nxt + 4)
+        let rdlen: usize = Dns.read_be16(pkt, nxt + 8) as usize
+        let rdata_start: usize = nxt + 10
+        if rdlen > n - rdata_start {
+          return (n + 1, reply)
+        }
+        if rclass == Dns.CLASS_IN and rtype == Dns.TYPE_A and rdlen == 4 {
+          return (rdata_start + rdlen, Dns.record_a(reply, Dns.read_be32(pkt, rdata_start), ttl))
+        }
+        if rclass == Dns.CLASS_IN and rtype == Dns.TYPE_AAAA and rdlen == 16 {
+          return (rdata_start + rdlen, Dns.record_aaaa(reply, pkt, rdata_start, ttl))
+        }
+        (rdata_start + rdlen, reply)
+      }
+    }
+  }
+
+  fn parse_answers(
+    pkt: Slice<u8>,
+    start_off: usize,
+    ancount: usize,
+    id: u16,
+    truncated: bool,
+  ) -> Result<DnsReply, DnsError>
+    requires start_off <= pkt.len
+  {
+    let n = pkt.len
+    var off: usize = start_off
+    var reply = DnsReply.empty(id, truncated)
+    let lim: usize = if ancount < 64 { ancount } else { 64 }
+    var a: usize = 0
+    while a < lim and off <= n
+        invariant ha: off <= n + 1 and
+          pkt.len == n and
+            a <= lim and
+              reply.addrs4.len == 8 and
+                reply.addrs6.len == 64 and reply.count4 <= 8 and reply.count6 <= 4
+        decreases lim - a {
+      let (next_off, next_rep) = Dns.parse_answer_step(pkt, off, reply)
+      off = next_off
+      reply = next_rep
+      a += 1
+    }
+    if off > n {
+      return Err(DnsError.TruncatedPacket)
+    }
+    Ok(reply)
+  }
+
+  /// Parse an RFC 1035 DNS response packet, verifying transaction ID, response flag, RCODE,
+  /// question/answer framing, and pointer-loop safety, and extracting `A` and `AAAA` records.
+  fn parse_response(pkt: Slice<u8>, expected_id: u16) -> Result<DnsReply, DnsError> {
+    let n = pkt.len
+    if n < 12 {
+      return Err(DnsError.TruncatedPacket)
+    }
+    let id = Dns.read_be16(pkt, 0)
+    if id != expected_id {
+      return Err(DnsError.IdMismatch)
+    }
+    let flags = Dns.read_be16(pkt, 2)
+    let qr_bit = flags & 0x8000
+    if qr_bit == 0 {
+      return Err(DnsError.NotResponse)
+    }
+    let rcode: u8 = flags & 0x000f as% u8
+    if rcode != 0 {
+      return Err(DnsError.ServerError(rcode))
+    }
+    let tc_bit = flags & 0x0200
+    let truncated = tc_bit != 0
+    let qdcount: usize = Dns.read_be16(pkt, 4) as usize
+    let ancount: usize = Dns.read_be16(pkt, 6) as usize
+    match Dns.skip_questions(pkt, 12, qdcount) {
+      Err(e) => Err(e)
+      Ok(start_ans) => Dns.parse_answers(pkt, start_ans, ancount, id, truncated)
+    }
+  }
+
+  /// Parse one decimal octet (`0..=255`) starting at `s[start..]`, returning `(val, next_pos)`.
+  fn parse_octet(s: Slice<u8>, start: usize) -> (u32, usize)?
+    requires start <= s.len
+    ensures bound: match result {
+      Some((_, nxt)) => start < nxt and nxt <= s.len
+      None => true
+    }
+  {
+    let n = s.len
+    var pos = start
+    var val: u32 = 0
+    var digits: usize = 0
+    while pos < n and s[pos] >= 48 and s[pos] <= 57
+        invariant hp: start <= pos and
+          pos <= n and s.len == n and val <= 255 and digits <= 3 and pos == start + digits
+        decreases n - pos {
+      if digits >= 3 {
+        return None
+      }
+      let d: u32 = s[pos] - 48 as u32
+      let next_v: u32 = val * 10 + d
+      if next_v > 255 {
+        return None
+      }
+      val = next_v
+      digits += 1
+      pos += 1
+    }
+    if digits == 0 {
+      return None
+    }
+    Some((val, pos))
+  }
+
+  /// Strictly parse an IPv4 dotted-quad string (`a.b.c.d`) into host-order `u32`.
+  pub fn parse_ipv4(s: Slice<u8>) -> u32? {
+    let n = s.len
+    if n < 7 or n > 15 {
+      return None
+    }
+    match Dns.parse_octet(s, 0) {
+      None => None
+      Some((o0, p1)) => {
+        if p1 >= n {
+          return None
+        }
+        if s[p1] != b'.' {
+          return None
+        }
+        match Dns.parse_octet(s, p1 + 1) {
+          None => None
+          Some((o1, p2)) => {
+            if p2 >= n {
+              return None
+            }
+            if s[p2] != b'.' {
+              return None
+            }
+            match Dns.parse_octet(s, p2 + 1) {
+              None => None
+              Some((o2, p3)) => {
+                if p3 >= n {
+                  return None
+                }
+                if s[p3] != b'.' {
+                  return None
+                }
+                match Dns.parse_octet(s, p3 + 1) {
+                  None => None
+                  Some((o3, p4)) => {
+                    if p4 != n {
+                      return None
+                    }
+                    let p_o0 = o0 << 24
+                    let p_o1 = o1 << 16
+                    let p_o2 = o2 << 8
+                    Some(p_o0 | p_o1 | p_o2 | o3)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// True iff `b` is an ASCII horizontal whitespace byte (space, tab, or carriage return).
+  pub fn is_ws(b: u8) -> bool = b == 32 or b == 9 or b == 13
+
+  fn find_eol(buf: Slice<u8>, start: usize) -> usize
+    requires start <= buf.len
+    ensures bound: start <= result and result <= buf.len
+  {
+    let n = buf.len
+    var pos = start
+    while pos < n and buf[pos] != 10
+        invariant hp: start <= pos and pos <= n and buf.len == n
+        decreases n - pos {
+      pos += 1
+    }
+    pos
+  }
+
+  fn skip_ws_range(buf: Slice<u8>, start: usize, end_pos: usize) -> usize
+    requires start <= end_pos and end_pos <= buf.len
+    ensures bound: start <= result and result <= end_pos
+  {
+    var p = start
+    while p < end_pos and Dns.is_ws(buf[p])
+        invariant hp: start <= p and p <= end_pos and end_pos <= buf.len
+        decreases end_pos - p {
+      p += 1
+    }
+    p
+  }
+
+  fn scan_word_range(buf: Slice<u8>, start: usize, end_pos: usize) -> usize
+    requires start <= end_pos and end_pos <= buf.len
+    ensures bound: start <= result and result <= end_pos
+  {
+    var p = start
+    while p < end_pos and not Dns.is_ws(buf[p]) and buf[p] != b'#'
+        invariant hp: start <= p and p <= end_pos and end_pos <= buf.len
+        decreases end_pos - p {
+      p += 1
+    }
+    p
+  }
+
+  fn lookup_hosts_line(line: Slice<u8>, hostname: Slice<u8>) -> u32? {
+    let n = line.len
+    let p0 = Dns.skip_ws_range(line, 0, n)
+    if p0 >= n or line[p0] == b'#' {
+      return None
+    }
+    let ip_end = Dns.scan_word_range(line, p0, n)
+    match Dns.parse_ipv4(line[p0..ip_end]) {
+      None => None
+      Some(ip4) => {
+        var p = ip_end
+        while p < n and line[p] != b'#'
+            invariant hp: p <= n and line.len == n
+            decreases n - p {
+          let ws_end = Dns.skip_ws_range(line, p, n)
+          if ws_end >= n or line[ws_end] == b'#' {
+            return None
+          }
+          let tok_end = Dns.scan_word_range(line, ws_end, n)
+          if tok_end == ws_end {
+            return None
+          }
+          if Dns.eq_ascii_ci(line[ws_end..tok_end], hostname) {
+            return Some(ip4)
+          }
+          p = tok_end
+        }
+        None
+      }
+    }
+  }
+
+  /// Lookup `hostname` in `/etc/hosts` file contents, returning the first matching IPv4 address.
+  fn lookup_hosts_buf(buf: Slice<u8>, hostname: Slice<u8>) -> u32? {
+    if hostname.is_empty {
+      return None
+    }
+    let n = buf.len
+    var pos: usize = 0
+    while pos < n
+        invariant hp: pos <= n and buf.len == n
+        decreases n - pos {
+      let eol = Dns.find_eol(buf, pos)
+      match Dns.lookup_hosts_line(buf[pos..eol], hostname) {
+        Some(ip4) => {
+          return Some(ip4)
+        }
+        None => ()
+      }
+      pos = if eol < n { eol + 1 } else { n }
+    }
+    None
+  }
+
+  fn parse_resolv_line(line: Slice<u8>) -> u32? {
+    let n = line.len
+    let kw: [u8; 10] = [b'n', b'a', b'm', b'e', b's', b'e', b'r', b'v', b'e', b'r']
+    if kw.len != 10 {
+      return None
+    }
+    let p0 = Dns.skip_ws_range(line, 0, n)
+    if n - p0 <= 10 {
+      return None
+    }
+    if not Dns.eq_ascii_ci(line[p0..p0 + 10], kw) {
+      return None
+    }
+    let p1 = p0 + 10
+    if not Dns.is_ws(line[p1]) {
+      return None
+    }
+    let ip_start = Dns.skip_ws_range(line, p1, n)
+    let ip_end = Dns.scan_word_range(line, ip_start, n)
+    Dns.parse_ipv4(line[ip_start..ip_end])
+  }
+
+  /// Parse up to 4 IPv4 `nameserver` entries from `/etc/resolv.conf` contents.
+  fn parse_resolv_conf_buf(buf: Slice<u8>) -> ([u32; 4], usize)
+    ensures bound: result.0.len == 4 and result.1 <= 4
+  {
+    var servers: [u32; 4] = [0, 0, 0, 0]
+    var count: usize = 0
+    let n = buf.len
+    var pos: usize = 0
+    while pos < n and count < 4
+        invariant hp: pos <= n and buf.len == n and count <= 4 and servers.len == 4
+        decreases n - pos {
+      let eol = Dns.find_eol(buf, pos)
+      match Dns.parse_resolv_line(buf[pos..eol]) {
+        None => ()
+        Some(ip4) => {
+          servers[count] = ip4
+          count += 1
+        }
+      }
+      pos = if eol < n { eol + 1 } else { n }
+    }
+    (servers, count)
+  }
+
+  /// Fill a 16-byte Linux `sockaddr_in` for IPv4 `(addr, port)` in host byte order.
+  pub fn fill_sockaddr_in(mut sa: Slice<u8>, addr: u32, port: u16)
+    requires 16 <= sa.len
+    ensures len_eq: sa.len == old(sa).len
+  {
+    let raw: [u8; 16] = [
+      2,
+      0,
+      port >> 8 as% u8,
+      port as% u8,
+      addr >> 24 as% u8,
+      addr >> 16 as% u8,
+      addr >> 8 as% u8,
+      addr as% u8,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+    ]
+    let olen = sa.len
+    if raw.len == 16 {
+      for i in 0..16
+          invariant hi: sa.len == olen and 16 <= olen and raw.len == 16 {
+        sa[i] = raw[i]
+      }
+    }
+  }
+
+  /// Wait up to `timeout_ms` milliseconds for `fd` to become readable via `ppoll`.
+  pub fn wait_readable(fd: i32, timeout_ms: i32) -> bool {
+    if fd < 0 {
+      return false
+    }
+    let fdu: u32 = fd as u32
+    var pfd: [u8; 8] = [fdu as% u8, fdu >> 8 as% u8, fdu >> 16 as% u8, fdu >> 24 as% u8, 1, 0, 0, 0]
+    let ms: u64 = if timeout_ms <= 0 { 1 } else { timeout_ms as u64 }
+    var ts: [u64; 2] = [ms / 1000, ms % 1000 * 1000000]
+    let pfd_ptr = slice_mut_ptr(&pfd[..])
+    let ts_ptr = slice_mut_ptr(&ts[..])
+    let r = sys_ppoll(pfd_ptr, 1, ts_ptr, 0, 0)
+    r > 0
+  }
+
+  /// Read up to `out.len` bytes from a NUL-terminated host file path via `openat`/`read`/`close`.
+  fn read_sys_file(path_nul: Slice<u8>, mut out: Slice<u8>) -> usize
+    ensures len_eq: out.len == old(out).len
+    ensures bound: result <= out.len
+  {
+    let cap = out.len
+    if path_nul.len == 0 or cap == 0 {
+      return 0
+    }
+    let p_ptr = slice_ptr(path_nul)
+    let base_ptr = slice_mut_ptr(&out)
+    let fd_i = sys_openat(DNS_AT_FDCWD, p_ptr, 0, 0)
+    if fd_i < 0 {
+      return 0
+    }
+    let fd_u = fd_i as u64
+    var total: usize = 0
+    var iters: usize = 0
+    while total < cap and iters < 64
+        invariant ht: total <= cap and out.len == cap and iters <= 64
+        decreases 64 - iters {
+      let rem = cap - total
+      let n = sys_read(fd_u, base_ptr +% (total as u64), rem as u64)
+      if n <= 0 {
+        iters = 64
+      } else {
+        let nu = n as usize
+        if nu > rem {
+          total = cap
+          iters = 64
+        } else {
+          total = total + nu
+          iters += 1
+        }
+      }
+    }
+    let _ = sys_close(fd_u)
+    total
+  }
+
+  /// Send one DNS query over UDP to `(server_ip, server_port)` and parse its reply.
+  pub fn query_udp_server(
+    server_ip: u32,
+    server_port: u16,
+    hostname: Slice<u8>,
+    qtype: u16,
+    tx_id: u16,
+    timeout_ms: i32,
+  ) -> Result<DnsReply, DnsError> {
+    var qbuf: [u8; 512] = [0; 512]
+    if qbuf.len != 512 {
+      return Err(DnsError.BufferTooSmall)
+    }
+    match Dns.encode_query(tx_id, hostname, qtype, &qbuf[..]) {
+      Err(e) => Err(e)
+      Ok(qlen) => {
+        let fd_i = sys_socket(DNS_AF_INET, DNS_SOCK_DGRAM, 0)
+        if fd_i < 0 {
+          return Err(DnsError.IoFailed)
+        }
+        let fd = fd_i as i32
+        let fd_u = fd_i as u64
+        var sa: [u8; 16] = [0; 16]
+        if sa.len != 16 {
+          let _ = sys_close(fd_u)
+          return Err(DnsError.BufferTooSmall)
+        }
+        Dns.fill_sockaddr_in(&sa[..], server_ip, server_port)
+        let q_ptr = slice_ptr(qbuf[0..qlen])
+        let sa_ptr = slice_ptr(sa)
+        let sent = sys_sendto(fd_u, q_ptr, qlen as u64, 0, sa_ptr, 16)
+        if sent < 0 {
+          let _ = sys_close(fd_u)
+          return Err(DnsError.IoFailed)
+        }
+        if not Dns.wait_readable(fd, timeout_ms) {
+          let _ = sys_close(fd_u)
+          return Err(DnsError.Timeout)
+        }
+        var rbuf: [u8; 1500] = [0; 1500]
+        if rbuf.len != 1500 {
+          let _ = sys_close(fd_u)
+          return Err(DnsError.BufferTooSmall)
+        }
+        let r_ptr = slice_mut_ptr(&rbuf[..])
+        let got = sys_recvfrom(fd_u, r_ptr, 1500, 0, 0, 0)
+        let _ = sys_close(fd_u)
+        if got <= 0 or got > 1500 {
+          return Err(DnsError.IoFailed)
+        }
+        let rlen = got as usize
+        Dns.parse_response(rbuf[0..rlen], tx_id)
+      }
+    }
+  }
+
+  fn read_tcp_frame(fd_u: u64, mut rbuf: Slice<u8>) -> (usize, usize)
+    requires 4096 <= rbuf.len
+    ensures len_eq: rbuf.len == old(rbuf).len
+    ensures bound: result.0 <= 4096 and result.1 <= 4096
+  {
+    let olen = rbuf.len
+    let base_ptr = slice_mut_ptr(&rbuf)
+    var got_total: usize = 0
+    var msg_len: usize = 0
+    var done = false
+    var iters: usize = 0
+    while iters < 32 and got_total < 4096 and not done
+        invariant hg: got_total <= 4096 and
+          rbuf.len == olen and 4096 <= olen and iters <= 32 and msg_len <= 4096
+        decreases 32 - iters {
+      let rem = 4096 - got_total
+      let n = sys_read(fd_u, base_ptr +% (got_total as u64), rem as u64)
+      if n <= 0 {
+        done = true
+      } else {
+        let nu = n as usize
+        if nu > rem {
+          got_total = 4096
+          done = true
+        } else {
+          got_total = got_total + nu
+          if msg_len == 0 and got_total >= 2 {
+            let ml = Dns.read_be16(rbuf, 0) as usize
+            msg_len = if ml <= 4094 { ml } else { 4096 }
+          }
+          if msg_len > 0 and got_total >= 2 + msg_len {
+            done = true
+          }
+        }
+      }
+      iters += 1
+    }
+    (got_total, msg_len)
+  }
+
+  /// Send one DNS query over TCP (RFC 1035 §4.2.2 2-byte length prefix) to
+  /// `(server_ip, server_port)`.
+  pub fn query_tcp_server(
+    server_ip: u32,
+    server_port: u16,
+    hostname: Slice<u8>,
+    qtype: u16,
+    tx_id: u16,
+    timeout_ms: i32,
+  ) -> Result<DnsReply, DnsError> {
+    var qbuf: [u8; 514] = [0; 514]
+    if qbuf.len != 514 {
+      return Err(DnsError.BufferTooSmall)
+    }
+    match Dns.encode_query(tx_id, hostname, qtype, &qbuf[2..514]) {
+      Err(e) => Err(e)
+      Ok(qlen) => {
+        Dns.write_be16(&qbuf[..], 0, qlen as% u16)
+        let fd_i = sys_socket(DNS_AF_INET, DNS_SOCK_STREAM, 0)
+        if fd_i < 0 {
+          return Err(DnsError.IoFailed)
+        }
+        let fd = fd_i as i32
+        let fd_u = fd_i as u64
+        var sa: [u8; 16] = [0; 16]
+        if sa.len != 16 {
+          let _ = sys_close(fd_u)
+          return Err(DnsError.BufferTooSmall)
+        }
+        Dns.fill_sockaddr_in(&sa[..], server_ip, server_port)
+        let cr = sys_connect(fd_u, slice_ptr(sa), 16)
+        if cr != 0 {
+          let _ = sys_close(fd_u)
+          return Err(DnsError.IoFailed)
+        }
+        let total_send = qlen + 2
+        let wr = sys_write(fd_u, slice_ptr(qbuf[0..total_send]), total_send as u64)
+        if wr != total_send as i64 {
+          let _ = sys_close(fd_u)
+          return Err(DnsError.IoFailed)
+        }
+        if not Dns.wait_readable(fd, timeout_ms) {
+          let _ = sys_close(fd_u)
+          return Err(DnsError.Timeout)
+        }
+        var rbuf: [u8; 4096] = [0; 4096]
+        if rbuf.len != 4096 {
+          let _ = sys_close(fd_u)
+          return Err(DnsError.BufferTooSmall)
+        }
+        let (got_total, msg_len) = Dns.read_tcp_frame(fd_u, &rbuf[..])
+        let _ = sys_close(fd_u)
+        if msg_len == 0 or msg_len > 4094 or 2 + msg_len > got_total {
+          return Err(DnsError.TruncatedPacket)
+        }
+        Dns.parse_response(rbuf[2..2 + msg_len], tx_id)
+      }
+    }
+  }
+
+  /// Look up `hostname` in `/etc/hosts`, returning the first matching IPv4 address if found.
+  pub fn try_hosts_file(hostname: Slice<u8>) -> u32? {
+    let hosts_path: [u8; 11] = [b'/', b'e', b't', b'c', b'/', b'h', b'o', b's', b't', b's', 0]
+    var hosts_buf: [u8; 8192] = [0; 8192]
+    if hosts_buf.len != 8192 {
+      return None
+    }
+    let hlen = Dns.read_sys_file(hosts_path, &hosts_buf[..])
+    if hlen == 0 {
+      return None
+    }
+    Dns.lookup_hosts_buf(hosts_buf[0..hlen], hostname)
+  }
+
+  /// Load up to four IPv4 nameservers from `/etc/resolv.conf`, falling back to `1.1.1.1` and
+  /// `8.8.8.8`.
+  pub fn load_resolv_servers() -> ([u32; 4], usize)
+    ensures bound: result.0.len == 4 and result.1 <= 4
+  {
+    let resolv_path: [u8; 17] = [
+      b'/', b'e', b't', b'c', b'/', b'r', b'e', b's', b'o', b'l', b'v', b'.', b'c', b'o', b'n',
+      b'f', 0,
+    ]
+    var resolv_buf: [u8; 4096] = [0; 4096]
+    if resolv_buf.len == 4096 {
+      let rlen = Dns.read_sys_file(resolv_path, &resolv_buf[..])
+      if rlen > 0 {
+        let (parsed_s, parsed_n) = Dns.parse_resolv_conf_buf(resolv_buf[0..rlen])
+        if parsed_n > 0 {
+          return (parsed_s, parsed_n)
+        }
+      }
+    }
+    ([0x01010101, 0x08080808, 0, 0], 2)
+  }
+
+  fn query_server_a(ns: u32, hostname: Slice<u8>, tx_id: u16) -> u32? {
+    match Dns.query_udp_server(ns, 53, hostname, 1, tx_id, 3000) {
+      Err(_) => None
+      Ok(rep) => {
+        if rep.truncated {
+          match Dns.query_tcp_server(ns, 53, hostname, 1, tx_id +% 1, 3000) {
+            Ok(trep) => {
+              if trep.count4 > 0 and trep.addrs4.len == 8 {
+                return Some(trep.addrs4[0])
+              }
+            }
+            Err(_) => ()
+          }
+        }
+        if rep.count4 > 0 and rep.addrs4.len == 8 { Some(rep.addrs4[0]) } else { None }
+      }
+    }
+  }
+
+  /// Resolve `hostname` to an IPv4 address (`u32`, host byte order):
+  /// 1. IPv4 literal (`a.b.c.d`)
+  /// 2. `/etc/hosts` lookup
+  /// 3. `/etc/resolv.conf` nameservers via UDP (with automatic TCP retry on TC=1),
+  ///    falling back to `1.1.1.1` and `8.8.8.8` when `/etc/resolv.conf` is absent (`FROM scratch`).
+  pub fn resolve_a(hostname: Slice<u8>) -> Result<u32, DnsError> {
+    match Dns.parse_ipv4(hostname) {
+      Some(ip4) => {
+        return Ok(ip4)
+      }
+      None => ()
+    }
+    match Dns.try_hosts_file(hostname) {
+      Some(ip4) => {
+        return Ok(ip4)
+      }
+      None => ()
+    }
+    let (servers, scount) = Dns.load_resolv_servers()
+    let tx_id: u16 = (clock_ns() ^ 0x5a3c) & 0xffff as% u16
+    for i in 0..scount
+        invariant hi: scount <= 4 and servers.len == 4 {
+      match Dns.query_server_a(servers[i], hostname, tx_id) {
+        Some(ip4) => {
+          return Ok(ip4)
+        }
+        None => ()
+      }
+    }
+    Err(DnsError.NoAnswer)
+  }
+}
+
+test "DNS query encoding handles labels, trailing dots, and invalid names" {
+  var q: [u8; 512] = [0; 512]
+  match Dns.encode_query(0x1234, "example.com".as_bytes, Dns.TYPE_A, &q[..]) {
+    Err(_) => assert(false)
+    Ok(n) => {
+      assert_eq(n, 29)
+      assert_eq(q[0], 0x12)
+      assert_eq(q[1], 0x34)
+      assert_eq(q[12], 7)
+      assert_eq(q[20], 3)
+      assert_eq(q[24], 0)
+      assert_eq(q[25], 0)
+      assert_eq(q[26], 1)
+    }
+  }
+  var q2: [u8; 512] = [0; 512]
+  match Dns.encode_query(0x5678, "example.com.".as_bytes, Dns.TYPE_AAAA, &q2[..]) {
+    Err(_) => assert(false)
+    Ok(n) => {
+      assert_eq(n, 29)
+      assert_eq(q2[26], 28)
+    }
+  }
+  let empty: [u8; 0] = []
+  assert_eq(Dns.encode_query(1, empty, Dns.TYPE_A, &q[..]), Err(DnsError.InvalidName))
+  assert_eq(Dns.encode_query(1, ".".as_bytes, Dns.TYPE_A, &q[..]), Err(DnsError.InvalidName))
+  assert_eq(Dns.encode_query(1, "a..b".as_bytes, Dns.TYPE_A, &q[..]), Err(DnsError.InvalidName))
+  assert_eq(
+    Dns.encode_query(1, ".leading.com".as_bytes, Dns.TYPE_A, &q[..]),
+    Err(DnsError.InvalidName),
+  )
+  let lbl63: [u8; 63] = [b'a'; 63]
+  assert_ok(Dns.encode_query(1, lbl63, Dns.TYPE_A, &q[..]))
+  let lbl64: [u8; 64] = [b'a'; 64]
+  assert_eq(Dns.encode_query(1, lbl64, Dns.TYPE_A, &q[..]), Err(DnsError.InvalidName))
+}
+
+test "DNS response decoding enforces compression-pointer safety and extracts A/AAAA records" {
+  let loop_pkt: [u8; 16] =
+    [0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x0c, 0x00, 0x01]
+  match Dns.parse_response(loop_pkt, 0x1234) {
+    Err(e) => assert_eq(e, DnsError.PointerLoop)
+    Ok(_) => assert(false)
+  }
+  let cycle_pkt: [u8; 18] = [
+    0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0x0e, 0xc0, 0x0c,
+    0x00, 0x01,
+  ]
+  match Dns.parse_response(cycle_pkt, 0x1234) {
+    Err(e) => assert_eq(e, DnsError.PointerLoop)
+    Ok(_) => assert(false)
+  }
+  let oob_pkt: [u8; 16] =
+    [0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0x00, 0x01]
+  match Dns.parse_response(oob_pkt, 0x1234) {
+    Err(e) => assert_eq(e, DnsError.PointerOutOfBounds)
+    Ok(_) => assert(false)
+  }
+  let bad_tag_pkt: [u8; 16] =
+    [0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01]
+  match Dns.parse_response(bad_tag_pkt, 0x1234) {
+    Err(e) => assert_eq(e, DnsError.InvalidLabel)
+    Ok(_) => assert(false)
+  }
+  let query_pkt: [u8; 12] = [0x12, 0x34, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+  match Dns.parse_response(query_pkt, 0x1234) {
+    Err(e) => assert_eq(e, DnsError.NotResponse)
+    Ok(_) => assert(false)
+  }
+  let nx_pkt: [u8; 12] = [0x12, 0x34, 0x81, 0x83, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+  match Dns.parse_response(nx_pkt, 0x1234) {
+    Err(e) => assert_eq(e, DnsError.ServerError(3))
+    Ok(_) => assert(false)
+  }
+  match Dns.parse_response(nx_pkt, 0x9999) {
+    Err(e) => assert_eq(e, DnsError.IdMismatch)
+    Ok(_) => assert(false)
+  }
+  let short_pkt: [u8; 6] = [0; 6]
+  match Dns.parse_response(short_pkt, 0x0000) {
+    Err(e) => assert_eq(e, DnsError.TruncatedPacket)
+    Ok(_) => assert(false)
+  }
+  let ok_pkt: [u8; 73] = [
+    0xab, 0xcd, 0x83, 0x80, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 7, b'e', b'x', b'a',
+    b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60,
+    0, 4, 93, 184, 216, 34, 0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 30, 0, 16, 0x26, 0x06, 0x28, 0x00,
+    0x02, 0x20, 0x00, 0x01, 0x02, 0x48, 0x18, 0x93, 0x25, 0xc8, 0x19, 0x46,
+  ]
+  match Dns.parse_response(ok_pkt, 0xabcd) {
+    Err(_) => assert(false)
+    Ok(rep) => {
+      assert rep.truncated
+      assert_eq(rep.count4, 1)
+      assert_eq(rep.addrs4[0], 0x5db8d822)
+      assert_eq(rep.count6, 1)
+      assert_eq(rep.addrs6[0], 0x26)
+      assert_eq(rep.addrs6[15], 0x46)
+      assert_eq(rep.min_ttl, 30)
+    }
+  }
+}
+
+test "DNS IPv4 literal, /etc/hosts, and /etc/resolv.conf parsers" {
+  assert_eq(Dns.parse_ipv4("0.0.0.0".as_bytes), Some(0x00000000))
+  assert_eq(Dns.parse_ipv4("255.255.255.255".as_bytes), Some(0xffffffff))
+  assert_eq(Dns.parse_ipv4("93.184.216.34".as_bytes), Some(0x5db8d822))
+  assert_eq(Dns.parse_ipv4("256.0.0.1".as_bytes), None)
+  assert_eq(Dns.parse_ipv4("1.2.3".as_bytes), None)
+  assert_eq(Dns.parse_ipv4("1.2.3.4.".as_bytes), None)
+  assert_eq(Dns.parse_ipv4("a.b.c.d".as_bytes), None)
+  let hosts_txt = "127.0.0.1 localhost mybox # inline\n# comment\n10.0.0.42 api.internal\n"
+  assert_eq(Dns.lookup_hosts_buf(hosts_txt.as_bytes, "LocalHost".as_bytes), Some(0x7f000001))
+  assert_eq(Dns.lookup_hosts_buf(hosts_txt.as_bytes, "API.INTERNAL".as_bytes), Some(0x0a00002a))
+  assert_eq(Dns.lookup_hosts_buf(hosts_txt.as_bytes, "inline".as_bytes), None)
+  assert_eq(Dns.lookup_hosts_buf(hosts_txt.as_bytes, "missing".as_bytes), None)
+  let resolv_txt =
+    "# stub\nnameserver 127.0.0.53\nnameserver 1.1.1.1\nsearch corp.local\nnameserver 8.8.8.8\n"
+  let (ns, nsc) = Dns.parse_resolv_conf_buf(resolv_txt.as_bytes)
+  assert_eq(nsc, 3)
+  assert_eq(ns[0], 0x7f000035)
+  assert_eq(ns[1], 0x01010101)
+  assert_eq(ns[2], 0x08080808)
+}

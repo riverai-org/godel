@@ -1,0 +1,1922 @@
+//! Unified pure-Gödel outbound HTTP/1.1 and HTTP/2 client over TCP and RFC 8446 TLS 1.3.
+//!
+//! Zero OpenSSL, zero C, and zero libc dependencies:
+//! - DNS resolution via `std.dns.Dns.resolve_a` and Linux/POSIX TCP sockets via `std.sys`.
+//! - Fail-closed OS CSPRNG (`csprng_fill` -> `ClientError.CsprngFailed` on short/failed `getrandom`).
+//! - Full RFC 8446 TLS 1.3 client handshake (`TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256`,
+//!   X25519, SNI, ALPN `"http/1.1"` / `"h2"`, `CertificateVerify`, constant-time `Finished`,
+//!   and X.509v3 chain verification or SPKI pinning).
+//! - Unified HTTP/1.1 (with chunked + trailers) and HTTP/2 (`h2c` / TLS ALPN `"h2"` with trailers)
+//!   returning wire-agnostic `ClientResponse` values.
+module std.http.client
+import std.aead
+import std.aes_gcm
+import std.bits
+import std.dns.{Dns}
+import std.ed25519
+import std.format.{format}
+import std.hkdf
+import std.http.h1.{ChunkedStep, h1_decode_chunked}
+import std.http.h2.{H2Server}
+import std.http.h2.frame.{H2}
+import std.http.h2.hpack.{Hpack}
+import std.http.types.{
+  H2,
+  HeaderSlice,
+  Headers,
+  Method,
+  Response,
+  Status,
+  Version,
+  is_reserved_framing_header,
+  split_target,
+}
+import std.io.{IO}
+import std.p256_rsa
+import std.secret.{Secret}
+import std.sha256.{Sha256Hasher}
+import std.slice.*
+import std.string.*
+import std.sync.{slice_mut_ptr, slice_ptr}
+import std.sys.{
+  ArchUnsupported,
+  Sys,
+  os_csprng_fill,
+  sys_close,
+  sys_connect,
+  sys_read,
+  sys_socket,
+  sys_write,
+}
+import std.text.*
+import std.tls13.{H2, Tls13, Tls13HsHdrPeek, Tls13KeySchedule, Tls13OpenRes, Tls13TrafficState}
+import std.trace.{SpanCtx}
+import std.utf8
+import std.vec.*
+import std.x25519.{X25519}
+import std.x509.{TrustSource, TrustStore, X509, X509Cert, X509Error}
+
+const CLIENT_AF_INET: u64 = 2
+const CLIENT_SOCK_STREAM: u64 = 1
+const MAX_HTTP_READ_ITERS: usize = 16_777_216
+
+/// Errors returned by URL parsing, CSPRNG, DNS/TCP transport, TLS 1.3 handshake, and HTTP codecs.
+pub enum ClientError {
+  InvalidUrl
+  DnsFailed
+  ConnectFailed
+  IoFailed
+  CsprngFailed
+  TlsProtocolError
+  TlsAlertReceived
+  TlsBadServerHello
+  TlsBadRecordMac
+  TlsBadCertVerify
+  TlsBadFinished
+  X509VerifyFailed(code: X509Error)
+  SpkiPinMismatch
+  HttpParseFailed
+  H2ProtocolError
+} deriving(Eq)
+
+impl ClientError {
+  /// Human-readable static diagnostic string for this error.
+  pub fn describe(self) -> str {
+    match self {
+      ClientError.InvalidUrl => "invalid HTTP/HTTPS URL"
+      ClientError.DnsFailed => "DNS resolution failed"
+      ClientError.ConnectFailed => "TCP connect failed"
+      ClientError.IoFailed => "socket I/O failed"
+      ClientError.CsprngFailed => "OS CSPRNG getrandom failed (fail-closed)"
+      ClientError.TlsProtocolError => "TLS 1.3 protocol error"
+      ClientError.TlsAlertReceived => "TLS 1.3 alert received"
+      ClientError.TlsBadServerHello => "invalid TLS 1.3 ServerHello"
+      ClientError.TlsBadRecordMac => "TLS 1.3 AEAD record authentication failed"
+      ClientError.TlsBadCertVerify => "TLS 1.3 CertificateVerify signature invalid"
+      ClientError.TlsBadFinished => "TLS 1.3 Finished MAC mismatch"
+      ClientError.X509VerifyFailed(_) => "X.509 certificate chain verification failed"
+      ClientError.SpkiPinMismatch => "SPKI SHA-256 pin mismatch"
+      ClientError.HttpParseFailed => "malformed HTTP response"
+      ClientError.H2ProtocolError => "HTTP/2 protocol error"
+    }
+  }
+}
+
+/// Parsed `http://` or `https://` URL using owned UTF-8 `String` fields.
+pub struct Url {
+  scheme: String
+  host: String
+  port: u16
+  path: String
+  query: String
+} deriving(Eq, Clone)
+
+/// Certificate verification policy for outbound TLS 1.3 connections.
+pub enum TlsVerifyPolicy {
+  WebPki
+  SpkiPin(pin: [u8; 32])
+  InspectOnly
+}
+
+/// Decoded HTTP/1.1 or HTTP/2 client response with headers, trailers, and TLS metadata.
+pub struct ClientResponse {
+  version: Version
+  status: Status
+  headers: Headers
+  body: Vec<u8>
+  trailers: Headers
+  tls_cipher: u16
+  trust_source: TrustSource
+  leaf_cert_der: Vec<u8>
+}
+
+/// Parsed fields from an RFC 8446 §4.1.3 `ServerHello` handshake message.
+pub struct ServerHelloInfo {
+  cipher: u16
+  has_tls13: bool
+  has_x25519: bool
+  server_pub: [u8; 32]
+}
+
+/// Live connected TLS 1.3 client stream.
+pub struct TlsClientConn {
+  fd: i32
+  cipher: u16
+  rx_state: Tls13TrafficState
+  tx_state: Tls13TrafficState
+  leaf_cert_der: Vec<u8>
+  trust_source: TrustSource
+}
+
+/// Parse a decimal TCP port (`1..=65535`); returns `None` on `0`, overflow, or non-digits.
+pub fn parse_port_dec(s: Slice<u8>) -> u16? {
+  if s.is_empty or s.len > 5 {
+    return None
+  }
+  var v: u32 = 0
+  for i in 0..s.len
+      invariant hv: v <= 65535 {
+    let b = s[i]
+    if b < 48 or b > 57 {
+      return None
+    }
+    v = v * 10 + (b - 48 as u32)
+    if v > 65535 {
+      return None
+    }
+  }
+  if v == 0 { None } else { Some(v as% u16) }
+}
+
+/// Scan `s[from..]` for byte `needle`, returning `s.len` if absent.
+fn client_find_byte(s: Slice<u8>, from: usize, needle: u8) -> usize
+  requires from <= s.len
+  ensures ok: from <= result and result <= s.len
+{
+  var i = from
+  while i < s.len
+      invariant hi: from <= i and i <= s.len
+      decreases s.len - i {
+    if s[i] == needle {
+      return i
+    }
+    i += 1
+  }
+  s.len
+}
+
+/// Read an unsigned 24-bit big-endian integer from `buf[off..off+3]`.
+fn client_be24(buf: Slice<u8>, off: usize) -> usize
+  requires off + 3 <= buf.len
+  ensures ok: result < 16777216
+{
+  (buf[off] as usize) * 65536 + (buf[off + 1] as usize) * 256 + (buf[off + 2] as usize)
+}
+
+/// Fill `out` exclusively from the fail-closed OS CSPRNG (`std.sys.os_csprng_fill`),
+/// failing closed on any OS error or short read.
+pub fn csprng_fill(mut out: Slice<u8>) -> bool ! IO
+  ensures len_eq: out.len == old(out).len
+{
+  if os_csprng_fill(&out) {
+    true
+  } else {
+    Secret.zeroize(&out)
+    false
+  }
+}
+
+impl Url {
+  /// Parse an `http://` or `https://` URL from a borrowed `str`.
+  pub fn parse(raw: str) -> Result<Url, ClientError> ! Alloc = Url.parse_bytes(raw.as_bytes)
+
+  /// Parse an `http://` or `https://` URL from UTF-8 bytes.
+  pub fn parse_bytes(url: Slice<u8>) -> Result<Url, ClientError> ! Alloc {
+    let is_https = if url.len > 8 and url[0..8].eq("https://".as_bytes) {
+      true
+    } else if url.len > 7 and url[0..7].eq("http://".as_bytes) {
+      false
+    } else {
+      return Err(ClientError.InvalidUrl)
+    }
+    let off_val: usize = if is_https { 8 } else { 7 }
+    if off_val > url.len {
+      return Err(ClientError.InvalidUrl)
+    }
+    let slash_pos = client_find_byte(url, off_val, b'/')
+    let auth = url[off_val..slash_pos]
+    if auth.is_empty {
+      return Err(ClientError.InvalidUrl)
+    }
+    let colon_pos = client_find_byte(auth, 0, b':')
+    var port: u16 = if is_https { 443 } else { 80 }
+    if colon_pos < auth.len {
+      let Some(p) = parse_port_dec(auth[colon_pos + 1..auth.len]) else {
+        return Err(ClientError.InvalidUrl)
+      }
+      port = p
+    }
+    let host_sl = auth[0..colon_pos]
+    if host_sl.is_empty or host_sl.len > 253 {
+      return Err(ClientError.InvalidUrl)
+    }
+    let Some(host) = String.from_utf8(host_sl) else {
+      return Err(ClientError.InvalidUrl)
+    }
+    let scheme = if is_https { "https".to_string() } else { "http".to_string() }
+    if slash_pos < url.len {
+      let raw_target = url[slash_pos..url.len]
+      let (pe0, qs0) = split_target(raw_target)
+      let pe = if pe0 <= raw_target.len { pe0 } else { raw_target.len }
+      let qs = if qs0 <= raw_target.len { qs0 } else { raw_target.len }
+      let Some(path) = String.from_utf8(raw_target[0..pe]) else {
+        return Err(ClientError.InvalidUrl)
+      }
+      let Some(query) = String.from_utf8(raw_target[qs..raw_target.len]) else {
+        return Err(ClientError.InvalidUrl)
+      }
+      Ok({ scheme, host, port, path, query })
+    } else {
+      Ok({ scheme, host, port, path: "/".to_string(), query: String.new() })
+    }
+  }
+
+  /// True iff the URL scheme is `https`.
+  pub fn is_https(self) -> bool = self.scheme.eq_str("https")
+
+  /// Request target string (`path` or `path?query`).
+  pub fn target(self) -> String ! Alloc {
+    if self.query.is_empty() {
+      self.path.clone()
+    } else {
+      String.from_bytes(format(f"{self.path}?{self.query}"))
+    }
+  }
+
+  /// Host header / `:authority` value (`host` or `host:port` when non-default).
+  pub fn authority(self) -> String ! Alloc {
+    let def_port: u16 = if self.is_https() { 443 } else { 80 }
+    if self.port == def_port {
+      self.host.clone()
+    } else {
+      String.from_bytes(format(f"{self.host}:{self.port}"))
+    }
+  }
+}
+
+/// Low-level TCP socket and TLS record helpers.
+pub struct NetClient {
+}
+
+impl NetClient {
+  /// Open a blocking IPv4 TCP connection to `(addr, port)`, returning fd or `-1`.
+  pub fn tcp_connect_ip4(addr: u32, port: u16) -> i32 ! IO {
+    let fd_i = sys_socket(CLIENT_AF_INET, CLIENT_SOCK_STREAM, 0)
+    if fd_i < 0 {
+      return -1
+    }
+    let fd_u = fd_i as u64
+    var sa: [u8; 16] = [0; 16]
+    Dns.fill_sockaddr_in(&sa[..], addr, port)
+    let cr = sys_connect(fd_u, slice_ptr(sa), 16)
+    if cr != 0 {
+      let _ = sys_close(fd_u)
+      return -1
+    }
+    fd_i as i32
+  }
+
+  /// Close a TCP descriptor if non-negative.
+  pub fn tcp_close_fd(fd: i32) ! IO {
+    if fd >= 0 {
+      let _ = sys_close(fd as u64)
+    }
+  }
+
+  /// Write all bytes of `data` to TCP socket `fd`.
+  pub fn tcp_write_all(fd: i32, data: Slice<u8>) -> bool ! IO {
+    if fd < 0 {
+      return false
+    }
+    let fd_u = fd as u64
+    let base_ptr = slice_ptr(data)
+    var off: usize = 0
+    for _ in 0..4096 {
+      if off >= data.len {
+        return true
+      }
+      let rem = data.len - off
+      let n = sys_write(fd_u, base_ptr +% (off as u64), rem as u64)
+      if n <= 0 {
+        return false
+      }
+      let wrote = n as usize
+      off = if wrote <= rem { off + wrote } else { data.len }
+    }
+    off == data.len
+  }
+
+  /// Read exactly `out.len` bytes from TCP socket `fd` within `timeout_ms` per chunk.
+  pub fn tcp_read_exact(fd: i32, mut out: Slice<u8>, timeout_ms: i32) -> bool ! IO {
+    if fd < 0 {
+      return false
+    }
+    let fd_u = fd as u64
+    let base_ptr = slice_mut_ptr(&out)
+    var off: usize = 0
+    for _ in 0..4096 {
+      if off >= out.len {
+        return true
+      }
+      if not Dns.wait_readable(fd, timeout_ms) {
+        return false
+      }
+      let rem = out.len - off
+      let n = sys_read(fd_u, base_ptr +% (off as u64), rem as u64)
+      if n <= 0 {
+        return false
+      }
+      let got = n as usize
+      off = if got <= rem { off + got } else { out.len }
+    }
+    off == out.len
+  }
+
+  /// Read one complete TLS wire record (`5-byte header || payload`) into `rec_out`.
+  pub fn read_tls_record(
+    fd: i32,
+    mut rec_out: Vec<u8>,
+    timeout_ms: i32,
+  ) -> (u8, usize)? ! {IO, Alloc} {
+    var hdr: [u8; 5] = [0; 5]
+    if not NetClient.tcp_read_exact(fd, &hdr[..], timeout_ms) {
+      return None
+    }
+    let ctype = hdr[0]
+    let plen: usize = Tls13.read_be16(hdr, 3) as usize
+    if plen > Tls13.MAX_CIPHERTEXT {
+      return None
+    }
+    rec_out.truncate(0)
+    rec_out.extend_from_slice(hdr)
+    var body: [u8; 16640] = [0; 16640]
+    if plen > 0 {
+      if not NetClient.tcp_read_exact(fd, &body[0..plen], timeout_ms) {
+        return None
+      }
+      rec_out.extend_from_slice(body[0..plen])
+    }
+    Some((ctype, 5 + plen))
+  }
+}
+
+fn push_be16(mut v: Vec<u8>, x: u16) ! Alloc {
+  v.push(x >> 8 as% u8)
+  v.push(x as% u8)
+}
+
+fn push_be24(mut v: Vec<u8>, x: usize) ! Alloc {
+  v.push(x >> 16 as% u8)
+  v.push(x >> 8 as% u8)
+  v.push(x as% u8)
+}
+
+fn tls_send_client_hello(fd: i32, ch: Slice<u8>) -> Result<Unit, ClientError> ! IO {
+  var rec_tx: [u8; 2048] = [0; 2048]
+  if ch.len > rec_tx.len - 5 {
+    NetClient.tcp_close_fd(fd)
+    return Err(ClientError.TlsProtocolError)
+  }
+  rec_tx[0] = Tls13.CT_HANDSHAKE
+  rec_tx[1] = 0x03
+  rec_tx[2] = 0x01
+  Tls13.write_be16(&rec_tx[..], 3, ch.len as% u16)
+  let _ = Tls13.put_bytes(&rec_tx[..], 5, ch)
+  if not NetClient.tcp_write_all(fd, rec_tx[0..5 + ch.len]) {
+    NetClient.tcp_close_fd(fd)
+    return Err(ClientError.IoFailed)
+  }
+  Ok()
+}
+
+fn tls_read_server_hello(
+  fd: i32,
+  mut rec_buf: Vec<u8>,
+) -> Result<Vec<u8>, ClientError> ! {IO, Alloc} {
+  var sh_hs: Vec<u8> = Vec.new()
+  var got_sh = false
+  for _ in 0..8 {
+    if got_sh {
+      break
+    }
+    let Some((ctype, rlen)) = NetClient.read_tls_record(fd, &rec_buf, 5000) else {
+      NetClient.tcp_close_fd(fd)
+      return Err(ClientError.IoFailed)
+    }
+    if ctype == Tls13.CT_HANDSHAKE {
+      if rlen < 5 or rlen > rec_buf.len {
+        NetClient.tcp_close_fd(fd)
+        return Err(ClientError.TlsBadServerHello)
+      }
+      sh_hs.extend_from_slice(rec_buf[5..rlen])
+      got_sh = true
+    } else if ctype == Tls13.CT_ALERT {
+      NetClient.tcp_close_fd(fd)
+      return Err(ClientError.TlsAlertReceived)
+    }
+  }
+  if not got_sh {
+    NetClient.tcp_close_fd(fd)
+    return Err(ClientError.TlsBadServerHello)
+  }
+  Ok(sh_hs)
+}
+
+fn tls_read_enc_hs_record(
+  fd: i32,
+  mut rx_state: Tls13TrafficState,
+  mut rec_buf: Vec<u8>,
+  mut pt_buf: Slice<u8>,
+  mut hs_stream: Vec<u8>,
+) -> Result<Unit, ClientError> ! {IO, Alloc} {
+  let Some((ctype, rlen)) = NetClient.read_tls_record(fd, &rec_buf, 5000) else {
+    NetClient.tcp_close_fd(fd)
+    return Err(ClientError.IoFailed)
+  }
+  if ctype == Tls13.CT_CCS {
+    return Ok()
+  }
+  if ctype == Tls13.CT_ALERT {
+    NetClient.tcp_close_fd(fd)
+    return Err(ClientError.TlsAlertReceived)
+  }
+  if ctype != Tls13.CT_APP_DATA or rlen < 1 or rlen > rec_buf.len {
+    NetClient.tcp_close_fd(fd)
+    return Err(ClientError.TlsProtocolError)
+  }
+  match Tls13.open_record(&rx_state, rec_buf[0..rlen], &pt_buf) {
+    Tls13OpenRes.Fail(_) => {
+      NetClient.tcp_close_fd(fd)
+      Err(ClientError.TlsBadRecordMac)
+    }
+    Tls13OpenRes.Ok(inner_ct, plen) => {
+      if inner_ct == Tls13.CT_HANDSHAKE {
+        if plen > pt_buf.len {
+          NetClient.tcp_close_fd(fd)
+          return Err(ClientError.TlsProtocolError)
+        }
+        hs_stream.extend_from_slice(pt_buf[0..plen])
+        Ok()
+      } else if inner_ct == Tls13.CT_ALERT {
+        NetClient.tcp_close_fd(fd)
+        Err(ClientError.TlsAlertReceived)
+      } else {
+        Ok()
+      }
+    }
+  }
+}
+
+fn tls_drain_one_hs(
+  fd: i32,
+  hs_stream: Slice<u8>,
+  mut hs_off: usize,
+  ks: Tls13KeySchedule,
+  mut transcript: Sha256Hasher,
+  mut got_ee: bool,
+  mut got_cert_req: bool,
+  mut got_cert: bool,
+  mut got_cv: bool,
+  mut got_sf: bool,
+  mut th_cert: [u8; 32],
+  mut chain: Vec<Vec<u8>>,
+  mut leaf_cert_parsed: X509Cert,
+) -> Result<bool, ClientError> ! {IO, Alloc}
+  requires hs_off <= hs_stream.len
+  ensures h_off: hs_off <= hs_stream.len
+{
+  let avail = hs_stream.len - hs_off
+  if avail < 4 {
+    return Ok(false)
+  }
+  let mtype = hs_stream[hs_off]
+  let mlen = client_be24(hs_stream, hs_off + 1)
+  if mlen > avail - 4 {
+    return Ok(false)
+  }
+  let total_m = 4 + mlen
+  let msg_slice = hs_stream[hs_off..hs_off + total_m]
+  let body_slice = hs_stream[hs_off + 4..hs_off + total_m]
+  hs_off = hs_off + total_m
+  if mtype == Tls13.HS_ENCRYPTED_EXTENSIONS {
+    Sha256Hasher.update(&transcript, msg_slice)
+    got_ee = true
+  } else if mtype == 13 {
+    Sha256Hasher.update(&transcript, msg_slice)
+    got_cert_req = true
+  } else if mtype == Tls13.HS_CERTIFICATE {
+    Sha256Hasher.update(&transcript, msg_slice)
+    th_cert = Sha256Hasher.finalize(transcript)
+    let parsed_chain = match TlsClientConn.parse_certificate_body(body_slice) {
+      Err(e) => {
+        NetClient.tcp_close_fd(fd)
+        return Err(e)
+      }
+      Ok(c) => c
+    }
+    if parsed_chain.len == 0 {
+      NetClient.tcp_close_fd(fd)
+      return Err(ClientError.TlsProtocolError)
+    }
+    match X509.parse_cert(parsed_chain[0]) {
+      Err(xe) => {
+        NetClient.tcp_close_fd(fd)
+        return Err(ClientError.X509VerifyFailed(xe))
+      }
+      Ok(lc) => {
+        leaf_cert_parsed = lc
+        chain = parsed_chain
+        got_cert = true
+      }
+    }
+  } else if mtype == Tls13.HS_CERTIFICATE_VERIFY {
+    if not got_cert or chain.len == 0 or body_slice.len < 4 {
+      NetClient.tcp_close_fd(fd)
+      return Err(ClientError.TlsBadCertVerify)
+    }
+    let sig_scheme = Tls13.read_be16(body_slice, 0)
+    let sig_len: usize = Tls13.read_be16(body_slice, 2) as usize
+    if 4 + sig_len != body_slice.len {
+      NetClient.tcp_close_fd(fd)
+      return Err(ClientError.TlsBadCertVerify)
+    }
+    var content: [u8; 130] = [0x20; 130]
+    let ctx = Tls13.cv_context()
+    let _ = Tls13.put_bytes(&content[..], 64, ctx)
+    let _ = Tls13.put_bytes(&content[..], 98, th_cert)
+    if not X509.verify_tls13_cert_verify(
+      chain[0],
+      leaf_cert_parsed,
+      sig_scheme,
+      content,
+      body_slice[4..4 + sig_len],
+    ) {
+      NetClient.tcp_close_fd(fd)
+      return Err(ClientError.TlsBadCertVerify)
+    }
+    Sha256Hasher.update(&transcript, msg_slice)
+    got_cv = true
+  } else if mtype == Tls13.HS_FINISHED {
+    if not got_ee or not got_cert or not got_cv or body_slice.len != 32 {
+      NetClient.tcp_close_fd(fd)
+      return Err(ClientError.TlsBadFinished)
+    }
+    let th_before_sf = Sha256Hasher.finalize(transcript)
+    let sfk = Tls13.derive_finished_key(ks.server_hs_secret)
+    let vm = Tls13.verify_finished_ct(sfk, th_before_sf, body_slice)
+    if vm.mask != 255 {
+      NetClient.tcp_close_fd(fd)
+      return Err(ClientError.TlsBadFinished)
+    }
+    Sha256Hasher.update(&transcript, msg_slice)
+    got_sf = true
+  } else {
+    NetClient.tcp_close_fd(fd)
+    return Err(ClientError.TlsProtocolError)
+  }
+  Ok(true)
+}
+
+fn tls_drain_hs_stream(
+  fd: i32,
+  hs_stream: Slice<u8>,
+  mut hs_off: usize,
+  ks: Tls13KeySchedule,
+  mut transcript: Sha256Hasher,
+  mut got_ee: bool,
+  mut got_cert_req: bool,
+  mut got_cert: bool,
+  mut got_cv: bool,
+  mut got_sf: bool,
+  mut th_cert: [u8; 32],
+  mut chain: Vec<Vec<u8>>,
+  mut leaf_cert_parsed: X509Cert,
+) -> Result<Unit, ClientError> ! {IO, Alloc}
+  requires hs_off <= hs_stream.len
+  ensures h_off: hs_off <= hs_stream.len
+{
+  var drained = false
+  for _step in 0..16
+      invariant hinner: hs_off <= hs_stream.len {
+    if not got_sf and not drained {
+      let cont = tls_drain_one_hs(
+        fd,
+        hs_stream,
+        &hs_off,
+        ks,
+        &transcript,
+        &got_ee,
+        &got_cert_req,
+        &got_cert,
+        &got_cv,
+        &got_sf,
+        &th_cert,
+        &chain,
+        &leaf_cert_parsed,
+      )?
+      if not cont {
+        drained = true
+      }
+    }
+  }
+  Ok()
+}
+
+fn tls_verify_peer_policy(
+  fd: i32,
+  policy: TlsVerifyPolicy,
+  chain: Vec<Vec<u8>>,
+  leaf_cert_parsed: X509Cert,
+  store: TrustStore,
+  hostname: Slice<u8>,
+) -> Result<Unit, ClientError> ! {IO, Alloc} {
+  let now_s = X509.now_unix_s()
+  match policy {
+    TlsVerifyPolicy.WebPki => {
+      match X509.verify_chain(chain, store, hostname, now_s) {
+        Err(xe) => {
+          NetClient.tcp_close_fd(fd)
+          Err(ClientError.X509VerifyFailed(xe))
+        }
+        Ok(_) => Ok()
+      }
+    }
+    TlsVerifyPolicy.SpkiPin(expected_pin) => {
+      if chain.is_empty {
+        NetClient.tcp_close_fd(fd)
+        return Err(ClientError.SpkiPinMismatch)
+      }
+      let Some(actual_pin) = X509.spki_sha256(chain[0], leaf_cert_parsed) else {
+        NetClient.tcp_close_fd(fd)
+        return Err(ClientError.SpkiPinMismatch)
+      }
+      if not Secret.ct_eq_slice_declassify(actual_pin, expected_pin) {
+        NetClient.tcp_close_fd(fd)
+        Err(ClientError.SpkiPinMismatch)
+      } else {
+        Ok()
+      }
+    }
+    TlsVerifyPolicy.InspectOnly => Ok()
+  }
+}
+
+fn tls_send_client_finished(
+  fd: i32,
+  got_cert_req: bool,
+  ks: Tls13KeySchedule,
+  mut transcript: Sha256Hasher,
+  mut tx_state: Tls13TrafficState,
+) -> Result<Unit, ClientError> ! IO {
+  var cflight: [u8; 64] = [0; 64]
+  var cflen: usize = 0
+  if got_cert_req {
+    let empty_cert: [u8; 8] = [Tls13.HS_CERTIFICATE, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00]
+    cflen = Tls13.put_bytes(&cflight[..], 0, empty_cert)
+    Sha256Hasher.update(&transcript, empty_cert)
+  }
+  let th_for_cf = Sha256Hasher.finalize(transcript)
+  let cvd = Tls13.compute_finished(ks.client_hs_secret, th_for_cf)
+  cflen = Tls13.build_finished_msg(cvd, &cflight[..], cflen)
+  if cflen > cflight.len {
+    NetClient.tcp_close_fd(fd)
+    return Err(ClientError.TlsProtocolError)
+  }
+  var tx_rec: [u8; 256] = [0; 256]
+  match Tls13.seal_record(&tx_state, Tls13.CT_HANDSHAKE, cflight[0..cflen], &tx_rec[..], 0) {
+    Err(_) => {
+      NetClient.tcp_close_fd(fd)
+      Err(ClientError.TlsProtocolError)
+    }
+    Ok(tx_end) => {
+      if tx_end > tx_rec.len or not NetClient.tcp_write_all(fd, tx_rec[0..tx_end]) {
+        NetClient.tcp_close_fd(fd)
+        Err(ClientError.IoFailed)
+      } else {
+        Ok()
+      }
+    }
+  }
+}
+
+impl TlsClientConn {
+  /// Build an RFC 8446 TLS 1.3 `ClientHello` handshake message (without 5-byte record header).
+  pub fn build_client_hello_opts(
+    sni: Slice<u8>,
+    alpn: Slice<u8>,
+    client_random: Slice<u8>,
+    session_id: Slice<u8>,
+    x25519_pub: Slice<u8>,
+    rsa_only: bool,
+  ) -> Vec<u8> ! Alloc
+    requires client_random.len == 32
+    requires session_id.len == 32
+    requires x25519_pub.len == 32
+  {
+    var exts: Vec<u8> = Vec.with_capacity(256)
+    let is_ip = Dns.parse_ipv4(sni) is Some(_)
+    if sni.len > 0 and sni.len <= 253 and not is_ip {
+      push_be16(&exts, 0x0000)
+      push_be16(&exts, sni.len + 5 as% u16)
+      push_be16(&exts, sni.len + 3 as% u16)
+      exts.push(0x00)
+      push_be16(&exts, sni.len as% u16)
+      exts.extend_from_slice(sni)
+    }
+    let sv: [u8; 7] = [0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]
+    exts.extend_from_slice(sv)
+    let sg: [u8; 8] = [0x00, 0x0a, 0x00, 0x04, 0x00, 0x02, 0x00, 0x1d]
+    exts.extend_from_slice(sg)
+    if rsa_only {
+      let sa_rsa: [u8; 16] = [
+        0x00, 0x0d, 0x00, 0x0c, 0x00, 0x0a, 0x08, 0x04, 0x08, 0x05, 0x08, 0x07, 0x04, 0x01, 0x05,
+        0x01,
+      ]
+      exts.extend_from_slice(sa_rsa)
+    } else {
+      let sa: [u8; 18] = [
+        0x00, 0x0d, 0x00, 0x0e, 0x00, 0x0c, 0x04, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08, 0x07, 0x04,
+        0x01, 0x05, 0x01,
+      ]
+      exts.extend_from_slice(sa)
+    }
+    let ks: [u8; 10] = [0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]
+    exts.extend_from_slice(ks)
+    exts.extend_from_slice(x25519_pub)
+    if alpn.len > 0 and alpn.len <= 250 {
+      push_be16(&exts, 0x0010)
+      push_be16(&exts, alpn.len + 3 as% u16)
+      push_be16(&exts, alpn.len + 1 as% u16)
+      exts.push(alpn.len as% u8)
+      exts.extend_from_slice(alpn)
+    }
+    var body: Vec<u8> = Vec.with_capacity(128 + exts.len)
+    body.push(0x03)
+    body.push(0x03)
+    body.extend_from_slice(client_random)
+    body.push(32)
+    body.extend_from_slice(session_id)
+    let cs: [u8; 6] = [0x00, 0x04, 0x13, 0x01, 0x13, 0x03]
+    body.extend_from_slice(cs)
+    body.push(0x01)
+    body.push(0x00)
+    push_be16(&body, exts.len as% u16)
+    body.extend_from_slice(exts)
+    var hs: Vec<u8> = Vec.with_capacity(4 + body.len)
+    hs.push(Tls13.HS_CLIENT_HELLO)
+    push_be24(&hs, body.len)
+    hs.extend_from_slice(body)
+    hs
+  }
+
+  /// Build an RFC 8446 `ClientHello` advertising ECDSA P-256, RSA-PSS, RSA-PKCS1, and Ed25519.
+  pub fn build_client_hello(
+    sni: Slice<u8>,
+    alpn: Slice<u8>,
+    client_random: Slice<u8>,
+    session_id: Slice<u8>,
+    x25519_pub: Slice<u8>,
+  ) -> Vec<u8> ! Alloc
+    requires client_random.len == 32
+    requires session_id.len == 32
+    requires x25519_pub.len == 32
+  {
+    TlsClientConn.build_client_hello_opts(sni, alpn, client_random, session_id, x25519_pub, false)
+  }
+
+  /// Parse an RFC 8446 `ServerHello` handshake message (rejecting HRR and non-TLS-1.3/non-X25519).
+  pub fn parse_server_hello(hs: Slice<u8>) -> Result<ServerHelloInfo, ClientError> {
+    let Tls13HsHdrPeek.Ready(hdr) = Tls13.parse_handshake_hdr(hs, 0) else {
+      return Err(ClientError.TlsBadServerHello)
+    }
+    if hdr.mtype != Tls13.HS_SERVER_HELLO or hdr.body_end != hs.len {
+      return Err(ClientError.TlsBadServerHello)
+    }
+    let bs = hdr.body_start
+    let be = hdr.body_end
+    if bs > be or be - bs < 38 {
+      return Err(ClientError.TlsBadServerHello)
+    }
+    let hrr = Tls13.hrr_random()
+    if hs[bs + 2..bs + 34].eq(hrr) {
+      return Err(ClientError.TlsBadServerHello)
+    }
+    let sid_len: usize = hs[bs + 34] as usize
+    if be - bs < 35 or sid_len > be - bs - 35 {
+      return Err(ClientError.TlsBadServerHello)
+    }
+    let sid_end: usize = bs + 35 + sid_len
+    if be - sid_end < 5 {
+      return Err(ClientError.TlsBadServerHello)
+    }
+    let cipher = Tls13.read_be16(hs, sid_end)
+    if cipher != Tls13.CIPHER_AES_128_GCM_SHA256 and
+      cipher != Tls13.CIPHER_CHACHA20_POLY1305_SHA256 {
+      return Err(ClientError.TlsBadServerHello)
+    }
+    let ext_len: usize = Tls13.read_be16(hs, sid_end + 3) as usize
+    let ext_start: usize = sid_end + 5
+    if ext_len != be - ext_start {
+      return Err(ClientError.TlsBadServerHello)
+    }
+    var has_tls13 = false
+    var has_x25519 = false
+    var spub = Tls13.zero32()
+    var off = ext_start
+    while off <= be and be - off >= 4
+        invariant ho: off <= be
+        decreases be - off {
+      let etype = Tls13.read_be16(hs, off)
+      let elen: usize = Tls13.read_be16(hs, off + 2) as usize
+      let vs = off + 4
+      if elen > be - vs {
+        return Err(ClientError.TlsBadServerHello)
+      }
+      if etype == Tls13.EXT_SUPPORTED_VERSIONS and elen == 2 {
+        if Tls13.read_be16(hs, vs) == Tls13.VERSION_TLS13 {
+          has_tls13 = true
+        }
+      } else if etype == Tls13.EXT_KEY_SHARE and elen == 36 {
+        if Tls13.read_be16(hs, vs) == Tls13.GROUP_X25519 and Tls13.read_be16(hs, vs + 2) == 32 {
+          for k in 0..32 {
+            spub[k] = hs[vs + 4 + k]
+          }
+          has_x25519 = true
+        }
+      }
+      off = vs + elen
+    }
+    if not has_tls13 or not has_x25519 {
+      return Err(ClientError.TlsBadServerHello)
+    }
+    Ok({ cipher, has_tls13, has_x25519, server_pub: spub })
+  }
+
+  /// Extract DER certificate chain from a TLS 1.3 `Certificate` handshake message body.
+  pub fn parse_certificate_body(body: Slice<u8>) -> Result<Vec<Vec<u8>>, ClientError> ! Alloc {
+    if body.len < 4 {
+      return Err(ClientError.TlsProtocolError)
+    }
+    let ctx_len: usize = body[0] as usize
+    if ctx_len > body.len - 4 {
+      return Err(ClientError.TlsProtocolError)
+    }
+    let list_len_pos = 1 + ctx_len
+    let list_len = Tls13.read_be24(body, list_len_pos)
+    let list_start = list_len_pos + 3
+    if list_len != body.len - list_start {
+      return Err(ClientError.TlsProtocolError)
+    }
+    var chain: Vec<Vec<u8>> = Vec.new()
+    var pos = list_start
+    while pos < body.len and chain.len < 8
+        invariant hp: pos <= body.len
+        decreases body.len - pos {
+      if body.len - pos < 3 {
+        return Err(ClientError.TlsProtocolError)
+      }
+      let clen = Tls13.read_be24(body, pos)
+      let cstart = pos + 3
+      if clen == 0 or clen > body.len - cstart {
+        return Err(ClientError.TlsProtocolError)
+      }
+      chain.push(Vec.from_slice(body[cstart..cstart + clen]))
+      let ext_pos = cstart + clen
+      if body.len - ext_pos < 2 {
+        return Err(ClientError.TlsProtocolError)
+      }
+      let elen: usize = Tls13.read_be16(body, ext_pos) as usize
+      if elen > body.len - (ext_pos + 2) {
+        return Err(ClientError.TlsProtocolError)
+      }
+      pos = ext_pos + 2 + elen
+    }
+    if chain.is_empty {
+      return Err(ClientError.TlsProtocolError)
+    }
+    Ok(chain)
+  }
+
+  /// Establish a single verified TLS 1.3 connection, failing closed if OS CSPRNG fails.
+  pub fn connect_once(
+    addr: u32,
+    port: u16,
+    hostname: Slice<u8>,
+    alpn: Slice<u8>,
+    store: TrustStore,
+    policy: TlsVerifyPolicy,
+    rsa_only: bool,
+  ) -> Result<TlsClientConn, ClientError> ! {IO, Alloc} {
+    let fd = NetClient.tcp_connect_ip4(addr, port)
+    if fd < 0 {
+      return Err(ClientError.ConnectFailed)
+    }
+    var crand = Tls13.zero32()
+    var csid = Tls13.zero32()
+    var xpriv = Tls13.zero32()
+    if not csprng_fill(&crand[..]) or not csprng_fill(&csid[..]) or not csprng_fill(&xpriv[..]) {
+      Secret.zeroize(&xpriv[..])
+      NetClient.tcp_close_fd(fd)
+      return Err(ClientError.CsprngFailed)
+    }
+    let xpub = X25519.public_key(xpriv)
+    let ch = TlsClientConn.build_client_hello_opts(hostname, alpn, crand, csid, xpub, rsa_only)
+    tls_send_client_hello(fd, ch)?
+    var transcript = Sha256Hasher.new()
+    Sha256Hasher.update(&transcript, ch)
+    var rec_buf: Vec<u8> = Vec.with_capacity(4096)
+    let sh_hs = tls_read_server_hello(fd, &rec_buf)?
+    let sh = match TlsClientConn.parse_server_hello(sh_hs) {
+      Err(e) => {
+        Secret.zeroize(&xpriv[..])
+        NetClient.tcp_close_fd(fd)
+        return Err(e)
+      }
+      Ok(s) => s
+    }
+    Sha256Hasher.update(&transcript, sh_hs)
+    let th_sh = Sha256Hasher.finalize(transcript)
+    let shared = X25519.scalarmult(xpriv, sh.server_pub)
+    Secret.zeroize(&xpriv[..])
+    if Tls13.is_all_zero32(shared) {
+      NetClient.tcp_close_fd(fd)
+      return Err(ClientError.TlsBadServerHello)
+    }
+    let z32 = Tls13.zero32()
+    var ks = Tls13.ks_init(sh.cipher, z32)
+    Tls13.ks_advance_handshake(&ks, shared, th_sh)
+    var rx_state = Tls13TrafficState.empty(sh.cipher)
+    var tx_state = Tls13TrafficState.empty(sh.cipher)
+    let _ = Tls13.install_traffic_keys(&rx_state, sh.cipher, ks.server_hs_secret)
+    let _ = Tls13.install_traffic_keys(&tx_state, sh.cipher, ks.client_hs_secret)
+    var hs_stream: Vec<u8> = Vec.with_capacity(8192)
+    var hs_off: usize = 0
+    var pt_buf: [u8; 16640] = [0; 16640]
+    var got_ee = false
+    var got_cert_req = false
+    var got_cert = false
+    var got_cv = false
+    var got_sf = false
+    var th_cert = Tls13.zero32()
+    var chain: Vec<Vec<u8>> = Vec.new()
+    var leaf_cert_parsed = X509Cert.empty(0)
+    for _ in 0..32
+        invariant houter: hs_off <= hs_stream.len {
+      if got_sf {
+        break
+      }
+      tls_drain_hs_stream(
+        fd,
+        hs_stream,
+        &hs_off,
+        ks,
+        &transcript,
+        &got_ee,
+        &got_cert_req,
+        &got_cert,
+        &got_cv,
+        &got_sf,
+        &th_cert,
+        &chain,
+        &leaf_cert_parsed,
+      )?
+      if not got_sf {
+        tls_read_enc_hs_record(fd, &rx_state, &rec_buf, &pt_buf[..], &hs_stream)?
+      }
+    }
+    if not got_sf or chain.is_empty {
+      NetClient.tcp_close_fd(fd)
+      return Err(ClientError.TlsProtocolError)
+    }
+    tls_verify_peer_policy(fd, policy, chain, leaf_cert_parsed, store, hostname)?
+    let th_sf = Sha256Hasher.finalize(transcript)
+    Tls13.ks_advance_master(&ks, th_sf)
+    tls_send_client_finished(fd, got_cert_req, ks, &transcript, &tx_state)?
+    let _ = Tls13.install_traffic_keys(&tx_state, sh.cipher, ks.client_ap_secret)
+    let _ = Tls13.install_traffic_keys(&rx_state, sh.cipher, ks.server_ap_secret)
+    let leaf_copy = if not chain.is_empty { Vec.from_slice(chain[0]) } else { Vec.new() }
+    Ok({
+      fd,
+      cipher: sh.cipher,
+      rx_state,
+      tx_state,
+      leaf_cert_der: leaf_copy,
+      trust_source: store.source,
+    })
+  }
+
+  /// Establish a verified TLS 1.3 connection, retrying once with RSA+Ed25519 signature algorithms
+  /// on `X509VerifyFailed` for dual-cert servers.
+  pub fn connect(
+    addr: u32,
+    port: u16,
+    hostname: Slice<u8>,
+    alpn: Slice<u8>,
+    store: TrustStore,
+    policy: TlsVerifyPolicy,
+  ) -> Result<TlsClientConn, ClientError> ! {IO, Alloc} {
+    match TlsClientConn.connect_once(addr, port, hostname, alpn, store, policy, false) {
+      Ok(c) => Ok(c)
+      Err(ClientError.X509VerifyFailed(_)) => {
+        TlsClientConn.connect_once(addr, port, hostname, alpn, store, policy, true)
+      }
+      Err(e) => Err(e)
+    }
+  }
+
+  /// Send application data over an established `TlsClientConn` (chunked at `<= 16384` bytes).
+  pub fn send(mut self, data: Slice<u8>) -> bool ! IO {
+    var tx_rec: [u8; 16645] = [0; 16645]
+    var off: usize = 0
+    while off < data.len
+        invariant ho: off <= data.len
+        decreases data.len - off {
+      let rem = data.len - off
+      let take = if rem <= 16384 { rem } else { 16384 }
+      match Tls13.seal_record(
+        &self.tx_state,
+        Tls13.CT_APP_DATA,
+        data[off..off + take],
+        &tx_rec[..],
+        0,
+      ) {
+        Err(_) => {
+          return false
+        }
+        Ok(n) => {
+          if n > tx_rec.len or not NetClient.tcp_write_all(self.fd, tx_rec[0..n]) {
+            return false
+          }
+        }
+      }
+      off += take
+    }
+    true
+  }
+
+  /// Read all decrypted application data until EOF or `close_notify`.
+  /// Returns `Err(ClientError.IoFailed)` if decryption fails or the read limit is reached before
+  /// EOF.
+  pub fn recv_all(mut self, timeout_ms: i32) -> Result<Vec<u8>, ClientError> ! {IO, Alloc} {
+    var out: Vec<u8> = Vec.with_capacity(4096)
+    var rec_buf: Vec<u8> = Vec.with_capacity(4096)
+    var pt_buf: [u8; 16640] = [0; 16640]
+    for _ in 0..MAX_HTTP_READ_ITERS {
+      let Some((ctype, rlen)) = NetClient.read_tls_record(self.fd, &rec_buf, timeout_ms) else {
+        return Ok(out)
+      }
+      if ctype == Tls13.CT_APP_DATA {
+        if rlen >= 1 and rlen <= rec_buf.len {
+          match Tls13.open_record(&self.rx_state, rec_buf[0..rlen], &pt_buf[..]) {
+            Tls13OpenRes.Fail(_) => {
+              return Err(ClientError.IoFailed)
+            }
+            Tls13OpenRes.Ok(inner_ct, plen) => {
+              if inner_ct == Tls13.CT_APP_DATA {
+                if plen <= pt_buf.len { out.extend_from_slice(pt_buf[0..plen]) }
+              } else if inner_ct == Tls13.CT_ALERT {
+                return Ok(out)
+              }
+            }
+          }
+        } else {
+          return Err(ClientError.IoFailed)
+        }
+      } else if ctype == Tls13.CT_ALERT {
+        return Ok(out)
+      }
+    }
+    Err(ClientError.IoFailed)
+  }
+
+  /// Send a TLS `close_notify` alert and close the underlying TCP descriptor.
+  pub fn close(mut self) ! IO {
+    var tx_rec: [u8; 64] = [0; 64]
+    let cn: [u8; 2] = [1, 0]
+    if let Ok(n) = Tls13.seal_record(&self.tx_state, Tls13.CT_ALERT, cn, &tx_rec[..], 0) {
+      if n <= tx_rec.len {
+        let _ = NetClient.tcp_write_all(self.fd, tx_rec[0..n])
+      }
+    }
+    NetClient.tcp_close_fd(self.fd)
+    self.fd = -1
+  }
+}
+
+/// Unified HTTP/1.1 + HTTP/2 client supporting plaintext TCP and TLS 1.3.
+pub struct HttpClient {
+}
+
+/// Parse an ASCII 3-digit HTTP status code (e.g. `"200"` -> `Status.OK`).
+fn parse_status_3(s: Slice<u8>) -> Status? {
+  if s.len != 3 {
+    return None
+  }
+  let d0 = s[0]
+  let d1 = s[1]
+  let d2 = s[2]
+  if d0 < 48 or d0 > 57 or d1 < 48 or d1 > 57 or d2 < 48 or d2 > 57 {
+    return None
+  }
+  let code: u16 = (d0 - 48 as u16) * 100 + (d1 - 48 as u16) * 10 + (d2 - 48 as u16)
+  Some(Status.new(code))
+}
+
+/// Read all bytes from a plain TCP socket until EOF or timeout.
+/// Returns `Err(ClientError.IoFailed)` on read failure or if the read limit is reached before EOF.
+fn read_plain_tcp_all(fd: i32, timeout_ms: i32) -> Result<Vec<u8>, ClientError> ! {IO, Alloc} {
+  var raw_resp: Vec<u8> = Vec.with_capacity(4096)
+  if fd < 0 {
+    return Err(ClientError.IoFailed)
+  }
+  var chunk: [u8; 4096] = [0; 4096]
+  let cptr = slice_mut_ptr(&chunk[..])
+  for _ in 0..MAX_HTTP_READ_ITERS {
+    if not Dns.wait_readable(fd, timeout_ms) {
+      return Ok(raw_resp)
+    }
+    let n = sys_read(fd as u64, cptr, 4096)
+    if n == 0 {
+      return Ok(raw_resp)
+    } else if n < 0 {
+      return Err(ClientError.IoFailed)
+    } else {
+      let take: usize = if n > 4096 { 4096 } else { n as usize }
+      raw_resp.extend_from_slice(chunk[0..take])
+    }
+  }
+  Err(ClientError.IoFailed)
+}
+
+impl HttpClient {
+  /// Inject a W3C `traceparent` header into outbound `headers` when `ctx` is valid.
+  pub fn inject_traceparent(mut headers: Headers, ctx: SpanCtx) -> bool ! Alloc {
+    if not ctx.is_valid() {
+      return false
+    }
+    headers.set_string("traceparent".to_string(), ctx.format_traceparent())
+  }
+
+  /// Format an RFC 9112 HTTP/1.1 request wire buffer for `method` and `url`.
+  pub fn build_h1_request(
+    method: Method,
+    url: Url,
+    headers: Headers,
+    body: Slice<u8>,
+  ) -> Vec<u8> ! Alloc {
+    let mstr = method.as_str()
+    let tgt = url.target()
+    let auth = url.authority()
+    var out: Vec<u8> = Vec.with_capacity(256 + body.len)
+    out.write(
+      f"{mstr} {tgt} HTTP/1.1\r\nHost: {auth}\r\nUser-Agent: Godel-HttpClient/2.0\r\nAccept: */*\r\nConnection: close\r\n",
+    )
+    headers.write_h1_into(&out)
+    if not body.is_empty { out.write(f"Content-Length: {body.len}\r\n") }
+    out.extend_from_slice("\r\n".as_bytes)
+    if not body.is_empty { out.extend_from_slice(body) }
+    out
+  }
+
+  /// Parse a raw HTTP/1.1 response wire buffer (including chunked transfer coding & trailers).
+  pub fn parse_h1_response(
+    raw: Slice<u8>,
+    tls_cipher: u16,
+    trust_source: TrustSource,
+    own leaf_cert_der: Vec<u8>,
+  ) -> Result<ClientResponse, ClientError> ! Alloc {
+    let sep: [u8; 4] = [13, 10, 13, 10]
+    let Some(hdr_end) = X509.find_subslice(raw, 0, sep) else {
+      return Err(ClientError.HttpParseFailed)
+    }
+    if hdr_end < 12 or hdr_end > raw.len or raw.len - hdr_end < 4 {
+      return Err(ClientError.HttpParseFailed)
+    }
+    var sp: usize = 0
+    while sp < hdr_end and raw[sp] != 32
+        invariant hsp: sp <= hdr_end
+        decreases hdr_end - sp {
+      sp += 1
+    }
+    if hdr_end - sp < 4 {
+      return Err(ClientError.HttpParseFailed)
+    }
+    let Some(status) = parse_status_3(raw[sp + 1..sp + 4]) else {
+      return Err(ClientError.HttpParseFailed)
+    }
+    var rl_end = sp + 4
+    while rl_end < hdr_end and raw[rl_end] != 10
+        invariant hr: rl_end <= hdr_end
+        decreases hdr_end - rl_end {
+      rl_end += 1
+    }
+    let hdr_start = if rl_end < hdr_end { rl_end + 1 } else { hdr_end }
+    let hs = HeaderSlice.parse_h1(raw[hdr_start..hdr_end])
+    var headers = Headers.new()
+    var is_chunked = false
+    for i in 0..hs.len() {
+      if let Some(nm) = hs.name_at(i) {
+        if let Some(vl) = hs.value_at(i) {
+          if nm.as_bytes().eq_ignore_ascii_case("transfer-encoding".as_bytes) and
+            vl.as_bytes().eq_ignore_ascii_case("chunked".as_bytes) {
+            is_chunked = true
+          }
+          let _ = headers.append_string(
+            String.from_bytes(nm.as_bytes()),
+            String.from_bytes(vl.as_bytes()),
+          )
+        }
+      }
+    }
+    let body_raw = raw[hdr_end + 4..raw.len]
+    if is_chunked {
+      match h1_decode_chunked(body_raw, 67108864) {
+        ChunkedStep.Complete(dec) => {
+          Ok({
+            version: Version.H11,
+            status,
+            headers,
+            body: dec.body,
+            trailers: dec.trailers,
+            tls_cipher,
+            trust_source,
+            leaf_cert_der,
+          })
+        }
+        _ => Err(ClientError.HttpParseFailed)
+      }
+    } else {
+      Ok({
+        version: Version.H11,
+        status,
+        headers,
+        body: Vec.from_slice(body_raw),
+        trailers: Headers.new(),
+        tls_cipher,
+        trust_source,
+        leaf_cert_der,
+      })
+    }
+  }
+
+  /// Build an RFC 9113 HTTP/2 single-request wire payload (client preface + empty `SETTINGS` +
+  /// `HEADERS` + optional `DATA` frame on stream 1).
+  pub fn build_h2_request_wire(
+    method: Method,
+    url: Url,
+    headers: Headers,
+    body: Slice<u8>,
+  ) -> Vec<u8> ! Alloc {
+    var hbuf: [u8; 2048] = [0; 2048]
+    var hpos: usize = 0
+    let _ = Hpack.encode_literal_header(
+      &hbuf[..],
+      &hpos,
+      ":method".as_bytes,
+      method.as_str().as_bytes,
+    )
+    let _ = Hpack.encode_literal_header(&hbuf[..], &hpos, ":scheme".as_bytes, url.scheme.as_bytes())
+    let auth = url.authority()
+    let _ = Hpack.encode_literal_header(&hbuf[..], &hpos, ":authority".as_bytes, auth.as_bytes())
+    let tgt = url.target()
+    let _ = Hpack.encode_literal_header(&hbuf[..], &hpos, ":path".as_bytes, tgt.as_bytes())
+    for i in 0..headers.entries.len {
+      let e = headers.entries[i]
+      if not is_reserved_framing_header(e.name.as_bytes()) {
+        let _ = Hpack.encode_literal_header(&hbuf[..], &hpos, e.name.as_bytes(), e.value.as_bytes())
+      }
+    }
+    let hend = if hpos <= hbuf.len { hpos } else { hbuf.len }
+    var out: Vec<u8> = Vec.filled(64 + hend + body.len + 64, 0)
+    let pref = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_bytes
+    if out.len >= 33 and pref.len == 24 {
+      Slice.copy_from(&out[0..24], pref)
+      H2.write_frame_hdr({ length: 0, ftype: H2.FT_SETTINGS, flags: 0, stream_id: 0 }, &out[..], 24)
+    }
+    var wpos: usize = 33
+    let _ = H2.emit_headers_frame(&out[..], &wpos, 1, hbuf[0..hend], body.is_empty)
+    if not body.is_empty and wpos <= out.len {
+      let _ = H2.emit_data_frame(&out[..], &wpos, 1, body, true)
+    }
+    let final_len = if wpos <= out.len { wpos } else { out.len }
+    Vec.from_slice(out[0..final_len])
+  }
+
+  /// Decode one completed HPACK header/trailer block into `status`, `headers`, and `trailers`.
+  /// On `Trailers-Only` single-frame responses (`is_end_stream` and initial headers), mirrors
+  /// `grpc-*` fields into `trailers` so gRPC clients read `grpc-status`/`grpc-message` uniformly.
+  fn decode_h2_header_block(
+    block: Slice<u8>,
+    is_trailer_frame: bool,
+    is_end_stream: bool,
+    mut dyn: Hpack.DynTable,
+    mut hlist: Hpack.HeaderList,
+    mut status: Status,
+    mut headers: Headers,
+    mut trailers: Headers,
+  ) -> Result<Unit, ClientError> ! Alloc {
+    if Hpack.decode_block(&dyn, block, &hlist) is Err(_) {
+      return Err(ClientError.H2ProtocolError)
+    }
+    let lim = if hlist.count <= hlist.spans.len { hlist.count } else { hlist.spans.len }
+    for i in 0..lim {
+      let sp = hlist.spans[i]
+      if sp.name_off <= hlist.buf.len and
+        sp.name_len <= hlist.buf.len - sp.name_off and
+          sp.val_off <= hlist.buf.len and sp.val_len <= hlist.buf.len - sp.val_off {
+        let nm = hlist.buf[sp.name_off..sp.name_off + sp.name_len]
+        let vl = hlist.buf[sp.val_off..sp.val_off + sp.val_len]
+        if not is_trailer_frame and nm.eq(":status".as_bytes) {
+          if let Some(st) = parse_status_3(vl) {
+            status = st
+          }
+        } else if let Some(ns) = String.from_utf8(nm) {
+          if let Some(vs) = String.from_utf8(vl) {
+            if is_trailer_frame {
+              let _ = trailers.append_string(ns, vs)
+            } else {
+              if is_end_stream and nm.len >= 5 and nm[0..5].eq_ignore_ascii_case("grpc-".as_bytes) {
+                let _ = trailers.append_string(ns.clone(), vs.clone())
+              }
+              let _ = headers.append_string(ns, vs)
+            }
+          }
+        }
+      }
+    }
+    Ok()
+  }
+
+  /// Apply one decoded stream-1 HTTP/2 response frame (`HEADERS`, `CONTINUATION`, `DATA`)
+  /// into accumulator state, enforcing RFC 9113 §6.10 CONTINUATION ordering and `END_STREAM`.
+  fn apply_h2_resp_frame(
+    fh: H2.FrameHdr,
+    payload: Slice<u8>,
+    mut dyn: Hpack.DynTable,
+    mut hlist: Hpack.HeaderList,
+    mut status: Status,
+    mut saw_headers: bool,
+    mut seen_end_stream: bool,
+    mut in_cont: bool,
+    mut cont_end_stream: bool,
+    mut cont_buf: Vec<u8>,
+    mut headers: Headers,
+    mut trailers: Headers,
+    mut body: Vec<u8>,
+  ) -> Result<Unit, ClientError> ! Alloc {
+    if in_cont {
+      if fh.ftype != H2.FT_CONTINUATION or fh.stream_id != 1 {
+        return Err(ClientError.H2ProtocolError)
+      }
+      if payload.len > 65536 or cont_buf.len > 65536 - payload.len {
+        return Err(ClientError.H2ProtocolError)
+      }
+      cont_buf.extend_from_slice(payload)
+      if (fh.flags & H2.FLAG_END_HEADERS) != 0 {
+        let is_tr = saw_headers
+        HttpClient.decode_h2_header_block(
+          cont_buf,
+          is_tr,
+          cont_end_stream,
+          &dyn,
+          &hlist,
+          &status,
+          &headers,
+          &trailers,
+        )?
+        saw_headers = true
+        if cont_end_stream {
+          seen_end_stream = true
+        }
+        in_cont = false
+        cont_end_stream = false
+        cont_buf = Vec.new()
+      }
+      return Ok()
+    }
+    if fh.stream_id != 1 {
+      return Ok()
+    }
+    if fh.ftype == H2.FT_HEADERS {
+      let Ok(parts) = H2.strip_headers_payload(fh.flags, payload) else {
+        return Err(ClientError.H2ProtocolError)
+      }
+      if parts.frag_off > payload.len or parts.frag_len > payload.len - parts.frag_off {
+        return Err(ClientError.H2ProtocolError)
+      }
+      let frag = payload[parts.frag_off..parts.frag_off + parts.frag_len]
+      let es = (fh.flags & H2.FLAG_END_STREAM) != 0
+      if (fh.flags & H2.FLAG_END_HEADERS) == 0 {
+        in_cont = true
+        cont_end_stream = es
+        cont_buf = Vec.from_slice(frag)
+        return Ok()
+      }
+      let is_tr = saw_headers
+      HttpClient.decode_h2_header_block(
+        frag,
+        is_tr,
+        es,
+        &dyn,
+        &hlist,
+        &status,
+        &headers,
+        &trailers,
+      )?
+      saw_headers = true
+      if es {
+        seen_end_stream = true
+      }
+    } else if fh.ftype == H2.FT_DATA {
+      if not saw_headers {
+        return Err(ClientError.H2ProtocolError)
+      }
+      let Ok(dp) = H2.strip_data_padding(fh.flags, payload) else {
+        return Err(ClientError.H2ProtocolError)
+      }
+      if dp.off <= payload.len and dp.len <= payload.len - dp.off {
+        body.extend_from_slice(payload[dp.off..dp.off + dp.len])
+      }
+      if (fh.flags & H2.FLAG_END_STREAM) != 0 {
+        seen_end_stream = true
+      }
+    } else if fh.ftype == H2.FT_CONTINUATION {
+      return Err(ClientError.H2ProtocolError)
+    }
+    Ok()
+  }
+
+  /// Parse server RFC 9113 HTTP/2 response frames on stream 1 (`HEADERS`, `CONTINUATION`,
+  /// multi-frame `DATA`, `Trailers-Only`, and trailing `HEADERS + END_STREAM`).
+  /// Requires `END_STREAM` so truncated responses never silently succeed.
+  pub fn parse_h2_response_wire(
+    raw: Slice<u8>,
+    tls_cipher: u16,
+    trust_source: TrustSource,
+    own leaf_cert_der: Vec<u8>,
+  ) -> Result<ClientResponse, ClientError> ! Alloc {
+    var dyn = Hpack.DynTable.new()
+    var hlist = Hpack.HeaderList.new()
+    var status = Status.OK
+    var saw_headers = false
+    var seen_end_stream = false
+    var in_cont = false
+    var cont_end_stream = false
+    var cont_buf: Vec<u8> = Vec.new()
+    var headers = Headers.new()
+    var trailers = Headers.new()
+    var body: Vec<u8> = Vec.new()
+    var pos: usize = 0
+    while pos <= raw.len and raw.len - pos >= 9
+        invariant hp: pos <= raw.len
+        decreases raw.len - pos {
+      let fh = H2.parse_frame_hdr(raw, pos)
+      let flen = fh.length as usize
+      let pstart = pos + 9
+      if pstart <= raw.len and flen <= raw.len - pstart {
+        let pend = pstart + flen
+        HttpClient.apply_h2_resp_frame(
+          fh,
+          raw[pstart..pend],
+          &dyn,
+          &hlist,
+          &status,
+          &saw_headers,
+          &seen_end_stream,
+          &in_cont,
+          &cont_end_stream,
+          &cont_buf,
+          &headers,
+          &trailers,
+          &body,
+        )?
+        pos = pend
+      } else {
+        pos = raw.len
+      }
+    }
+    if not saw_headers or not seen_end_stream or in_cont {
+      return Err(ClientError.HttpParseFailed)
+    }
+    Ok({
+      version: Version.H2,
+      status,
+      headers,
+      body,
+      trailers,
+      tls_cipher,
+      trust_source,
+      leaf_cert_der,
+    })
+  }
+
+  /// Perform an HTTP/1.1 request against a parsed `Url` over TCP or TLS 1.3.
+  pub fn request_h1_url(
+    method: Method,
+    u: Url,
+    headers: Headers,
+    body: Slice<u8>,
+    store: TrustStore,
+    policy: TlsVerifyPolicy,
+  ) -> Result<ClientResponse, ClientError> ! {IO, Alloc} {
+    let Ok(ip4) = Dns.resolve_a(u.host.as_bytes()) else {
+      return Err(ClientError.DnsFailed)
+    }
+    let req_wire = HttpClient.build_h1_request(method, u, headers, body)
+    if u.is_https() {
+      var conn = TlsClientConn.connect(
+        ip4,
+        u.port,
+        u.host.as_bytes(),
+        "http/1.1".as_bytes,
+        store,
+        policy,
+      )?
+      if not conn.send(req_wire) {
+        conn.close()
+        return Err(ClientError.IoFailed)
+      }
+      let raw_resp = match conn.recv_all(5000) {
+        Ok(b) => b
+        Err(e) => {
+          conn.close()
+          return Err(e)
+        }
+      }
+      let cipher = conn.cipher
+      let tsrc = conn.trust_source
+      let leaf_cp = Vec.from_slice(conn.leaf_cert_der)
+      conn.close()
+      HttpClient.parse_h1_response(raw_resp, cipher, tsrc, leaf_cp)
+    } else {
+      let fd = NetClient.tcp_connect_ip4(ip4, u.port)
+      if fd < 0 {
+        return Err(ClientError.ConnectFailed)
+      }
+      defer NetClient.tcp_close_fd(fd)
+      if not NetClient.tcp_write_all(fd, req_wire) {
+        return Err(ClientError.IoFailed)
+      }
+      let raw_resp = read_plain_tcp_all(fd, 5000)?
+      HttpClient.parse_h1_response(raw_resp, 0, store.source, Vec.new())
+    }
+  }
+
+  /// Perform an HTTP/1.1 request over TCP or TLS 1.3.
+  pub fn request_h1(
+    method: Method,
+    url: str,
+    headers: Headers,
+    body: Slice<u8>,
+    store: TrustStore,
+    policy: TlsVerifyPolicy,
+  ) -> Result<ClientResponse, ClientError> ! {IO, Alloc} {
+    let u = Url.parse(url)?
+    HttpClient.request_h1_url(method, u, headers, body, store, policy)
+  }
+
+  /// Perform an HTTP/2 request over `h2c` TCP or TLS 1.3 ALPN `"h2"`.
+  pub fn request_h2(
+    method: Method,
+    url: str,
+    headers: Headers,
+    body: Slice<u8>,
+    store: TrustStore,
+    policy: TlsVerifyPolicy,
+  ) -> Result<ClientResponse, ClientError> ! {IO, Alloc} {
+    let u = Url.parse(url)?
+    let Ok(ip4) = Dns.resolve_a(u.host.as_bytes()) else {
+      return Err(ClientError.DnsFailed)
+    }
+    let req_wire = HttpClient.build_h2_request_wire(method, u, headers, body)
+    if u.is_https() {
+      var conn = TlsClientConn.connect(
+        ip4,
+        u.port,
+        u.host.as_bytes(),
+        "h2".as_bytes,
+        store,
+        policy,
+      )?
+      if not conn.send(req_wire) {
+        conn.close()
+        return Err(ClientError.IoFailed)
+      }
+      let raw_resp = match conn.recv_all(5000) {
+        Ok(b) => b
+        Err(e) => {
+          conn.close()
+          return Err(e)
+        }
+      }
+      let cipher = conn.cipher
+      let tsrc = conn.trust_source
+      let leaf_cp = Vec.from_slice(conn.leaf_cert_der)
+      conn.close()
+      HttpClient.parse_h2_response_wire(raw_resp, cipher, tsrc, leaf_cp)
+    } else {
+      let fd = NetClient.tcp_connect_ip4(ip4, u.port)
+      if fd < 0 {
+        return Err(ClientError.ConnectFailed)
+      }
+      defer NetClient.tcp_close_fd(fd)
+      if not NetClient.tcp_write_all(fd, req_wire) {
+        return Err(ClientError.IoFailed)
+      }
+      let raw_resp = read_plain_tcp_all(fd, 5000)?
+      HttpClient.parse_h2_response_wire(raw_resp, 0, store.source, Vec.new())
+    }
+  }
+
+  /// Zero-config HTTPS/HTTP GET using `TrustStore.system_or_embedded()`.
+  pub fn get(url: str) -> Result<ClientResponse, ClientError> ! {IO, Alloc} {
+    HttpClient.request_h1(
+      Method.Get,
+      url,
+      Headers.new(),
+      "".as_bytes,
+      TrustStore.system_or_embedded(),
+      TlsVerifyPolicy.WebPki,
+    )
+  }
+
+  /// HTTPS/HTTP GET with an explicit `TrustStore`.
+  pub fn get_with_store(
+    url: str,
+    store: TrustStore,
+  ) -> Result<ClientResponse, ClientError> ! {IO, Alloc} {
+    HttpClient.request_h1(
+      Method.Get,
+      url,
+      Headers.new(),
+      "".as_bytes,
+      store,
+      TlsVerifyPolicy.WebPki,
+    )
+  }
+
+  /// HTTPS GET using SPKI SHA-256 pinning.
+  pub fn get_pinned(
+    url: str,
+    expected_spki_pin: [u8; 32],
+  ) -> Result<ClientResponse, ClientError> ! {IO, Alloc} {
+    HttpClient.request_h1(
+      Method.Get,
+      url,
+      Headers.new(),
+      "".as_bytes,
+      TrustStore.empty(TrustSource.CustomPem),
+      TlsVerifyPolicy.SpkiPin(expected_spki_pin),
+    )
+  }
+
+  /// Connect via TLS 1.3 with custom SNI & ALPN and return the server's leaf X.509 DER certificate.
+  pub fn probe_tls_leaf_cert(
+    addr: u32,
+    port: u16,
+    sni: str,
+    alpn: str,
+  ) -> Result<Vec<u8>, ClientError> ! {IO, Alloc} {
+    let store = TrustStore.empty(TrustSource.CustomPem)
+    var conn = TlsClientConn.connect(
+      addr,
+      port,
+      sni.as_bytes,
+      alpn.as_bytes,
+      store,
+      TlsVerifyPolicy.InspectOnly,
+    )?
+    let out = Vec.from_slice(conn.leaf_cert_der)
+    conn.close()
+    Ok(out)
+  }
+}
+
+/// Top-level helper injecting a W3C `traceparent` header into outbound `headers` when `ctx` is
+/// valid.
+pub fn inject_traceparent(mut headers: Headers, ctx: SpanCtx) -> bool ! Alloc {
+  HttpClient.inject_traceparent(&headers, ctx)
+}
+
+test "Url parsing, fail-closed CSPRNG, H1 chunked+trailers, and H2 client-server roundtrip" {
+  var rand_buf: [u8; 32] = [0; 32]
+  let expected_rng = Sys.arch() != ArchUnsupported or Sys.is_darwin()
+  assert_eq(csprng_fill(&rand_buf[..]), expected_rng)
+  assert_eq(
+    ClientError.CsprngFailed.describe()
+      .as_bytes
+      .eq("OS CSPRNG getrandom failed (fail-closed)".as_bytes),
+    true,
+  )
+  if let Ok(u) = Url.parse("https://api.example.test:8443/v1/items?limit=10") {
+    assert_eq(u.is_https(), true)
+    assert_eq(u.host.eq_str("api.example.test"), true)
+    assert_eq(u.port, 8443u16)
+    assert_eq(u.path.eq_str("/v1/items"), true)
+    assert_eq(u.query.eq_str("limit=10"), true)
+    assert_eq(u.authority().eq_str("api.example.test:8443"), true)
+    assert_eq(u.target().eq_str("/v1/items?limit=10"), true)
+  } else {
+    assert false
+  }
+  assert_err(Url.parse("ftp://example.com/"))
+  assert_err(Url.parse("https://example.com:0/"))
+  let raw_h1 = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npong\r\n0\r\nX-Check: 42\r\n\r\n".as_bytes
+  if let Ok(r1) = HttpClient.parse_h1_response(raw_h1, 0, TrustSource.CustomPem, Vec.new()) {
+    assert_eq(r1.version, Version.H11)
+    assert_eq(r1.status, Status.OK)
+    assert_eq(r1.body.eq("pong".as_bytes), true)
+    assert_eq(r1.trailers.get_string("x-check"), Some("42".to_string()))
+  } else {
+    assert false
+  }
+  if let Ok(u2) = Url.parse("http://127.0.0.1:8080/kv.v1.Kv/Get") {
+    var req_hdrs = Headers.new()
+    let _ = req_hdrs.append("content-type", "application/grpc")
+    let req_wire = HttpClient.build_h2_request_wire(Method.Post, u2, req_hdrs, "hello".as_bytes)
+    var srv = H2Server.new()
+    let n = srv.pump(
+      req_wire,
+      req => {
+        Response.bytes(Status.OK, "application/grpc", Vec.from_slice(req.body))
+          .with_trailer("grpc-status", "0")
+          .with_trailer("grpc-message", "ok")
+      },
+    )
+    assert_eq(n, 1u64)
+    let resp_wire = srv.take_tx()
+    if let Ok(r2) = HttpClient.parse_h2_response_wire(
+      resp_wire,
+      0,
+      TrustSource.CustomPem,
+      Vec.new(),
+    ) {
+      assert_eq(r2.version, Version.H2)
+      assert_eq(r2.status, Status.OK)
+      assert_eq(r2.body.eq("hello".as_bytes), true)
+      assert_eq(r2.trailers.get_string("grpc-status"), Some("0".to_string()))
+      assert_eq(r2.trailers.get_string("grpc-message"), Some("ok".to_string()))
+    } else {
+      assert false
+    }
+  } else {
+    assert false
+  }
+  if let Ok(uq) = Url.parse("https://api.example.test/search?a=1&b=2") {
+    let h1_q = HttpClient.build_h1_request(Method.Get, uq, Headers.new(), "".as_bytes)
+    assert_eq(Slice.contains_bytes(h1_q, "GET /search?a=1&b=2 HTTP/1.1\r\n".as_bytes), true)
+    let h2_q = HttpClient.build_h2_request_wire(Method.Get, uq, Headers.new(), "".as_bytes)
+    var srv_q = H2Server.new()
+    let nq = srv_q.pump(
+      h2_q,
+      req => {
+        let ok = req.path.as_bytes().eq("/search".as_bytes) and
+          req.query.as_bytes().eq("a=1&b=2".as_bytes)
+        if ok { Response.text("matched") } else { Response.bad_request("query lost") }
+      },
+    )
+    assert_eq(nq, 1u64)
+    if let Ok(rq) = HttpClient.parse_h2_response_wire(
+      srv_q.take_tx(),
+      0,
+      TrustSource.CustomPem,
+      Vec.new(),
+    ) {
+      assert_eq(rq.status, Status.OK)
+      assert_eq(rq.body.eq("matched".as_bytes), true)
+    } else {
+      assert false
+    }
+  } else {
+    assert false
+  }
+  var big: Vec<u8> = Vec.with_capacity(20000)
+  for i in 0..20000 { big.push((i % 26 + 65) as u8) }
+  var hblk: [u8; 64] = [0; 64]
+  var hlen: usize = 0
+  let _ = Hpack.encode_status_header(&hblk[..], &hlen, 200)
+  let _ = Hpack.encode_literal_header(
+    &hblk[..],
+    &hlen,
+    "content-type".as_bytes,
+    "application/octet-stream".as_bytes,
+  )
+  var wire_multi: Vec<u8> = Vec.filled(20200, 0)
+  var wp: usize = 0
+  let split_at = if hlen > 2 { hlen / 2 } else { 1 }
+  H2.write_frame_hdr(
+    { length: split_at as u32, ftype: H2.FT_HEADERS, flags: 0, stream_id: 1 },
+    &wire_multi[..],
+    wp,
+  )
+  wp += 9
+  Slice.copy_from(&wire_multi[wp..wp + split_at], hblk[0..split_at])
+  wp += split_at
+  let rem_h = hlen - split_at
+  H2.write_frame_hdr(
+    { length: rem_h as u32, ftype: H2.FT_CONTINUATION, flags: H2.FLAG_END_HEADERS, stream_id: 1 },
+    &wire_multi[..],
+    wp,
+  )
+  wp += 9
+  Slice.copy_from(&wire_multi[wp..wp + rem_h], hblk[split_at..hlen])
+  wp += rem_h
+  assert H2.emit_data_frame(&wire_multi[..], &wp, 1, big[0..12000], false)
+  assert_err(
+    HttpClient.parse_h2_response_wire(wire_multi[0..wp], 0, TrustSource.CustomPem, Vec.new()),
+  )
+  assert H2.emit_data_frame(&wire_multi[..], &wp, 1, big[12000..20000], true)
+  if let Ok(rbig) = HttpClient.parse_h2_response_wire(
+    wire_multi[0..wp],
+    0,
+    TrustSource.CustomPem,
+    Vec.new(),
+  ) {
+    assert_eq(rbig.status, Status.OK)
+    assert_eq(rbig.body.len, 20000usize)
+    assert_eq(rbig.body.eq(big), true)
+  } else {
+    assert false
+  }
+  if let Ok(ue) = Url.parse("http://127.0.0.1:8080/kv.v1.Kv/Fail") {
+    let req_e = HttpClient.build_h2_request_wire(Method.Post, ue, Headers.new(), "".as_bytes)
+    var srv_e = H2Server.new()
+    assert_eq(
+      srv_e.pump(
+        req_e,
+        _r => {
+          Response.empty(Status.OK)
+            .with_header("content-type", "application/grpc")
+            .with_trailer("grpc-status", "13")
+        },
+      ),
+      1u64,
+    )
+    if let Ok(re) = HttpClient.parse_h2_response_wire(
+      srv_e.take_tx(),
+      0,
+      TrustSource.CustomPem,
+      Vec.new(),
+    ) {
+      assert_eq(re.status, Status.OK)
+      assert_eq(re.body.len, 0usize)
+      assert_eq(re.trailers.get_string("grpc-status"), Some("13".to_string()))
+    } else {
+      assert false
+    }
+  } else {
+    assert false
+  }
+  let tid: [u8; 16] =
+    [0x4b, 0xf9, 0x2f, 0x35, 0x77, 0xb3, 0x4d, 0xa6, 0xa3, 0xce, 0x92, 0x9d, 0x0e, 0x0e, 0x47, 0x36]
+  let ctx: SpanCtx = { trace_id: tid, span_id: 0x00f067aa0ba902b7u64, parent_id: 0u64, flags: 1u8 }
+  var traced_hdrs = Headers.new()
+  assert_eq(inject_traceparent(&traced_hdrs, SpanCtx.root()), false)
+  assert_eq(inject_traceparent(&traced_hdrs, ctx), true)
+  assert_eq(
+    traced_hdrs.get_string("traceparent"),
+    Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_string()),
+  )
+  if let Ok(ut) = Url.parse("http://127.0.0.1:4318/v1/traces") {
+    let h1_traced = HttpClient.build_h1_request(Method.Post, ut, traced_hdrs, "".as_bytes)
+    assert_eq(
+      Slice.contains_bytes(
+        h1_traced,
+        "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n".as_bytes,
+      ),
+      true,
+    )
+  } else {
+    assert false
+  }
+}

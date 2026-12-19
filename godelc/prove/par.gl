@@ -1,0 +1,1747 @@
+//! Multicore parallel obligation verification engine and Copy-on-Write fork pool.
+//!
+//! Coordinates three subsystems:
+//! 1. Per-obligation DAG compaction (`godelc.prove.par_compact`) and wire codec
+//!    (`godelc.prove.par_codec`) re-exported here to preserve the stable API.
+//! 2. Dynamic LPT work-stealing across the persistent `std.par` worker pool with
+//!    thread-local `GkProver` / `NativeReflectCache` instances and deterministic merge.
+//! 3. Copy-on-Write multi-process work-stealing (`par_fp_*`) backed by `MAP_SHARED` IPC
+//!    and linear `TaskSlotTicket` completion obligations.
+module godelc.prove.par
+import std.classes
+import std.format.{format}
+import std.io.{IO, decode_le_u64, eprint_bytes, read_file}
+import std.par.{Par}
+import std.slice.*
+import std.sync.{
+  atomic_fetch_add_u64,
+  atomic_load_u64,
+  dmb_ish,
+  linux_syscall6,
+  raw_load_u64,
+  raw_load_u8,
+  raw_store_u64,
+  raw_store_u8,
+  slice_mut_ptr,
+  slice_ptr,
+  tcb_self,
+  vec_from_raw,
+  vec_into_raw,
+}
+import std.sys.{ArchAarch64, ArchUnsupported, ArchX86_64, OpFutex, Sys, SysArch}
+import std.text
+import std.time.{Clock, now_ms}
+import std.vec.*
+import gkernel.kernel.native_reflect.{NativeReflectCache}
+import godelc.front.target as TGT
+import godelc.prove.auto.{
+  AutoResult,
+  CertBundle,
+  ProverBudget,
+  ProverCert,
+  ProverStats,
+  auto_verify_with_budget,
+  auto_verify_with_budget_ex,
+  compute_goal_coi,
+  prover_budget_default,
+  stats_empty,
+}
+import godelc.prove.cex.{
+  CexFound,
+  CexModel,
+  cex_flatten_conjuncts,
+  cex_format,
+  cex_format_rich,
+  refute_vc_budget,
+}
+import godelc.prove.gkernel.{
+  GkProver,
+  GkVerifyResult,
+  gk_ensure_reflect_prelude,
+  gk_needs_reflect_prelude,
+  gk_prover_new,
+  gk_verify_obligation,
+  gk_verify_obligation_ephemeral,
+}
+import godelc.prove.ir.{Arena, ProverSpan, arena_new, mk_eq, mk_int, mk_var, span_at}
+import godelc.prove.par_codec as Codec
+import godelc.prove.par_compact as Compact
+
+const PAR_PROVE_MAX_WORKERS: usize = 32
+const PAR_PROVE_MIN_JOBS: usize = 4
+const PAR_STEAL_CHUNK: usize = 4
+
+/// Growable binary writer re-exported from `prover_par_codec`.
+pub type ParBinW = Codec.ParBinW
+
+/// Owned-buffer binary reader re-exported from `prover_par_codec`.
+pub type ParBinR = Codec.ParBinR
+
+/// Shared read-only struct-field metadata table re-exported from `prover_par_codec`.
+pub type ParSharedTypes = Codec.ParSharedTypes
+
+/// Reusable per-obligation DAG compactor re-exported from `prover_par_compact`.
+pub type ParCompactor = Compact.ParCompactor
+
+/// Serialized compact work item for one verification obligation.
+pub type ParObligJob = Compact.ParObligJob
+
+/// Verified outcome of one obligation returned in canonical job order.
+pub struct ParObligOut {
+  proved: bool
+  cert_ok: bool
+  gk_ok: bool
+  refuted: bool
+  unknown: bool
+  cert_steps: usize
+  elapsed_ms: u64
+  cex_text: Vec<u8>
+  err_msg: Vec<u8>
+  export_blob: Vec<u8>
+  stats: ProverStats
+}
+
+/// Allocate a `ParBinW` with initial byte capacity `cap`.
+pub fn pbw_new(cap: usize) -> ParBinW ! Alloc = Codec.ParBinW.new(cap)
+
+/// Append a byte to `w`.
+pub fn pbw_u8(mut w: ParBinW, v: u8) ! Alloc = w.write_u8(v)
+
+/// Append a boolean (`0` / `1`) to `w`.
+pub fn pbw_bool(mut w: ParBinW, v: bool) ! Alloc = w.write_bool(v)
+
+/// Append a little-endian `u64` to `w`.
+pub fn pbw_u64(mut w: ParBinW, v: u64) ! Alloc = w.write_u64(v)
+
+/// Append a `usize` (as little-endian `u64`) to `w`.
+pub fn pbw_usize(mut w: ParBinW, v: usize) ! Alloc = w.write_usize(v)
+
+/// Append a length-prefixed byte slice to `w`.
+pub fn pbw_bytes(mut w: ParBinW, bs: Slice<u8>) ! Alloc = w.write_bytes(bs)
+
+/// Append a varint-encoded `ProverSpan` to `w`.
+pub fn pbw_span(mut w: ParBinW, sp: ProverSpan) ! Alloc = w.write_span(sp)
+
+/// Append a serialized `ProverStats` snapshot to `w`.
+pub fn pbw_prover_stats(mut w: ParBinW, st: ProverStats) ! Alloc = w.write_prover_stats(st)
+
+/// Construct an owned `ParBinR` positioned at offset `0`.
+pub fn pbr_new(own buf: Vec<u8>) -> ParBinR = Codec.ParBinR.new(buf)
+
+/// Read one byte from `r`, setting `r.bad` on truncation.
+pub fn pbr_u8(mut r: ParBinR) -> u8 = r.read_u8()
+
+/// Read a boolean from `r`.
+pub fn pbr_bool(mut r: ParBinR) -> bool = r.read_bool()
+
+/// Read a little-endian `u64` from `r`.
+pub fn pbr_u64(mut r: ParBinR) -> u64 = r.read_u64()
+
+/// Read a `usize` (stored as little-endian `u64`) from `r`.
+pub fn pbr_usize(mut r: ParBinR) -> usize = r.read_usize()
+
+/// Read a length-prefixed byte vector from `r`.
+pub fn pbr_bytes(mut r: ParBinR) -> Vec<u8> ! Alloc = r.read_bytes()
+
+/// Read a varint-encoded `ProverSpan` from `r`.
+pub fn pbr_span(mut r: ParBinR) -> ProverSpan = r.read_span()
+
+/// Read a `ProverStats` snapshot from `r`.
+pub fn pbr_prover_stats(mut r: ParBinR) -> ProverStats ! Alloc = r.read_prover_stats()
+
+/// Allocate an empty `ParCompactor`.
+pub fn par_compactor_new() -> ParCompactor ! Alloc = Compact.ParCompactor.new()
+
+/// Copy term `tid` from `src` into `dst`, memoized by `pc`'s current stamp generation.
+pub fn par_copy_term(
+  mut pc: ParCompactor,
+  src: Arena,
+  mut dst: Arena,
+  tid: u32,
+  fuel: usize,
+) -> u32 ! Alloc = pc.copy_term(src, &dst, tid, fuel)
+
+/// Compact one obligation `(hyps, goal)` into a standalone mini-arena.
+pub fn par_compact_obligation(
+  mut pc: ParCompactor,
+  src: Arena,
+  hyps: Slice<u32>,
+  goal: u32,
+  copy_types: bool,
+) -> (Arena, Vec<u32>, u32) ! Alloc = pc.compact_obligation(src, hyps, goal, copy_types)
+
+/// Encode one compacted obligation into a self-contained job blob tagged with `file_path`.
+pub fn par_encode_job_for_file(
+  mut pc: ParCompactor,
+  src: Arena,
+  hyps: Slice<u32>,
+  goal: u32,
+  ob_name: Slice<u8>,
+  ob_span: ProverSpan,
+  file_path: Slice<u8>,
+) -> ParObligJob ! Alloc = pc.encode_job_for_file(src, hyps, goal, ob_name, ob_span, file_path)
+
+/// Encode one compacted obligation into a self-contained job blob with an empty file path.
+pub fn par_encode_job(
+  mut pc: ParCompactor,
+  src: Arena,
+  hyps: Slice<u32>,
+  goal: u32,
+  ob_name: Slice<u8>,
+  ob_span: ProverSpan,
+) -> ParObligJob ! Alloc = pc.encode_job(src, hyps, goal, ob_name, ob_span)
+
+fn par_format_cex_with_file(file_path: Slice<u8>, m: CexModel) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(file_path.len + 160usize)
+  out.extend_from_slice(file_path)
+  out.write(f":{m.span.line}:{m.span.col}: ")
+  let body = cex_format(m)
+  out.extend_from_slice(body)
+  out
+}
+
+fn par_trace_vc_line(file_path: Slice<u8>, ob_span: ProverSpan, ob_name: Slice<u8>) ! {IO, Alloc} {
+  var msg: Vec<u8> = Vec.with_capacity(file_path.len + ob_name.len + 32usize)
+  msg.extend_from_slice(b"[prove] ")
+  msg.extend_from_slice(file_path)
+  msg.write(f":{ob_span.line} ")
+  msg.extend_from_slice(ob_name)
+  msg.push(b'\n')
+  eprint_bytes(msg)
+}
+
+/// Replay a worker-proved `--export-cic` blob through the canonical main-thread `GkProver`.
+pub fn par_verify_export_blob(
+  base_arena: Arena,
+  ob_name: Slice<u8>,
+  blob: Slice<u8>,
+  mut gk: GkProver,
+) -> GkVerifyResult ! Alloc {
+  var st_w = Codec.ParBinW.new(512usize)
+  st_w.write_shared_types(base_arena)
+  var st_r = Codec.ParSliceR.new(st_w.buf)
+  var shared_types = st_r.read_shared_types()
+  var r = Codec.ParSliceR.new(blob)
+  let nh = r.read_usize()
+  var hyps: Vec<u32> = Vec.with_capacity(nh)
+  for _ in 0usize..nh { hyps.push(r.read_u32()) }
+  let goal = r.read_u32()
+  let bundle = r.read_cert_bundle()
+  var a_exp = Compact.read_arena_body(&r, &shared_types)
+  gk_verify_obligation(&gk, &a_exp, ob_name, hyps, goal, bundle)
+}
+
+fn par_extract_coi_hyps(a: Arena, hyps: Slice<u32>, goal: u32) -> Vec<u32> ! Alloc {
+  let (_, _, coi_h) = compute_goal_coi(a, hyps, goal)
+  var sub: Vec<u32> = Vec.new()
+  for i in 0usize..hyps.len {
+    if i < coi_h.len and coi_h[i] { sub.push(hyps[i]) }
+  }
+  sub
+}
+
+fn par_prove_with_coi(
+  mut a_loc: Arena,
+  hyps: Slice<u32>,
+  goal: u32,
+  ob_name: Slice<u8>,
+  ob_span: ProverSpan,
+  mut rcache: NativeReflectCache,
+  budget: ProverBudget,
+) -> (AutoResult, ProverStats, Vec<u32>) ! {Alloc, Clock} {
+  if hyps.len > 16usize {
+    let coi_h = par_extract_coi_hyps(a_loc, hyps, goal)
+    if coi_h.len < hyps.len {
+      let coi_fuel = if budget.max_fuel > 0usize and budget.max_fuel < 4000usize {
+        budget.max_fuel
+      } else {
+        4000usize
+      }
+      let coi_ms = if budget.max_vc_ms > 0u64 and budget.max_vc_ms < 80u64 {
+        budget.max_vc_ms
+      } else {
+        80u64
+      }
+      let coi_budget: ProverBudget = {
+        max_fuel: coi_fuel,
+        max_vc_ms: coi_ms,
+        slow_vc_ms: budget.slow_vc_ms,
+        strict_slow: budget.strict_slow,
+      }
+      let (cres, cstats) = auto_verify_with_budget_ex(
+        &a_loc,
+        coi_h,
+        goal,
+        ob_name,
+        ob_span,
+        &rcache,
+        coi_budget,
+        false,
+      )
+      if let .ArProved(b) = cres {
+        return (.ArProved(b), cstats, coi_h)
+      }
+    }
+  }
+  let (res, stats) = auto_verify_with_budget(&a_loc, hyps, goal, ob_name, ob_span, &rcache, budget)
+  (res, stats, Vec.from_slice(hyps))
+}
+
+fn par_cex_trials_within_budget(budget: ProverBudget, elapsed_ms: u64, want_deep: bool) -> usize {
+  if budget.max_vc_ms > 0u64 and elapsed_ms >= budget.max_vc_ms {
+    return 0usize
+  }
+  if not want_deep {
+    return 64usize
+  }
+  if budget.max_vc_ms > 0u64 and budget.max_vc_ms <= 500u64 {
+    return 32usize
+  }
+  if budget.max_vc_ms > 0u64 and elapsed_ms *% 2u64 >= budget.max_vc_ms {
+    return 128usize
+  }
+  512usize
+}
+
+fn par_decode_job(blob: Slice<u8>) -> (Vec<u8>, Vec<u8>, ProverSpan, Vec<u32>, u32, Arena) ! Alloc {
+  var jr = Codec.ParSliceR.new(blob)
+  let job_file = jr.read_bytes()
+  let ob_name = jr.read_bytes()
+  let ob_span = jr.read_span()
+  let nh = jr.read_vu32() as usize
+  var hyps: Vec<u32> = Vec.with_capacity(nh)
+  for _ in 0usize..nh { hyps.push(jr.read_vu32()) }
+  let goal = jr.read_vu32()
+  let a_loc = Compact.read_arena_body_no_types(&jr)
+  (job_file, ob_name, ob_span, hyps, goal, a_loc)
+}
+
+fn par_write_export_payload(
+  mut w: ParBinW,
+  eff_hyps: Slice<u32>,
+  goal: u32,
+  bundle: CertBundle,
+  a_loc: Arena,
+) ! Alloc {
+  w.write_usize(eff_hyps.len)
+  for h in eff_hyps { w.write_u32(h) }
+  w.write_u32(goal)
+  w.write_cert_bundle(bundle)
+  Compact.write_arena_body(&w, a_loc)
+}
+
+fn par_verify_ephemeral(
+  mut gk: GkProver,
+  mut a_loc: Arena,
+  ob_name: Slice<u8>,
+  eff_hyps: Slice<u32>,
+  goal: u32,
+  bundle: CertBundle,
+  t0: u64,
+) -> (GkVerifyResult, u64) ! {Alloc, Clock} {
+  let t_pre: u64 = if gk_needs_reflect_prelude(gk, a_loc, eff_hyps, goal, bundle, true) {
+    let tp0 = now_ms()
+    Result.ignore(gk_ensure_reflect_prelude(&gk))
+    now_ms() -% tp0
+  } else {
+    0u64
+  }
+  let gkr = gk_verify_obligation_ephemeral(&gk, &a_loc, ob_name, eff_hyps, goal, bundle)
+  let raw_dt = now_ms() -% t0
+  let dt = if raw_dt >= t_pre { raw_dt - t_pre } else { 0u64 }
+  (gkr, dt)
+}
+
+fn par_try_rich_cex(
+  a_loc: Arena,
+  hyps: Slice<u32>,
+  goal: u32,
+  ob_name: Slice<u8>,
+  ob_span: ProverSpan,
+  cex_fp: Slice<u8>,
+  budget: ProverBudget,
+  elapsed_ms: u64,
+  want_deep: bool,
+) -> Vec<u8>? ! Alloc {
+  let leaves = cex_flatten_conjuncts(a_loc, goal)
+  let trials = if leaves.len < 2usize {
+    par_cex_trials_within_budget(budget, elapsed_ms, want_deep)
+  } else {
+    0usize
+  }
+  if trials == 0usize {
+    return None
+  }
+  if let CexFound(deep_m) = refute_vc_budget(a_loc, hyps, goal, ob_name, ob_span, trials) {
+    Some(cex_format_rich(cex_fp, a_loc, deep_m, goal, b""))
+  } else {
+    None
+  }
+}
+
+fn par_worker_run_one(
+  jid: usize,
+  jobs_desc_ptr: u64,
+  res_buf_ptr: u64,
+  entry_path: Slice<u8>,
+  mut shared_types: Codec.ParSharedTypes,
+  want_export: bool,
+  budget: ProverBudget,
+  trace_vcs: bool,
+  mut gk_loc: GkProver,
+) ! {IO, Alloc, Clock} {
+  let jptr = raw_load_u64(jobs_desc_ptr +% (jid as u64) *% 2u64 *% 8u64)
+  let jlen = raw_load_u64(jobs_desc_ptr +% ((jid as u64) *% 2u64 +% 1u64) *% 8u64)
+  let j_ro: Vec<u8> = vec_from_raw(jptr, jlen, jlen)
+  let (job_file, ob_name, ob_span, hyps, goal, a_loc0) = par_decode_job(j_ro)
+  let _ = vec_into_raw(j_ro)
+  var a_loc = a_loc0
+  shared_types.move_in(&a_loc)
+  let eff_fp: Slice<u8> = if job_file.len > 0usize { job_file } else { entry_path }
+  if trace_vcs { par_trace_vc_line(eff_fp, ob_span, ob_name) }
+  let t0 = now_ms()
+  let (res, stats, eff_hyps) =
+    par_prove_with_coi(&a_loc, hyps, goal, ob_name, ob_span, &gk_loc.reflect_cache, budget)
+  var out = Codec.ParBinW.new(192usize)
+  match res {
+    .ArProved(bundle) => {
+      if want_export {
+        out.write_u8(1u8)
+        out.write_u64(now_ms() -% t0)
+        out.write_prover_stats(stats)
+        par_write_export_payload(&out, eff_hyps, goal, bundle, a_loc)
+      } else {
+        let (gkr, dt) = par_verify_ephemeral(&gk_loc, &a_loc, ob_name, eff_hyps, goal, bundle, t0)
+        out.write_u8(2u8)
+        out.write_u64(dt)
+        out.write_prover_stats(stats)
+        out.write_bool(gkr.cert_ok)
+        out.write_bool(gkr.gk_ok)
+        out.write_usize(gkr.proof_steps)
+        out.write_bytes(gkr.error_msg)
+      }
+    }
+    .ArRefuted(model) => {
+      let cex = par_try_rich_cex(
+        a_loc,
+        hyps,
+        goal,
+        ob_name,
+        ob_span,
+        eff_fp,
+        budget,
+        now_ms() -% t0,
+        false,
+      ) ?: par_format_cex_with_file(eff_fp, model)
+      out.write_u8(3u8)
+      out.write_u64(now_ms() -% t0)
+      out.write_prover_stats(stats)
+      out.write_bytes(cex)
+    }
+    .ArUnknown(reason) => {
+      let is_bud = stats.budget_exhausted or stats.timeout_exhausted
+      let upgraded = if not is_bud {
+        par_try_rich_cex(a_loc, hyps, goal, ob_name, ob_span, eff_fp, budget, now_ms() -% t0, true)
+      } else {
+        None
+      }
+      let dt = now_ms() -% t0
+      if let Some(cex) = upgraded {
+        out.write_u8(3u8)
+        out.write_u64(dt)
+        out.write_prover_stats(stats)
+        out.write_bytes(cex)
+      } else {
+        out.write_u8(4u8)
+        out.write_u64(dt)
+        out.write_prover_stats(stats)
+        out.write_bytes(reason)
+      }
+    }
+  }
+  shared_types.move_out(&a_loc)
+  let (optr, olen, ocap) = vec_into_raw(out.buf)
+  let rbase = res_buf_ptr +% (jid as u64) *% 3u64 *% 8u64
+  raw_store_u64(rbase, optr)
+  raw_store_u64(rbase +% 8u64, olen)
+  raw_store_u64(rbase +% 16u64, ocap)
+}
+
+fn par_steal_chunk_size(cur: usize, total_jobs: usize, nw: usize) -> usize
+  ensures result >= 1
+{
+  if cur >= total_jobs {
+    1
+  } else {
+    let rem = total_jobs - cur
+    let head_end = if nw <= 1024 { nw * 4 } else { 4096 }
+    let tail_lim = if nw <= 1024 { nw * 8 } else { 8192 }
+    if cur < head_end or rem <= tail_lim { 1 } else { PAR_STEAL_CHUNK }
+  }
+}
+
+fn par_fp_arch_supported(arch: SysArch) -> bool = arch == ArchAarch64
+
+fn par_is_aarch64_linux() -> bool = Sys.is_linux_native() and par_fp_arch_supported(Sys.arch())
+
+fn par_futex_wake(addr: u64, n: u64) {
+  if not Sys.is_linux_native() {
+    return
+  }
+  let nr = Sys.nr_for(Sys.arch(), OpFutex)
+  if nr == 0xffffffffu64 {
+    return
+  }
+  let _ = linux_syscall6(nr, addr, 1u64, n, 0u64, 0u64, 0u64)
+}
+
+fn par_futex_wait_ms(addr: u64, expected: u32, timeout_ms: u64) ! Alloc {
+  if not Sys.is_linux_native() {
+    return
+  }
+  let nr = Sys.nr_for(Sys.arch(), OpFutex)
+  if nr == 0xffffffffu64 {
+    return
+  }
+  var ts: Vec<u64> = Vec.filled(2, 0)
+  ts[0] = timeout_ms / 1000
+  ts[1] = timeout_ms % 1000 *% 1000000
+  let _ = linux_syscall6(nr, addr, 0, expected as u64, slice_ptr(ts), 0, 0)
+}
+
+fn par_is_fork_worker() -> bool ! Alloc {
+  if not par_is_aarch64_linux() {
+    return false
+  }
+  var name_buf: Vec<u8> = Vec.filled(16usize, 0u8)
+  let rc = linux_syscall6(167u64, 16u64, slice_mut_ptr(&name_buf[..]), 0u64, 0u64, 0u64, 0u64)
+  rc == 0i64 and name_buf.starts_with(b"godel-fp-w")
+}
+
+fn par_stderr_is_tty() -> bool ! Alloc {
+  let nr: u64 = match Sys.arch() {
+    ArchAarch64 => 29u64
+    ArchX86_64 => 16u64
+    ArchUnsupported => {
+      return false
+    }
+  }
+  var tbuf: Vec<u8> = Vec.filled(64usize, 0u8)
+  linux_syscall6(nr, 2u64, 0x5401u64, slice_mut_ptr(&tbuf[..]), 0u64, 0u64, 0u64) == 0i64
+}
+
+fn par_next_nul(raw: Slice<u8>, start: usize, n: usize) -> usize
+  requires start <= n and n <= raw.len
+  ensures start <= result and result <= n
+{
+  var pos = start
+  while pos < n and raw[pos] != 0
+      invariant start <= pos and pos <= n
+      decreases n - pos {
+    pos += 1
+  }
+  pos
+}
+
+fn par_cmdline_disables_progress() -> bool ! {IO, Alloc} {
+  var raw: Vec<u8> = Vec.filled(16384usize, 0u8)
+  let n0 = read_file("/proc/self/cmdline", &raw[..])
+  let n = if n0 <= raw.len { n0 } else { raw.len }
+  var pos = 0usize
+  while pos < n
+      invariant pos <= n
+      decreases n - pos {
+    let end = par_next_nul(raw, pos, n)
+    if end > pos {
+      let tok = raw[pos..end]
+      if tok.eq(b"-q") or tok.eq(b"--quiet") or tok.eq(b"--json") or tok.eq(b"--color=never") {
+        return true
+      }
+      if tok.eq(b"--color") and end + 1usize < n {
+        let nxt_e = par_next_nul(raw, end + 1usize, n)
+        if raw[end + 1usize..nxt_e].eq(b"never") {
+          return true
+        }
+      }
+    }
+    pos = if end < n { end + 1usize } else { end }
+  }
+  false
+}
+
+fn par_env_disables_color() -> bool ! {IO, Alloc} {
+  var raw: Vec<u8> = Vec.filled(32768usize, 0u8)
+  let n0 = read_file("/proc/self/environ", &raw[..])
+  let n = if n0 <= raw.len { n0 } else { raw.len }
+  var pos = 0usize
+  while pos < n
+      invariant pos <= n
+      decreases n - pos {
+    let end = par_next_nul(raw, pos, n)
+    if end > pos {
+      let tok = raw[pos..end]
+      if tok.starts_with(b"NO_COLOR=") and tok.len > 9usize {
+        return true
+      }
+      if tok.eq(b"TERM=dumb") {
+        return true
+      }
+    }
+    pos = if end < n { end + 1usize } else { end }
+  }
+  false
+}
+
+fn par_tty_progress_enabled() -> bool ! {IO, Alloc} {
+  par_stderr_is_tty() and not par_cmdline_disables_progress() and not par_env_disables_color()
+}
+
+fn par_short_mod_name(path: Slice<u8>) -> Vec<u8> ! Alloc {
+  let st = if not path.is_empty {
+    if let Some(i) = path[0usize..path.len - 1usize].rfind(b"/") {
+      if i < path.len { i + 1usize } else { 0usize }
+    } else {
+      0usize
+    }
+  } else {
+    0usize
+  }
+  let tail = path[st..path.len]
+  if tail.len > 3usize and tail.ends_with(b".gl") {
+    Vec.from_slice(tail[0usize..tail.len - 3usize])
+  } else {
+    Vec.from_slice(tail)
+  }
+}
+
+fn par_append_commas(mut buf: Vec<u8>, n: u64) ! Alloc {
+  let tmp = format(f"{n}")
+  for i in 0..tmp.len {
+    if i > 0 and (tmp.len - i) % 3 == 0 { buf.push(b',') }
+    buf.push(tmp[i])
+  }
+}
+
+fn par_bar_filled(done: usize, total: usize, width: usize) -> usize
+  requires hw: width <= 64
+  ensures bound: result <= width
+{
+  if total == 0 or width == 0 {
+    0
+  } else if done >= total {
+    width
+  } else {
+    let d64 = done as u64
+    let t64 = total as u64
+    let w64 = width as u64
+    if d64 > 1000000000 {
+      width
+    } else {
+      let q = d64 *% w64 / t64
+      if q >= w64 { width } else { q as usize }
+    }
+  }
+}
+
+fn par_draw_tty_progress(
+  done: usize,
+  total: usize,
+  detail: Slice<u8>,
+  verified_cnt: u64,
+) ! {IO, Alloc} {
+  let eff_tot = if total > 0usize { total } else { 1usize }
+  let eff_done = if done <= eff_tot { done } else { eff_tot }
+  let filled = par_bar_filled(eff_done, eff_tot, 20usize)
+  var out: Vec<u8> = Vec.with_capacity(160usize)
+  out.extend_from_slice(b"\r\x1b[2K     \x1b[1;32mProving\x1b[0m [")
+  for i in 0usize..20usize {
+    if i < filled {
+      out.push(if i + 1usize == filled and eff_done < eff_tot { b'>' } else { b'=' })
+    } else if i == filled and filled == 0usize and eff_done > 0usize {
+      out.push(b'>')
+    } else {
+      out.push(b' ')
+    }
+  }
+  out.write(f"] {eff_done}/{eff_tot}")
+  if not detail.is_empty {
+    out.extend_from_slice(b": ")
+    let lim = if detail.len <= 40usize { detail.len } else { 40usize }
+    out.extend_from_slice(detail[0usize..lim])
+  }
+  if verified_cnt > 0u64 {
+    out.extend_from_slice(b" (")
+    par_append_commas(&out, verified_cnt)
+    out.extend_from_slice(b" verified)")
+  }
+  eprint_bytes(out)
+}
+
+fn par_clear_tty_progress() ! IO = eprint_bytes(b"\r\x1b[2K")
+
+// Worker thread entry point (`std.sync.thread_spawn`, 256 MiB demand-paged stack).
+// `arg_ptr` holds 16 u64 words: shared_types (ptr, len), entry_path (ptr, len),
+// jobs_desc_ptr, order_ptr, total_jobs, next_idx_ptr, res_buf_ptr, want_export,
+// max_fuel, max_vc_ms, trace_vcs, num_workers, done_cnt_ptr, finished_workers_ptr.
+fn par_prove_worker(arg_ptr: u64) ! {IO, Alloc, Clock} {
+  let st_ptr = raw_load_u64(arg_ptr)
+  let st_len = raw_load_u64(arg_ptr +% 8u64)
+  let ep_ptr = raw_load_u64(arg_ptr +% 16u64)
+  let ep_len = raw_load_u64(arg_ptr +% 24u64)
+  let jobs_desc_ptr = raw_load_u64(arg_ptr +% 32u64)
+  let order_ptr = raw_load_u64(arg_ptr +% 40u64)
+  let total_jobs = raw_load_u64(arg_ptr +% 48u64) as usize
+  let next_idx_ptr = raw_load_u64(arg_ptr +% 56u64)
+  let res_buf_ptr = raw_load_u64(arg_ptr +% 64u64)
+  let want_export = raw_load_u64(arg_ptr +% 72u64) != 0u64
+  let max_fuel = raw_load_u64(arg_ptr +% 80u64) as usize
+  let max_vc_ms = raw_load_u64(arg_ptr +% 88u64)
+  let nw = raw_load_u64(arg_ptr +% 104u64) as usize
+  let done_cnt_ptr = raw_load_u64(arg_ptr +% 112u64)
+  let finished_workers_ptr = raw_load_u64(arg_ptr +% 120u64)
+  let budget: ProverBudget = { max_fuel, max_vc_ms, slow_vc_ms: 0u64, strict_slow: false }
+  let st_ro: Vec<u8> = vec_from_raw(st_ptr, st_len, st_len)
+  var st_r = Codec.ParSliceR.new(st_ro)
+  var shared_types = st_r.read_shared_types()
+  let _ = vec_into_raw(st_ro)
+  let ep_ro: Vec<u8> = vec_from_raw(ep_ptr, ep_len, ep_len)
+  let entry_path = Vec.from_slice(ep_ro)
+  let _ = vec_into_raw(ep_ro)
+  var gk_loc = gk_prover_new()
+  var done = false
+  var fuel: usize = if total_jobs < 18446744073709551615 { total_jobs + 1 } else { total_jobs }
+  while not done and fuel > 0
+      decreases fuel {
+    fuel -= 1
+    let peek = atomic_load_u64(next_idx_ptr) as usize
+    if peek >= total_jobs {
+      done = true
+    } else {
+      let chunk = par_steal_chunk_size(peek, total_jobs, nw)
+      let disp_lo = atomic_fetch_add_u64(next_idx_ptr, chunk as u64) as usize
+      if disp_lo >= total_jobs {
+        done = true
+      } else {
+        let disp_hi = if chunk < total_jobs - disp_lo { disp_lo + chunk } else { total_jobs }
+        for disp in disp_lo..disp_hi {
+          let jid = raw_load_u64(order_ptr +% (disp as u64) *% 8u64) as usize
+          par_worker_run_one(
+            jid,
+            jobs_desc_ptr,
+            res_buf_ptr,
+            entry_path,
+            &shared_types,
+            want_export,
+            budget,
+            false,
+            &gk_loc,
+          )
+          if done_cnt_ptr != 0u64 {
+            let d = atomic_fetch_add_u64(done_cnt_ptr, 1u64) +% 1u64
+            if (d & 7u64) == 0u64 or d >= total_jobs as u64 { par_futex_wake(done_cnt_ptr, 1u64) }
+          }
+        }
+      }
+    }
+  }
+  gk_loc.reflect_cache.free_all()
+  if finished_workers_ptr != 0u64 {
+    let _ = atomic_fetch_add_u64(finished_workers_ptr, 1u64)
+    if done_cnt_ptr != 0u64 { par_futex_wake(done_cnt_ptr, 1u64) }
+  }
+}
+
+fn par_ensure_internal_cert_msg(gk_ok: bool, own msg: Vec<u8>) -> Vec<u8> ! Alloc {
+  if gk_ok or not msg.is_empty {
+    msg
+  } else {
+    b"internal-cert: SMT discharged VC, but gkernel rejected proof term: worker replay error".to_vec()
+  }
+}
+
+fn par_run_sequential(
+  entry_path: Slice<u8>,
+  jobs: Slice<ParObligJob>,
+  own st_in: Codec.ParSharedTypes,
+  want_export: bool,
+  budget: ProverBudget,
+  trace_vcs: bool,
+  mut gk_seq: GkProver,
+) -> Vec<ParObligOut> ! {IO, Alloc, Clock} {
+  var shared_types = st_in
+  var results: Vec<ParObligOut> = Vec.with_capacity(jobs.len)
+  for job in jobs {
+    let (job_file, ob_name, ob_span, hyps, goal, a_loc0) = par_decode_job(job.blob)
+    var a_loc = a_loc0
+    shared_types.move_in(&a_loc)
+    let eff_fp: Slice<u8> = if job_file.len > 0usize { job_file } else { entry_path }
+    if trace_vcs { par_trace_vc_line(eff_fp, ob_span, ob_name) }
+    let t0 = now_ms()
+    let (res, stats, eff_hyps) =
+      par_prove_with_coi(&a_loc, hyps, goal, ob_name, ob_span, &gk_seq.reflect_cache, budget)
+    let out: ParObligOut = match res {
+      .ArProved(bundle) => {
+        if want_export {
+          let dt = now_ms() -% t0
+          var eb = Codec.ParBinW.new(
+            a_loc.nodes.len *% 10usize +% bundle.steps.len *% 16usize +% 64usize,
+          )
+          par_write_export_payload(&eb, eff_hyps, goal, bundle, a_loc)
+          {
+            proved: true,
+            cert_ok: false,
+            gk_ok: false,
+            refuted: false,
+            unknown: false,
+            cert_steps: bundle.steps.len,
+            elapsed_ms: dt,
+            cex_text: Vec.new(),
+            err_msg: Vec.new(),
+            export_blob: eb.buf,
+            stats,
+          }
+        } else {
+          let (gkr, dt) = par_verify_ephemeral(&gk_seq, &a_loc, ob_name, eff_hyps, goal, bundle, t0)
+          let em = par_ensure_internal_cert_msg(gkr.gk_ok, gkr.error_msg)
+          {
+            proved: true,
+            cert_ok: gkr.cert_ok,
+            gk_ok: gkr.gk_ok,
+            refuted: false,
+            unknown: false,
+            cert_steps: gkr.proof_steps,
+            elapsed_ms: dt,
+            cex_text: Vec.new(),
+            err_msg: em,
+            export_blob: Vec.new(),
+            stats,
+          }
+        }
+      }
+      .ArRefuted(model) => {
+        let cex = par_try_rich_cex(
+          a_loc,
+          hyps,
+          goal,
+          ob_name,
+          ob_span,
+          eff_fp,
+          budget,
+          now_ms() -% t0,
+          false,
+        ) ?: par_format_cex_with_file(eff_fp, model)
+        {
+          proved: false,
+          cert_ok: false,
+          gk_ok: false,
+          refuted: true,
+          unknown: false,
+          cert_steps: 0usize,
+          elapsed_ms: now_ms() -% t0,
+          cex_text: cex,
+          err_msg: Vec.new(),
+          export_blob: Vec.new(),
+          stats,
+        }
+      }
+      .ArUnknown(reason) => {
+        let is_bud = stats.budget_exhausted or stats.timeout_exhausted
+        let upgraded = if not is_bud {
+          par_try_rich_cex(
+            a_loc,
+            hyps,
+            goal,
+            ob_name,
+            ob_span,
+            eff_fp,
+            budget,
+            now_ms() -% t0,
+            true,
+          )
+        } else {
+          None
+        }
+        let dt = now_ms() -% t0
+        if let Some(cex) = upgraded {
+          {
+            proved: false,
+            cert_ok: false,
+            gk_ok: false,
+            refuted: true,
+            unknown: false,
+            cert_steps: 0usize,
+            elapsed_ms: dt,
+            cex_text: cex,
+            err_msg: Vec.new(),
+            export_blob: Vec.new(),
+            stats,
+          }
+        } else {
+          {
+            proved: false,
+            cert_ok: false,
+            gk_ok: false,
+            refuted: false,
+            unknown: true,
+            cert_steps: 0usize,
+            elapsed_ms: dt,
+            cex_text: Vec.new(),
+            err_msg: reason,
+            export_blob: Vec.new(),
+            stats,
+          }
+        }
+      }
+    }
+    results.push(out)
+    shared_types.move_out(&a_loc)
+  }
+  results
+}
+
+fn par_job_weight(jobs: Slice<ParObligJob>, idx: usize) -> usize {
+  if idx < jobs.len { jobs[idx].weight } else { 0usize }
+}
+
+fn par_lpt_sort_order(jobs: Slice<ParObligJob>) -> Vec<u64> ! Alloc {
+  let m = jobs.len
+  var order: Vec<u64> = Vec.filled(m, 0)
+  for i in 0..m {
+    order[i] = i as u64
+  }
+  var gap = m / 2
+  while gap > 0
+      invariant order.len == m
+      invariant gap <= m
+      decreases gap {
+    for i in gap..m
+        invariant order.len == m {
+      let key = order[i]
+      let kw = par_job_weight(jobs, key as usize)
+      var j = i
+      while j >= gap and par_job_weight(jobs, order[j - gap] as usize) < kw
+          invariant j <= i and i < order.len and order.len == m
+          decreases j {
+        order[j] = order[j - gap]
+        j -= gap
+      }
+      order[j] = key
+    }
+    gap = gap / 2
+  }
+  order
+}
+
+fn par_build_jobs_desc(jobs: Slice<ParObligJob>) -> Vec<u64> ! Alloc {
+  var jobs_desc: Vec<u64> = Vec.with_capacity(jobs.len * 2usize)
+  for job in jobs {
+    jobs_desc.push(slice_ptr(job.blob))
+    jobs_desc.push(job.blob.len as u64)
+  }
+  jobs_desc
+}
+
+fn par_build_args_buf(
+  st_ptr: u64,
+  st_len: u64,
+  ep_ptr: u64,
+  ep_len: u64,
+  jd_ptr: u64,
+  ord_ptr: u64,
+  n_jobs: u64,
+  next_ptr: u64,
+  res_ptr: u64,
+  want_export: bool,
+  budget: ProverBudget,
+  trace_vcs: bool,
+  nw: usize,
+  done_cnt_ptr: u64,
+  active_workers_ptr: u64,
+) -> Vec<u64> ! Alloc {
+  var args_buf: Vec<u64> = Vec.with_capacity(16usize)
+  args_buf.push(st_ptr)
+  args_buf.push(st_len)
+  args_buf.push(ep_ptr)
+  args_buf.push(ep_len)
+  args_buf.push(jd_ptr)
+  args_buf.push(ord_ptr)
+  args_buf.push(n_jobs)
+  args_buf.push(next_ptr)
+  args_buf.push(res_ptr)
+  args_buf.push(if want_export { 1u64 } else { 0u64 })
+  args_buf.push(budget.max_fuel as u64)
+  args_buf.push(budget.max_vc_ms)
+  args_buf.push(if trace_vcs { 1u64 } else { 0u64 })
+  args_buf.push(nw as u64)
+  args_buf.push(done_cnt_ptr)
+  args_buf.push(active_workers_ptr)
+  args_buf
+}
+
+fn par_decode_worker_result(obuf: Slice<u8>) -> ParObligOut ! Alloc {
+  var r = Codec.ParSliceR.new(obuf)
+  let status = r.read_u8()
+  let dt = r.read_u64()
+  let stats = r.read_prover_stats()
+  match status {
+    1u8 => {
+      {
+        proved: true,
+        cert_ok: false,
+        gk_ok: false,
+        refuted: false,
+        unknown: false,
+        cert_steps: 0usize,
+        elapsed_ms: dt,
+        cex_text: Vec.new(),
+        err_msg: Vec.new(),
+        export_blob: r.rest_bytes(),
+        stats,
+      }
+    }
+    2u8 => {
+      let cert_ok = r.read_bool()
+      let gk_ok = r.read_bool()
+      let cert_steps = r.read_usize()
+      let err_msg = par_ensure_internal_cert_msg(gk_ok, r.read_bytes())
+      {
+        proved: true,
+        cert_ok,
+        gk_ok,
+        refuted: false,
+        unknown: false,
+        cert_steps,
+        elapsed_ms: dt,
+        cex_text: Vec.new(),
+        err_msg,
+        export_blob: Vec.new(),
+        stats,
+      }
+    }
+    3u8 => {
+      {
+        proved: false,
+        cert_ok: false,
+        gk_ok: false,
+        refuted: true,
+        unknown: false,
+        cert_steps: 0usize,
+        elapsed_ms: dt,
+        cex_text: r.read_bytes(),
+        err_msg: Vec.new(),
+        export_blob: Vec.new(),
+        stats,
+      }
+    }
+    _ => {
+      {
+        proved: false,
+        cert_ok: false,
+        gk_ok: false,
+        refuted: false,
+        unknown: true,
+        cert_steps: 0usize,
+        elapsed_ms: dt,
+        cex_text: Vec.new(),
+        err_msg: r.read_bytes(),
+        export_blob: Vec.new(),
+        stats,
+      }
+    }
+  }
+}
+
+fn par_spawn_and_join_workers(
+  nw: usize,
+  ap: u64,
+  total_jobs: usize,
+  done_cnt_ptr: u64,
+  finished_workers_ptr: u64,
+  entry_path: Slice<u8>,
+  trace_vcs: bool,
+) ! {IO, Alloc, Clock} {
+  let _ = finished_workers_ptr
+  if not trace_vcs and
+    total_jobs >= 32usize and not par_is_fork_worker() and par_tty_progress_enabled() {
+    let lbl = par_short_mod_name(entry_path)
+    var last_drawn: usize = 0
+    Par.run_bg_workers_monitored(
+      nw,
+      par_prove_worker,
+      ap,
+      () => {
+        let cur = atomic_load_u64(done_cnt_ptr) as usize
+        if cur > last_drawn {
+          par_draw_tty_progress(cur, total_jobs, lbl, cur as u64)
+          last_drawn = cur
+        }
+        par_futex_wait_ms(done_cnt_ptr, cur as% u32, 1u64)
+      },
+    )
+    let fin = atomic_load_u64(done_cnt_ptr) as usize
+    if fin > last_drawn {
+      par_draw_tty_progress(fin, total_jobs, lbl, fin as u64)
+    }
+    par_clear_tty_progress()
+  } else {
+    Par.run_workers(nw, par_prove_worker, ap)
+  }
+}
+
+fn par_collect_worker_results(res_buf: Slice<u64>, n: usize) -> Vec<ParObligOut> ! Alloc {
+  var results: Vec<ParObligOut> = Vec.with_capacity(n)
+  for jid in 0usize..n {
+    let base = jid *% 3usize
+    let b1 = base +% 1usize
+    let b2 = base +% 2usize
+    if base < b1 and b1 < b2 and b2 < res_buf.len {
+      let obuf: Vec<u8> = vec_from_raw(res_buf[base], res_buf[b1], res_buf[b2])
+      results.push(par_decode_worker_result(obuf))
+    } else {
+      results.push({
+        proved: false,
+        cert_ok: false,
+        gk_ok: false,
+        refuted: false,
+        unknown: true,
+        cert_steps: 0usize,
+        elapsed_ms: 0u64,
+        cex_text: Vec.new(),
+        err_msg: b"worker result missing".to_vec(),
+        export_blob: Vec.new(),
+        stats: stats_empty(),
+      })
+    }
+  }
+  results
+}
+
+/// Dispatch all encoded obligations across up to `max_workers` OS threads with LPT scheduling
+/// and dynamic atomic work-stealing, returning results in canonical job index order.
+pub fn par_run_oblig_jobs_ex(
+  base_arena: Arena,
+  entry_path: Slice<u8>,
+  jobs: Slice<ParObligJob>,
+  want_export: bool,
+  budget: ProverBudget,
+  max_workers: usize,
+  trace_vcs: bool,
+  mut gk_seq: GkProver,
+) -> Vec<ParObligOut> ! {IO, Alloc, Clock} {
+  let n = jobs.len
+  if n == 0usize {
+    return Vec.new()
+  }
+  var st_w = Codec.ParBinW.new(512usize)
+  st_w.write_shared_types(base_arena)
+  let eff_max = if max_workers == 0usize {
+    let cj = TGT.compiler_jobs()
+    if cj > PAR_PROVE_MAX_WORKERS { PAR_PROVE_MAX_WORKERS } else { cj }
+  } else {
+    max_workers
+  }
+  if eff_max <= 1usize or n < PAR_PROVE_MIN_JOBS or tcb_self() == 0u64 {
+    var rr = Codec.ParSliceR.new(st_w.buf)
+    let shared_types = rr.read_shared_types()
+    return par_run_sequential(
+      entry_path,
+      jobs,
+      shared_types,
+      want_export,
+      budget,
+      trace_vcs,
+      &gk_seq,
+    )
+  }
+  let order = par_lpt_sort_order(jobs)
+  let jobs_desc = par_build_jobs_desc(jobs)
+  var next_idx_box: Vec<u64> = Vec.filled(1usize, 0u64)
+  var done_cnt_box: Vec<u64> = Vec.filled(1usize, 0u64)
+  var res_buf: Vec<u64> = Vec.filled(n * 3usize, 0u64)
+  var finished_box: Vec<u64> = Vec.filled(1usize, 0u64)
+  let nw = if n < eff_max { n } else { eff_max }
+  let done_cnt_ptr = slice_mut_ptr(&done_cnt_box[..])
+  let finished_ptr = slice_mut_ptr(&finished_box[..])
+  let args_buf = par_build_args_buf(
+    slice_ptr(st_w.buf),
+    st_w.buf.len as u64,
+    slice_ptr(entry_path),
+    entry_path.len as u64,
+    slice_ptr(jobs_desc),
+    slice_ptr(order),
+    n as u64,
+    slice_mut_ptr(&next_idx_box[..]),
+    slice_mut_ptr(&res_buf[..]),
+    want_export,
+    budget,
+    trace_vcs,
+    nw,
+    done_cnt_ptr,
+    finished_ptr,
+  )
+  par_spawn_and_join_workers(
+    nw,
+    slice_ptr(args_buf),
+    n,
+    done_cnt_ptr,
+    finished_ptr,
+    entry_path,
+    trace_vcs,
+  )
+  let _keep_alive = st_w.buf.len +% jobs_desc.len +% order.len +% next_idx_box.len +%
+    done_cnt_box.len +% finished_box.len +% args_buf.len
+  par_collect_worker_results(res_buf, n)
+}
+
+/// Run encoded obligations with explicit `budget` and default worker parallelism.
+pub fn par_run_oblig_jobs_budget(
+  base_arena: Arena,
+  entry_path: Slice<u8>,
+  jobs: Slice<ParObligJob>,
+  want_export: bool,
+  budget: ProverBudget,
+  mut gk_seq: GkProver,
+) -> Vec<ParObligOut> ! {IO, Alloc, Clock} {
+  par_run_oblig_jobs_ex(base_arena, entry_path, jobs, want_export, budget, 0usize, false, &gk_seq)
+}
+
+/// Schedule-independent result slot disjointness: distinct job IDs map to disjoint
+/// 3-word triples inside `res_buf`, preventing cross-job interference.
+pub theorem t2_par_result_slots_disjoint(jid1: usize, jid2: usize, off1: usize, off2: usize)
+  requires jid1 != jid2
+  requires off1 < 3
+  requires off2 < 3
+  ensures jid1 * 3 + off1 != jid2 * 3 + off2
+{ () }
+
+/// Canonical merge completeness: every job `jid < n` fits all 3 result words inside `n * 3`.
+pub theorem t2_par_result_slot_in_bounds(jid: usize, n: usize)
+  requires jid < n
+  ensures jid * 3 + 2 < n * 3
+{ () }
+
+/// Guided work-stealing chunk disjointness: non-overlapping fetch-add ranges assign distinct
+/// indices.
+pub theorem t2_par_chunk_range_disjoint(
+  lo1: usize,
+  hi1: usize,
+  lo2: usize,
+  hi2: usize,
+  i: usize,
+  j: usize,
+)
+  requires lo1 <= i and i < hi1
+  requires lo2 <= j and j < hi2
+  requires hi1 <= lo2
+  ensures i != j
+{ () }
+
+/// Hash-table capacity lower bound guarantees `cap - 1 < cap`.
+pub theorem t2_par_bucket_cap_safe(cap: usize)
+  requires cap >= 128
+  ensures cap - 1 < cap
+{ () }
+
+/// Linear obligation proving that every stolen batch slot must be finished via
+/// `par_fp_complete_slot` on every control-flow path.
+pub linear enum TaskSlotTicket {
+  SlotTicket(shm: u64, slot: usize, n_tasks: usize)
+}
+
+impl TaskSlotTicket {
+  /// Inspect the claimed task slot index without consuming the linear ticket.
+  pub fn slot_of(self) -> usize {
+    match self {
+      .SlotTicket(_, slot, _) => slot
+    }
+  }
+}
+
+/// Linear outcome of claiming a batch slot from `shm`.
+pub linear enum StealSlot {
+  Claimed(ticket: TaskSlotTicket)
+  Exhausted
+}
+
+/// Sentinel offset stored in a fork-pool slot header when a worker payload exceeds the IPC slab.
+const PAR_FP_SLOT_OVERFLOW: u64 = 0xffffffffffffffffu64
+
+/// Verified completion witness returned when consuming a `TaskSlotTicket`.
+pub struct SlotCompletion {
+  slot: usize
+  done_now: usize
+  mod_idx: usize
+  stored: bool
+}
+
+/// Formal slot-table disjointness: distinct task slots map to disjoint 16-byte headers.
+pub theorem par_fp_slot_disjoint(s1: usize, s2: usize)
+  requires ne: s1 != s2
+  requires b1: s1 < 1000000
+  requires b2: s2 < 1000000
+  ensures disj: 64 + s1 * 16 + 16 <= 64 + s2 * 16 or 64 + s2 * 16 + 16 <= 64 + s1 * 16
+{}
+
+/// Formal progress-accounting monotonicity: finishing one uncompleted module advances by 1 within
+/// `total`.
+pub theorem par_fp_progress_step_monotonic(done_before: usize, total: usize)
+  requires rem: done_before < total
+  ensures adv: done_before + 1 <= total and done_before + 1 > done_before
+{}
+
+/// Default multi-process fork pool worker cap.
+pub fn par_fork_default_workers() -> usize = 40usize
+
+/// Allocate a demand-paged `MAP_SHARED | MAP_ANONYMOUS` IPC region on AArch64 Linux
+/// for Copy-on-Write `fork()` module workers, or return `0` when unavailable.
+pub fn par_fp_init(n_tasks: usize, init_done_cnt: usize) -> u64 {
+  if not par_is_aarch64_linux() or
+    n_tasks == 0usize or TGT.compiler_jobs() <= 1usize or tcb_self() == 0u64 {
+    return 0u64
+  }
+  if linux_syscall6(172u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64) <= 0i64 {
+    return 0u64
+  }
+  let slots_end_u = (64u64 +% (n_tasks as u64) *% 16u64 +% 63u64) & 0xffffffffffffffc0u64
+  let base_sz = 134217728u64
+  let shm_sz = if slots_end_u +% 67108864u64 > base_sz {
+    (slots_end_u +% 134217728u64 +% 4095u64) & 0xfffffffffffff000u64
+  } else {
+    base_sz
+  }
+  let shm = linux_syscall6(222u64, 0u64, shm_sz, 3u64, 0x21u64, 0xffffffffffffffffu64, 0u64) as% u64
+  if shm == 0u64 or shm > 0xfffffffffffff000u64 {
+    return 0u64
+  }
+  raw_store_u64(shm, 0u64)
+  raw_store_u64(shm +% 8u64, init_done_cnt as u64)
+  raw_store_u64(shm +% 16u64, slots_end_u)
+  raw_store_u64(shm +% 24u64, n_tasks as u64)
+  raw_store_u64(shm +% 32u64, shm_sz)
+  raw_store_u64(shm +% 40u64, init_done_cnt as u64)
+  raw_store_u64(shm +% 48u64, 0xffffffffffffffffu64)
+  raw_store_u64(shm +% 56u64, init_done_cnt as u64 +% (n_tasks as u64))
+  dmb_ish()
+  shm
+}
+
+/// Fork one Copy-on-Write worker process via AArch64 `SYS_clone(SIGCHLD)` with `PR_SET_PDEATHSIG`.
+/// Returns `-38` (`-ENOSYS`) on non-AArch64-Linux hosts.
+pub fn par_fp_fork() -> i64 ! Alloc {
+  if not par_is_aarch64_linux() {
+    return -38i64
+  }
+  let pid = linux_syscall6(220u64, 17u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+  if pid == 0i64 {
+    let _ = linux_syscall6(167u64, 1u64, 15u64, 0u64, 0u64, 0u64, 0u64)
+    let comm = b"godel-fp-w\0".to_vec()
+    let _ = linux_syscall6(167u64, 15u64, slice_ptr(comm), 0u64, 0u64, 0u64, 0u64)
+  }
+  pid
+}
+
+/// Terminate a forked worker child cleanly via AArch64 Linux `SYS_exit_group(0)`.
+pub fn par_fp_child_exit() {
+  if not par_is_aarch64_linux() {
+    return
+  }
+  let _ = linux_syscall6(94u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+}
+
+/// Atomically claim the next module task slot in `0..n_tasks`.
+pub fn par_fp_steal_next(shm: u64) -> usize = atomic_fetch_add_u64(shm, 1u64) as usize
+
+/// Atomically claim the next batch slot as a linear `TaskSlotTicket`.
+@[allow(unused_pub)]
+pub fn par_fp_claim_slot(shm: u64, n_tasks: usize) -> StealSlot
+  requires valid_shm: shm != 0
+{
+  let slot = atomic_fetch_add_u64(shm, 1) as usize
+  if slot < n_tasks { .Claimed(.SlotTicket(shm, slot, n_tasks)) } else { .Exhausted }
+}
+
+/// Atomically increment and return the completed-module progress counter (1-based).
+pub fn par_fp_inc_done(shm: u64) -> usize = atomic_fetch_add_u64(shm +% 8, 1) +% 1 as usize
+
+/// Consume a linear `TaskSlotTicket`, publish `blob` into `shm`'s disjoint slot, and wake the
+/// parent futex.
+@[allow(unused_pub)]
+pub fn par_fp_complete_slot(
+  own ticket: TaskSlotTicket,
+  blob: Slice<u8>,
+  mod_idx: usize,
+) -> SlotCompletion
+  ensures done_pos: result.done_now >= 1
+  ensures same_mod: result.mod_idx == mod_idx
+{
+  match ticket {
+    .SlotTicket(shm, slot, n_tasks) => {
+      if shm != 0 and slot < n_tasks {
+        let shm_sz = raw_load_u64(shm +% 32)
+        let blen = blob.len as u64
+        let aligned = (blen +% 7) & 0xfffffffffffffff8
+        let sbase = shm +% 64 +% (slot as u64) *% 16
+        var stored = false
+        if blen <= shm_sz and aligned >= blen {
+          let step = if aligned > 0 { aligned } else { 8 }
+          let off = atomic_fetch_add_u64(shm +% 16, step)
+          if off >= 64 and off <= shm_sz and blen <= shm_sz -% off {
+            for i in 0..blob.len {
+              raw_store_u8(shm +% off +% (i as u64), blob[i])
+            }
+            dmb_ish()
+            raw_store_u64(sbase, off)
+            raw_store_u64(sbase +% 8, blen)
+            stored = true
+          }
+        }
+        if not stored {
+          raw_store_u64(sbase, PAR_FP_SLOT_OVERFLOW)
+          raw_store_u64(sbase +% 8, blen)
+        }
+        raw_store_u64(shm +% 48, mod_idx as u64)
+        dmb_ish()
+        let prev = atomic_fetch_add_u64(shm +% 40, 1) as usize
+        par_futex_wake(shm +% 40, 1)
+        let done_now: usize = if prev < 1000000000 { prev + 1 } else { 1 }
+        { slot, done_now, mod_idx, stored }
+      } else {
+        { slot, done_now: 1, mod_idx, stored: false }
+      }
+    }
+  }
+}
+
+/// Publish one worker's encoded `ProveModuleReport` blob into disjoint `MAP_SHARED` slot `slot`.
+pub fn par_fp_store_blob(shm: u64, slot: usize, blob: Slice<u8>) {
+  if shm == 0u64 {
+    return
+  }
+  let n_tasks = raw_load_u64(shm +% 24u64) as usize
+  let _ = par_fp_complete_slot(.SlotTicket(shm, slot, n_tasks), blob, slot)
+}
+
+fn par_fp_read_u64_le_at(base: u64) -> u64 {
+  var tmp: [u8; 8] = [0u8; 8]
+  for i in 0usize..8usize {
+    tmp[i] = raw_load_u8(base +% (i as u64))
+  }
+  decode_le_u64(tmp, 0usize)
+}
+
+fn par_fp_peek_slot_summary(shm: u64, shm_sz: u64, slot: usize) -> (Vec<u8>, u64) ! Alloc {
+  let sbase = shm +% 64u64 +% (slot as u64) *% 16u64
+  let off = raw_load_u64(sbase)
+  let blen = raw_load_u64(sbase +% 8u64)
+  if off == 0u64 or blen < 57u64 or off > shm_sz or blen > shm_sz -% off {
+    return (Vec.new(), 0u64)
+  }
+  let base = shm +% off
+  let plen = par_fp_read_u64_le_at(base)
+  var raw_path: Vec<u8> = Vec.new()
+  if plen > 0u64 and plen <= 4096u64 and 8u64 +% plen <= blen {
+    let pl = plen as usize
+    raw_path = Vec.with_capacity(pl)
+    for i in 0usize..pl {
+      raw_path.push(raw_load_u8(base +% 8u64 +% (i as u64)))
+    }
+  }
+  let gk = par_fp_read_u64_le_at(base +% blen -% 49u64)
+  (par_short_mod_name(raw_path), gk)
+}
+
+fn par_fp_scan_completed_slots(
+  shm: u64,
+  shm_sz: u64,
+  n_tasks: usize,
+  mut counted: Vec<u8>,
+  mut accum_gk: u64,
+) -> Vec<u8> ! Alloc {
+  var latest_mod: Vec<u8> = Vec.new()
+  let lim = if n_tasks <= counted.len { n_tasks } else { counted.len }
+  for s in 0usize..lim {
+    if counted[s] == 0u8 {
+      let blen = raw_load_u64(shm +% 64u64 +% (s as u64) *% 16u64 +% 8u64)
+      if blen > 0u64 {
+        counted[s] = 1u8
+        let (mn, gk) = par_fp_peek_slot_summary(shm, shm_sz, s)
+        accum_gk = accum_gk +% gk
+        if mn.len > 0usize {
+          latest_mod = mn
+        }
+      }
+    }
+  }
+  latest_mod
+}
+
+fn par_fp_reap_nonblocking(
+  pids: Slice<i64>,
+  status_p: u64,
+  mut alive: Vec<u8>,
+  mut rem_alive: usize,
+) {
+  if not par_is_aarch64_linux() {
+    return
+  }
+  var reap_guard: usize = pids.len + 1
+  var reaped_any = true
+  while reaped_any and rem_alive > 0 and reap_guard > 0
+      decreases reap_guard {
+    reap_guard -= 1
+    let wp = linux_syscall6(260u64, 0xffffffffffffffffu64, status_p, 1u64, 0u64, 0u64, 0u64)
+    if wp > 0i64 {
+      let lim = if pids.len <= alive.len { pids.len } else { alive.len }
+      for i in 0usize..lim {
+        if alive[i] != 0u8 and pids[i] == wp {
+          alive[i] = 0u8
+          if rem_alive > 0usize {
+            rem_alive -= 1usize
+          }
+        }
+      }
+    } else {
+      reaped_any = false
+    }
+  }
+}
+
+fn par_fp_reap_remaining(pids: Slice<i64>, alive: Slice<u8>, status_p: u64) {
+  if not par_is_aarch64_linux() {
+    return
+  }
+  let lim = if pids.len <= alive.len { pids.len } else { alive.len }
+  for i in 0usize..lim {
+    if alive[i] != 0u8 and pids[i] > 0i64 {
+      let pid = pids[i]
+      var wr = linux_syscall6(260u64, pid as% u64, status_p, 0u64, 0u64, 0u64, 0u64)
+      var spins: usize = 0
+      while wr == -4 and spins < 1000000
+          decreases 1000000 - spins {
+        wr = linux_syscall6(260, pid as% u64, status_p, 0, 0, 0, 0)
+        spins += 1
+      }
+    }
+  }
+}
+
+fn par_fp_poll_and_reap(shm: u64, pids: Slice<i64>, n_tasks: usize) ! {IO, Alloc} {
+  let np = pids.len
+  if np == 0usize {
+    return
+  }
+  var status_box: Vec<u64> = Vec.filled(1usize, 0u64)
+  let status_p = slice_mut_ptr(&status_box[..])
+  let shm_sz = raw_load_u64(shm +% 32u64)
+  let total_nt = raw_load_u64(shm +% 56u64) as usize
+  let eff_total = if total_nt > 0usize { total_nt } else { n_tasks }
+  let want_tty = eff_total > 1usize and par_tty_progress_enabled()
+  var alive: Vec<u8> = Vec.filled(np, 0u8)
+  var rem_alive = 0usize
+  for i in 0usize..np {
+    if pids[i] > 0i64 {
+      alive[i] = 1u8
+      if rem_alive < np {
+        rem_alive += 1usize
+      }
+    }
+  }
+  var counted: Vec<u8> = Vec.filled(n_tasks, 0u8)
+  var accum_gk = 0u64
+  var last_drawn_done = 0usize
+  var last_mod: Vec<u8> = Vec.new()
+  var polls: usize = 1200000
+  while rem_alive > 0 and polls > 0
+      decreases polls {
+    polls -= 1
+    par_fp_reap_nonblocking(pids, status_p, &alive, &rem_alive)
+    let cur_done = atomic_load_u64(shm +% 40u64) as usize
+    if want_tty and cur_done > last_drawn_done {
+      let mn = par_fp_scan_completed_slots(shm, shm_sz, n_tasks, &counted, &accum_gk)
+      if mn.len > 0usize {
+        last_mod = mn
+      }
+      par_draw_tty_progress(cur_done, eff_total, last_mod, accum_gk)
+      last_drawn_done = cur_done
+    }
+    if rem_alive > 0usize {
+      par_futex_wait_ms(shm +% 40u64, cur_done as% u32, 1u64)
+    }
+  }
+  par_fp_reap_remaining(pids, alive, status_p)
+  if want_tty {
+    let fin_done = atomic_load_u64(shm +% 40u64) as usize
+    if fin_done > last_drawn_done {
+      let mn = par_fp_scan_completed_slots(shm, shm_sz, n_tasks, &counted, &accum_gk)
+      if not mn.is_empty {
+        last_mod = mn
+      }
+      par_draw_tty_progress(fin_done, eff_total, last_mod, accum_gk)
+    }
+    par_clear_tty_progress()
+  }
+}
+
+/// Reap all forked worker children, collect `n_tasks` result blobs in canonical order, and unmap
+/// `shm`.
+pub fn par_fp_reap_and_collect(
+  shm: u64,
+  pids: Slice<i64>,
+  n_tasks: usize,
+) -> Vec<Vec<u8>> ! {IO, Alloc} {
+  if not par_is_aarch64_linux() or shm == 0u64 {
+    return Vec.new()
+  }
+  par_fp_poll_and_reap(shm, pids, n_tasks)
+  dmb_ish()
+  let shm_sz = raw_load_u64(shm +% 32u64)
+  var results: Vec<Vec<u8>> = Vec.with_capacity(n_tasks)
+  for slot in 0usize..n_tasks {
+    let sbase = shm +% 64u64 +% (slot as u64) *% 16u64
+    let off = raw_load_u64(sbase)
+    let blen = raw_load_u64(sbase +% 8u64)
+    if off == PAR_FP_SLOT_OVERFLOW {
+      eprint_bytes(
+        format(
+          f"error: fork-pool IPC slab overflow in slot {slot} ({blen} bytes exceeded {shm_sz}-byte slab)\n",
+        ),
+      )
+      results.push(Vec.new())
+    } else if off > 0u64 and blen > 0u64 and off <= shm_sz and blen <= shm_sz -% off {
+      let view: Vec<u8> = vec_from_raw(shm +% off, blen, blen)
+      let copy = Vec.from_slice(view)
+      let _ = vec_into_raw(view)
+      results.push(copy)
+    } else {
+      results.push(Vec.new())
+    }
+  }
+  let _ = linux_syscall6(215u64, shm, shm_sz, 0u64, 0u64, 0u64, 0u64)
+  results
+}
+
+/// Reclaim ownership of a raw boxed vector `(ptr, len, cap)` previously disarmed with
+/// `vec_into_raw`.
+pub fn par_box_reclaim_raw<a>(ptr: u64, len: u64, cap: u64) -> Vec<a> ! Alloc {
+  vec_from_raw(ptr, len, cap)
+}
+
+/// Temporarily reconstruct a read-only view of a boxed 1-element vector `(ptr, cap)`.
+/// Caller must disarm the returned vector with `vec_into_raw` before it drops.
+pub fn par_box_borrow_raw<a>(ptr: u64, cap: u64) -> Vec<a> ! Alloc = vec_from_raw(ptr, 1u64, cap)
+
+test "LPT job ordering, guided chunk sizing, and progress formatting" {
+  var jobs: Vec<ParObligJob> = Vec.new()
+  jobs.push({ blob: Vec.new(), weight: 5usize })
+  jobs.push({ blob: Vec.new(), weight: 40usize })
+  jobs.push({ blob: Vec.new(), weight: 12usize })
+  jobs.push({ blob: Vec.new(), weight: 99usize })
+  let ord = par_lpt_sort_order(jobs)
+  assert_eq(ord.len, 4usize)
+  assert_eq(ord[0], 3u64)
+  assert_eq(ord[1], 1u64)
+  assert_eq(ord[2], 2u64)
+  assert_eq(ord[3], 0u64)
+  assert_eq(par_steal_chunk_size(0usize, 100usize, 4usize), 1usize)
+  assert_eq(par_steal_chunk_size(20usize, 100usize, 4usize), PAR_STEAL_CHUNK)
+  assert_eq(par_steal_chunk_size(90usize, 100usize, 4usize), 1usize)
+  assert_eq(par_bar_filled(0usize, 100usize, 20usize), 0usize)
+  assert_eq(par_bar_filled(50usize, 100usize, 20usize), 10usize)
+  assert_eq(par_bar_filled(120usize, 100usize, 20usize), 20usize)
+  assert_eq(par_short_mod_name(b"godelc/prove/par.gl").eq(b"par"), true)
+  assert_eq(par_short_mod_name(b"plain.gl").eq(b"plain"), true)
+  assert_eq(par_short_mod_name(b"a/b/").eq(b"b/"), true)
+  var commas: Vec<u8> = Vec.new()
+  par_append_commas(&commas, 1234567u64)
+  assert_eq(commas.eq(b"1,234,567"), true)
+}
+
+test "par_decode_worker_result handles proved, export, refuted, and unknown payloads" {
+  var w_ok = pbw_new(64usize)
+  pbw_u8(&w_ok, 2u8)
+  pbw_u64(&w_ok, 17u64)
+  pbw_prover_stats(&w_ok, stats_empty())
+  pbw_bool(&w_ok, true)
+  pbw_bool(&w_ok, false)
+  pbw_usize(&w_ok, 9usize)
+  pbw_bytes(&w_ok, b"")
+  let out_ok = par_decode_worker_result(w_ok.buf)
+  assert_eq(out_ok.proved, true)
+  assert_eq(out_ok.cert_ok, true)
+  assert_eq(out_ok.gk_ok, false)
+  assert_eq(out_ok.cert_steps, 9usize)
+  assert_eq(not out_ok.err_msg.is_empty, true)
+  var w_unk = pbw_new(64usize)
+  pbw_u8(&w_unk, 4u8)
+  pbw_u64(&w_unk, 3u64)
+  pbw_prover_stats(&w_unk, stats_empty())
+  pbw_bytes(&w_unk, b"budget")
+  let out_unk = par_decode_worker_result(w_unk.buf)
+  assert_eq(out_unk.unknown, true)
+  assert_eq(out_unk.err_msg.eq(b"budget"), true)
+}
+
+test "par_encode_job_for_file, par_decode_job, export payload, and budget helpers" {
+  var a = arena_new()
+  let x = mk_var(&a, b"x", .PsInt)
+  let eq_x = mk_eq(&a, x, mk_int(&a, 1i64))
+  var hyps: Vec<u32> = Vec.new()
+  hyps.push(eq_x)
+  var pc = par_compactor_new()
+  let job = par_encode_job_for_file(&pc, a, hyps, eq_x, b"ok.hyp", span_at(9u32, 2u32), b"t.gl")
+  let (jf, oname, ospan, dhyps, dgoal, da) = par_decode_job(job.blob)
+  assert_eq(jf.eq(b"t.gl"), true)
+  assert_eq(oname.eq(b"ok.hyp"), true)
+  assert_eq(ospan.line, 9u32)
+  assert_eq(dhyps.len, 1usize)
+  assert_eq(dhyps[0], dgoal)
+  var steps: Vec<ProverCert> = Vec.new()
+  steps.push(.PcHyp(0u32))
+  let bundle: CertBundle = { steps, root: 0u32 }
+  var ew = pbw_new(128usize)
+  par_write_export_payload(&ew, dhyps, dgoal, bundle, da)
+  var er = Codec.ParSliceR.new(ew.buf)
+  assert_eq(er.read_usize(), 1usize)
+  assert_eq(er.read_u32(), dhyps[0])
+  assert_eq(er.read_u32(), dgoal)
+  let dec_b = er.read_cert_bundle()
+  assert_eq(dec_b.root, 0u32)
+  assert_eq(dec_b.steps.len, 1usize)
+  var st_w = Codec.ParBinW.new(64usize)
+  st_w.write_shared_types(a)
+  var st_r = Codec.ParSliceR.new(st_w.buf)
+  var st = st_r.read_shared_types()
+  let dec_a = Compact.read_arena_body(&er, &st)
+  assert_eq(er.bad, false)
+  assert_eq(dec_a.var_count(), 1usize)
+  assert_eq(dec_a.var_name(0u32).eq(b"x"), true)
+  let b0 = prover_budget_default()
+  assert_eq(par_cex_trials_within_budget(b0, 0u64, false), 64usize)
+  let b_tight: ProverBudget =
+    { max_fuel: 1000usize, max_vc_ms: 400u64, slow_vc_ms: 0u64, strict_slow: false }
+  assert_eq(par_cex_trials_within_budget(b_tight, 400u64, true), 0usize)
+  assert_eq(par_cex_trials_within_budget(b_tight, 10u64, true), 32usize)
+}
+
+test "fork-pool host-arch guard and slab-overflow fail-closed sentinel" {
+  assert par_fp_arch_supported(ArchAarch64)
+  assert not par_fp_arch_supported(ArchX86_64)
+  assert not par_fp_arch_supported(ArchUnsupported)
+  if tcb_self() != 0u64 {
+    var buf: Vec<u8> = Vec.filled(160usize, 0u8)
+    let shm = slice_mut_ptr(&buf[..])
+    raw_store_u64(shm +% 16u64, 128u64)
+    raw_store_u64(shm +% 24u64, 2u64)
+    raw_store_u64(shm +% 32u64, 160u64)
+    let small = b"ok-report"
+    let c_ok = par_fp_complete_slot(.SlotTicket(shm, 0usize, 2usize), small, 0usize)
+    assert c_ok.stored
+    assert_eq(raw_load_u64(shm +% 64u64), 128u64)
+    assert_eq(raw_load_u64(shm +% 72u64), small.len as u64)
+    let big: Vec<u8> = Vec.filled(64usize, 0x5au8)
+    let c_ov = par_fp_complete_slot(.SlotTicket(shm, 1usize, 2usize), big, 1usize)
+    assert not c_ov.stored
+    assert_eq(raw_load_u64(shm +% 80u64), PAR_FP_SLOT_OVERFLOW)
+    assert_eq(raw_load_u64(shm +% 88u64), 64u64)
+  }
+}

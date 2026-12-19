@@ -1,0 +1,907 @@
+//! Unified Quad-Protocol Non-Blocking Worker Engine (`demos/httpd/tls_h2_worker.gl`).
+//!
+//! Runs inside each OS worker thread (`--workers W`) on a single `epoll` (`Wait.ready_wait`)
+//! readiness set, simultaneously serving:
+//! 1. Cleartext TCP (`--port P`, `SO_REUSEPORT`): automatic `pm_detect_cleartext`
+//! switching between pipelined HTTP/1.1 (with `Alt-Svc: h3=":QP"; ma=86400`!) and
+//! HTTP/2 prior-knowledge (`h2c`, `H2.Conn`).
+//! 2. HTTPS TLS 1.3 TCP (`--tls-port TP`, `SO_REUSEPORT`): pure-Godel RFC 8446 TLS 1.3
+//! (`TLS_AES_128_GCM_SHA256` & `TLS_CHACHA20_POLY1305_SHA256`, self-signed Ed25519 X.509v3,
+//! 1-RTT PSK `NewSessionTicket` resumption) with ALPN dispatch:
+//! - ALPN `"h2"`       -> multiplexed HTTPS/2 (`H2.Conn`)
+//! - ALPN `"http/1.1"` -> keep-alive HTTPS/1.1 (with `Alt-Svc`)
+//! 3. QUIC v1 / HTTP/3 UDP (`--quic-port QP`, `UdpSocket.bind_reuseport`):
+//! - Worker 0 drives `QuicHub` directly (+ drains cross-worker forwarded datagrams
+//! and fires RFC 9002 PTO loss-recovery timers).
+//! - Workers `1..W-1` forward received `SO_REUSEPORT` UDP datagrams through the
+//! lock-protected `SharedBus` ring + wake socket so NAT port migration lands on the
+//! exact live `QuicConn` across all `W` workers!
+//!
+//! Zero per-request or per-connection heap allocations on the hot path: all connection
+//! state structs (`H2.Conn`, `Tls13Conn`, `QuicHub`) and RX/TX slabs are allocated once
+//! on the heap at worker startup.
+module demos.httpd.tls_h2_worker
+import std.array_buf
+import std.bits
+import std.bytes
+import std.http.h2.conn.{H2.Config.default, H2.Conn, H2.Conn.feed, H2.Conn.init_server, H2.Conn.new}
+import std.http.h2.frame
+import std.http.h2.hpack
+import std.http.h2.stream
+import std.http.scan_simd
+import std.io
+import std.net.{
+  Net,
+  Net.accept,
+  Net.close,
+  Net.gone,
+  Net.later,
+  Net.ready_add,
+  Net.ready_change,
+  Net.ready_new,
+  Net.recv,
+  Net.send,
+  Wait,
+  Wait.ready_wait,
+  stop_asked,
+}
+import std.net_fiber.{UdpSocket}
+import std.slice.{Slice.copy_within}
+import std.sync.{clock_ns}
+import std.text
+import std.time.{Clock, now_ms}
+import std.tls13.{
+  Tls13.peek_record,
+  Tls13Alpn.H2,
+  Tls13Config,
+  Tls13Config.self_signed,
+  Tls13Config.with_ticket_key,
+  Tls13Conn,
+  Tls13Conn.emit_new_session_ticket,
+  Tls13Conn.encrypt_app_data,
+  Tls13Conn.encrypt_close_notify,
+  Tls13Conn.new,
+  Tls13Conn.process_record,
+  Tls13Error.CloseNotify,
+  Tls13Error.Ok,
+  Tls13Phase.Connected,
+  Tls13RecordPeek,
+  Tls13RecordPeek.Incomplete,
+  Tls13RecordPeek.Invalid,
+  Tls13RecordPeek.Ready,
+}
+import demos.httpd.h1_fast_mux.{h1_dispatch_h2_streams, h1_pump_buffer}
+import demos.httpd.proto_mux.{
+  ProtoH2c,
+  ProtoInvalid,
+  ProtoNeedMore,
+  pm_build_alt_svc,
+  pm_detect_cleartext,
+  pm_select_tls_alpn,
+}
+import demos.httpd.quic_h3_worker.{
+  BUS_ATTACKS_REJECTED,
+  BUS_H1_REQS,
+  BUS_H2C_REQS,
+  BUS_H2_REQS,
+  BUS_HTTPS1_REQS,
+  BUS_SHUTDOWN,
+  BUS_TLS_HANDSHAKES,
+  BUS_TLS_RESUMPTIONS,
+  QuicHub,
+  QuicHub.drain_all,
+  QuicHub.forward_worker_udp,
+  QuicHub.new,
+  QuicHub.on_tick,
+  bus_inc,
+  bus_is_stopping,
+  bus_set,
+}
+import demos.httpd.site
+
+const WK_MAX_HTTP: usize = 64
+const WK_MAX_TLS: usize = 32
+const WK_MAX_H2: usize = 32
+const WK_RX_CAP: usize = 32768
+const WK_TX_CAP: usize = 262144
+const WK_TLS_RX_CAP: usize = 33280
+const WK_TLS_APP_CAP: usize = 32768
+const WK_TLS_TX_CAP: usize = 262144
+const WK_TAG_HTTP_LISTEN: u32 = 1
+const WK_TAG_TLS_LISTEN: u32 = 2
+const WK_TAG_QUIC_UDP: u32 = 3
+const WK_TAG_WAKE_UDP: u32 = 4
+const WK_TAG_HTTP_BASE: u32 = 100
+const WK_TAG_TLS_BASE: u32 = 1000
+const WK_MODE_FREE: u8 = 0
+const WK_MODE_DETECT: u8 = 1
+const WK_MODE_HTTP1: u8 = 2
+const WK_MODE_H2C: u8 = 3
+
+// 1. Shared Allocation & Response Formatting Helpers
+fn wk_alloc_bytes(n: usize, fill: u8) -> Vec<u8> ! Alloc {
+  var v: Vec<u8> = Vec.with_capacity(n)
+  var i: usize = 0
+  while i < n
+      decreases n - i {
+    v.push(fill)
+    i = i + 1
+  }
+  v
+}
+
+fn wk_make_large_body() -> Vec<u8> ! Alloc {
+  var v: Vec<u8> = wk_alloc_bytes(16384, 65)
+  for i in 0..16384 {
+    v[i] = i % 26 + 65 as u8
+  }
+  v
+}
+
+fn wk_make_tls_config() -> Tls13Config {
+  let ed_seed: [u8; 32] = {
+    [
+      0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
+      0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
+      0x7f, 0x60,
+    ]
+  }
+  let ticket_key: [u8; 32] = [0x77; 32]
+  let cn: [u8; 9] = [b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't']
+  let cfg0 = Tls13Config.self_signed(ed_seed, cn, Tls13Alpn.H2)
+  Tls13Config.with_ticket_key(cfg0, ticket_key)
+}
+
+// 2. Heap-Allocated Worker Connection Pools (Zero Hot-Path Allocations)
+pub struct WorkerState {
+  worker_id: u64
+  epoll_fd: i32
+  http_fd: i32
+  tls_fd: i32
+  udp: UdpSocket
+  wake_rx: UdpSocket
+  wake_tx: UdpSocket
+  quic_port: u16
+  tls_cfg: Tls13Config
+  large_body: Vec<u8>
+  h2_pool: Vec<H2.Conn>
+  h2_used: [u8; 32]
+  h_fd: [i32; 64]
+  h_mode: [u8; 64]
+  h_h2_slot: [usize; 64]
+  h_close: [u8; 64]
+  h_rx_len: [usize; 64]
+  h_tx_sent: [usize; 64]
+  h_tx_len: [usize; 64]
+  h_rx_slab: Vec<u8>
+  h_tx_slab: Vec<u8>
+  t_fd: [i32; 32]
+  t_active: [u8; 32]
+  t_ticket_sent: [u8; 32]
+  t_h2_slot: [usize; 32]
+  t_close: [u8; 32]
+  t_rx_len: [usize; 32]
+  t_app_len: [usize; 32]
+  t_tx_sent: [usize; 32]
+  t_tx_len: [usize; 32]
+  t_conns: Vec<Tls13Conn>
+  t_rx_slab: Vec<u8>
+  t_app_slab: Vec<u8>
+  t_tx_slab: Vec<u8>
+  tls_scratch_tx: Vec<u8>
+  tls_scratch_app: Vec<u8>
+  h2_scratch_out: Vec<u8>
+  conn_seq: u64
+}
+
+impl WorkerState {
+  fn init(
+    wid: u64,
+    ep: i32,
+    hfd: i32,
+    tfd: i32,
+    udp: UdpSocket,
+    wake_rx: UdpSocket,
+    wake_tx: UdpSocket,
+    quic_port: u16,
+  ) -> WorkerState ! Alloc {
+    let h2_cfg = H2.Config.default()
+    var h2_pool: Vec<H2.Conn> = Vec.with_capacity(WK_MAX_H2)
+    for _ in 0..WK_MAX_H2 { h2_pool.push(H2.Conn.new(h2_cfg)) }
+    let z32: [u8; 32] = [0; 32]
+    var t_conns: Vec<Tls13Conn> = Vec.with_capacity(WK_MAX_TLS)
+    for _ in 0..WK_MAX_TLS { t_conns.push(Tls13Conn.new(z32)) }
+    {
+      worker_id: wid,
+      epoll_fd: ep,
+      http_fd: hfd,
+      tls_fd: tfd,
+      udp,
+      wake_rx,
+      wake_tx,
+      quic_port,
+      tls_cfg: wk_make_tls_config(),
+      large_body: wk_make_large_body(),
+      h2_pool,
+      h2_used: [0; 32],
+      h_fd: [-1; 64],
+      h_mode: [0; 64],
+      h_h2_slot: [32; 64],
+      h_close: [0; 64],
+      h_rx_len: [0; 64],
+      h_tx_sent: [0; 64],
+      h_tx_len: [0; 64],
+      h_rx_slab: wk_alloc_bytes(WK_MAX_HTTP * WK_RX_CAP, 0),
+      h_tx_slab: wk_alloc_bytes(WK_MAX_HTTP * WK_TX_CAP, 0),
+      t_fd: [-1; 32],
+      t_active: [0; 32],
+      t_ticket_sent: [0; 32],
+      t_h2_slot: [32; 32],
+      t_close: [0; 32],
+      t_rx_len: [0; 32],
+      t_app_len: [0; 32],
+      t_tx_sent: [0; 32],
+      t_tx_len: [0; 32],
+      t_conns,
+      t_rx_slab: wk_alloc_bytes(WK_MAX_TLS * WK_TLS_RX_CAP, 0),
+      t_app_slab: wk_alloc_bytes(WK_MAX_TLS * WK_TLS_APP_CAP, 0),
+      t_tx_slab: wk_alloc_bytes(WK_MAX_TLS * WK_TLS_TX_CAP, 0),
+      tls_scratch_tx: wk_alloc_bytes(16896, 0),
+      tls_scratch_app: wk_alloc_bytes(16640, 0),
+      h2_scratch_out: wk_alloc_bytes(262144, 0),
+      conn_seq: 1,
+    }
+  }
+
+  fn acquire_h2(mut self) -> usize {
+    for i in 0..WK_MAX_H2 {
+      if self.h2_used[i] == 0 {
+        self.h2_used[i] = 1
+        self.h2_pool[i] = H2.Conn.new(H2.Config.default())
+        return i
+      }
+    }
+    WK_MAX_H2
+  }
+
+  fn release_h2(mut self, slot: usize) -> Unit {
+    if slot < WK_MAX_H2 {
+      self.h2_used[slot] = 0
+    }
+  }
+
+  fn close_http(mut self, i: usize) -> Unit ! Net {
+    if i >= WK_MAX_HTTP or self.h_mode[i] == WK_MODE_FREE {
+      return
+    }
+    if self.h_fd[i] >= 0 { Net.close(self.h_fd[i]) }
+    if self.h_h2_slot[i] < WK_MAX_H2 {
+      WorkerState.release_h2(&self, self.h_h2_slot[i])
+    }
+    self.h_fd[i] = -1
+    self.h_mode[i] = WK_MODE_FREE
+    self.h_h2_slot[i] = WK_MAX_H2
+    self.h_close[i] = 0
+    self.h_rx_len[i] = 0
+    self.h_tx_sent[i] = 0
+    self.h_tx_len[i] = 0
+  }
+
+  fn flush_http_tx(mut w: WorkerState, i: usize) -> Unit ! Net {
+    if i >= WK_MAX_HTTP or w.h_mode[i] == WK_MODE_FREE {
+      return
+    }
+    let fd = w.h_fd[i]
+    let tbase = i * WK_TX_CAP
+    var sent = w.h_tx_sent[i]
+    let tlen = w.h_tx_len[i]
+    while sent < tlen
+        decreases tlen - sent {
+      let k = Net.send(fd, w.h_tx_slab[tbase + sent..tbase + tlen])
+      if k > 0 {
+        sent = sent + (k as usize)
+      } else if k == Net.later as i64 {
+        w.h_tx_sent[i] = sent
+        let _ = Net.ready_change(w.epoll_fd, fd, 5, WK_TAG_HTTP_BASE + (i as u32))
+        return
+      } else {
+        WorkerState.close_http(&w, i)
+        return
+      }
+    }
+    w.h_tx_sent[i] = 0
+    w.h_tx_len[i] = 0
+    if w.h_close[i] != 0 {
+      WorkerState.close_http(&w, i)
+    } else {
+      let _ = Net.ready_change(w.epoll_fd, fd, 1, WK_TAG_HTTP_BASE + (i as u32))
+      ()
+    }
+  }
+
+  fn accept_http(mut w: WorkerState) -> Unit ! Net {
+    if w.http_fd < 0 {
+      return
+    }
+    var budget: usize = 32
+    while budget > 0
+        decreases budget {
+      let cfd = Net.accept(w.http_fd)
+      if cfd < 0 {
+        return
+      }
+      var slot: usize = WK_MAX_HTTP
+      for i in 0..WK_MAX_HTTP {
+        if slot == WK_MAX_HTTP and w.h_mode[i] == WK_MODE_FREE {
+          slot = i
+        }
+      }
+      if slot >= WK_MAX_HTTP {
+        Net.close(cfd)
+        return
+      }
+      if Net.ready_add(w.epoll_fd, cfd, 1, WK_TAG_HTTP_BASE + (slot as u32)) < 0 {
+        Net.close(cfd)
+        return
+      }
+      w.h_fd[slot] = cfd
+      w.h_mode[slot] = WK_MODE_DETECT
+      w.h_h2_slot[slot] = WK_MAX_H2
+      w.h_close[slot] = 0
+      w.h_rx_len[slot] = 0
+      w.h_tx_sent[slot] = 0
+      w.h_tx_len[slot] = 0
+      budget = budget - 1
+    }
+  }
+
+  fn on_http_event(
+    mut self,
+    i: usize,
+    ans: u64,
+    alt_svc: Slice<u8>,
+    bus: u64,
+  ) -> Unit ! {Net, FFI} {
+    if i >= WK_MAX_HTTP or self.h_mode[i] == WK_MODE_FREE {
+      return
+    }
+    if (ans & 40) != 0 {
+      WorkerState.close_http(&self, i)
+      return
+    }
+    if (ans & 4) != 0 and self.h_tx_sent[i] < self.h_tx_len[i] {
+      WorkerState.flush_http_tx(&self, i)
+      if self.h_mode[i] == WK_MODE_FREE {
+        return
+      }
+    }
+    if (ans & 1) != 0 {
+      let rbase = i * WK_RX_CAP
+      let tbase = i * WK_TX_CAP
+      let rlen = self.h_rx_len[i]
+      if rlen >= WK_RX_CAP {
+        bus_inc(bus, BUS_ATTACKS_REJECTED)
+        WorkerState.close_http(&self, i)
+        return
+      }
+      let k = Net.recv(self.h_fd[i], &self.h_rx_slab[rbase + rlen..rbase + WK_RX_CAP])
+      if k == 0 or k == Net.gone as i64 {
+        WorkerState.close_http(&self, i)
+        return
+      }
+      if k == Net.later as i64 {
+        return
+      }
+      var cur_rlen: usize = rlen + (k as usize)
+      self.h_rx_len[i] = cur_rlen
+      if self.h_mode[i] == WK_MODE_DETECT {
+        let kind = pm_detect_cleartext(self.h_rx_slab[rbase..rbase + cur_rlen])
+        if kind == ProtoNeedMore {
+          return
+        }
+        if kind == ProtoH2c {
+          let h2s = WorkerState.acquire_h2(&self)
+          if h2s >= WK_MAX_H2 {
+            WorkerState.close_http(&self, i)
+            return
+          }
+          self.h_h2_slot[i] = h2s
+          self.h_mode[i] = WK_MODE_H2C
+          var tlen = self.h_tx_len[i]
+          let _ = H2.Conn.init_server(
+            self.h2_pool[h2s],
+            &self.h_tx_slab[tbase..tbase + WK_TX_CAP],
+            &tlen,
+          )
+          self.h_tx_len[i] = tlen
+        } else {
+          self.h_mode[i] = WK_MODE_HTTP1
+        }
+      }
+      if self.h_mode[i] == WK_MODE_HTTP1 {
+        var tlen = self.h_tx_len[i]
+        let (wclose, _, _) = h1_pump_buffer(
+          &self.h_rx_slab[rbase..rbase + WK_RX_CAP],
+          &cur_rlen,
+          &self.h_tx_slab[tbase..tbase + WK_TX_CAP],
+          &tlen,
+          alt_svc,
+          self.large_body,
+          bus,
+          BUS_H1_REQS,
+        )
+        self.h_rx_len[i] = cur_rlen
+        self.h_tx_len[i] = tlen
+        if wclose {
+          self.h_close[i] = 1
+        }
+        WorkerState.flush_http_tx(&self, i)
+      } else if self.h_mode[i] == WK_MODE_H2C {
+        let h2s = self.h_h2_slot[i]
+        if h2s >= WK_MAX_H2 {
+          WorkerState.close_http(&self, i)
+          return
+        }
+        var tlen = self.h_tx_len[i]
+        let alive = H2.Conn.feed(
+          &self.h2_pool[h2s],
+          self.h_rx_slab[rbase..rbase + cur_rlen],
+          &self.h_tx_slab[tbase..tbase + WK_TX_CAP],
+          &tlen,
+        )
+        self.h_rx_len[i] = 0
+        if alive {
+          h1_dispatch_h2_streams(
+            &self.h2_pool[h2s],
+            self.large_body,
+            bus,
+            BUS_H2C_REQS,
+            &self.h_tx_slab[tbase..tbase + WK_TX_CAP],
+            &tlen,
+          )
+        } else {
+          if self.h2_pool[h2s].last_error != 0 { bus_inc(bus, BUS_ATTACKS_REJECTED) }
+          self.h_close[i] = 1
+        }
+        self.h_tx_len[i] = tlen
+        WorkerState.flush_http_tx(&self, i)
+      }
+    }
+  }
+
+  fn close_tls(mut self, i: usize) -> Unit ! Net {
+    if i >= WK_MAX_TLS or self.t_active[i] == 0 {
+      return
+    }
+    if self.t_fd[i] >= 0 { Net.close(self.t_fd[i]) }
+    if self.t_h2_slot[i] < WK_MAX_H2 {
+      WorkerState.release_h2(&self, self.t_h2_slot[i])
+    }
+    self.t_fd[i] = -1
+    self.t_active[i] = 0
+    self.t_ticket_sent[i] = 0
+    self.t_h2_slot[i] = WK_MAX_H2
+    self.t_close[i] = 0
+    self.t_rx_len[i] = 0
+    self.t_app_len[i] = 0
+    self.t_tx_sent[i] = 0
+    self.t_tx_len[i] = 0
+  }
+
+  fn append_tls_tx(mut self, i: usize, bytes: Slice<u8>) -> bool {
+    if i >= WK_MAX_TLS or bytes.is_empty {
+      return true
+    }
+    let tbase = i * WK_TLS_TX_CAP
+    let cur = self.t_tx_len[i]
+    if cur > WK_TLS_TX_CAP or WK_TLS_TX_CAP - cur < bytes.len {
+      return false
+    }
+    self.t_tx_slab[tbase + cur..tbase + cur + bytes.len].copy_from(bytes)
+    self.t_tx_len[i] = cur + bytes.len
+    true
+  }
+
+  /// Encrypt arbitrary plaintext `plain` in `<= 16384`-byte TLS 1.3 records and append to TX slab.
+  fn encrypt_and_queue_tls(mut w: WorkerState, i: usize, plain: Slice<u8>) -> bool {
+    var off: usize = 0
+    while off < plain.len
+        decreases plain.len - off {
+      let rem = plain.len - off
+      let chunk = if rem <= 16384 { rem } else { 16384 }
+      match Tls13Conn.encrypt_app_data(
+        &w.t_conns[i],
+        plain[off..off + chunk],
+        &w.tls_scratch_tx[..],
+      ) {
+        Err(_) => {
+          return false
+        }
+        Ok(n) => {
+          if not WorkerState.append_tls_tx(&w, i, w.tls_scratch_tx[0..n]) {
+            return false
+          }
+        }
+      }
+      off = off + chunk
+    }
+    true
+  }
+
+  fn queue_tls_close_notify(mut self, i: usize) -> Unit {
+    match Tls13Conn.encrypt_close_notify(&self.t_conns[i], &self.tls_scratch_tx[..]) {
+      Ok(n) => {
+        let _ = WorkerState.append_tls_tx(&self, i, self.tls_scratch_tx[0..n])
+      }
+      Err(_) => ()
+    }
+  }
+
+  fn flush_tls_tx(mut w: WorkerState, i: usize) -> Unit ! Net {
+    if i >= WK_MAX_TLS or w.t_active[i] == 0 {
+      return
+    }
+    let fd = w.t_fd[i]
+    let tbase = i * WK_TLS_TX_CAP
+    var sent = w.t_tx_sent[i]
+    let tlen = w.t_tx_len[i]
+    while sent < tlen
+        decreases tlen - sent {
+      let k = Net.send(fd, w.t_tx_slab[tbase + sent..tbase + tlen])
+      if k > 0 {
+        sent = sent + (k as usize)
+      } else if k == Net.later as i64 {
+        w.t_tx_sent[i] = sent
+        let _ = Net.ready_change(w.epoll_fd, fd, 5, WK_TAG_TLS_BASE + (i as u32))
+        return
+      } else {
+        WorkerState.close_tls(&w, i)
+        return
+      }
+    }
+    w.t_tx_sent[i] = 0
+    w.t_tx_len[i] = 0
+    if w.t_close[i] != 0 {
+      WorkerState.close_tls(&w, i)
+    } else {
+      let _ = Net.ready_change(w.epoll_fd, fd, 1, WK_TAG_TLS_BASE + (i as u32))
+      ()
+    }
+  }
+
+  fn accept_tls(mut w: WorkerState) -> Unit ! Net {
+    if w.tls_fd < 0 {
+      return
+    }
+    var budget: usize = 16
+    while budget > 0
+        decreases budget {
+      let cfd = Net.accept(w.tls_fd)
+      if cfd < 0 {
+        return
+      }
+      var slot: usize = WK_MAX_TLS
+      for i in 0..WK_MAX_TLS {
+        if slot == WK_MAX_TLS and w.t_active[i] == 0 {
+          slot = i
+        }
+      }
+      if slot >= WK_MAX_TLS {
+        Net.close(cfd)
+        return
+      }
+      if Net.ready_add(w.epoll_fd, cfd, 1, WK_TAG_TLS_BASE + (slot as u32)) < 0 {
+        Net.close(cfd)
+        return
+      }
+      var seed: [u8; 32] = [0; 32]
+      let seq = w.conn_seq
+      w.conn_seq = seq +% 1
+      let ns = clock_ns()
+      for k in 0..32 {
+        let mix = (seq *% 37 +% (w.worker_id +% 1) *% 131 +% (k as u64) *% 17 +%
+          (ns >> (k & 31))) & 255
+        seed[k] = mix as% u8
+      }
+      w.t_conns[slot] = Tls13Conn.new(seed)
+      w.t_fd[slot] = cfd
+      w.t_active[slot] = 1
+      w.t_ticket_sent[slot] = 0
+      w.t_h2_slot[slot] = WK_MAX_H2
+      w.t_close[slot] = 0
+      w.t_rx_len[slot] = 0
+      w.t_app_len[slot] = 0
+      w.t_tx_sent[slot] = 0
+      w.t_tx_len[slot] = 0
+      budget = budget - 1
+    }
+  }
+
+  fn on_tls_connected(mut self, i: usize, bus: u64) ! FFI {
+    bus_inc(bus, BUS_TLS_HANDSHAKES)
+    if self.t_conns[i].used_psk { bus_inc(bus, BUS_TLS_RESUMPTIONS) }
+    if let Ok(tn) = Tls13Conn.emit_new_session_ticket(
+      &self.t_conns[i],
+      self.tls_cfg,
+      &self.tls_scratch_tx[..],
+    ) {
+      let _ = WorkerState.append_tls_tx(&self, i, self.tls_scratch_tx[0..tn])
+    }
+    self.t_ticket_sent[i] = 1
+    let pkind = pm_select_tls_alpn(self.t_conns[i].alpn)
+    if pkind == ProtoH2c {
+      let h2s = WorkerState.acquire_h2(&self)
+      if h2s >= WK_MAX_H2 {
+        self.t_close[i] = 1
+      } else {
+        self.t_h2_slot[i] = h2s
+        var h2_out_len: usize = 0
+        let _ = H2.Conn.init_server(self.h2_pool[h2s], &self.h2_scratch_out[..], &h2_out_len)
+        if h2_out_len > 0 and
+          not WorkerState.encrypt_and_queue_tls(&self, i, self.h2_scratch_out[0..h2_out_len]) {
+          self.t_close[i] = 1
+        }
+      }
+    } else if pkind == ProtoInvalid {
+      bus_inc(bus, BUS_ATTACKS_REJECTED)
+      self.t_close[i] = 1
+    }
+  }
+
+  fn on_tls_app_data(
+    mut self,
+    i: usize,
+    abase: usize,
+    app_len: usize,
+    alt_svc: Slice<u8>,
+    bus: u64,
+  ) ! FFI {
+    let h2s = self.t_h2_slot[i]
+    if h2s < WK_MAX_H2 {
+      var h2_out_len: usize = 0
+      let alive = H2.Conn.feed(
+        &self.h2_pool[h2s],
+        self.tls_scratch_app[0..app_len],
+        &self.h2_scratch_out[..],
+        &h2_out_len,
+      )
+      if alive {
+        h1_dispatch_h2_streams(
+          &self.h2_pool[h2s],
+          self.large_body,
+          bus,
+          BUS_H2_REQS,
+          &self.h2_scratch_out[..],
+          &h2_out_len,
+        )
+      }
+      if h2_out_len > 0 and
+        not WorkerState.encrypt_and_queue_tls(&self, i, self.h2_scratch_out[0..h2_out_len]) {
+        self.t_close[i] = 1
+      }
+      if not alive {
+        if self.h2_pool[h2s].last_error != 0 { bus_inc(bus, BUS_ATTACKS_REJECTED) }
+        WorkerState.queue_tls_close_notify(&self, i)
+        self.t_close[i] = 1
+      }
+      return
+    }
+    let alen = self.t_app_len[i]
+    if alen + app_len > WK_TLS_APP_CAP {
+      bus_inc(bus, BUS_ATTACKS_REJECTED)
+      WorkerState.queue_tls_close_notify(&self, i)
+      self.t_close[i] = 1
+      return
+    }
+    self.t_app_slab[abase + alen..abase + alen + app_len].copy_from(
+      self.tls_scratch_app[0..app_len],
+    )
+    var cur_alen = alen + app_len
+    var h1_out_len: usize = 0
+    let (wclose, _, _) = h1_pump_buffer(
+      &self.t_app_slab[abase..abase + WK_TLS_APP_CAP],
+      &cur_alen,
+      &self.h2_scratch_out[..],
+      &h1_out_len,
+      alt_svc,
+      self.large_body,
+      bus,
+      BUS_HTTPS1_REQS,
+    )
+    self.t_app_len[i] = cur_alen
+    if h1_out_len > 0 and
+      not WorkerState.encrypt_and_queue_tls(&self, i, self.h2_scratch_out[0..h1_out_len]) {
+      self.t_close[i] = 1
+    }
+    if wclose {
+      WorkerState.queue_tls_close_notify(&self, i)
+      self.t_close[i] = 1
+    }
+  }
+
+  fn on_tls_event(
+    mut w: WorkerState,
+    i: usize,
+    ans: u64,
+    alt_svc: Slice<u8>,
+    bus: u64,
+  ) -> Unit ! {Net, FFI} {
+    if i >= WK_MAX_TLS or w.t_active[i] == 0 {
+      return
+    }
+    if (ans & 40) != 0 {
+      WorkerState.close_tls(&w, i)
+      return
+    }
+    if (ans & 4) != 0 and w.t_tx_sent[i] < w.t_tx_len[i] {
+      WorkerState.flush_tls_tx(&w, i)
+      if w.t_active[i] == 0 {
+        return
+      }
+    }
+    if (ans & 1) == 0 {
+      return
+    }
+    let rbase = i * WK_TLS_RX_CAP
+    let abase = i * WK_TLS_APP_CAP
+    let rlen = w.t_rx_len[i]
+    if rlen >= WK_TLS_RX_CAP {
+      bus_inc(bus, BUS_ATTACKS_REJECTED)
+      WorkerState.close_tls(&w, i)
+      return
+    }
+    let k = Net.recv(w.t_fd[i], &w.t_rx_slab[rbase + rlen..rbase + WK_TLS_RX_CAP])
+    if k == 0 or k == Net.gone as i64 {
+      WorkerState.close_tls(&w, i)
+      return
+    }
+    if k == Net.later as i64 {
+      return
+    }
+    var cur_rlen: usize = rlen + (k as usize)
+    w.t_rx_len[i] = cur_rlen
+    var progressed = true
+    var rec_guard: usize = 0
+    while progressed and w.t_close[i] == 0 and rec_guard < 32
+        decreases 32 - rec_guard {
+      progressed = false
+      rec_guard += 1
+      match Tls13.peek_record(w.t_rx_slab[rbase..rbase + cur_rlen]) {
+        Tls13RecordPeek.Incomplete => ()
+        Tls13RecordPeek.Invalid(_) => {
+          bus_inc(bus, BUS_ATTACKS_REJECTED)
+          w.t_close[i] = 1
+        }
+        Tls13RecordPeek.Ready(hdr) => {
+          let rec_len = hdr.total_len
+          let step = Tls13Conn.process_record(
+            &w.t_conns[i],
+            w.tls_cfg,
+            w.t_rx_slab[rbase..rbase + rec_len],
+            &w.tls_scratch_tx[..],
+            &w.tls_scratch_app[..],
+          )
+          let rem = cur_rlen - rec_len
+          if rem > 0 {
+            Slice.copy_within(&w.t_rx_slab[rbase..rbase + WK_TLS_RX_CAP], rec_len, 0, rem)
+          }
+          cur_rlen = rem
+          w.t_rx_len[i] = cur_rlen
+          if step.status == Tls13Error.CloseNotify {
+            WorkerState.queue_tls_close_notify(&w, i)
+            w.t_close[i] = 1
+          } else if step.status != Tls13Error.Ok {
+            bus_inc(bus, BUS_ATTACKS_REJECTED)
+            w.t_close[i] = 1
+          } else {
+            progressed = true
+            if step.tx_len > 0 and
+              not WorkerState.append_tls_tx(&w, i, w.tls_scratch_tx[0..step.tx_len]) {
+              w.t_close[i] = 1
+            }
+            if w.t_close[i] == 0 and
+              w.t_conns[i].phase == Tls13Phase.Connected and w.t_ticket_sent[i] == 0 {
+              WorkerState.on_tls_connected(&w, i, bus)
+            }
+            if w.t_close[i] == 0 and step.app_len > 0 {
+              WorkerState.on_tls_app_data(&w, i, abase, step.app_len, alt_svc, bus)
+            }
+          }
+        }
+      }
+    }
+    WorkerState.flush_tls_tx(&w, i)
+  }
+
+  @[allow(div_effect)]
+  pub fn run_loop(
+    wid: u64,
+    hfd: i32,
+    tfd: i32,
+    udp: UdpSocket,
+    wake_rx: UdpSocket,
+    wake_tx: UdpSocket,
+    quic_port: u16,
+    bus: u64,
+  ) -> Unit ! {Net, Wait, Clock, Alloc, Div, FFI} {
+    let ep = Net.ready_new()
+    if ep < 0 {
+      return
+    }
+    if hfd >= 0 {
+      let _ = Net.ready_add(ep, hfd, 1, WK_TAG_HTTP_LISTEN)
+    }
+    if tfd >= 0 {
+      let _ = Net.ready_add(ep, tfd, 1, WK_TAG_TLS_LISTEN)
+    }
+    if udp.is_valid {
+      let _ = Net.ready_add(ep, udp.fd, 1, WK_TAG_QUIC_UDP)
+    }
+    if wake_rx.is_valid {
+      let _ = Net.ready_add(ep, wake_rx.fd, 1, WK_TAG_WAKE_UDP)
+    }
+    var alt_buf: [u8; 48] = [0; 48]
+    let alt_len = pm_build_alt_svc(quic_port, &alt_buf[..])
+    let alt_svc = alt_buf[0..alt_len]
+    var w = WorkerState.init(wid, ep, hfd, tfd, udp, wake_rx, wake_tx, quic_port)
+    var qhub_box: Vec<QuicHub> = Vec.with_capacity(1)
+    if wid == 0 and udp.is_valid { qhub_box.push(QuicHub.new()) }
+    var events: [u64; 128] = [0; 128]
+    var wake_drain: [u8; 64] = [0; 64]
+    var last_tick_ms: u64 = now_ms()
+    while not bus_is_stopping(bus) {
+      if wid == 0 and stop_asked() {
+        bus_set(bus, BUS_SHUTDOWN, 1)
+      } else {
+        let wait_ms: i32 = if wid == 0 and udp.is_valid { 10 } else { 25 }
+        let nev = Wait.ready_wait(ep, &events[..], wait_ms)
+        let now = now_ms()
+        if nev > 0 {
+          let cnt: usize = if nev as usize <= 128 { nev as usize } else { 128 }
+          for ei in 0..cnt {
+            let ev = events[ei]
+            let tag: u32 = ev & 0xffffffff as u32
+            let ans: u64 = ev >> 48
+            if tag == WK_TAG_HTTP_LISTEN {
+              WorkerState.accept_http(&w)
+            } else if tag == WK_TAG_TLS_LISTEN {
+              WorkerState.accept_tls(&w)
+            } else if tag == WK_TAG_QUIC_UDP {
+              if wid == 0 and not qhub_box.is_empty {
+                QuicHub.drain_all(&qhub_box[0], udp, now, bus)
+              } else if udp.is_valid {
+                QuicHub.forward_worker_udp(udp, wake_tx, bus)
+              }
+            } else if tag == WK_TAG_WAKE_UDP {
+              let _ = wake_rx.recv_dgram(&wake_drain[..])
+              if wid == 0 and not qhub_box.is_empty {
+                QuicHub.drain_all(&qhub_box[0], udp, now, bus)
+              }
+            } else if tag >= WK_TAG_TLS_BASE and tag < WK_TAG_TLS_BASE + (WK_MAX_TLS as u32) {
+              WorkerState.on_tls_event(&w, tag - WK_TAG_TLS_BASE as usize, ans, alt_svc, bus)
+            } else if tag >= WK_TAG_HTTP_BASE and tag < WK_TAG_HTTP_BASE + (WK_MAX_HTTP as u32) {
+              WorkerState.on_http_event(&w, tag - WK_TAG_HTTP_BASE as usize, ans, alt_svc, bus)
+            }
+          }
+        }
+        if wid == 0 and not qhub_box.is_empty and now >= last_tick_ms + 10 {
+          QuicHub.drain_all(&qhub_box[0], udp, now, bus)
+          QuicHub.on_tick(&qhub_box[0], now, udp)
+          last_tick_ms = now
+        }
+      }
+    }
+    for i in 0..WK_MAX_HTTP { WorkerState.close_http(&w, i) }
+    for i in 0..WK_MAX_TLS { WorkerState.close_tls(&w, i) }
+    Net.close(ep)
+  }
+}
+
+// 4. Cleartext HTTP/1.1 + h2c Connection Lifecycle
+// 5. HTTPS TLS 1.3 Connection Lifecycle (ALPN "h2" -> H2, "http/1.1" -> H1)
+// 6. Unified Multi-Protocol Worker Event Loop Entry
+test "wk_make_large_body produces deterministic 16 KiB payload" {
+  let body = wk_make_large_body()
+  assert_eq(body.len, 16384usize)
+  assert_eq(body[0], b'A')
+}

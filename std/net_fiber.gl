@@ -1,0 +1,1477 @@
+//! Direct-style `io_uring`/proactor fiber networking (`FiberNet`, `UringReactor`).
+//!
+//! Fibers run plain sequential I/O code on pooled, pinned 32 KiB stacks without
+//! `async`/`await` or heap-allocated futures, so stack-resident buffers such as
+//! `[u8; 256]` stay at fixed addresses across suspension.
+//!
+//! Operations (`FiberNet.accept`, `connect`, `read`, `write_all`, `sleep_ms`)
+//! fast-path immediately when a socket is ready; on `EAGAIN` they enqueue an
+//! `io_uring` SQE (or fall back to `Wait.ready_wait`) with `user_data` set to
+//! the fiber slot and switch back to the reactor until completion. Fibers share
+//! the `SYNC_TLS_CUR_FIBER` / `SYNC_TLS_SCHED_SP` TLS slots with `std.sync`, so
+//! `MutexU64`, `ChanU64`, and `Task.yield` cooperate directly inside network fibers.
+module std.net_fiber
+import std.net.{Net, Wait}
+import std.slice.*
+import std.sync.{
+  SYNC_TLS_CUR_FIBER,
+  SYNC_TLS_SCHED_SP,
+  atomic_load_u32,
+  atomic_load_u64,
+  atomic_store_u32,
+  atomic_store_u64,
+  clock_ns,
+  fiber_init,
+  fiber_switch,
+  raw_alloc,
+  raw_free,
+  raw_load_u64,
+  raw_load_u8,
+  raw_store_u64,
+  raw_store_u8,
+  slice_mut_ptr,
+  slice_ptr,
+  sync_fiber_yield,
+  tcb_self,
+}
+import std.sys.{
+  sys_bind,
+  sys_close,
+  sys_getsockname,
+  sys_io_uring_enter,
+  sys_io_uring_setup,
+  sys_mmap,
+  sys_munmap,
+  sys_recvfrom,
+  sys_sendto,
+  sys_setsockopt,
+  sys_socket,
+}
+import std.uring.{Cqe, SqeOp}
+
+// Constants & TLS / Slot Layouts
+const NET_TLS_REACTOR: u64 = 1608
+const NET_TLS_FORCE_FALLBACK: u64 = 1648
+const NET_TLS_LAST_URING_ACTIVE: u64 = 1656
+const NET_TLS_LAST_BATCHES: u64 = 1664
+const NET_TLS_LAST_SQES_BATCHED: u64 = 1672
+const NET_TLS_LAST_CQES_REAPED: u64 = 1680
+const NET_TLS_LAST_FALLBACK_POLLS: u64 = 1688
+const NET_MAX_FIBERS: u64 = 512
+const NET_READY_CAP: u64 = 1024
+const NET_READY_MASK: u64 = 1023
+const NET_SLOT_STRIDE: u64 = 128
+const NET_FIBER_STACK_SIZE: u64 = 32768
+const NET_STACK_CHUNK_COUNT: u64 = 32
+const NET_STACK_CHUNK_ALLOC: u64 = 1048640
+const NET_SLOT_NONE: u64 = 0xffffffff
+const NF_URING_TIMEOUT_UDATA: u64 = 0xfffffffffffffffe
+const NF_URING_RING_ENTRIES: u64 = 256
+
+// Fiber slot lifecycle states (matches `SYNC_TLS_CUR_FIBER` yield convention: 2 = YIELDED)
+const NF_ST_FREE: u64 = 0
+const NF_ST_READY: u64 = 1
+const NF_ST_YIELDED: u64 = 2
+const NF_ST_RUNNING: u64 = 3
+const NF_ST_DONE: u64 = 4
+const NF_ST_WAIT_IO: u64 = 5
+const NF_ST_SLEEP: u64 = 6
+
+// SQE opcodes (internal fiber tags + Linux kernel io_uring opcodes)
+const IORING_OP_NOP: u64 = 0
+const IORING_OP_ACCEPT: u64 = 1
+const IORING_OP_RECV: u64 = 2
+const IORING_OP_SEND: u64 = 3
+const IORING_OP_CONNECT: u64 = 4
+const IORING_OP_TIMEOUT: u64 = 5
+const IORING_OP_RECVMSG: u64 = 6
+const IORING_OP_SENDMSG: u64 = 7
+
+// Exact Linux AArch64 `io_uring` kernel opcodes (`<linux/io_uring.h>`)
+const KU_OP_POLL_ADD: u8 = 6
+const KU_OP_SENDMSG: u8 = 9
+const KU_OP_RECVMSG: u8 = 10
+const KU_OP_TIMEOUT: u8 = 11
+const KU_OP_ACCEPT: u8 = 13
+const KU_OP_SEND: u8 = 26
+const KU_OP_RECV: u8 = 27
+
+// Portable Linux socket constants
+const AF_INET: u64 = 2
+const SOCK_DGRAM_NB: u64 = 0x80802
+const SOL_SOCKET: u64 = 1
+const SO_REUSEADDR: u64 = 2
+const SO_REUSEPORT: u64 = 15
+const IPPROTO_TCP: u64 = 6
+const TCP_NODELAY: u64 = 1
+const MSG_DONTWAIT: u64 = 0x40
+const MSG_NOSIGNAL: u64 = 0x4000
+const SOCK_NONBLOCK_CLOEXEC: u32 = 0x80800
+const IORING_OFF_SQ_RING: u64 = 0
+const IORING_OFF_CQ_RING: u64 = 0x8000000
+const IORING_OFF_SQES: u64 = 0x10000000
+const IORING_ENTER_GETEVENTS: u64 = 1
+const IORING_FEAT_SINGLE_MMAP: u32 = 1
+const PROT_RW: u64 = 3
+const MAP_SHARED_POP: u64 = 0x8001
+
+/// Telemetry snapshot returned by `FiberNet.run`.
+pub struct FiberNetStats {
+  fibers_spawned: u64
+  sqes_submitted: u64
+  cqes_completed: u64
+  fiber_switches: u64
+  slabs_allocated: u64
+  slabs_freed: u64
+}
+
+/// Batched `io_uring` reactor telemetry captured by the last `FiberNet.run` on this thread.
+pub struct UringBatchStats {
+  uring_active: bool
+  batches_submitted: u64
+  sqes_batched: u64
+  cqes_reaped: u64
+  fallback_polls: u64
+}
+
+/// IPv4 socket endpoint `(addr, port)` in host byte order.
+pub struct PeerAddr4 {
+  addr: u32
+  port: u16
+}
+
+impl PeerAddr4 {
+  /// Construct an IPv4 loopback address (`127.0.0.1`) with the given `port`.
+  pub fn loopback(port: u16) -> PeerAddr4 = { addr: Net.loopback, port }
+
+  /// Construct an IPv4 wildcard bind address (`0.0.0.0`) with the given `port`.
+  pub fn any(port: u16) -> PeerAddr4 = { addr: Net.any, port }
+}
+
+/// Non-blocking IPv4 UDP datagram socket (`AF_INET`, `SOCK_DGRAM`) backed by
+/// `io_uring` (`IORING_OP_RECVMSG` / `IORING_OP_SENDMSG`) with transparent
+/// non-blocking `recvfrom` / `sendto` + `epoll` fallback.
+pub struct UdpSocket {
+  fd: i32
+  port: u16
+}
+
+impl UdpSocket {
+  /// True iff this `UdpSocket` handle is valid.
+  pub fn is_valid(self) -> bool = self.fd >= 0
+
+  /// Return the local UDP port bound to this socket.
+  pub fn local_port(self) -> u16 = self.port
+}
+
+// Low-level Portable Linux Byte-Order & Syscall Helpers (`std.sys`)
+fn nf_u32_load_le(addr: u64) -> u32 {
+  let b0 = raw_load_u8(addr) as u32
+  let b1 = (raw_load_u8(addr +% 1) as u32) << 8
+  let b2 = (raw_load_u8(addr +% 2) as u32) << 16
+  let b3 = (raw_load_u8(addr +% 3) as u32) << 24
+  b0 | b1 | b2 | b3
+}
+
+fn nf_u32_store_le(addr: u64, v: u32) -> Unit {
+  raw_store_u8(addr, v as% u8)
+  raw_store_u8(addr +% 1, v >> 8 as% u8)
+  raw_store_u8(addr +% 2, v >> 16 as% u8)
+  raw_store_u8(addr +% 3, v >> 24 as% u8)
+}
+
+fn nf_u16_store_le(addr: u64, v: u16) -> Unit {
+  raw_store_u8(addr, v as% u8)
+  raw_store_u8(addr +% 1, v >> 8 as% u8)
+}
+
+fn nf_u32_to_i64(v: u32) -> i64 {
+  let vi: i64 = v as i64
+  if v >= 0x80000000 { vi - 4294967296 } else { vi }
+}
+
+/// Direct-style fiber networking reactor and socket operations.
+pub struct FiberNet {
+}
+
+impl FiberNet {
+  /// Force non-blocking `epoll` + `recvfrom`/`sendto` fallback mode on this thread
+  /// (for testing restricted sandbox fallback behavior).
+  pub fn set_force_fallback(enable: bool) -> Unit {
+    let tcb = tcb_self()
+    if tcb != 0 {
+      raw_store_u64(tcb +% NET_TLS_FORCE_FALLBACK, if enable { 1 } else { 0 })
+    }
+  }
+
+  /// Return batched `io_uring` telemetry from the most recent `FiberNet.run` on this thread.
+  pub fn uring_stats() -> UringBatchStats {
+    let tcb = tcb_self()
+    if tcb == 0 {
+      {
+        uring_active: false,
+        batches_submitted: 0,
+        sqes_batched: 0,
+        cqes_reaped: 0,
+        fallback_polls: 0,
+      }
+    } else {
+      {
+        uring_active: raw_load_u64(tcb +% NET_TLS_LAST_URING_ACTIVE) != 0,
+        batches_submitted: raw_load_u64(tcb +% NET_TLS_LAST_BATCHES),
+        sqes_batched: raw_load_u64(tcb +% NET_TLS_LAST_SQES_BATCHED),
+        cqes_reaped: raw_load_u64(tcb +% NET_TLS_LAST_CQES_REAPED),
+        fallback_polls: raw_load_u64(tcb +% NET_TLS_LAST_FALLBACK_POLLS),
+      }
+    }
+  }
+}
+
+// Linux `io_uring` Ring Lifecycle & Batched SQE Submission (`UringReactor`)
+/// Attempt to set up a real Linux `io_uring` instance (`io_uring_setup` + `mmap` SQ/CQ/SQEs).
+/// Returns pointer to 256-byte `UringState`, or `0` on `-ENOSYS`/`-EPERM` so `FiberNet` falls
+/// back transparently to non-blocking `recvfrom`/`sendto` + `epoll`.
+fn nf_uring_setup(entries: u64) -> u64 {
+  let tcb = tcb_self()
+  if tcb == 0 {
+    return 0
+  }
+  if raw_load_u64(tcb +% NET_TLS_FORCE_FALLBACK) != 0 {
+    return 0
+  }
+  var params: [u64; 16] = [0; 16]
+  let p_ptr = slice_mut_ptr(&params[..])
+  let rfd = sys_io_uring_setup(entries, p_ptr)
+  if rfd < 0 {
+    return 0
+  }
+  let fd_u = rfd as u64
+  let sq_entries = nf_u32_load_le(p_ptr +% 0) as u64
+  let cq_entries = nf_u32_load_le(p_ptr +% 4) as u64
+  let features = nf_u32_load_le(p_ptr +% 16)
+  let sq_off_head = nf_u32_load_le(p_ptr +% 40) as u64
+  let sq_off_tail = nf_u32_load_le(p_ptr +% 44) as u64
+  let sq_off_mask = nf_u32_load_le(p_ptr +% 48) as u64
+  let sq_off_array = nf_u32_load_le(p_ptr +% 64) as u64
+  let cq_off_head = nf_u32_load_le(p_ptr +% 80) as u64
+  let cq_off_tail = nf_u32_load_le(p_ptr +% 84) as u64
+  let cq_off_mask = nf_u32_load_le(p_ptr +% 88) as u64
+  let cq_off_cqes = nf_u32_load_le(p_ptr +% 100) as u64
+  let single_bit = features & IORING_FEAT_SINGLE_MMAP
+  let single = single_bit != 0
+  let sring_sz0 = sq_off_array +% sq_entries *% 4
+  let cring_sz = cq_off_cqes +% cq_entries *% 16
+  let sring_sz = if single and cring_sz > sring_sz0 { cring_sz } else { sring_sz0 }
+  let sq_ptr_i = sys_mmap(0, sring_sz, PROT_RW, MAP_SHARED_POP, fd_u, IORING_OFF_SQ_RING)
+  if sq_ptr_i < 0 and sq_ptr_i > -4096 {
+    let _ = sys_close(fd_u)
+    return 0
+  }
+  let sq_ptr = sq_ptr_i as% u64
+  var cq_ptr: u64 = sq_ptr
+  if not single {
+    let cq_ptr_i = sys_mmap(0, cring_sz, PROT_RW, MAP_SHARED_POP, fd_u, IORING_OFF_CQ_RING)
+    if cq_ptr_i < 0 and cq_ptr_i > -4096 {
+      let _ = sys_munmap(sq_ptr, sring_sz)
+      let _ = sys_close(fd_u)
+      return 0
+    }
+    cq_ptr = cq_ptr_i as% u64
+  }
+  let sqes_sz = sq_entries *% 64
+  let sqes_i = sys_mmap(0, sqes_sz, PROT_RW, MAP_SHARED_POP, fd_u, IORING_OFF_SQES)
+  if sqes_i < 0 and sqes_i > -4096 {
+    if not single {
+      let _ = sys_munmap(cq_ptr, cring_sz)
+      ()
+    }
+    let _ = sys_munmap(sq_ptr, sring_sz)
+    let _ = sys_close(fd_u)
+    return 0
+  }
+  let sqes_ptr = sqes_i as% u64
+  let u = raw_alloc(256, 64)
+  for k in 0..32 { raw_store_u64(u +% (k as u64) *% 8, 0) }
+  let sq_mask = nf_u32_load_le(sq_ptr +% sq_off_mask) as u64
+  let cq_mask = nf_u32_load_le(cq_ptr +% cq_off_mask) as u64
+  let init_tail = nf_u32_load_le(sq_ptr +% sq_off_tail) as u64
+  raw_store_u64(u +% 0, fd_u)
+  raw_store_u64(u +% 8, sq_ptr)
+  raw_store_u64(u +% 16, sring_sz)
+  raw_store_u64(u +% 24, if single { 0 } else { cq_ptr })
+  raw_store_u64(u +% 32, cring_sz)
+  raw_store_u64(u +% 40, sqes_ptr)
+  raw_store_u64(u +% 48, sqes_sz)
+  raw_store_u64(u +% 56, sq_ptr +% sq_off_head)
+  raw_store_u64(u +% 64, sq_ptr +% sq_off_tail)
+  raw_store_u64(u +% 72, sq_mask)
+  raw_store_u64(u +% 80, sq_entries)
+  raw_store_u64(u +% 88, sq_ptr +% sq_off_array)
+  raw_store_u64(u +% 96, cq_ptr +% cq_off_head)
+  raw_store_u64(u +% 104, cq_ptr +% cq_off_tail)
+  raw_store_u64(u +% 112, cq_mask)
+  raw_store_u64(u +% 120, cq_entries)
+  raw_store_u64(u +% 128, cq_ptr +% cq_off_cqes)
+  raw_store_u64(u +% 136, init_tail)
+  raw_store_u64(u +% 144, if single { 1 } else { 0 })
+  u
+}
+
+fn nf_uring_teardown(u: u64) -> Unit {
+  if u == 0 {
+    return ()
+  }
+  let fd_u = raw_load_u64(u +% 0)
+  let sq_ptr = raw_load_u64(u +% 8)
+  let sq_sz = raw_load_u64(u +% 16)
+  let cq_ptr = raw_load_u64(u +% 24)
+  let cq_sz = raw_load_u64(u +% 32)
+  let sqes_ptr = raw_load_u64(u +% 40)
+  let sqes_sz = raw_load_u64(u +% 48)
+  let _ = sys_munmap(sqes_ptr, sqes_sz)
+  if cq_ptr != 0 {
+    let _ = sys_munmap(cq_ptr, cq_sz)
+    ()
+  }
+  let _ = sys_munmap(sq_ptr, sq_sz)
+  let _ = sys_close(fd_u)
+  raw_free(u, 256, 64)
+}
+
+/// Low-level `io_uring` submission and completion batching for the fiber reactor.
+pub struct UringReactor {
+}
+
+impl UringReactor {
+  /// Return whether `reactor` is backed by a live kernel `io_uring` ring.
+  pub fn is_active(reactor: u64) -> bool {
+    if reactor == 0 { false } else { raw_load_u64(reactor +% 144) != 0 }
+  }
+
+  /// Flush all staged SQEs in `reactor`'s `io_uring` SQ ring in a single `io_uring_enter`
+  /// syscall (optionally waiting for `min_complete` CQEs).
+  fn submit_batch(reactor: u64, min_complete: u32) -> i64 {
+    if reactor == 0 {
+      return -22
+    }
+    let u = raw_load_u64(reactor +% 144)
+    if u == 0 {
+      return -38
+    }
+    let pending = raw_load_u64(reactor +% 184)
+    if pending > 0 {
+      let sq_tail_ptr = raw_load_u64(u +% 64)
+      let local_tail = raw_load_u64(u +% 136)
+      atomic_store_u32(sq_tail_ptr, local_tail as u32)
+      raw_store_u64(reactor +% 184, 0)
+      raw_store_u64(reactor +% 152, raw_load_u64(reactor +% 152) +% 1)
+      raw_store_u64(reactor +% 160, raw_load_u64(reactor +% 160) +% pending)
+    }
+    if pending == 0 and min_complete == 0 {
+      return 0
+    }
+    let ring_fd = raw_load_u64(u +% 0)
+    let flags: u64 = if min_complete > 0 { IORING_ENTER_GETEVENTS } else { 0 }
+    var to_sub: u64 = pending
+    var rc: i64 = 0
+    for _ in 0..16 {
+      rc = sys_io_uring_enter(ring_fd, to_sub, min_complete as u64, flags, 0, 0)
+      if rc != -4 {
+        return rc
+      }
+      to_sub = 0
+    }
+    rc
+  }
+
+  /// Stage one 64-byte kernel `io_uring_sqe` into `reactor`'s SQ ring without issuing a
+  /// syscall yet; accumulated SQEs flush together in `UringReactor.submit_batch`.
+  fn queue_sqe(
+    reactor: u64,
+    opcode: u8,
+    fd: i32,
+    addr: u64,
+    len: u32,
+    rw_flags: u32,
+    user_data: u64,
+  ) -> bool {
+    if reactor == 0 {
+      return false
+    }
+    let u = raw_load_u64(reactor +% 144)
+    if u == 0 {
+      return false
+    }
+    let sq_head_ptr = raw_load_u64(u +% 56)
+    let sq_entries = raw_load_u64(u +% 80)
+    let local_tail = raw_load_u64(u +% 136)
+    let head = atomic_load_u32(sq_head_ptr) as u64
+    if local_tail -% head >= sq_entries {
+      let _ = UringReactor.submit_batch(reactor, 0)
+      ()
+    }
+    let cur_tail = raw_load_u64(u +% 136)
+    let sq_mask = raw_load_u64(u +% 72)
+    let idx = cur_tail & sq_mask
+    let sqe = raw_load_u64(u +% 40) +% idx *% 64
+    for k in 0..8 { raw_store_u64(sqe +% (k as u64) *% 8, 0) }
+    raw_store_u8(sqe +% 0, opcode)
+    nf_u32_store_le(sqe +% 4, fd as% u32)
+    raw_store_u64(sqe +% 16, addr)
+    nf_u32_store_le(sqe +% 24, len)
+    nf_u32_store_le(sqe +% 28, rw_flags)
+    raw_store_u64(sqe +% 32, user_data)
+    let sq_arr = raw_load_u64(u +% 88)
+    nf_u32_store_le(sq_arr +% idx *% 4, idx as u32)
+    raw_store_u64(u +% 136, cur_tail +% 1)
+    raw_store_u64(reactor +% 184, raw_load_u64(reactor +% 184) +% 1)
+    true
+  }
+}
+
+// Internal Reactor Helpers
+fn nf_slot_ptr(reactor: u64, slot_id: u64) -> u64 {
+  raw_load_u64(reactor +% 16) +% slot_id *% NET_SLOT_STRIDE
+}
+
+fn nf_ready_push(reactor: u64, slot_id: u64) -> Unit {
+  let tail = raw_load_u64(reactor +% 40)
+  let ring = raw_load_u64(reactor +% 24)
+  let tidx = tail & NET_READY_MASK
+  raw_store_u64(ring +% tidx *% 8, slot_id)
+  raw_store_u64(reactor +% 40, tail +% 1)
+}
+
+fn nf_ready_pop(reactor: u64) -> u64 {
+  let head = raw_load_u64(reactor +% 32)
+  let tail = raw_load_u64(reactor +% 40)
+  if head >= tail {
+    return NET_SLOT_NONE
+  }
+  let ring = raw_load_u64(reactor +% 24)
+  let hidx = head & NET_READY_MASK
+  let sid = raw_load_u64(ring +% hidx *% 8)
+  raw_store_u64(reactor +% 32, head +% 1)
+  sid
+}
+
+fn nf_alloc_stack(reactor: u64) -> u64 {
+  let head = raw_load_u64(reactor +% 56)
+  if head != 0 {
+    raw_store_u64(reactor +% 56, raw_load_u64(head))
+    return head
+  }
+  let chunk = raw_alloc(NET_STACK_CHUNK_ALLOC, 16)
+  raw_store_u64(chunk, raw_load_u64(reactor +% 216))
+  raw_store_u64(reactor +% 216, chunk)
+  let base = chunk +% 64
+  var i: u64 = 1
+  while i < NET_STACK_CHUNK_COUNT
+      decreases if NET_STACK_CHUNK_COUNT > i { NET_STACK_CHUNK_COUNT - i } else { 0 } {
+    let s = base +% i *% NET_FIBER_STACK_SIZE
+    raw_store_u64(s, raw_load_u64(reactor +% 56))
+    raw_store_u64(reactor +% 56, s)
+    i = i + 1
+  }
+  raw_store_u64(reactor +% 128, raw_load_u64(reactor +% 128) +% NET_STACK_CHUNK_COUNT)
+  base
+}
+
+fn nf_free_stack(reactor: u64, sbase: u64) -> Unit {
+  if sbase == 0 {
+    return ()
+  }
+  raw_store_u64(sbase, raw_load_u64(reactor +% 56))
+  raw_store_u64(reactor +% 56, sbase)
+}
+
+fn nf_alloc_slot(reactor: u64) -> u64 {
+  let sid = raw_load_u64(reactor +% 48)
+  if sid == NET_SLOT_NONE {
+    return NET_SLOT_NONE
+  }
+  let sp = nf_slot_ptr(reactor, sid)
+  let nxt = raw_load_u64(sp +% 112)
+  raw_store_u64(reactor +% 48, nxt)
+  raw_store_u64(sp +% 112, NET_SLOT_NONE)
+  sid
+}
+
+fn nf_free_slot(reactor: u64, sid: u64) -> Unit {
+  let sp = nf_slot_ptr(reactor, sid)
+  raw_store_u64(sp +% 8, NF_ST_FREE)
+  raw_store_u64(sp +% 40, IORING_OP_NOP)
+  raw_store_u64(sp +% 48, 0 -% 1)
+  raw_store_u64(sp +% 104, 0)
+  raw_store_u64(sp +% 112, raw_load_u64(reactor +% 48))
+  raw_store_u64(reactor +% 48, sid)
+}
+
+/// Convert an internal opcode to a `std.uring.SqeOp` tag.
+fn nf_to_uring_op(op: u64) -> SqeOp {
+  if op == IORING_OP_ACCEPT {
+    SqeOp.SqeAccept
+  } else if op == IORING_OP_RECV {
+    SqeOp.SqeRecv
+  } else if op == IORING_OP_SEND {
+    SqeOp.SqeSend
+  } else {
+    SqeOp.SqeNop
+  }
+}
+
+/// Construct a `std.uring.Cqe` record for a completed fiber SQE.
+fn nf_make_cqe(sp: u64, res: i32) -> Cqe {
+  {
+    ring_id: 0,
+    bid: raw_load_u64(sp +% 16) & 63 as usize,
+    gen: 1,
+    sqe_id: raw_load_u64(sp +% 96),
+    res,
+    cancelled: false,
+  }
+}
+
+/// Record an immediate (non-blocking fast-path) SQE+CQE completion in reactor telemetry.
+fn nf_record_fast_sqe(reactor: u64) -> Unit {
+  if reactor == 0 {
+    return ()
+  }
+  raw_store_u64(reactor +% 88, raw_load_u64(reactor +% 88) +% 1)
+  raw_store_u64(reactor +% 96, raw_load_u64(reactor +% 96) +% 1)
+}
+
+/// Fiber exit trampoline: mark slot `DONE` and switch back to the reactor loop.
+fn nf_fiber_exit(sp: u64) -> Unit {
+  let tcb = tcb_self()
+  let sched_sp_slot = raw_load_u64(tcb +% SYNC_TLS_SCHED_SP)
+  let sched_sp = raw_load_u64(sched_sp_slot)
+  atomic_store_u64(sp +% 8, NF_ST_DONE)
+  fiber_switch(sp, sched_sp)
+}
+
+/// Park the current fiber waiting on a batched kernel `io_uring` SQE (`opcode`, `fd`, `addr`,
+/// `len`, `rw_flags`). Stages the SQE in `reactor`'s SQ ring without issuing a syscall yet and
+/// immediately yields via `8.6 ns` `fiber_switch` so all concurrent fibers flush together in
+/// a single `UringReactor.submit_batch` (`io_uring_enter`) syscall. Returns CQE `res`.
+fn nf_park_uring_sqe(op_tag: u64, ku_op: u8, fd: i32, addr: u64, len: u32, rw_flags: u32) -> i64 {
+  let tcb = tcb_self()
+  let reactor = raw_load_u64(tcb +% NET_TLS_REACTOR)
+  let sp = raw_load_u64(tcb +% SYNC_TLS_CUR_FIBER)
+  if reactor == 0 or sp == 0 {
+    return -38
+  }
+  let sid = raw_load_u64(sp +% 16)
+  let sqe_id = raw_load_u64(reactor +% 120)
+  raw_store_u64(reactor +% 120, sqe_id +% 1)
+  raw_store_u64(reactor +% 88, raw_load_u64(reactor +% 88) +% 1)
+  raw_store_u64(sp +% 40, op_tag)
+  raw_store_u64(sp +% 48, fd as i64 as% u64)
+  raw_store_u64(sp +% 56, addr)
+  raw_store_u64(sp +% 64, len as u64)
+  raw_store_u64(sp +% 72, rw_flags as u64)
+  raw_store_u64(sp +% 88, 0)
+  raw_store_u64(sp +% 96, sqe_id)
+  raw_store_u64(sp +% 104, 0)
+  let ok = UringReactor.queue_sqe(reactor, ku_op, fd, addr, len, rw_flags, sid)
+  if not ok {
+    return -38
+  }
+  raw_store_u64(reactor +% 72, raw_load_u64(reactor +% 72) +% 1)
+  atomic_store_u64(sp +% 8, NF_ST_WAIT_IO)
+  let sched_sp = raw_load_u64(reactor +% 8)
+  fiber_switch(sp, sched_sp)
+  raw_load_u64(sp +% 88) as% i64
+}
+
+/// Park the current fiber waiting on socket `fd` readiness (`want = 1` readable, `want = 4`
+/// writable).
+/// Used in automatic `epoll` fallback mode when `io_uring` is unavailable.
+fn nf_park_io(op: u64, fd: i32, buf_addr: u64, buf_len: u64, want: u32) -> u64 ! Net {
+  let tcb = tcb_self()
+  let reactor = raw_load_u64(tcb +% NET_TLS_REACTOR)
+  let sp = raw_load_u64(tcb +% SYNC_TLS_CUR_FIBER)
+  if reactor == 0 or sp == 0 {
+    return 0
+  }
+  let sid = raw_load_u64(sp +% 16)
+  let epoll_fd = raw_load_u64(reactor) as% i32
+  let sqe_id = raw_load_u64(reactor +% 120)
+  raw_store_u64(reactor +% 120, sqe_id +% 1)
+  raw_store_u64(reactor +% 88, raw_load_u64(reactor +% 88) +% 1)
+  raw_store_u64(sp +% 40, op)
+  raw_store_u64(sp +% 48, fd as i64 as% u64)
+  raw_store_u64(sp +% 56, buf_addr)
+  raw_store_u64(sp +% 64, buf_len)
+  raw_store_u64(sp +% 72, want as u64)
+  raw_store_u64(sp +% 88, 0)
+  raw_store_u64(sp +% 96, sqe_id)
+  let r0 = Net.ready_add(epoll_fd, fd, want, sid as u32)
+  if r0 != 0 {
+    let _ = Net.ready_change(epoll_fd, fd, want, sid as u32)
+    ()
+  }
+  raw_store_u64(sp +% 104, 1)
+  raw_store_u64(reactor +% 72, raw_load_u64(reactor +% 72) +% 1)
+  atomic_store_u64(sp +% 8, NF_ST_WAIT_IO)
+  let sched_sp = raw_load_u64(reactor +% 8)
+  fiber_switch(sp, sched_sp)
+  raw_load_u64(sp +% 88)
+}
+
+// IPv4 `sockaddr_in` & Socket Option Helpers
+fn nf_setsockopt_int(fd: i32, level: u64, optname: u64, val: i32) -> i32 {
+  var opt: [u64; 1] = [0]
+  let opt_ptr = slice_mut_ptr(&opt[..])
+  nf_u32_store_le(opt_ptr, val as% u32)
+  sys_setsockopt(fd as i64 as% u64, level, optname, opt_ptr, 4) as i32
+}
+
+fn nf_fill_sockaddr_in(sa_ptr: u64, addr: u32, port: u16) -> Unit {
+  raw_store_u64(sa_ptr, 0)
+  raw_store_u64(sa_ptr +% 8, 0)
+  nf_u16_store_le(sa_ptr, 2)
+  raw_store_u8(sa_ptr +% 2, port >> 8 as% u8)
+  raw_store_u8(sa_ptr +% 3, port as% u8)
+  raw_store_u8(sa_ptr +% 4, addr >> 24 as% u8)
+  raw_store_u8(sa_ptr +% 5, addr >> 16 as% u8)
+  raw_store_u8(sa_ptr +% 6, addr >> 8 as% u8)
+  raw_store_u8(sa_ptr +% 7, addr as% u8)
+}
+
+fn nf_parse_sockaddr_in(sa_ptr: u64) -> PeerAddr4 {
+  let p_hi = (raw_load_u8(sa_ptr +% 2) as u16) << 8
+  let p_lo = raw_load_u8(sa_ptr +% 3) as u16
+  let port: u16 = p_hi | p_lo
+  let a3 = (raw_load_u8(sa_ptr +% 4) as u32) << 24
+  let a2 = (raw_load_u8(sa_ptr +% 5) as u32) << 16
+  let a1 = (raw_load_u8(sa_ptr +% 6) as u32) << 8
+  let a0 = raw_load_u8(sa_ptr +% 7) as u32
+  let addr: u32 = a3 | a2 | a1 | a0
+  { addr, port }
+}
+
+// Direct-style fiber TCP networking API
+impl FiberNet {
+  /// Open a non-blocking IPv4 TCP listening socket on `addr:port`.
+  pub fn listen(addr: u32, port: u16, backlog: u32) -> i32 ! Net {
+    Net.listen(addr, port, backlog, false)
+  }
+
+  /// Open a non-blocking IPv4 TCP listening socket on `addr:port` with `SO_REUSEPORT` enabled
+  /// for multicore `httpd` 2.0 sharded listeners.
+  pub fn listen_reuseport(addr: u32, port: u16, backlog: u32) -> i32 ! Net {
+    Net.listen(addr, port, backlog, true)
+  }
+
+  /// Enable or disable `TCP_NODELAY` on a connected TCP socket `sock`. Returns `0` on success.
+  fn set_tcp_nodelay(sock: i32, enable: bool) -> i32 {
+    nf_setsockopt_int(sock, IPPROTO_TCP, TCP_NODELAY, if enable { 1 } else { 0 })
+  }
+
+  /// Query the bound TCP port of `listener`.
+  pub fn port_of(listener: i32) -> i32 ! Net = Net.port_of(listener)
+
+  /// Direct-style fiber `accept`: submits batched `IORING_OP_ACCEPT` when `io_uring` is active
+  /// (or falls back to non-blocking `Net.accept` + `epoll`), sets `TCP_NODELAY`, and returns the
+  /// new non-blocking connected socket fd.
+  pub fn accept(listener: i32) -> i32 ! Net {
+    let tcb = tcb_self()
+    let reactor = if tcb != 0 { raw_load_u64(tcb +% NET_TLS_REACTOR) } else { 0 }
+    let sp = if tcb != 0 { raw_load_u64(tcb +% SYNC_TLS_CUR_FIBER) } else { 0 }
+    let use_uring = reactor != 0 and sp != 0 and raw_load_u64(reactor +% 144) != 0
+    for _ in 0u64..u64.max {
+      if use_uring {
+        let res = nf_park_uring_sqe(
+          IORING_OP_ACCEPT,
+          KU_OP_ACCEPT,
+          listener,
+          0,
+          0,
+          SOCK_NONBLOCK_CLOEXEC,
+        )
+        if res >= 0 {
+          let cfd = res as i32
+          let _ = FiberNet.set_tcp_nodelay(cfd, true)
+          return cfd
+        }
+        if res != -4 and res != -11 and res != -103 {
+          return Net.gone
+        }
+      } else {
+        let cfd = Net.accept(listener)
+        if cfd != Net.later {
+          nf_record_fast_sqe(reactor)
+          return cfd
+        }
+        if reactor == 0 {
+          return Net.later
+        }
+        let ans = nf_park_io(IORING_OP_ACCEPT, listener, 0, 0, 1)
+        let err_bits = ans & 40
+        if err_bits != 0 {
+          return Net.gone
+        }
+      }
+    }
+    Net.gone
+  }
+
+  /// Direct-style fiber `connect`: initiates non-blocking TCP connect and yields via
+  /// `fiber_switch` (`IORING_OP_POLL_ADD` on `io_uring` or `epoll` fallback) until connected.
+  pub fn connect(addr: u32, port: u16) -> i32 ! Net {
+    let fd = Net.connect(addr, port)
+    if fd < 0 {
+      return fd
+    }
+    let tcb = tcb_self()
+    let reactor = if tcb != 0 { raw_load_u64(tcb +% NET_TLS_REACTOR) } else { 0 }
+    if reactor == 0 {
+      return fd
+    }
+    let sp = raw_load_u64(tcb +% SYNC_TLS_CUR_FIBER)
+    if sp != 0 and raw_load_u64(reactor +% 144) != 0 {
+      let res = nf_park_uring_sqe(IORING_OP_CONNECT, KU_OP_POLL_ADD, fd, 0, 0, 4)
+      let res_err = (res as% u64) & 40
+      if res < 0 or res_err != 0 {
+        Net.close(fd)
+        return Net.gone
+      }
+      return fd
+    }
+    let ans = nf_park_io(IORING_OP_CONNECT, fd, 0, 0, 4)
+    let ans_err = ans & 40
+    if ans_err != 0 {
+      Net.close(fd)
+      return Net.gone
+    }
+    fd
+  }
+
+  /// Direct-style fiber `read`: receives straight into the fiber's pinned buffer `buf`
+  /// (including stack-allocated `[u8; 256]`). Stages batched `IORING_OP_RECV` when `io_uring`
+  /// is active, or falls back transparently to non-blocking `Net.recv` + `epoll`.
+  pub fn read(sock: i32, mut buf: Slice<u8>) -> i64 ! Net {
+    if buf.is_empty {
+      return 0
+    }
+    let tcb = tcb_self()
+    let reactor = if tcb != 0 { raw_load_u64(tcb +% NET_TLS_REACTOR) } else { 0 }
+    let sp = if tcb != 0 { raw_load_u64(tcb +% SYNC_TLS_CUR_FIBER) } else { 0 }
+    let bptr = if tcb != 0 { slice_mut_ptr(&buf) } else { 0 }
+    let blen = buf.len as u64
+    let use_uring = reactor != 0 and sp != 0 and raw_load_u64(reactor +% 144) != 0
+    for _ in 0u64..u64.max {
+      if use_uring {
+        let res = nf_park_uring_sqe(IORING_OP_RECV, KU_OP_RECV, sock, bptr, blen as u32, 0)
+        if res >= 0 {
+          return res
+        }
+        if res != -4 and res != -11 {
+          return Net.gone as i64
+        }
+      } else {
+        let n = Net.recv(sock, &buf)
+        if n != Net.later as i64 {
+          nf_record_fast_sqe(reactor)
+          return n
+        }
+        if reactor == 0 {
+          return Net.later as i64
+        }
+        let ans = nf_park_io(IORING_OP_RECV, sock, bptr, blen, 1)
+        let ans_err = ans & 40
+        if ans_err != 0 {
+          return Net.recv(sock, &buf)
+        }
+      }
+    }
+    Net.gone as i64
+  }
+
+  /// Direct-style fiber single `write`: sends a prefix of `bytes` via batched `IORING_OP_SEND`
+  /// (or transparent non-blocking `Net.send` + `epoll` fallback).
+  pub fn write(sock: i32, bytes: Slice<u8>) -> i64 ! Net {
+    if bytes.is_empty {
+      return 0
+    }
+    let tcb = tcb_self()
+    let reactor = if tcb != 0 { raw_load_u64(tcb +% NET_TLS_REACTOR) } else { 0 }
+    let sp = if tcb != 0 { raw_load_u64(tcb +% SYNC_TLS_CUR_FIBER) } else { 0 }
+    let bptr = if tcb != 0 { slice_ptr(bytes) } else { 0 }
+    let blen = bytes.len as u64
+    let use_uring = reactor != 0 and sp != 0 and raw_load_u64(reactor +% 144) != 0
+    for _ in 0u64..u64.max {
+      if use_uring {
+        let res = nf_park_uring_sqe(
+          IORING_OP_SEND,
+          KU_OP_SEND,
+          sock,
+          bptr,
+          blen as u32,
+          MSG_NOSIGNAL as u32,
+        )
+        if res >= 0 {
+          return res
+        }
+        if res != -4 and res != -11 {
+          return Net.gone as i64
+        }
+      } else {
+        let n = Net.send(sock, bytes)
+        if n != Net.later as i64 {
+          nf_record_fast_sqe(reactor)
+          return n
+        }
+        if reactor == 0 {
+          return Net.later as i64
+        }
+        let ans = nf_park_io(IORING_OP_SEND, sock, bptr, blen, 4)
+        let ans_err = ans & 40
+        if ans_err != 0 {
+          return Net.gone as i64
+        }
+      }
+    }
+    Net.gone as i64
+  }
+
+  /// Zero-copy slice receive helper for `httpd` 2.0: receives directly into `buf` and returns
+  /// the byte count (`0` on EOF/error).
+  pub fn recv_slice(sock: i32, mut buf: Slice<u8>) -> usize ! Net {
+    let n = FiberNet.read(sock, &buf)
+    if n <= 0 { 0 } else { n as usize }
+  }
+
+  /// Zero-copy slice send helper for `httpd` 2.0: sends directly from `buf` and returns
+  /// the byte count (`0` on error).
+  fn send_slice(sock: i32, buf: Slice<u8>) -> usize ! Net {
+    let n = FiberNet.write(sock, buf)
+    if n <= 0 { 0 } else { n as usize }
+  }
+
+  /// Direct-style fiber `write_all`: writes all bytes of `bytes`, suspending cooperatively
+  /// via `IORING_OP_SEND` + `fiber_switch` whenever the kernel send buffer fills.
+  /// Returns total bytes written (`bytes.len as i64`) or a negative error code.
+  pub fn write_all(sock: i32, bytes: Slice<u8>) -> i64 ! Net {
+    let total = bytes.len
+    var off: usize = 0
+    while off < total
+        decreases total - off {
+      let n = FiberNet.write(sock, bytes[off..total])
+      if n <= 0 {
+        return n
+      }
+      let step = n as usize
+      off = if step <= total - off { off + step } else { total }
+    }
+    off as i64
+  }
+
+  /// Zero-copy slice send-all helper for `httpd` 2.0: writes all of `buf` and returns total bytes
+  /// sent.
+  pub fn send_all_slice(sock: i32, buf: Slice<u8>) -> usize ! Net {
+    let n = FiberNet.write_all(sock, buf)
+    if n <= 0 { 0 } else { n as usize }
+  }
+}
+
+// Zero-Color Fiber UDP Datagram API (`UdpSocket`, QUIC / HTTP/3 Ready)
+/// Bind a non-blocking IPv4 UDP socket on `addr:port` with optional `SO_REUSEPORT`.
+/// Only sets `SO_REUSEADDR` when `reuseport` is requested or an explicit non-zero `port` is
+/// bound, so ephemeral `port = 0` client sockets always receive strictly distinct ports.
+fn nf_udp_bind_impl(addr: u32, port: u16, reuseport: bool) -> UdpSocket {
+  let fd_i = sys_socket(AF_INET, SOCK_DGRAM_NB, 0)
+  if fd_i < 0 {
+    return { fd: -1, port: 0 }
+  }
+  let fd = fd_i as i32
+  if reuseport or port != 0 {
+    let _ = nf_setsockopt_int(fd, SOL_SOCKET, SO_REUSEADDR, 1)
+    ()
+  }
+  if reuseport {
+    let _ = nf_setsockopt_int(fd, SOL_SOCKET, SO_REUSEPORT, 1)
+    ()
+  }
+  var sa: [u64; 2] = [0; 2]
+  let sa_ptr = slice_mut_ptr(&sa[..])
+  nf_fill_sockaddr_in(sa_ptr, addr, port)
+  let br = sys_bind(fd as i64 as% u64, sa_ptr, 16)
+  if br != 0 {
+    let _ = sys_close(fd as i64 as% u64)
+    return { fd: -1, port: 0 }
+  }
+  var bound_sa: [u64; 2] = [0; 2]
+  var salen: [u64; 1] = [16]
+  let bsa_ptr = slice_mut_ptr(&bound_sa[..])
+  let slen_ptr = slice_mut_ptr(&salen[..])
+  let gr = sys_getsockname(fd as i64 as% u64, bsa_ptr, slen_ptr)
+  if gr != 0 {
+    let _ = sys_close(fd as i64 as% u64)
+    return { fd: -1, port: 0 }
+  }
+  let peer = nf_parse_sockaddr_in(bsa_ptr)
+  { fd, port: peer.port }
+}
+
+impl UdpSocket {
+  /// Bind a non-blocking IPv4 UDP socket on `addr:port` (`SO_REUSEADDR`).
+  pub fn bind(addr: u32, port: u16) -> UdpSocket = nf_udp_bind_impl(addr, port, false)
+
+  /// Bind a non-blocking IPv4 UDP socket on `addr:port` with `SO_REUSEPORT` enabled.
+  fn bind_addr_reuseport(addr: u32, port: u16) -> UdpSocket = nf_udp_bind_impl(addr, port, true)
+
+  /// Bind a non-blocking IPv4 UDP socket on `127.0.0.1:port` (`port = 0` for ephemeral) with
+  /// `SO_REUSEPORT` enabled for multicore QUIC / HTTP/3 workers.
+  pub fn bind_reuseport(port: u16) -> UdpSocket = nf_udp_bind_impl(Net.loopback, port, true)
+
+  /// Receive one UDP datagram into `buf` and return `(nbytes, peer)`.
+  /// Uses batched `IORING_OP_RECVMSG` with stack-pinned `msghdr` + `iovec` + `sockaddr_in` when
+  /// `io_uring` is active, and falls back transparently to non-blocking `recvfrom` + `epoll`.
+  pub fn recv_dgram(self, mut buf: Slice<u8>) -> (usize, PeerAddr4) ! Net {
+    let zero_peer: PeerAddr4 = { addr: 0, port: 0 }
+    if self.fd < 0 or buf.is_empty {
+      return (0, zero_peer)
+    }
+    let tcb = tcb_self()
+    let reactor = if tcb != 0 { raw_load_u64(tcb +% NET_TLS_REACTOR) } else { 0 }
+    let sp = if tcb != 0 { raw_load_u64(tcb +% SYNC_TLS_CUR_FIBER) } else { 0 }
+    let bptr = if tcb != 0 { slice_mut_ptr(&buf) } else { 0 }
+    let blen = buf.len as u64
+    let use_uring = reactor != 0 and sp != 0 and raw_load_u64(reactor +% 144) != 0
+    var sa: [u64; 2] = [0; 2]
+    var iov: [u64; 2] = [bptr, blen]
+    var msg: [u64; 7] = [0; 7]
+    var salen: [u64; 1] = [16]
+    let sa_ptr = slice_mut_ptr(&sa[..])
+    let iov_ptr = slice_mut_ptr(&iov[..])
+    let msg_ptr = slice_mut_ptr(&msg[..])
+    let slen_ptr = slice_mut_ptr(&salen[..])
+    for _ in 0u64..u64.max {
+      sa[0] = 0
+      sa[1] = 0
+      if use_uring {
+        msg[0] = sa_ptr
+        msg[1] = 16
+        msg[2] = iov_ptr
+        msg[3] = 1
+        msg[4] = 0
+        msg[5] = 0
+        msg[6] = 0
+        let res = nf_park_uring_sqe(IORING_OP_RECVMSG, KU_OP_RECVMSG, self.fd, msg_ptr, 1, 0)
+        if res >= 0 {
+          return (res as usize, nf_parse_sockaddr_in(sa_ptr))
+        }
+        if res != -4 and res != -11 {
+          return (0, zero_peer)
+        }
+      } else {
+        salen[0] = 16
+        let n = sys_recvfrom(self.fd as i64 as% u64, bptr, blen, MSG_DONTWAIT, sa_ptr, slen_ptr)
+        if n >= 0 {
+          nf_record_fast_sqe(reactor)
+          return (n as usize, nf_parse_sockaddr_in(sa_ptr))
+        }
+        if n != -11 and n != -4 {
+          return (0, zero_peer)
+        }
+        if reactor == 0 {
+          return (0, zero_peer)
+        }
+        let ans = nf_park_io(IORING_OP_RECVMSG, self.fd, bptr, blen, 1)
+        let ans_err = ans & 40
+        if ans_err != 0 {
+          return (0, zero_peer)
+        }
+      }
+    }
+    (0, zero_peer)
+  }
+
+  /// Send one UDP datagram `buf` to `peer` and return bytes sent.
+  /// Uses batched `IORING_OP_SENDMSG` with stack-pinned `msghdr` + `iovec` + `sockaddr_in` when
+  /// `io_uring` is active, and falls back transparently to non-blocking `sendto` + `epoll`.
+  pub fn send_dgram(self, buf: Slice<u8>, peer: PeerAddr4) -> usize ! Net {
+    if self.fd < 0 or buf.is_empty {
+      return 0
+    }
+    let tcb = tcb_self()
+    let reactor = if tcb != 0 { raw_load_u64(tcb +% NET_TLS_REACTOR) } else { 0 }
+    let sp = if tcb != 0 { raw_load_u64(tcb +% SYNC_TLS_CUR_FIBER) } else { 0 }
+    let bptr = if tcb != 0 { slice_ptr(buf) } else { 0 }
+    let blen = buf.len as u64
+    let use_uring = reactor != 0 and sp != 0 and raw_load_u64(reactor +% 144) != 0
+    var sa: [u64; 2] = [0; 2]
+    var iov: [u64; 2] = [bptr, blen]
+    var msg: [u64; 7] = [0; 7]
+    let sa_ptr = slice_mut_ptr(&sa[..])
+    let iov_ptr = slice_mut_ptr(&iov[..])
+    let msg_ptr = slice_mut_ptr(&msg[..])
+    nf_fill_sockaddr_in(sa_ptr, peer.addr, peer.port)
+    for _ in 0u64..u64.max {
+      if use_uring {
+        msg[0] = sa_ptr
+        msg[1] = 16
+        msg[2] = iov_ptr
+        msg[3] = 1
+        msg[4] = 0
+        msg[5] = 0
+        msg[6] = 0
+        let res = nf_park_uring_sqe(
+          IORING_OP_SENDMSG,
+          KU_OP_SENDMSG,
+          self.fd,
+          msg_ptr,
+          1,
+          MSG_NOSIGNAL as u32,
+        )
+        if res >= 0 {
+          return res as usize
+        }
+        if res != -4 and res != -11 {
+          return 0
+        }
+      } else {
+        let flags = MSG_DONTWAIT | MSG_NOSIGNAL
+        let n = sys_sendto(self.fd as i64 as% u64, bptr, blen, flags, sa_ptr, 16)
+        if n >= 0 {
+          nf_record_fast_sqe(reactor)
+          return n as usize
+        }
+        if n != -11 and n != -4 {
+          return 0
+        }
+        if reactor == 0 {
+          return 0
+        }
+        let ans = nf_park_io(IORING_OP_SENDMSG, self.fd, bptr, blen, 4)
+        let ans_err = ans & 40
+        if ans_err != 0 {
+          return 0
+        }
+      }
+    }
+    0
+  }
+
+  /// Close a `UdpSocket`, cleanly removing any epoll registration if in fallback mode.
+  pub fn close(self) -> Unit ! Net {
+    if self.fd >= 0 { FiberNet.close(self.fd) }
+  }
+}
+
+impl FiberNet {
+  /// Direct-style fiber `read_exact`: reads exactly `buf.len` bytes unless EOF/error occurs first.
+  pub fn read_exact(sock: i32, mut buf: Slice<u8>) -> i64 ! Net {
+    let total = buf.len
+    var off: usize = 0
+    while off < total
+        decreases total - off {
+      let n = FiberNet.read(sock, &buf[off..total])
+      if n <= 0 {
+        return if off == 0 { n } else { off as i64 }
+      }
+      let step = n as usize
+      off = if step <= total - off { off + step } else { total }
+    }
+    off as i64
+  }
+
+  /// Direct-style fiber timer sleep (`IORING_OP_TIMEOUT`): suspends only this fiber for
+  /// `ms` milliseconds via `fiber_switch` while all other fibers keep running.
+  pub fn sleep_ms(ms: u64) -> Unit {
+    let tcb = tcb_self()
+    if tcb == 0 {
+      return ()
+    }
+    let reactor = raw_load_u64(tcb +% NET_TLS_REACTOR)
+    let sp = raw_load_u64(tcb +% SYNC_TLS_CUR_FIBER)
+    if reactor == 0 or sp == 0 {
+      return ()
+    }
+    let now = clock_ns()
+    let deadline = now +% ms *% 1000000
+    let sqe_id = raw_load_u64(reactor +% 120)
+    raw_store_u64(reactor +% 120, sqe_id +% 1)
+    raw_store_u64(reactor +% 88, raw_load_u64(reactor +% 88) +% 1)
+    raw_store_u64(sp +% 40, IORING_OP_TIMEOUT)
+    raw_store_u64(sp +% 80, deadline)
+    raw_store_u64(sp +% 96, sqe_id)
+    raw_store_u64(reactor +% 80, raw_load_u64(reactor +% 80) +% 1)
+    atomic_store_u64(sp +% 8, NF_ST_SLEEP)
+    let sched_sp = raw_load_u64(reactor +% 8)
+    fiber_switch(sp, sched_sp)
+  }
+
+  /// Cooperatively yield the current network fiber back to the reactor ready queue.
+  fn yield_now() -> Unit {
+    let _ = sync_fiber_yield()
+    ()
+  }
+
+  /// Half-close the write side of `sock`.
+  pub fn shutdown(sock: i32) -> Unit ! Net = Net.shutdown(sock)
+
+  /// Close `sock`, removing any lingering readiness registration cleanly.
+  pub fn close(sock: i32) -> Unit ! Net {
+    let tcb = tcb_self()
+    if tcb != 0 {
+      let reactor = raw_load_u64(tcb +% NET_TLS_REACTOR)
+      if reactor != 0 {
+        let epoll_fd = raw_load_u64(reactor) as% i32
+        let _ = Net.ready_remove(epoll_fd, sock)
+        ()
+      }
+    }
+    Net.close(sock)
+  }
+
+  /// Spawn a new fiber inside the active `FiberNet.run` reactor on a pooled pinned
+  /// `32 KiB` slab stack. Returns the allocated `fiber_slot_id` (`0..511`), or `-1` if full.
+  pub inline fn spawn(f: u64 -> Unit ! e, arg: u64) -> i64 ! e {
+    let tcb = tcb_self()
+    if tcb == 0 {
+      f(arg)
+      0
+    } else {
+      let reactor = raw_load_u64(tcb +% NET_TLS_REACTOR)
+      if reactor == 0 {
+        f(arg)
+        0
+      } else {
+        let sid = nf_alloc_slot(reactor)
+        if sid == NET_SLOT_NONE {
+          -1
+        } else {
+          let sp = nf_slot_ptr(reactor, sid)
+          let sbase = nf_alloc_stack(reactor)
+          raw_store_u64(sp +% 8, NF_ST_READY)
+          raw_store_u64(sp +% 16, sid)
+          raw_store_u64(sp +% 24, sbase)
+          raw_store_u64(sp +% 32, arg)
+          raw_store_u64(sp +% 40, IORING_OP_NOP)
+          raw_store_u64(sp +% 48, 0 -% 1)
+          raw_store_u64(sp +% 56, 0)
+          raw_store_u64(sp +% 64, 0)
+          raw_store_u64(sp +% 72, 0)
+          raw_store_u64(sp +% 80, 0)
+          raw_store_u64(sp +% 88, 0)
+          raw_store_u64(sp +% 96, 0)
+          raw_store_u64(sp +% 104, 0)
+          let init_sp = fiber_init(
+            sbase +% NET_FIBER_STACK_SIZE,
+            (slot_p: u64) => {
+              let a = raw_load_u64(slot_p +% 32)
+              f(a)
+              nf_fiber_exit(slot_p)
+            },
+            sp,
+          )
+          raw_store_u64(sp, init_sp)
+          raw_store_u64(reactor +% 64, raw_load_u64(reactor +% 64) +% 1)
+          raw_store_u64(reactor +% 112, raw_load_u64(reactor +% 112) +% 1)
+          nf_ready_push(reactor, sid)
+          sid as i64
+        }
+      }
+    }
+  }
+}
+
+// Spawning Network Fibers & Reactor Event Loop
+/// Wake all sleeping fibers whose `deadline_ns <= now`, and return the minimum remaining
+/// timeout in milliseconds (`-1` if no timers are armed).
+fn nf_check_timers(reactor: u64) -> i32 {
+  if raw_load_u64(reactor +% 80) == 0 {
+    return -1
+  }
+  let now = clock_ns()
+  var min_rem_ns: u64 = 0xffffffffffffffff
+  var any_left = false
+  var sid: u64 = 0
+  while sid < NET_MAX_FIBERS
+      decreases if NET_MAX_FIBERS > sid { NET_MAX_FIBERS - sid } else { 0 } {
+    let sp = nf_slot_ptr(reactor, sid)
+    if raw_load_u64(sp +% 8) == NF_ST_SLEEP {
+      let dl = raw_load_u64(sp +% 80)
+      if now >= dl {
+        let _cqe = nf_make_cqe(sp, 0)
+        raw_store_u64(sp +% 8, NF_ST_READY)
+        raw_store_u64(sp +% 40, IORING_OP_NOP)
+        raw_store_u64(reactor +% 80, raw_load_u64(reactor +% 80) -% 1)
+        raw_store_u64(reactor +% 96, raw_load_u64(reactor +% 96) +% 1)
+        nf_ready_push(reactor, sid)
+      } else {
+        any_left = true
+        let rem = dl -% now
+        if rem < min_rem_ns {
+          min_rem_ns = rem
+        }
+      }
+    }
+    sid = sid + 1
+  }
+  if not any_left {
+    -1
+  } else {
+    let ms = (min_rem_ns +% 999999) / 1000000
+    if ms > 10000 { 10000 } else if ms == 0 { 1 } else { ms as i32 }
+  }
+}
+
+/// Harvest all completed CQEs from the kernel `io_uring` CQ ring, wake their fibers, and
+/// advance `cq_head` with release semantics. Returns count of CQEs reaped.
+fn nf_uring_reap_cqes(reactor: u64) -> u64 {
+  let u = raw_load_u64(reactor +% 144)
+  if u == 0 {
+    return 0
+  }
+  let cq_head_ptr = raw_load_u64(u +% 96)
+  let cq_tail_ptr = raw_load_u64(u +% 104)
+  let cq_mask = raw_load_u64(u +% 112)
+  let cqes_ptr = raw_load_u64(u +% 128)
+  var head: u32 = nf_u32_load_le(cq_head_ptr)
+  let tail: u32 = atomic_load_u32(cq_tail_ptr)
+  let avail: u64 = (tail -% head) as u64
+  let ring_cap: u64 = cq_mask +% 1
+  let to_reap: usize = if avail <= ring_cap { avail } else { ring_cap } as usize
+  var reaped: u64 = 0
+  for _ in 0..to_reap {
+    let idx = (head as u64) & cq_mask
+    let cqe = cqes_ptr +% idx *% 16
+    let udata = raw_load_u64(cqe)
+    let res_u32 = nf_u32_load_le(cqe +% 8)
+    let res_i64 = nf_u32_to_i64(res_u32)
+    if udata == NF_URING_TIMEOUT_UDATA {
+      raw_store_u64(reactor +% 208, 0)
+    } else if udata < NET_MAX_FIBERS {
+      let sp = nf_slot_ptr(reactor, udata)
+      if raw_load_u64(sp +% 8) == NF_ST_WAIT_IO {
+        let _cqe = nf_make_cqe(sp, res_u32 as% i32)
+        raw_store_u64(sp +% 88, res_i64 as% u64)
+        raw_store_u64(sp +% 8, NF_ST_READY)
+        raw_store_u64(sp +% 40, IORING_OP_NOP)
+        raw_store_u64(reactor +% 72, raw_load_u64(reactor +% 72) -% 1)
+        raw_store_u64(reactor +% 96, raw_load_u64(reactor +% 96) +% 1)
+        raw_store_u64(reactor +% 168, raw_load_u64(reactor +% 168) +% 1)
+        nf_ready_push(reactor, udata)
+      }
+    }
+    head = head +% 1
+    reaped = reaped +% 1
+  }
+  if reaped > 0 { atomic_store_u32(cq_head_ptr, head) }
+  reaped
+}
+
+/// Drive the `FiberNet` reactor loop until all spawned fibers complete.
+/// When `io_uring` is active, flushes all SQEs accumulated during each fiber burst in a
+/// single `UringReactor.submit_batch` (`io_uring_enter`) syscall.
+fn nf_reactor_loop(reactor: u64) ! {Net, Wait, Alloc} {
+  let tcb = tcb_self()
+  let epoll_fd = raw_load_u64(reactor) as% i32
+  let sched_sp_slot = reactor +% 8
+  let uring_ptr = raw_load_u64(reactor +% 144)
+  var events: Vec<u64> = Vec.filled(256, 0)
+  for _ in 0u64..u64.max {
+    if not raw_load_u64(reactor +% 64) > 0 {
+      break
+    }
+    var burst: u64 = 0
+    while burst < 256
+        decreases if 256 > burst { 256 - burst } else { 0 } {
+      let sid = nf_ready_pop(reactor)
+      if sid == NET_SLOT_NONE {
+        burst = 256
+      } else {
+        let sp = nf_slot_ptr(reactor, sid)
+        raw_store_u64(tcb +% SYNC_TLS_CUR_FIBER, sp)
+        raw_store_u64(tcb +% SYNC_TLS_SCHED_SP, sched_sp_slot)
+        atomic_store_u64(sp +% 8, NF_ST_RUNNING)
+        raw_store_u64(reactor +% 104, raw_load_u64(reactor +% 104) +% 1)
+        fiber_switch(sched_sp_slot, raw_load_u64(sp))
+        raw_store_u64(tcb +% SYNC_TLS_CUR_FIBER, 0)
+        let st = atomic_load_u64(sp +% 8)
+        if st == NF_ST_YIELDED {
+          raw_store_u64(sp +% 8, NF_ST_READY)
+          nf_ready_push(reactor, sid)
+        } else if st == NF_ST_DONE {
+          let sbase = raw_load_u64(sp +% 24)
+          nf_free_stack(reactor, sbase)
+          nf_free_slot(reactor, sid)
+          raw_store_u64(reactor +% 64, raw_load_u64(reactor +% 64) -% 1)
+        }
+        burst = burst + 1
+      }
+    }
+    if raw_load_u64(reactor +% 64) == 0 {
+      return ()
+    }
+    let t_ms = nf_check_timers(reactor)
+    if uring_ptr != 0 {
+      let _ = nf_uring_reap_cqes(reactor)
+      let has_ready = raw_load_u64(reactor +% 32) < raw_load_u64(reactor +% 40)
+      let pending = raw_load_u64(reactor +% 184)
+      let has_io = raw_load_u64(reactor +% 72) > 0
+      if pending > 0 or not has_ready and (has_io or t_ms >= 0) {
+        if not has_ready and t_ms >= 0 and raw_load_u64(reactor +% 208) == 0 {
+          let t_u64 = t_ms as u64
+          raw_store_u64(reactor +% 192, t_u64 / 1000)
+          raw_store_u64(reactor +% 200, t_u64 % 1000 *% 1000000)
+          raw_store_u64(reactor +% 208, 1)
+          let _ = UringReactor.queue_sqe(
+            reactor,
+            KU_OP_TIMEOUT,
+            -1,
+            reactor +% 192,
+            1,
+            0,
+            NF_URING_TIMEOUT_UDATA,
+          )
+          ()
+        }
+        let min_c: u32 = if has_ready { 0 } else if has_io or t_ms >= 0 { 1 } else { 0 }
+        let _ = UringReactor.submit_batch(reactor, min_c)
+        let _ = nf_uring_reap_cqes(reactor)
+        let _ = nf_check_timers(reactor)
+        ()
+      }
+    } else {
+      let has_ready = raw_load_u64(reactor +% 32) < raw_load_u64(reactor +% 40)
+      let has_io = raw_load_u64(reactor +% 72) > 0
+      if has_io or not has_ready and t_ms >= 0 {
+        let wait_ms: i32 = if has_ready { 0 } else if t_ms >= 0 { t_ms } else { 50 }
+        raw_store_u64(reactor +% 176, raw_load_u64(reactor +% 176) +% 1)
+        let nev = Wait.ready_wait(epoll_fd, &events[..], wait_ms)
+        if nev > 0 {
+          for ei in 0..nev as usize {
+            let ev = events[ei]
+            let sid: u64 = ev & 0xffffffff
+            let ans: u64 = ev >> 48
+            if sid < NET_MAX_FIBERS {
+              let sp = nf_slot_ptr(reactor, sid)
+              if raw_load_u64(sp +% 8) == NF_ST_WAIT_IO {
+                let fd = raw_load_u64(sp +% 48) as% i32
+                if raw_load_u64(sp +% 104) != 0 {
+                  let _ = Net.ready_remove(epoll_fd, fd)
+                  raw_store_u64(sp +% 104, 0)
+                }
+                let _cqe = nf_make_cqe(sp, ans as i32)
+                raw_store_u64(sp +% 88, ans)
+                raw_store_u64(sp +% 8, NF_ST_READY)
+                raw_store_u64(sp +% 40, IORING_OP_NOP)
+                raw_store_u64(reactor +% 72, raw_load_u64(reactor +% 72) -% 1)
+                raw_store_u64(reactor +% 96, raw_load_u64(reactor +% 96) +% 1)
+                nf_ready_push(reactor, sid)
+              }
+            }
+          }
+        }
+        let _ = nf_check_timers(reactor)
+        ()
+      }
+    }
+  }
+}
+
+impl FiberNet {
+  /// Create a `FiberNet` reactor (`io_uring` with automatic `epoll` fallback), spawn `entry(arg)`,
+  /// drive all spawned fibers & I/O completions until completion, free 100% of stack slabs,
+  /// `io_uring` mmaps & reactor memory (zero leaks), and return `FiberNetStats`.
+  pub inline fn run(entry: u64 -> Unit ! e, arg: u64) -> FiberNetStats ! {Net, Wait, Alloc | e} {
+    let tcb = tcb_self()
+    if tcb == 0 {
+      entry(arg)
+      {
+        fibers_spawned: 1,
+        sqes_submitted: 0,
+        cqes_completed: 0,
+        fiber_switches: 0,
+        slabs_allocated: 0,
+        slabs_freed: 0,
+      }
+    } else {
+      let epoll_fd = Net.ready_new()
+      let reactor = raw_alloc(256, 64)
+      for k in 0..32 { raw_store_u64(reactor +% (k as u64) *% 8, 0) }
+      let slots = raw_alloc(NET_MAX_FIBERS *% NET_SLOT_STRIDE, 64)
+      let ready = raw_alloc(NET_READY_CAP *% 8, 64)
+      let uring_ptr = nf_uring_setup(NF_URING_RING_ENTRIES)
+      raw_store_u64(reactor, epoll_fd as i64 as% u64)
+      raw_store_u64(reactor +% 16, slots)
+      raw_store_u64(reactor +% 24, ready)
+      raw_store_u64(reactor +% 48, 0)
+      raw_store_u64(reactor +% 120, 1)
+      raw_store_u64(reactor +% 144, uring_ptr)
+      var s: u64 = 0
+      while s < NET_MAX_FIBERS
+          decreases if NET_MAX_FIBERS > s { NET_MAX_FIBERS - s } else { 0 } {
+        let sp = slots +% s *% NET_SLOT_STRIDE
+        raw_store_u64(sp +% 8, NF_ST_FREE)
+        raw_store_u64(sp +% 16, s)
+        raw_store_u64(sp +% 48, 0 -% 1)
+        raw_store_u64(sp +% 104, 0)
+        raw_store_u64(sp +% 112, if s + 1 < NET_MAX_FIBERS { s + 1 } else { NET_SLOT_NONE })
+        s = s + 1
+      }
+      let prev_reactor = raw_load_u64(tcb +% NET_TLS_REACTOR)
+      let prev_fib = raw_load_u64(tcb +% SYNC_TLS_CUR_FIBER)
+      let prev_sched = raw_load_u64(tcb +% SYNC_TLS_SCHED_SP)
+      raw_store_u64(tcb +% NET_TLS_REACTOR, reactor)
+      let _ = FiberNet.spawn(entry, arg)
+      nf_reactor_loop(reactor)
+      var sh = raw_load_u64(reactor +% 56)
+      var sfuel: u64 = NET_MAX_FIBERS +% 64
+      while sh != 0 and sfuel > 0
+          decreases sfuel {
+        sfuel = sfuel - 1
+        let nxt = raw_load_u64(sh)
+        raw_store_u64(reactor +% 136, raw_load_u64(reactor +% 136) +% 1)
+        sh = nxt
+      }
+      var ch = raw_load_u64(reactor +% 216)
+      var cfuel: u64 = 64
+      while ch != 0 and cfuel > 0
+          decreases cfuel {
+        cfuel = cfuel - 1
+        let nxt_ch = raw_load_u64(ch)
+        raw_free(ch, NET_STACK_CHUNK_ALLOC, 16)
+        ch = nxt_ch
+      }
+      let stats: FiberNetStats = {
+        fibers_spawned: raw_load_u64(reactor +% 112),
+        sqes_submitted: raw_load_u64(reactor +% 88),
+        cqes_completed: raw_load_u64(reactor +% 96),
+        fiber_switches: raw_load_u64(reactor +% 104),
+        slabs_allocated: raw_load_u64(reactor +% 128),
+        slabs_freed: raw_load_u64(reactor +% 136),
+      }
+      raw_store_u64(tcb +% NET_TLS_LAST_URING_ACTIVE, if uring_ptr != 0 { 1 } else { 0 })
+      raw_store_u64(tcb +% NET_TLS_LAST_BATCHES, raw_load_u64(reactor +% 152))
+      raw_store_u64(tcb +% NET_TLS_LAST_SQES_BATCHED, raw_load_u64(reactor +% 160))
+      raw_store_u64(tcb +% NET_TLS_LAST_CQES_REAPED, raw_load_u64(reactor +% 168))
+      raw_store_u64(tcb +% NET_TLS_LAST_FALLBACK_POLLS, raw_load_u64(reactor +% 176))
+      raw_store_u64(tcb +% NET_TLS_REACTOR, prev_reactor)
+      raw_store_u64(tcb +% SYNC_TLS_CUR_FIBER, prev_fib)
+      raw_store_u64(tcb +% SYNC_TLS_SCHED_SP, prev_sched)
+      nf_uring_teardown(uring_ptr)
+      Net.close(epoll_fd)
+      raw_free(ready, NET_READY_CAP *% 8, 64)
+      raw_free(slots, NET_MAX_FIBERS *% NET_SLOT_STRIDE, 64)
+      raw_free(reactor, 256, 64)
+      stats
+    }
+  }
+}
+
+test "std.net_fiber signed i64 conversion and uring opcode mapping" {
+  assert_eq(nf_u32_to_i64(0), 0 as i64)
+  assert_eq(nf_u32_to_i64(0x7fffffff), 2147483647 as i64)
+  assert_eq(nf_u32_to_i64(0xffffffff), -1 as i64)
+  assert_eq(nf_u32_to_i64(0x80000000), -2147483648 as i64)
+  assert_eq(nf_to_uring_op(IORING_OP_ACCEPT), SqeOp.SqeAccept)
+  assert_eq(nf_to_uring_op(IORING_OP_RECV), SqeOp.SqeRecv)
+  assert_eq(nf_to_uring_op(IORING_OP_SEND), SqeOp.SqeSend)
+  assert_eq(nf_to_uring_op(0), SqeOp.SqeNop)
+}

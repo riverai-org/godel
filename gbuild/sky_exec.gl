@@ -1,0 +1,4669 @@
+//! Blaze/Skyframe-style reactive streaming discovery, workspace-wide SCC deduplication,
+//!
+//! true `GodelLib` `.grmeta`/`.o` reuse, and unified single-bar live execution engine.
+//! Eliminates both synchronous barriers (`bzl_load_graph` loading all packages up front
+//! and `for wi in 0..g.waves.len` stalling on wave stragglers). Package discovery
+//! (`DiscoverDir` -> `EvalBuild` -> `ResolveTarget`) streams incrementally alongside
+//! reactive action execution (`EmitRmeta` -> `CompileScc`/`ProveScc` -> `LinkObjs`)
+//! backed by a lock-free persistent local worker pool and a single unified 12.5 Hz bar.
+module gbuild.sky_exec
+import std.env.{Env}
+import std.format.{format}
+import std.gbuild.{Alloc, IO}
+import std.indexmap.{IndexMap, IndexSet}
+import std.io.{IO}
+import std.sandbox as Sbx
+import std.sandbox.{Sandbox}
+import std.seq
+import std.slice.*
+import std.sort
+import std.string.*
+import std.sync.{
+  atomic_load_u64,
+  atomic_store_u64,
+  clock_ns,
+  dmb_ish,
+  slice_mut_ptr,
+  slice_ptr,
+  thread_join,
+  thread_spawn,
+}
+import std.sys.{Sys, sys_nanosleep}
+import gbuild.cas.{
+  BzlStagedInput,
+  bzl_file_name,
+  bzl_join_path,
+  bzl_join_str,
+  bzl_read_all_file,
+  bzl_write_atomic,
+  has,
+}
+import gbuild.cluster.{bzl_remote_exec_wave_ex}
+import gbuild.deps.{
+  BzlDepDecl,
+  BzlResolvedDep,
+  DepRefAlias,
+  DepRefExplicitLabel,
+  DepRefInlineGit,
+  DepRefInlinePkgVer,
+  DepRefSibling,
+  DepRefWorkspacePkg,
+  bzl_check_ffi_symbol_uniqueness,
+  bzl_classify_dep_ref,
+  bzl_find_substr,
+  bzl_merge_workspace_deps,
+  bzl_mvs_unify_versions,
+  bzl_sanitize_ident_seg,
+}
+import gbuild.eval.{bzl_is_build_manifest}
+import gbuild.graph.{
+  BzlGraph,
+  bzl_collect_workspace_pkgs,
+  bzl_discover_dir_step,
+  bzl_ensure_pkg_loaded,
+  bzl_load_effective_ws_cfg,
+  bzl_pick_pkg_default_target_name,
+  bzl_rel_pkg_from_cwd,
+  bzl_resolve_one_dep_ref,
+  bzl_save_def_snapshot,
+  format_ambiguous_target_err,
+}
+import gbuild.label.{
+  BzlLabel,
+  LtoMode,
+  SpecAllWorkspace,
+  SpecBare,
+  SpecCurrentDir,
+  SpecLabel,
+  SpecPkgAll,
+  SpecSubtree,
+  bzl_parse_target_spec,
+  bzl_push_usize_uniq,
+  bzl_trim_slashes,
+}
+import gbuild.lower.{
+  compute_build_salt_with_godel,
+  is_godel_target_kind,
+  lower_target_build,
+  lower_target_test,
+  target_needs_monolithic_godel,
+}
+import gbuild.remote
+import gbuild.remote_auth.{gmk_client_read_only_from_env}
+import gbuild.remote_exec.{
+  bzl_exec_action_with_tools,
+  bzl_exec_action_with_tools_jobs,
+  bzl_stage_isolated_tools_with_godel,
+}
+import gbuild.remote_wire.{
+  BzlActionResult,
+  BzlActionSpec,
+  BzlOutArtifact,
+  bzl_ac_store,
+  bzl_decode_action_result,
+  bzl_encode_action_result,
+  rem_decode_action_req,
+  rem_encode_action_req,
+  rem_get_string,
+  rem_put_bytes,
+}
+import gbuild.scc_exec.{
+  BzlSccTargetPrep,
+  build_scc_batched_action,
+  build_scc_compile_action,
+  build_scc_emit_rmeta_action,
+  build_scc_emit_rmeta_batch_action,
+  build_scc_link_action,
+  build_scc_prove_action,
+  collect_upstream_scc_artifacts,
+  prepare_godel_target_scc_graph,
+}
+import gbuild.scc_graph.{BzlModScc}
+import gbuild.state.{
+  BzlExecOpts,
+  BzlExecSummary,
+  BzlServerState,
+  RemoteDownloadMode,
+  SCC_CAP_COMBINED_RMETA,
+  SCC_CAP_EMIT_RMETA_BATCH_THIN,
+  SccMode,
+  env_remote_endpoint,
+  format_target_line,
+  is_remote_network_err,
+  target_arch_code,
+  target_os_code,
+}
+import gbuild.target.{
+  BzlTarget,
+  BzlWorkspaceCfg,
+  TargetKind,
+  TargetSpec,
+  bzl_is_runnable_kind,
+  bzl_is_test_kind,
+  bzl_target_wants_full_lto,
+}
+import gbuild.toolchain.{detect_host_os_arch, resolve_bootstrap_seed_toolchain}
+import gbuild.wave.{
+  ActiveTargetProgress,
+  BzlWaveRunState,
+  ensure_local_inputs_from_remote,
+  format_active_targets_detail,
+  format_scc_mod_line,
+  materialize_host_outputs,
+  parse_gprove_proved,
+  probe_one_action_cache,
+  probe_remote_batch_ac_ro,
+  remote_upload_action_result,
+  resolve_initial_remote,
+}
+import godelc.cli.diag_render
+import godelc.cli.doc.{DocEnv}
+
+/// Execution kind for a workspace-wide deduplicated Skyframe action node.
+pub enum SkyNodeKind {
+  EmitRmeta
+  EmitRmetaBatch
+  CompileScc
+  CompileBatch
+  ProveScc
+  LinkObjs
+  Monolithic
+  RunTest
+} deriving(Copy, Eq, Clone, Show)
+
+/// Lifecycle state of one `SkyActionNode` in the reactive dependency DAG.
+pub enum SkyNodeState {
+  Pending
+  Ready
+  InFlight
+  Done
+  Failed
+} deriving(Copy, Eq, Clone, Show)
+
+/// Lifecycle phase of one workspace target during streaming discovery and execution.
+pub enum SkyTargetPhase {
+  ResolvingDeps
+  WaitingOnDeps
+  Active
+  Done
+  Failed
+} deriving(Copy, Eq, Clone, Show)
+
+/// One deduplicated action node in the global Skyframe execution DAG.
+pub struct SkyActionNode {
+  id: usize
+  dedup_key: String
+  kind: SkyNodeKind
+  short_name: String
+  disp_path: String
+  fn_count: usize = 0
+  owner_tidx: usize = 0
+  scc_sid: usize = 0
+  unfinished_deps: usize = 0
+  waiter_nodes: Vec<usize>
+  owner_targets: Vec<usize>
+  state: SkyNodeState = SkyNodeState.Pending
+  want_dl: bool = false
+  ro_probed: bool = false
+  batch_sids: Vec<usize> = Vec.new()
+  batch_rmeta_rel: String = String.new()
+  batch_obj_rel: String = String.new()
+  spec: BzlActionSpec? = None
+  result: BzlActionResult? = None
+}
+
+fn sky_kind_is_high_prio(k: SkyNodeKind) -> bool {
+  k is SkyNodeKind.EmitRmetaBatch or k is SkyNodeKind.EmitRmeta or k is SkyNodeKind.LinkObjs
+}
+
+/// Pure reactive scheduler graph state used both by `SkyEngine` and unit tests
+/// to verify workspace-wide deduplication and immediate readiness unlocking.
+pub struct SkyDagTracker {
+  nodes: Vec<SkyActionNode>
+  node_by_key: IndexMap<String, usize>
+  high_queue: Vec<usize> = Vec.new()
+  high_head: usize = 0
+  ready_queue: Vec<usize>
+  ready_head: usize = 0
+  done_count: usize = 0
+}
+
+impl SkyDagTracker {
+  /// Create an empty Skyframe action DAG tracker.
+  pub fn new() -> SkyDagTracker ! Alloc {
+    SkyDagTracker { nodes: Vec.new(), node_by_key: IndexMap.new(), ready_queue: Vec.new(), .. }
+  }
+
+  /// Register or deduplicate a node by `dedup_key`, attaching `owner_tidx` as a waiter.
+  /// Returns `(node_id, created_new, already_done)`.
+  fn ensure_node(
+    mut self,
+    own dedup_key: String,
+    kind: SkyNodeKind,
+    own short_name: String,
+    own disp_path: String,
+    fn_count: usize,
+    owner_tidx: usize,
+    scc_sid: usize,
+    want_dl: bool,
+  ) -> (usize, bool, bool) ! Alloc {
+    if let Some(existing) = self.node_by_key.get(dedup_key) {
+      let nid = existing as% usize
+      if nid < self.nodes.len {
+        let is_done = self.nodes[nid].state is SkyNodeState.Done
+        if not is_done and not self.nodes[nid].owner_targets.any(t => t == owner_tidx) {
+          self.nodes[nid].owner_targets.push(owner_tidx)
+        }
+        if want_dl {
+          self.nodes[nid].want_dl = true
+        }
+        return (nid, false, is_done)
+      }
+    }
+    let nid = self.nodes.len
+    var owners: Vec<usize> = Vec.with_capacity(1)
+    owners.push(owner_tidx)
+    self
+      .nodes
+      .push(SkyActionNode {
+        id: nid,
+        dedup_key: dedup_key.clone(),
+        kind,
+        short_name,
+        disp_path,
+        fn_count,
+        owner_tidx,
+        scc_sid,
+        waiter_nodes: Vec.new(),
+        owner_targets: owners,
+        want_dl,
+        ..
+      })
+    let _ = self.node_by_key.insert(dedup_key, nid)
+    (nid, true, false)
+  }
+
+  /// Record that `waiter_nid` depends on `dep_nid`; increments `unfinished_deps` iff `dep_nid` is
+  /// not yet `Done`.
+  fn add_dep_edge(mut self, dep_nid: usize, waiter_nid: usize) ! Alloc {
+    if dep_nid >= self.nodes.len or waiter_nid >= self.nodes.len or dep_nid == waiter_nid {
+      return ()
+    }
+    if self.nodes[dep_nid].state is SkyNodeState.Done {
+      return ()
+    }
+    if not self.nodes[dep_nid].waiter_nodes.any(w => w == waiter_nid) {
+      self.nodes[dep_nid].waiter_nodes.push(waiter_nid)
+      self.nodes[waiter_nid].unfinished_deps = self.nodes[waiter_nid].unfinished_deps +% 1
+    }
+  }
+
+  fn push_ready_nid(mut self, nid: usize) ! Alloc {
+    if nid < self.nodes.len and sky_kind_is_high_prio(self.nodes[nid].kind) {
+      self.high_queue.push(nid)
+    } else {
+      self.ready_queue.push(nid)
+    }
+  }
+
+  /// Promote `nid` to `Ready` and push onto the priority ready queue iff it is still `Pending` with
+  /// `unfinished_deps == 0`.
+  fn enqueue_if_ready(mut self, nid: usize) ! Alloc {
+    if nid >= self.nodes.len {
+      return ()
+    }
+    if self.nodes[nid].state is SkyNodeState.Pending and self.nodes[nid].unfinished_deps == 0 {
+      self.nodes[nid].state = SkyNodeState.Ready
+      self.push_ready_nid(nid)
+    }
+  }
+
+  fn pop_ready(mut self) -> usize? {
+    while self.high_head < self.high_queue.len
+        decreases self.high_queue.len - self.high_head {
+      let nid = self.high_queue[self.high_head]
+      self.high_head = self.high_head + 1
+      if nid < self.nodes.len and self.nodes[nid].state is SkyNodeState.Ready {
+        return Some(nid)
+      }
+    }
+    while self.ready_head < self.ready_queue.len
+        decreases self.ready_queue.len - self.ready_head {
+      let nid = self.ready_queue[self.ready_head]
+      self.ready_head = self.ready_head + 1
+      if nid < self.nodes.len and self.nodes[nid].state is SkyNodeState.Ready {
+        return Some(nid)
+      }
+    }
+    None
+  }
+
+  fn has_ready(self) -> bool {
+    self.high_head < self.high_queue.len or self.ready_head < self.ready_queue.len
+  }
+
+  fn approx_ready_count(self) -> usize {
+    let hi = if self.high_head < self.high_queue.len {
+      self.high_queue.len - self.high_head
+    } else {
+      0
+    }
+    let lo = if self.ready_head < self.ready_queue.len {
+      self.ready_queue.len - self.ready_head
+    } else {
+      0
+    }
+    hi +% lo
+  }
+
+  fn peek_ready(self) -> usize? {
+    if self.high_head < self.high_queue.len {
+      Some(self.high_queue[self.high_head])
+    } else if self.ready_head < self.ready_queue.len {
+      Some(self.ready_queue[self.ready_head])
+    } else {
+      None
+    }
+  }
+
+  /// Mark `nid` as `Done` and immediately unlock any waiter whose `unfinished_deps` drops to `0`.
+  /// Returns the list of newly ready waiter node IDs.
+  fn mark_done_and_unlock(mut self, nid: usize, own res: BzlActionResult) -> Vec<usize> ! Alloc {
+    var unlocked: Vec<usize> = Vec.new()
+    if nid >= self.nodes.len or self.nodes[nid].state is SkyNodeState.Done {
+      return unlocked
+    }
+    self.nodes[nid].state = SkyNodeState.Done
+    self.nodes[nid].result = Some(res)
+    self.done_count = self.done_count +% 1
+    let waiters = self.nodes[nid].waiter_nodes.clone()
+    waiters.for_each(wn => {
+      if wn < self.nodes.len {
+        if self.nodes[wn].unfinished_deps > 0 {
+          self.nodes[wn].unfinished_deps = self.nodes[wn].unfinished_deps - 1
+        }
+        if self.nodes[wn].state is SkyNodeState.Pending and self.nodes[wn].unfinished_deps == 0 {
+          self.nodes[wn].state = SkyNodeState.Ready
+          self.push_ready_nid(wn)
+          unlocked.push(wn)
+        }
+      }
+    })
+    unlocked
+  }
+}
+
+/// Request to evaluate one package manifest (`build.gl`) during streaming discovery.
+struct SkyEvalPkgReq {
+  repo: String
+  pkg: String
+  request_all: bool
+  wanted_names: Vec<String>
+  mark_requested: bool
+}
+
+/// Per-target reactive state tracked inside `SkyEngine`.
+struct SkyTargetState {
+  label_str: String
+  is_requested: bool = false
+  phase: SkyTargetPhase = SkyTargetPhase.ResolvingDeps
+  unfinished_target_deps: usize = 0
+  rmeta_rdep_targets: Vec<usize>
+  full_rdep_targets: Vec<usize>
+  rem_subtargets: usize = 0
+  any_built: bool = false
+  any_remote: bool = false
+  test_enqueued: bool = false
+  scc_prep: BzlSccTargetPrep? = None
+  scc_rmeta_nids: Vec<usize?>
+  scc_compile_nids: Vec<usize?>
+  scc_prove_nids: Vec<usize?>
+  own_rmetas: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  own_objs: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  claimed_obj_rels: IndexSet<String> = IndexSet.new()
+  rmeta_notified: bool = false
+  done_notified: bool = false
+  batch_rmeta_nid: usize? = None
+  batch_compile_nid: usize? = None
+  link_nid: usize? = None
+  mono_nid: usize? = None
+  test_nid: usize? = None
+}
+
+fn target_can_pipeline_rmeta_prelim(scc_enabled: bool, opts: BzlExecOpts, t: BzlTarget) -> bool {
+  if not scc_enabled or not is_godel_target_kind(t.kind) {
+    return false
+  }
+  let has_ld = match t.spec {
+    TargetSpec.Cc(_, _, ldf) => not ldf.is_empty
+    TargetSpec.OciImage(_, _, _, env) => not env.is_empty
+    _ => false
+  }
+  if has_ld {
+    return false
+  }
+  let eff_lto = opts.lto_mode.resolve(opts.release_mode, bzl_target_wants_full_lto(t))
+  opts.prove_only or opts.check_only or not eff_lto is LtoMode.Full
+}
+
+fn sky_subscribe_target_dep(
+  mut states: Vec<SkyTargetState>,
+  didx: usize,
+  rdep: usize,
+  allow_rmeta_early: bool,
+) -> bool ! Alloc
+  ensures hlen: states.len == old(states).len
+{
+  if didx >= states.len {
+    return false
+  }
+  if states[didx].phase is SkyTargetPhase.Done or states[didx].done_notified {
+    return false
+  }
+  if allow_rmeta_early {
+    if states[didx].rmeta_notified {
+      return false
+    }
+    states[didx].rmeta_rdep_targets.push(rdep)
+    return true
+  }
+  states[didx].full_rdep_targets.push(rdep)
+  true
+}
+
+fn sky_collect_transitive_deps_adj(dep_adj: Vec<Vec<usize>>, tidx: usize) -> Vec<usize> ! Alloc {
+  var out: Vec<usize> = Vec.new()
+  let n = dep_adj.len
+  if tidx >= n {
+    return out
+  }
+  var visited: Vec<u8> = Vec.filled(n, 0)
+  var stack: Vec<usize> = Vec.with_capacity(n)
+  visited[tidx] = 1
+  dep_adj[tidx].for_each(d => {
+    if d < n and visited[d] == 0 {
+      visited[d] = 1
+      if stack.len < n { stack.push(d) }
+    }
+  })
+  var fuel: usize = n
+  while not stack.is_empty and fuel > 0
+      decreases fuel {
+    fuel = fuel - 1
+    let Some(cur) = stack.pop else {
+      break
+    }
+    out.push(cur)
+    if cur < n {
+      dep_adj[cur].for_each(nxt => {
+        if nxt < n and visited[nxt] == 0 {
+          visited[nxt] = 1
+          if stack.len < n { stack.push(nxt) }
+        }
+      })
+    }
+  }
+  out
+}
+
+fn sky_subscribe_full_dep_closure(
+  mut states: Vec<SkyTargetState>,
+  dep_idxs: Vec<usize>,
+  tidx: usize,
+) -> usize ! Alloc
+  ensures hlen: states.len == old(states).len
+{
+  var wait_full: usize = 0
+  for didx in dep_idxs {
+    if sky_subscribe_target_dep(&states, didx, tidx, false) {
+      wait_full = wait_full +% 1
+    }
+  }
+  wait_full
+}
+
+fn sky_wake_rdep_list(
+  mut states: Vec<SkyTargetState>,
+  mut ready_targets: Vec<usize>,
+  rdeps: Vec<usize>,
+) ! Alloc
+  ensures hlen: states.len == old(states).len
+{
+  rdeps.for_each(rt => {
+    if rt < states.len {
+      if states[rt].unfinished_target_deps > 0 {
+        states[rt].unfinished_target_deps = states[rt].unfinished_target_deps - 1
+      }
+      if states[rt].unfinished_target_deps == 0 and
+        states[rt].phase is SkyTargetPhase.WaitingOnDeps {
+        ready_targets.push(rt)
+      }
+    }
+  })
+}
+
+fn sky_notify_rmeta_rdeps_once(
+  mut states: Vec<SkyTargetState>,
+  mut ready_targets: Vec<usize>,
+  tidx: usize,
+) ! Alloc
+  ensures hlen: states.len == old(states).len
+{
+  if tidx < states.len and not states[tidx].rmeta_notified {
+    states[tidx].rmeta_notified = true
+    let rdeps = states[tidx].rmeta_rdep_targets.clone()
+    sky_wake_rdep_list(&states, &ready_targets, rdeps)
+  }
+}
+
+fn sky_notify_done_rdeps_once(
+  mut states: Vec<SkyTargetState>,
+  mut ready_targets: Vec<usize>,
+  tidx: usize,
+) ! Alloc
+  ensures hlen: states.len == old(states).len
+{
+  sky_notify_rmeta_rdeps_once(&states, &ready_targets, tidx)
+  if tidx < states.len and not states[tidx].done_notified {
+    states[tidx].done_notified = true
+    let rdeps = states[tidx].full_rdep_targets.clone()
+    sky_wake_rdep_list(&states, &ready_targets, rdeps)
+  }
+}
+
+/// Insert `(key, art)` into `dst`, breaking duplicate-key ties deterministically by preferring an
+/// exact self-keyed artifact (`art.rel_path == key`) and otherwise the lexicographically smaller
+/// `rel_path`, so parallel dependency completion order never perturbs action digests.
+fn sky_insert_canonical_artifact(
+  mut dst: IndexMap<String, BzlOutArtifact>,
+  key: String,
+  art: BzlOutArtifact,
+) ! Alloc {
+  let replace = match dst.get_clone(key) {
+    None => true
+    Some(cur) => {
+      let art_exact = art.rel_path.eq(key)
+      let cur_exact = cur.rel_path.eq(key)
+      if art_exact != cur_exact { art_exact } else { art.rel_path < cur.rel_path }
+    }
+  }
+  if replace {
+    let _ = dst.insert(key.clone(), art.clone())
+  }
+}
+
+/// Seed canonical self-keyed artifacts (`key == art.rel_path`) from `src` into global `dst`.
+/// Target-specific batched aliases (`out/__scc/... -> out/__lib/<target>...`) stay target-scoped
+/// so sibling targets cannot leak into unrelated dependents' action keys.
+fn sky_seed_canonical_store(
+  mut dst: IndexMap<String, BzlOutArtifact>,
+  src: IndexMap<String, BzlOutArtifact>,
+) ! Alloc {
+  for ki in 0..src.keys.len {
+    if ki < src.vals.len {
+      let k = src.keys[ki]
+      let v = src.vals[ki]
+      if k.eq(v.rel_path) and not dst.contains(k) {
+        let _ = dst.insert(k.clone(), v.clone())
+      }
+    }
+  }
+}
+
+/// Resolve an artifact key from target-scoped maps (`primary`, then `secondary`) before falling
+/// back to the canonical global `store`, refreshing any matched artifact's digest from `store`
+/// by its concrete `rel_path`.
+fn sky_resolve_scoped_artifact(
+  key: String,
+  primary: IndexMap<String, BzlOutArtifact>,
+  secondary: IndexMap<String, BzlOutArtifact>,
+  store: IndexMap<String, BzlOutArtifact>,
+) -> BzlOutArtifact? ! Alloc {
+  if let Some(a) = primary.get_clone(key) {
+    return Some(store.get_clone(a.rel_path) ?: a)
+  }
+  if let Some(b) = secondary.get_clone(key) {
+    return Some(store.get_clone(b.rel_path) ?: b)
+  }
+  store.get_clone(key)
+}
+
+/// Encode persistent worker pool tool paths for zero-lock thread startup.
+fn sky_encode_pool_tools(
+  cas_root: String,
+  sbx_root: String,
+  ac_root: String,
+  tools: (String, String, String),
+) -> Vec<u8> ! Alloc {
+  var buf: Vec<u8> = Vec.with_capacity(512)
+  rem_put_bytes(&buf, cas_root.as_bytes)
+  rem_put_bytes(&buf, sbx_root.as_bytes)
+  rem_put_bytes(&buf, ac_root.as_bytes)
+  rem_put_bytes(&buf, tools.0.as_bytes)
+  rem_put_bytes(&buf, tools.1.as_bytes)
+  rem_put_bytes(&buf, tools.2.as_bytes)
+  buf
+}
+
+/// Decoded worker-pool directories (`cas_root`, `sbx_root`, `ac_root`) and staged tool paths.
+struct SkyPoolTools {
+  cas_root: String
+  sbx_root: String
+  ac_root: String
+  tools: (String, String, String)
+}
+
+fn sky_decode_pool_tools(buf: Slice<u8>) -> SkyPoolTools? ! Alloc {
+  var pos: usize = 0
+  let cas_root = rem_get_string(buf, &pos)?
+  let sbx_root = rem_get_string(buf, &pos)?
+  let ac_root = rem_get_string(buf, &pos)?
+  let gm = rem_get_string(buf, &pos)?
+  let gd = rem_get_string(buf, &pos)?
+  let rt = rem_get_string(buf, &pos)?
+  Some(SkyPoolTools { cas_root, sbx_root, ac_root, tools: (gm, gd, rt) })
+}
+
+fn sky_pool_act_path(pool_dir: String, wid: usize) -> String ! Alloc {
+  bzl_join_path(pool_dir, String { bytes: format(f"act_{wid}.bin") })
+}
+
+fn sky_pool_res_path(pool_dir: String, wid: usize) -> String ! Alloc {
+  bzl_join_path(pool_dir, String { bytes: format(f"res_{wid}.bin") })
+}
+
+/// Dedicated per-slot worker loop for `SkyLocalPool`
+/// (`0=idle, 1=assigned, 2=running, 3=done, 4=dead`,
+/// with separate read-only `shutdown_ptr` so in-flight workers can never overwrite shutdown).
+fn sky_pool_worker(arg_ptr: u64) ! {IO, Alloc} {
+  if arg_ptr == 0 {
+    return ()
+  }
+  let wid = atomic_load_u64(arg_ptr) as usize
+  let slot_ptr = atomic_load_u64(arg_ptr +% 8)
+  let shutdown_ptr = atomic_load_u64(arg_ptr +% 16)
+  let dlen_u = atomic_load_u64(arg_ptr +% 24)
+  if slot_ptr == 0 or shutdown_ptr == 0 or dlen_u == 0 or dlen_u > 4096 {
+    if slot_ptr != 0 {
+      dmb_ish()
+      atomic_store_u64(slot_ptr, 4)
+    }
+    return ()
+  }
+  let dlen = dlen_u as usize
+  var pdir_bytes: Vec<u8> = Vec.with_capacity(dlen)
+  for k in 0..dlen {
+    pdir_bytes.push(atomic_load_u64(arg_ptr +% 32 +% (k as u64) *% 8) as% u8)
+  }
+  let pdir = String { bytes: pdir_bytes }
+  let tp = bzl_join_str(pdir, "tools.bin")
+  let Some(tbytes) = bzl_read_all_file(tp) else {
+    dmb_ish()
+    atomic_store_u64(slot_ptr, 4)
+    return ()
+  }
+  let Some(pt) = sky_decode_pool_tools(tbytes) else {
+    dmb_ish()
+    atomic_store_u64(slot_ptr, 4)
+    return ()
+  }
+  let act_p = sky_pool_act_path(pdir, wid)
+  let res_p = sky_pool_res_path(pdir, wid)
+  for _ in 0usize..usize.max {
+    if atomic_load_u64(shutdown_ptr) != 0 {
+      return ()
+    }
+    let st = atomic_load_u64(slot_ptr)
+    if st == 1 {
+      let gjobs = atomic_load_u64(slot_ptr +% 24) as usize
+      atomic_store_u64(slot_ptr, 2)
+      let seq_id = atomic_load_u64(slot_ptr +% 16)
+      let t0 = clock_ns()
+      var res: Result<BzlActionResult, String> =
+        Err("sandbox: missing sky worker action spec".to_string())
+      if let Some(ab) = bzl_read_all_file(act_p) {
+        if ab.len >= 7 {
+          var apos: usize = 7
+          if let Some(act) = rem_decode_action_req(ab, &apos) {
+            res = bzl_exec_action_with_tools_jobs(
+              pt.cas_root,
+              pt.sbx_root,
+              pt.tools,
+              act,
+              seq_id,
+              gjobs,
+            )
+            if let Ok(ok_r) = res {
+              if ok_r.status == 0 {
+                bzl_ac_store(pt.ac_root, act.action_digest, ok_r)
+              }
+            }
+          }
+        }
+      }
+      let t1 = clock_ns()
+      let dt_ms: u64 = if t1 >= t0 { (t1 - t0) / 1000000 } else { 0 }
+      let wrote_ok = match res {
+        Ok(ok_r) => {
+          let body = bzl_encode_action_result(ok_r)
+          var enc: Vec<u8> = Vec.with_capacity(body.len +% 1)
+          enc.push(1)
+          enc.extend_from_slice(body)
+          bzl_write_atomic(res_p, enc, false)
+        }
+        Err(e) => {
+          var enc_e: Vec<u8> = Vec.with_capacity(e.bytes.len +% 1)
+          enc_e.push(0)
+          enc_e.extend_from_slice(e.as_bytes)
+          bzl_write_atomic(res_p, enc_e, false)
+        }
+      }
+      atomic_store_u64(slot_ptr +% 24, dt_ms)
+      dmb_ish()
+      if wrote_ok {
+        atomic_store_u64(slot_ptr, 3)
+      } else {
+        atomic_store_u64(slot_ptr, 4)
+        return ()
+      }
+    } else {
+      var ts = Sys.pack_timespec(0, 250000)
+      let _ = sys_nanosleep(slice_ptr(ts), 0)
+    }
+  }
+  dmb_ish()
+  atomic_store_u64(slot_ptr, 4)
+}
+
+fn decode_pool_result_file(rp: String) -> Result<BzlActionResult, String> ! {IO, Alloc} {
+  let Some(bs) = bzl_read_all_file(rp) else {
+    return Err("sandbox: missing sky worker result".to_string())
+  }
+  if bs.len > 0 and bs[0] == 1 {
+    if let Some(r) = bzl_decode_action_result(bs[1..bs.len], false, false) {
+      return Ok(r)
+    }
+    return Err("sandbox: corrupt sky worker action result".to_string())
+  }
+  if bs.len > 1 {
+    return Err(String.from_bytes(bs[1..bs.len]))
+  }
+  Err("sandbox: missing sky worker result".to_string())
+}
+
+/// Completed action returned by `SkyLocalPool.poll_completed`.
+struct SkyPoolDone {
+  nid: usize
+  res: Result<BzlActionResult, String>
+  dt_ms: u64
+}
+
+/// Lock-free persistent local worker pool spawned lazily on the first local cache miss.
+/// All shared atomic buffers (`slots_buf`, `worker_args_buf`) are flat-allocated ONCE
+/// before spawning workers and never reallocated while any worker thread is alive.
+@[allow(prefer_zone)]
+struct SkyLocalPool {
+  started: bool = false
+  nw: usize = 0
+  in_flight: usize = 0
+  pool_dir: String
+  slots_buf: Vec<u64>
+  slot_assigned: Vec<u8>
+  worker_args_buf: Vec<u64>
+  handles: Vec<u64>
+}
+
+impl SkyLocalPool {
+  fn empty() -> SkyLocalPool ! Alloc {
+    SkyLocalPool {
+      pool_dir: String.new(),
+      slots_buf: Vec.new(),
+      slot_assigned: Vec.new(),
+      worker_args_buf: Vec.new(),
+      handles: Vec.new(),
+      ..
+    }
+  }
+
+  @[allow(prefer_std_par)]
+  fn ensure_started(
+    mut self,
+    cas_root: String,
+    sbx_root: String,
+    ac_root: String,
+    self_godel: String,
+    godel_tc: String,
+    max_jobs: usize,
+    seq_base: u64,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    if self.started {
+      return Ok()
+    }
+    let nw = if max_jobs < 1 { 1 } else if max_jobs > 64 { 64 } else { max_jobs }
+    let tools = bzl_stage_isolated_tools_with_godel(sbx_root, self_godel, godel_tc)
+    let tid = Sandbox.tid()
+    let pname = String { bytes: format(f".sky_{tid}_{seq_base}") }
+    let pdir = bzl_join_path(sbx_root, pname)
+    Sbx.Sandbox.rm_rf(pdir.as_bytes, 8)
+    if not Sbx.Sandbox.mkdir_p(pdir.as_bytes) {
+      return Err(String { bytes: format(f"sandbox: failed creating sky pool dir {pdir}") })
+    }
+    let tbytes = sky_encode_pool_tools(cas_root, sbx_root, ac_root, tools)
+    let tpath = bzl_join_str(pdir, "tools.bin")
+    if not bzl_write_atomic(tpath, tbytes, false) {
+      Sbx.Sandbox.rm_rf(pdir.as_bytes, 8)
+      return Err("sandbox: failed writing sky pool tools manifest".to_string())
+    }
+    self.pool_dir = pdir
+    self.nw = nw
+    self.slots_buf = Vec.filled(1 +% nw *% 4, 0)
+    self.slot_assigned = Vec.filled(nw, 0)
+    let pdir_len = self.pool_dir.bytes.len
+    let stride: usize = 4 +% pdir_len
+    self.worker_args_buf = Vec.filled(nw *% stride, 0)
+    self.handles = Vec.with_capacity(nw)
+    let shutdown_ptr = slice_mut_ptr(&self.slots_buf[..])
+    let slots_ptr = shutdown_ptr +% 8
+    let args_base = slice_mut_ptr(&self.worker_args_buf[..])
+    for wid in 0..nw {
+      let wptr = args_base +% ((wid *% stride) as u64) *% 8
+      atomic_store_u64(wptr, wid as u64)
+      atomic_store_u64(wptr +% 8, slots_ptr +% (wid as u64) *% 32)
+      atomic_store_u64(wptr +% 16, shutdown_ptr)
+      atomic_store_u64(wptr +% 24, pdir_len as u64)
+      for bi in 0..pdir_len {
+        atomic_store_u64(wptr +% 32 +% (bi as u64) *% 8, self.pool_dir.bytes[bi] as u64)
+      }
+    }
+    dmb_ish()
+    var spawned_ok: usize = 0
+    for wid in 0..nw {
+      let wptr = args_base +% ((wid *% stride) as u64) *% 8
+      let h = thread_spawn(sky_pool_worker, wptr, 2097152)
+      if h == 0 {
+        atomic_store_u64(slots_ptr +% (wid as u64) *% 32, 4)
+      } else {
+        spawned_ok = spawned_ok +% 1
+      }
+      self.handles.push(h)
+    }
+    if spawned_ok == 0 {
+      Sbx.Sandbox.rm_rf(self.pool_dir.as_bytes, 8)
+      return Err("sandbox: failed spawning local sky worker threads".to_string())
+    }
+    self.started = true
+    Ok()
+  }
+
+  fn free_slot(mut self) -> usize? {
+    if not self.started or
+      self.slots_buf.len < 1 +% self.nw *% 4 or self.slot_assigned.len < self.nw {
+      return None
+    }
+    let base = slice_mut_ptr(&self.slots_buf[..]) +% 8
+    for wid in 0..self.nw {
+      if self.slot_assigned[wid] == 0 and atomic_load_u64(base +% (wid as u64) *% 32) == 0 {
+        return Some(wid)
+      }
+    }
+    None
+  }
+
+  fn submit(
+    mut self,
+    wid: usize,
+    nid: usize,
+    seq_id: u64,
+    act: BzlActionSpec,
+    godel_jobs: usize,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    if not self.started or
+      wid >= self.nw or self.slots_buf.len < 1 +% self.nw *% 4 or wid >= self.slot_assigned.len {
+      return Err("internal error: sky worker slot unavailable".to_string())
+    }
+    let rp = sky_pool_res_path(self.pool_dir, wid)
+    Sbx.Sandbox.unlink(rp.as_bytes)
+    let enc = rem_encode_action_req(act)
+    let ap = sky_pool_act_path(self.pool_dir, wid)
+    if not bzl_write_atomic(ap, enc, false) {
+      return Err("sandbox: failed writing sky worker action".to_string())
+    }
+    let sp = slice_mut_ptr(&self.slots_buf[..]) +% 8 +% (wid as u64) *% 32
+    atomic_store_u64(sp +% 8, nid as u64)
+    atomic_store_u64(sp +% 16, seq_id)
+    atomic_store_u64(sp +% 24, godel_jobs as u64)
+    dmb_ish()
+    atomic_store_u64(sp, 1)
+    self.slot_assigned[wid] = 1
+    self.in_flight = self.in_flight +% 1
+    Ok()
+  }
+
+  fn active_node_ids(mut self) -> Vec<usize> ! Alloc {
+    var out: Vec<usize> = Vec.new()
+    if not self.started or self.slots_buf.len < 1 +% self.nw *% 4 {
+      return out
+    }
+    let base = slice_mut_ptr(&self.slots_buf[..]) +% 8
+    for wid in 0..self.nw {
+      let sp = base +% (wid as u64) *% 32
+      let st = atomic_load_u64(sp)
+      if st == 1 or st == 2 { out.push(atomic_load_u64(sp +% 8) as usize) }
+    }
+    out
+  }
+
+  fn poll_one_slot(mut self, base: u64, wid: usize, mut out: Vec<SkyPoolDone>) ! {IO, Alloc}
+    requires hwid: wid < self.slot_assigned.len
+    ensures hlen: self.slot_assigned.len == old(self.slot_assigned.len)
+  {
+    let sp = base +% (wid as u64) *% 32
+    let st = atomic_load_u64(sp)
+    if st == 3 {
+      let nid = atomic_load_u64(sp +% 8) as usize
+      let dt_ms = atomic_load_u64(sp +% 24)
+      let rp = sky_pool_res_path(self.pool_dir, wid)
+      let parsed = decode_pool_result_file(rp)
+      dmb_ish()
+      atomic_store_u64(sp, 0)
+      self.slot_assigned[wid] = 0
+      if self.in_flight > 0 {
+        self.in_flight = self.in_flight -% 1
+      }
+      out.push(SkyPoolDone { nid, res: parsed, dt_ms })
+    } else if st == 4 and self.slot_assigned[wid] != 0 {
+      let nid = atomic_load_u64(sp +% 8) as usize
+      self.slot_assigned[wid] = 0
+      if self.in_flight > 0 {
+        self.in_flight = self.in_flight -% 1
+      }
+      out.push(SkyPoolDone {
+        nid,
+        res: Err("sandbox: local sky worker exited unexpectedly".to_string()),
+        dt_ms: 0,
+      })
+    }
+  }
+
+  fn poll_completed(mut self) -> Vec<SkyPoolDone> ! {IO, Alloc} {
+    var out: Vec<SkyPoolDone> = Vec.new()
+    if not self.started or
+      self.slots_buf.len < 1 +% self.nw *% 4 or self.slot_assigned.len < self.nw {
+      return out
+    }
+    let base = slice_mut_ptr(&self.slots_buf[..]) +% 8
+    let nw = self.nw
+    for wid in 0..nw
+        invariant hsa: self.slot_assigned.len >= nw { self.poll_one_slot(base, wid, &out) }
+    out
+  }
+
+  fn shutdown(mut self) ! {IO, Alloc} {
+    if not self.started {
+      return ()
+    }
+    if self.slots_buf.len >= 1 {
+      let shutdown_ptr = slice_mut_ptr(&self.slots_buf[..])
+      atomic_store_u64(shutdown_ptr, 1)
+      dmb_ish()
+    }
+    self
+      .handles
+      .for_each(h => {
+        if h != 0 {
+          let _ = thread_join(h)
+        }
+      })
+    if self.slots_buf.len == 0xffffffff or self.worker_args_buf.len == 0xffffffff { () }
+    if not self.pool_dir.is_empty { Sbx.Sandbox.rm_rf(self.pool_dir.as_bytes, 8) }
+    self.started = false
+    self.in_flight = 0
+  }
+}
+
+fn compute_local_action_jobs(total_jobs: usize, in_flight: usize, approx_ready: usize) -> usize
+  ensures lo: result >= 1
+{
+  let max_j = if total_jobs > 0 { total_jobs } else { 1 }
+  let conc_raw = in_flight +% 1 +% approx_ready
+  let conc = if conc_raw == 0 { 1 } else if conc_raw > max_j { max_j } else { conc_raw }
+  let q = (max_j +% (conc - 1)) / conc
+  if q < 1 { 1 } else if q > max_j { max_j } else { q }
+}
+
+/// Core reactive Blaze/Skyframe engine combining streaming package discovery,
+/// workspace-wide deduplicated SCC scheduling, `GodelLib` reuse, and unified progress UI.
+struct SkyEngine {
+  ws_root: String
+  cwd: String
+  cache_root: String
+  cas_root: String
+  ac_root: String
+  sbx_root: String
+  self_godel: String
+  godel_tc: String
+  ws_cfg: BzlWorkspaceCfg
+  os_code: u32
+  arch_code: u32
+  mode_code: u32
+  flag_keys: Vec<String>
+  flag_vals: Vec<String>
+  salt: String
+  tc_sysroot_inputs: Vec<BzlStagedInput>
+  scc_enabled: bool = false
+  scc_caps: u32 = 0
+  opts: BzlExecOpts
+  discover_queue: Vec<String>
+  discover_head: usize = 0
+  discover_seen: IndexSet<String>
+  eval_queue: Vec<SkyEvalPkgReq>
+  eval_head: usize = 0
+  eval_seen: IndexSet<String>
+  loaded_pkgs: IndexMap<String, usize>
+  all_deps_decl: Vec<BzlDepDecl>
+  resolved_deps: Vec<BzlResolvedDep>
+  graph_targets: Vec<BzlTarget>
+  target_idx_map: IndexMap<String, usize>
+  target_states: Vec<SkyTargetState>
+  target_outs: Vec<Vec<BzlOutArtifact>>
+  target_staged_srcs: Vec<Vec<BzlStagedInput>>
+  target_rmeta_maps: Vec<IndexMap<String, BzlOutArtifact>>
+  target_obj_maps: Vec<IndexMap<String, BzlOutArtifact>>
+  requested: Vec<usize>
+  pending_resolve: Vec<usize>
+  ready_targets: Vec<usize>
+  ready_targets_head: usize = 0
+  dag: SkyDagTracker
+  rmeta_store: IndexMap<String, BzlOutArtifact>
+  obj_store: IndexMap<String, BzlOutArtifact>
+  prove_store: IndexMap<String, BzlOutArtifact>
+  pool: SkyLocalPool
+  primary_out: String
+  tested_count: usize = 0
+  test_cached_count: usize = 0
+  discovery_locked: bool = false
+  failed: bool = false
+}
+
+fn pkg_key_str_s(repo: String, pkg: String) -> String ! Alloc {
+  String { bytes: format(f"{repo}//{pkg}") }
+}
+
+fn sky_bar_verb(opts: BzlExecOpts) -> str {
+  if opts.prove_only {
+    "Proving"
+  } else if opts.check_only {
+    "Checking"
+  } else if opts.run_tests {
+    "Testing"
+  } else {
+    "Building"
+  }
+}
+
+/// Pure predicate deciding whether `discovered_total` must remain unlocked because
+/// package discovery, target dep resolution, waiting downstream targets, or un-enqueued
+/// `RunTest` actions can still add subtargets.
+fn sky_discovery_still_open(
+  loading_pkgs: usize,
+  pending_resolve: usize,
+  ready_targets_rem: usize,
+  phases: Slice<SkyTargetPhase>,
+  has_unqueued_tests: bool,
+) -> bool {
+  if loading_pkgs > 0 or pending_resolve > 0 or ready_targets_rem > 0 or has_unqueued_tests {
+    return true
+  }
+  phases.any(p => p is SkyTargetPhase.ResolvingDeps or p is SkyTargetPhase.WaitingOnDeps)
+}
+
+fn sky_eval_dedup_key(
+  repo: String,
+  pkg: String,
+  target: String,
+  mark_requested: bool,
+) -> String ! Alloc {
+  let mflag = if mark_requested { "1" } else { "0" }
+  String { bytes: format(f"{repo}|{pkg}|{target}|{mflag}") }
+}
+
+/// Deduplicate and enqueue a package evaluation request into `(eval_queue, eval_seen)`.
+fn sky_enqueue_eval_pkg_dedup(
+  mut eval_queue: Vec<SkyEvalPkgReq>,
+  mut eval_seen: IndexSet<String>,
+  own repo: String,
+  own pkg: String,
+  request_all: bool,
+  own wanted: Vec<String>,
+  mark_requested: bool,
+) -> bool ! Alloc {
+  let all_k = sky_eval_dedup_key(repo, pkg, "*".to_string(), mark_requested)
+  if request_all {
+    if eval_seen.contains(all_k) {
+      return false
+    }
+    let _ = eval_seen.insert(all_k)
+    eval_queue.push(SkyEvalPkgReq {
+      repo,
+      pkg,
+      request_all: true,
+      wanted_names: wanted,
+      mark_requested,
+    })
+    return true
+  }
+  if wanted.is_empty {
+    let bare_k = sky_eval_dedup_key(repo, pkg, String.new(), mark_requested)
+    if eval_seen.contains(all_k) or eval_seen.contains(bare_k) {
+      return false
+    }
+    let _ = eval_seen.insert(bare_k)
+    eval_queue.push(SkyEvalPkgReq {
+      repo,
+      pkg,
+      request_all: false,
+      wanted_names: wanted,
+      mark_requested,
+    })
+    return true
+  }
+  if eval_seen.contains(all_k) {
+    return false
+  }
+  var kept: Vec<String> = Vec.with_capacity(wanted.len)
+  @[allow(loop_clone)]
+  for wn in wanted {
+    let tk = sky_eval_dedup_key(repo, pkg, wn, mark_requested)
+    if not eval_seen.contains(tk) {
+      let _ = eval_seen.insert(tk)
+      kept.push(wn.clone())
+    }
+  }
+  if kept.is_empty {
+    return false
+  }
+  eval_queue.push(SkyEvalPkgReq {
+    repo,
+    pkg,
+    request_all: false,
+    wanted_names: kept,
+    mark_requested,
+  })
+  true
+}
+
+impl SkyEngine {
+  fn loading_pkgs_count(self) -> usize {
+    let dq = if self.discover_queue.len > self.discover_head {
+      self.discover_queue.len - self.discover_head
+    } else {
+      0
+    }
+    let eq = if self.eval_queue.len > self.eval_head {
+      self.eval_queue.len - self.eval_head
+    } else {
+      0
+    }
+    dq +% eq
+  }
+
+  fn has_pending_discovery(self) -> bool {
+    let ready_rem = if self.ready_targets.len > self.ready_targets_head {
+      self.ready_targets.len - self.ready_targets_head
+    } else {
+      0
+    }
+    if self.loading_pkgs_count > 0 or not self.pending_resolve.is_empty or ready_rem > 0 {
+      return true
+    }
+    let n = if self.target_states.len < self.graph_targets.len {
+      self.target_states.len
+    } else {
+      self.graph_targets.len
+    }
+    for ti in 0..n {
+      let ts = self.target_states[ti]
+      if ts.phase is SkyTargetPhase.ResolvingDeps or ts.phase is SkyTargetPhase.WaitingOnDeps {
+        return true
+      }
+      if self.opts.run_tests and
+        ts.is_requested and
+          bzl_is_test_kind(self.graph_targets[ti].kind) and
+            not ts.test_enqueued and
+              not (ts.phase is SkyTargetPhase.Done or ts.phase is SkyTargetPhase.Failed) {
+        return true
+      }
+    }
+    false
+  }
+
+  fn snapshot_graph(self) -> BzlGraph ! Alloc {
+    BzlGraph.from_vecs(
+      self.ws_root.clone(),
+      self.ws_cfg.clone(),
+      self.graph_targets.clone(),
+      self.resolved_deps.clone(),
+      self.requested.clone(),
+      Vec.new(),
+      Vec.new(),
+    )
+  }
+
+  fn enqueue_discover_dir(mut self, own rel_dir: String) ! Alloc {
+    if not self.discover_seen.contains(rel_dir) {
+      let _ = self.discover_seen.insert(rel_dir.clone())
+      self.discover_queue.push(rel_dir)
+    }
+  }
+
+  fn enqueue_eval_pkg(
+    mut self,
+    own repo: String,
+    own pkg: String,
+    request_all: bool,
+    own wanted: Vec<String>,
+    mark_requested: bool,
+  ) ! Alloc {
+    let _ = sky_enqueue_eval_pkg_dedup(
+      &self.eval_queue,
+      &self.eval_seen,
+      repo,
+      pkg,
+      request_all,
+      wanted,
+      mark_requested,
+    )
+  }
+
+  /// Register `tgt` into `graph_targets` / `target_states` if absent, returning
+  /// `(tidx, needs_backfill)`.
+  /// `needs_backfill` is true iff an already-`Active` or `Done` target transitions from
+  /// non-requested to requested.
+  fn register_target(mut self, own tgt0: BzlTarget, mark_requested: bool) -> (usize, bool) ! Alloc {
+    var tgt = tgt0
+    if mark_requested and self.opts.prove_only and is_godel_target_kind(tgt.kind) {
+      tgt = tgt.with_proved
+    }
+    let key = tgt.label.format
+    if let Some(existing) = self.target_idx_map.get(key) {
+      let tidx = existing as% usize
+      var needs_backfill = false
+      if tidx < self.target_states.len and mark_requested {
+        let was_req = self.target_states[tidx].is_requested
+        self.target_states[tidx].is_requested = true
+        bzl_push_usize_uniq(&self.requested, tidx)
+        if self.opts.prove_only and
+          tidx < self.graph_targets.len and is_godel_target_kind(self.graph_targets[tidx].kind) {
+          self.graph_targets[tidx] = self.graph_targets[tidx].with_proved
+        }
+        let ph = self.target_states[tidx].phase
+        if not was_req and (ph is SkyTargetPhase.Active or ph is SkyTargetPhase.Done) {
+          needs_backfill = true
+        }
+      }
+      return (tidx, needs_backfill)
+    }
+    let refs = tgt.collect_ref_strings
+    for ref_s in refs {
+      if let Ok(cls) = bzl_classify_dep_ref(ref_s) {
+        match cls {
+          DepRefInlinePkgVer(ipkg, iver) => {
+            let ialias = String { bytes: format(f"{ipkg}@{iver}") }
+            if not self.all_deps_decl.any(d => d.alias.eq(ialias)) {
+              self
+                .all_deps_decl
+                .push({
+                  alias: ialias,
+                  package: ipkg,
+                  version: iver,
+                  git: String.new(),
+                  rev: String.new(),
+                  path: String.new(),
+                  effects_mask: 2,
+                  proved: true,
+                  slot_idx: 0,
+                })
+            }
+          }
+          DepRefInlineGit(iurl, irev) => {
+            let ialias = String { bytes: format(f"{iurl}@{irev}") }
+            if not self.all_deps_decl.any(d => d.alias.eq(ialias)) {
+              let fnm0 = bzl_file_name(iurl)
+              @[allow(loop_clone)]
+              let fnm = if fnm0.is_empty { iurl.clone() } else { fnm0 }
+              self
+                .all_deps_decl
+                .push({
+                  alias: ialias,
+                  package: fnm,
+                  version: String.new(),
+                  git: iurl,
+                  rev: irev,
+                  path: String.new(),
+                  effects_mask: 2,
+                  proved: true,
+                  slot_idx: 0,
+                })
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    let tidx = self.graph_targets.len
+    self.graph_targets.push(tgt)
+    self.target_outs.push(Vec.new())
+    self.target_staged_srcs.push(Vec.new())
+    self.target_rmeta_maps.push(IndexMap.new())
+    self.target_obj_maps.push(IndexMap.new())
+    self
+      .target_states
+      .push(SkyTargetState {
+        label_str: key.clone(),
+        is_requested: mark_requested,
+        rmeta_rdep_targets: Vec.new(),
+        full_rdep_targets: Vec.new(),
+        scc_rmeta_nids: Vec.new(),
+        scc_compile_nids: Vec.new(),
+        scc_prove_nids: Vec.new(),
+        ..
+      })
+    let _ = self.target_idx_map.insert(key, tidx)
+    if mark_requested { bzl_push_usize_uniq(&self.requested, tidx) }
+    self.pending_resolve.push(tidx)
+    (tidx, false)
+  }
+
+  fn format_bar_detail(mut self) -> String ! Alloc {
+    let active_tgts: Vec<ActiveTargetProgress> = self
+      .target_states
+      .filter_map(ts => {
+        if ts.phase is SkyTargetPhase.Active and ts.rem_subtargets > 0 {
+          Some(ActiveTargetProgress {
+            label: ts.label_str.clone(),
+            rem_subtargets: ts.rem_subtargets,
+          })
+        } else {
+          None
+        }
+      })
+      .to_vec
+    let active_mods: Vec<String> = if active_tgts.len == 1 {
+      self
+        .pool
+        .active_node_ids
+        .filter_map(nid => {
+          if nid < self.dag.nodes.len and not self.dag.nodes[nid].short_name.is_empty {
+            Some(self.dag.nodes[nid].short_name.clone())
+          } else {
+            None
+          }
+        })
+        .to_vec
+    } else {
+      Vec.new()
+    }
+    format_active_targets_detail(active_tgts, active_mods, self.loading_pkgs_count)
+  }
+
+  fn tick_progress_bar(mut self, mut ws: BzlWaveRunState, force: bool) ! {IO, Alloc} {
+    let det = self.format_bar_detail
+    ws.prog_tick_unified(self.dag.done_count, det, force)
+  }
+
+  fn seed_all_workspace(mut self) ! {IO, Alloc} {
+    if not self.ws_cfg.members.is_empty {
+      let root_bf = bzl_join_str(self.ws_root, "build.gl")
+      if bzl_is_build_manifest(root_bf) {
+        self.enqueue_eval_pkg(String.new(), String.new(), true, Vec.new(), true)
+      }
+      let ws_members = self.ws_cfg.members.clone()
+      ws_members.for_each(m => {
+        let mp = bzl_trim_slashes(m.as_bytes)
+        if not mp.is_empty {
+          self.enqueue_eval_pkg(String.new(), mp, true, Vec.new(), true)
+        }
+      })
+    } else {
+      self.enqueue_discover_dir(String.new())
+    }
+  }
+
+  /// Seed initial streaming discovery queues from CLI `raw_specs`.
+  @[allow(loop_clone)]
+  fn seed_specs(
+    mut self,
+    doc_env: DocEnv,
+    mut st: BzlServerState,
+    own raw_specs: Vec<String>,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    let cur_pkg = bzl_rel_pkg_from_cwd(self.ws_root, self.cwd)
+    let eff_specs = if not raw_specs.is_empty {
+      raw_specs
+    } else {
+      Vec.with_capacity(1).push(".".to_string())
+    }
+    for sp in eff_specs {
+      match bzl_parse_target_spec(sp, cur_pkg)? {
+        SpecAllWorkspace => self.seed_all_workspace()
+        SpecSubtree(base_rel) => {
+          if base_rel.is_empty {
+            self.seed_all_workspace()
+          } else {
+            let sub_full = bzl_join_path(self.ws_root, base_rel)
+            let dir_ok = match Sandbox.stat(sub_full.as_bytes) {
+              Some(st) => st.is_dir
+              None => false
+            }
+            if not dir_ok {
+              return Err(String {
+                bytes: format(f"no directory '{base_rel}' for target spec '{sp}'"),
+              })
+            }
+            self.enqueue_discover_dir(base_rel)
+          }
+        }
+        SpecCurrentDir(cp) => {
+          if cp.is_empty {
+            let root_bf = bzl_join_str(self.ws_root, "build.gl")
+            var has_root_targets = false
+            if bzl_is_build_manifest(root_bf) {
+              let ridx = bzl_ensure_pkg_loaded(
+                doc_env,
+                &st.doc_cache,
+                self.ws_root,
+                self.ws_cfg,
+                &st.pkg_cache,
+                String.new(),
+                String.new(),
+                self.os_code,
+                self.arch_code,
+                self.mode_code,
+                self.flag_keys,
+                self.flag_vals,
+              )?
+              has_root_targets = not st.pkg_cache[ridx].targets.is_empty
+            }
+            if has_root_targets {
+              self.enqueue_eval_pkg(String.new(), String.new(), true, Vec.new(), true)
+            } else {
+              self.seed_all_workspace()
+            }
+          } else {
+            self.enqueue_eval_pkg(String.new(), cp, true, Vec.new(), true)
+          }
+        }
+        SpecPkgAll(repo_part, pkg_part) => {
+          self.enqueue_eval_pkg(repo_part, pkg_part, true, Vec.new(), true)
+        }
+        SpecLabel(lbl) => {
+          self.enqueue_eval_pkg(lbl.repo, lbl.pkg, false, Vec.with_capacity(1).push(lbl.name), true)
+        }
+        SpecBare(raw_s, is_rel_path, rel_pkg) => {
+          if is_rel_path {
+            let cand_dir = if rel_pkg.is_empty {
+              self.ws_root.clone()
+            } else {
+              bzl_join_path(self.ws_root, rel_pkg)
+            }
+            if not bzl_is_build_manifest(bzl_join_str(cand_dir, "build.gl")) {
+              return Err(String { bytes: format(f"no package at '{raw_s}' (missing build.gl)") })
+            }
+            self.enqueue_eval_pkg(String.new(), rel_pkg, true, Vec.new(), true)
+          } else {
+            self.seed_bare_spec(doc_env, &st, cur_pkg, raw_s)?
+          }
+        }
+      }
+    }
+    Ok()
+  }
+
+  fn seed_bare_spec(
+    mut self,
+    doc_env: DocEnv,
+    mut st: BzlServerState,
+    cur_pkg: String,
+    sp: String,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    let cur_dir = if cur_pkg.is_empty {
+      self.ws_root.clone()
+    } else {
+      bzl_join_path(self.ws_root, cur_pkg)
+    }
+    if bzl_is_build_manifest(bzl_join_str(cur_dir, "build.gl")) {
+      let cpidx = bzl_ensure_pkg_loaded(
+        doc_env,
+        &st.doc_cache,
+        self.ws_root,
+        self.ws_cfg,
+        &st.pkg_cache,
+        String.new(),
+        cur_pkg,
+        self.os_code,
+        self.arch_code,
+        self.mode_code,
+        self.flag_keys,
+        self.flag_vals,
+      )?
+      if st.pkg_cache[cpidx].targets.any(t => t.label.name.eq(sp)) {
+        self.enqueue_eval_pkg(
+          String.new(),
+          cur_pkg.clone(),
+          false,
+          Vec.with_capacity(1).push(sp.clone()),
+          true,
+        )
+        return Ok()
+      }
+    }
+    let p_clean = bzl_trim_slashes(sp.as_bytes)
+    let cand_dir = if p_clean.is_empty {
+      self.ws_root.clone()
+    } else {
+      bzl_join_path(self.ws_root, p_clean)
+    }
+    if bzl_is_build_manifest(bzl_join_str(cand_dir, "build.gl")) {
+      self.enqueue_eval_pkg(String.new(), p_clean, true, Vec.new(), true)
+      return Ok()
+    }
+    let ws_pkgs = bzl_collect_workspace_pkgs(self.ws_root, self.ws_cfg)
+    var hits: Vec<BzlLabel> = Vec.new()
+    for wp in ws_pkgs {
+      let wpidx = bzl_ensure_pkg_loaded(
+        doc_env,
+        &st.doc_cache,
+        self.ws_root,
+        self.ws_cfg,
+        &st.pkg_cache,
+        String.new(),
+        wp,
+        self.os_code,
+        self.arch_code,
+        self.mode_code,
+        self.flag_keys,
+        self.flag_vals,
+      )?
+      @[allow(loop_clone)]
+      for tgt in st.pkg_cache[wpidx].targets {
+        if tgt.label.name.eq(sp) { hits.push(tgt.label.clone()) }
+      }
+    }
+    if hits.len == 1 {
+      self.enqueue_eval_pkg(
+        hits[0].repo.clone(),
+        hits[0].pkg.clone(),
+        false,
+        Vec.with_capacity(1).push(hits[0].name.clone()),
+        true,
+      )
+      Ok()
+    } else if hits.len > 1 {
+      Err(format_ambiguous_target_err("target", sp, hits))
+    } else {
+      Err(String { bytes: format(f"no target or package named '{sp}' found in workspace") })
+    }
+  }
+
+  /// Evaluate ONE queued `build.gl` package, registering requested/referenced targets.
+  @[allow(loop_clone)]
+  fn step_eval_one_pkg(
+    mut self,
+    doc_env: DocEnv,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+  ) -> Result<bool, String> ! {IO, Alloc} {
+    if self.eval_head >= self.eval_queue.len {
+      return Ok(false)
+    }
+    let req = self.eval_queue[self.eval_head]
+    self.eval_head = self.eval_head + 1
+    let pkey = pkg_key_str_s(req.repo, req.pkg)
+    let pidx = match self.loaded_pkgs.get(pkey) {
+      Some(pi) => pi as% usize
+      None => {
+        let loaded_i = bzl_ensure_pkg_loaded(
+          doc_env,
+          &st.doc_cache,
+          self.ws_root,
+          self.ws_cfg,
+          &st.pkg_cache,
+          req.repo,
+          req.pkg,
+          self.os_code,
+          self.arch_code,
+          self.mode_code,
+          self.flag_keys,
+          self.flag_vals,
+        )?
+        let _ = self.loaded_pkgs.insert(pkey, loaded_i)
+        self.all_deps_decl = bzl_merge_workspace_deps(
+          self.all_deps_decl,
+          st.pkg_cache[loaded_i].deps_decl,
+          st.pkg_cache[loaded_i].build_file_path,
+        )?
+        loaded_i
+      }
+    }
+    if pidx >= st.pkg_cache.len {
+      return Ok(true)
+    }
+    let pkg = st.pkg_cache[pidx]
+    if req.request_all {
+      @[allow(loop_clone)]
+      for tgt in pkg.targets {
+        let (tidx, need_bf) = self.register_target(tgt.clone(), req.mark_requested)
+        if need_bf {
+          self.backfill_requested_target(&st, &ws, tidx)?
+        }
+      }
+      return Ok(true)
+    }
+    for wn in req.wanted_names {
+      var found: BzlTarget? = None
+      @[allow(loop_clone)]
+      for cand in pkg.targets {
+        if cand.label.name.eq(wn) {
+          found = Some(cand.clone())
+        }
+      }
+      let Some(tgt) = found else {
+        let lbl_s = BzlLabel.new(req.repo.clone(), req.pkg.clone(), wn.clone()).format
+        return Err(String { bytes: format(f"no such target '{lbl_s}' in '{pkg.build_file_path}'") })
+      }
+      let (tidx, need_bf) = self.register_target(tgt, req.mark_requested)
+      if need_bf {
+        self.backfill_requested_target(&st, &ws, tidx)?
+      }
+    }
+    Ok(true)
+  }
+
+  /// Inspect ONE queued directory (`DiscoverDir`) and enqueue its `build.gl` and immediate child
+  /// dirs.
+  fn step_discover_one_dir(mut self) -> bool ! {IO, Alloc} {
+    if self.discover_head >= self.discover_queue.len {
+      return false
+    }
+    let rel_d = self.discover_queue[self.discover_head].clone()
+    self.discover_head = self.discover_head + 1
+    let (has_bf, children) = bzl_discover_dir_step(self.ws_root, rel_d)
+    if has_bf {
+      self.enqueue_eval_pkg(String.new(), rel_d, true, Vec.new(), true)
+    }
+    children.for_each(ch => self.enqueue_discover_dir(ch.clone()))
+    true
+  }
+
+  fn resolve_one_ref_for_target(
+    mut self,
+    doc_env: DocEnv,
+    mut st: BzlServerState,
+    cur_t: BzlTarget,
+    ref_s: String,
+    mvs_deps: Vec<BzlDepDecl>,
+    mut remaining: Vec<usize>,
+    mut dep_labels: Vec<BzlLabel>,
+  ) -> Result<bool, String> ! {IO, Alloc} {
+    let cls = bzl_classify_dep_ref(ref_s)?
+    match cls {
+      DepRefSibling(snm) => {
+        let dl = BzlLabel.new(cur_t.label.repo.clone(), cur_t.label.pkg.clone(), snm)
+        if not self.target_idx_map.contains(dl.format) {
+          self.enqueue_eval_pkg(
+            dl.repo.clone(),
+            dl.pkg.clone(),
+            false,
+            Vec.with_capacity(1).push(dl.name.clone()),
+            false,
+          )
+          return Ok(false)
+        }
+        dep_labels.push(dl)
+        Ok(true)
+      }
+      DepRefExplicitLabel(raw_l) => {
+        let dl = BzlLabel.parse(raw_l, cur_t.label.repo, cur_t.label.pkg)?
+        if not self.target_idx_map.contains(dl.format) {
+          self.enqueue_eval_pkg(
+            dl.repo.clone(),
+            dl.pkg.clone(),
+            false,
+            Vec.with_capacity(1).push(dl.name.clone()),
+            false,
+          )
+          return Ok(false)
+        }
+        dep_labels.push(dl)
+        Ok(true)
+      }
+      DepRefWorkspacePkg(wpkg) => {
+        let wp_clean = bzl_trim_slashes(wpkg.as_bytes)
+        let pkey = pkg_key_str_s(String.new(), wp_clean)
+        match self.loaded_pkgs.get(pkey) {
+          None => {
+            self.enqueue_eval_pkg(String.new(), wp_clean, false, Vec.new(), false)
+            Ok(false)
+          }
+          Some(pidx_u) => {
+            let wpidx = pidx_u as% usize
+            if wpidx >= st.pkg_cache.len {
+              return Ok(false)
+            }
+            let dnm = bzl_pick_pkg_default_target_name(st.pkg_cache[wpidx], wp_clean)?
+            let dl = BzlLabel.new(String.new(), wp_clean, dnm)
+            if not self.target_idx_map.contains(dl.format) {
+              self.enqueue_eval_pkg(
+                dl.repo.clone(),
+                dl.pkg.clone(),
+                false,
+                Vec.with_capacity(1).push(dl.name.clone()),
+                false,
+              )
+              return Ok(false)
+            }
+            dep_labels.push(dl)
+            Ok(true)
+          }
+        }
+      }
+      DepRefAlias(_) | DepRefInlinePkgVer(_, _) | DepRefInlineGit(_, _) => {
+        let dl = bzl_resolve_one_dep_ref(
+          doc_env,
+          &st.doc_cache,
+          self.ws_root,
+          self.ws_cfg,
+          &st.pkg_cache,
+          cur_t,
+          ref_s,
+          mvs_deps,
+          self.os_code,
+          self.arch_code,
+          self.mode_code,
+          self.flag_keys,
+          self.flag_vals,
+          &self.resolved_deps,
+          &self.graph_targets,
+          &self.target_idx_map,
+        )?
+        let want_n = self.graph_targets.len
+        var cur_n = self.target_states.len
+        if cur_n < want_n {
+          while cur_n < want_n
+              invariant hcn: cur_n <= want_n and want_n == self.graph_targets.len
+              decreases want_n - cur_n {
+            let nlbl = self.graph_targets[cur_n].label.format
+            self.target_outs.push(Vec.new())
+            self.target_staged_srcs.push(Vec.new())
+            self.target_rmeta_maps.push(IndexMap.new())
+            self.target_obj_maps.push(IndexMap.new())
+            self
+              .target_states
+              .push(SkyTargetState {
+                label_str: nlbl,
+                rmeta_rdep_targets: Vec.new(),
+                full_rdep_targets: Vec.new(),
+                scc_rmeta_nids: Vec.new(),
+                scc_compile_nids: Vec.new(),
+                scc_prove_nids: Vec.new(),
+                ..
+              })
+            remaining.push(cur_n)
+            cur_n = cur_n + 1
+          }
+          var ffi_pkgs: Vec<String> = Vec.new()
+          var ffi_syms: Vec<Vec<String>> = Vec.new()
+          self
+            .graph_targets
+            .for_each(gt => {
+              if gt.label.is_ext {
+                if let TargetSpec.GodelLib(_, _, ext_mangled, _, c_syms, _) = gt.spec {
+                  ffi_pkgs.push(ext_mangled.clone())
+                  ffi_syms.push(c_syms.clone())
+                }
+              }
+            })
+          bzl_check_ffi_symbol_uniqueness(ffi_pkgs, ffi_syms)?
+        }
+        if not self.target_idx_map.contains(dl.format) {
+          self.enqueue_eval_pkg(
+            dl.repo.clone(),
+            dl.pkg.clone(),
+            false,
+            Vec.with_capacity(1).push(dl.name.clone()),
+            false,
+          )
+          return Ok(false)
+        }
+        dep_labels.push(dl)
+        Ok(true)
+      }
+    }
+  }
+
+  /// Try to resolve dependency edges for pending targets; enqueue missing dep packages and
+  /// immediately activate any target whose `unfinished_target_deps == 0`.
+  @[allow(loop_clone)]
+  fn step_resolve_targets(
+    mut self,
+    doc_env: DocEnv,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+  ) -> Result<bool, String> ! {IO, Alloc} {
+    if self.pending_resolve.is_empty {
+      return Ok(false)
+    }
+    var remaining: Vec<usize> = Vec.new()
+    var progressed = false
+    let mvs_deps = bzl_mvs_unify_versions(self.all_deps_decl)
+    let pend = self.pending_resolve.clone()
+    for pi in 0..pend.len {
+      let tidx = pend[pi]
+      if tidx < self.graph_targets.len and tidx < self.target_states.len {
+        let cur_t = self.graph_targets[tidx].clone()
+        let refs = cur_t.collect_ref_strings
+        var all_deps_present = true
+        var dep_labels: Vec<BzlLabel> = Vec.with_capacity(refs.len)
+        for ri in 0..refs.len {
+          if not self.resolve_one_ref_for_target(
+            doc_env,
+            &st,
+            cur_t,
+            refs[ri],
+            mvs_deps,
+            &remaining,
+            &dep_labels,
+          )? {
+            all_deps_present = false
+          }
+        }
+        if not all_deps_present {
+          remaining.push(tidx)
+        } else {
+          progressed = true
+          let allow_rmeta = target_can_pipeline_rmeta_prelim(self.scc_enabled, self.opts, cur_t)
+          var deps_idx: Vec<usize> = Vec.new()
+          var unfin: usize = 0
+          for dep_label in dep_labels {
+            let dkey = dep_label.format
+            if let Some(raw_i) = self.target_idx_map.get(dkey) {
+              let didx = raw_i as% usize
+              if didx < self.graph_targets.len and didx < self.target_states.len {
+                self.graph_targets[didx]
+                  .vis
+                  .check_access(cur_t.label, self.graph_targets[didx].label)?
+                if not deps_idx.any(x => x == didx) {
+                  deps_idx.push(didx)
+                  if sky_subscribe_target_dep(&self.target_states, didx, tidx, allow_rmeta) {
+                    unfin = unfin +% 1
+                  }
+                }
+              }
+            }
+          }
+          if tidx < self.graph_targets.len and tidx < self.target_states.len {
+            self.graph_targets[tidx] = { ...cur_t, dep_indices: deps_idx }
+            self.target_states[tidx].unfinished_target_deps = unfin
+            self.target_states[tidx].phase = SkyTargetPhase.WaitingOnDeps
+            if unfin == 0 { self.ready_targets.push(tidx) }
+          }
+        }
+      }
+    }
+    self.pending_resolve = remaining
+    Ok(progressed)
+  }
+
+  /// Activate a target whose `unfinished_target_deps == 0`, enqueueing its SCC or monolithic
+  /// actions immediately.
+  fn activate_target(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+    tidx: usize,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    if tidx >= self.graph_targets.len or tidx >= self.target_states.len {
+      return Ok()
+    }
+    if not self.target_states[tidx].phase is SkyTargetPhase.WaitingOnDeps {
+      return Ok()
+    }
+    let t = self.graph_targets[tidx]
+    let g_snap = self.snapshot_graph
+    let target_eff_lto =
+      self.opts.lto_mode.resolve(self.opts.release_mode, bzl_target_wants_full_lto(t))
+    let use_scc = self.scc_enabled and
+      (self.opts.prove_only or self.opts.check_only or not target_eff_lto is LtoMode.Full) and
+        is_godel_target_kind(t.kind) and
+          not target_needs_monolithic_godel(g_snap, tidx, self.target_outs)
+    if use_scc {
+      self.activate_scc_target(&st, &ws, g_snap, tidx)
+    } else {
+      let dep_adj = self.graph_targets.map(gt => gt.dep_indices.clone()).to_vec()
+      var dep_idxs = sky_collect_transitive_deps_adj(dep_adj, tidx)
+      for d0 in t.dep_indices { bzl_push_usize_uniq(&dep_idxs, d0) }
+      let wait_full = sky_subscribe_full_dep_closure(&self.target_states, dep_idxs, tidx)
+      if wait_full > 0 {
+        if tidx < self.target_states.len {
+          self.target_states[tidx].unfinished_target_deps = wait_full
+        }
+        return Ok()
+      }
+      self.activate_monolithic_target(&st, &ws, g_snap, tidx)
+    }
+  }
+
+  fn activate_monolithic_target(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+    g_snap: BzlGraph,
+    tidx: usize,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    if tidx >= self.target_states.len {
+      return Ok()
+    }
+    let mono_triple = self.opts.target_triple.to_string()
+    let (act_opt, direct_outs) = lower_target_build(
+      &st,
+      self.cas_root,
+      g_snap,
+      tidx,
+      self.target_outs,
+      &self.target_staged_srcs,
+      self.salt,
+      self.opts.release_mode,
+      mono_triple,
+    )?
+    match act_opt {
+      None => {
+        if tidx < self.target_outs.len {
+          self.target_outs[tidx] = direct_outs
+        }
+        self.target_states[tidx].phase = SkyTargetPhase.Done
+        self.notify_done_rdeps_once(tidx)
+        Ok()
+      }
+      Some(act) => {
+        self.target_states[tidx].phase = SkyTargetPhase.Active
+        let is_top = self.target_states[tidx].is_requested
+        let want_dl = self.opts.remote_dl_mode.want_download(is_top)
+        let lbl_s = self.target_states[tidx].label_str.clone()
+        let dkey = String { bytes: format(f"mono|{lbl_s}") }
+        let (nid, created, _) = self
+          .dag
+          .ensure_node(dkey, SkyNodeKind.Monolithic, lbl_s.clone(), lbl_s, 0, tidx, 0, want_dl)
+        if nid < self.dag.nodes.len {
+          self.dag.nodes[nid].spec = Some(act)
+        }
+        if created { ws.prog_add_discovered(1) }
+        self.target_states[tidx].mono_nid = Some(nid)
+        self.target_states[tidx].rem_subtargets = 1
+        self.dag.enqueue_if_ready(nid)
+        Ok()
+      }
+    }
+  }
+
+  fn seed_stores_from_prep(mut self, prep: BzlSccTargetPrep) ! Alloc {
+    sky_seed_canonical_store(&self.rmeta_store, prep.pre_rmetas)
+    sky_seed_canonical_store(&self.obj_store, prep.pre_objs)
+    sky_seed_canonical_store(&self.prove_store, prep.pre_proves)
+  }
+
+  fn wire_one_scc_nodes(
+    mut self,
+    prep: BzlSccTargetPrep,
+    sc: BzlModScc,
+    tidx: usize,
+    sid: usize,
+    rel_tag: str,
+    lto_tag: u8,
+    triple_s: String,
+    want_dl_inter: bool,
+    want_compile: bool,
+    want_prove: bool,
+    dep_claimed_objs: IndexSet<String>,
+    mut rmeta_nids: Vec<usize?>,
+    mut compile_nids: Vec<usize?>,
+    mut prove_nids: Vec<usize?>,
+    mut added_subtargets: usize,
+    mut newly_created_nodes: usize,
+  ) ! Alloc
+    ensures hts: self.target_states.len == old(self.target_states.len)
+  {
+    var rm_nid_opt: usize? = None
+    if not prep.pre_rmetas.contains(sc.rmeta_rel) and not self.rmeta_store.contains(sc.rmeta_rel) {
+      let rm_key = String { bytes: format(f"rmeta|{sc.scc_key}|{rel_tag}|{lto_tag}|{triple_s}") }
+      let (rnid, created, done_now) = self
+        .dag
+        .ensure_node(
+          rm_key,
+          SkyNodeKind.EmitRmeta,
+          sc.short_name.clone(),
+          sc.display_path.clone(),
+          sc.fn_count,
+          tidx,
+          sid,
+          want_dl_inter,
+        )
+      if sid < rmeta_nids.len {
+        rmeta_nids[sid] = Some(rnid)
+      }
+      rm_nid_opt = Some(rnid)
+      if created {
+        newly_created_nodes = newly_created_nodes +% 1
+        sc
+          .direct_deps
+          .for_each(dep_sid => {
+            if dep_sid < rmeta_nids.len {
+              if let Some(dep_rnid) = rmeta_nids[dep_sid] { self.dag.add_dep_edge(dep_rnid, rnid) }
+            }
+          })
+        self.dag.enqueue_if_ready(rnid)
+      }
+      if not done_now {
+        added_subtargets = added_subtargets +% 1
+      }
+    }
+    var pr_nid_opt: usize? = None
+    if want_prove and
+      not sc.is_std_only and
+        not prep.pre_proves.contains(sc.prove_rel) and not self.prove_store.contains(sc.prove_rel) {
+      let pr_key = String { bytes: format(f"prove|{sc.scc_key}|{self.opts.slow_vc_ms}") }
+      let (pnid, created, done_now) = self
+        .dag
+        .ensure_node(
+          pr_key,
+          SkyNodeKind.ProveScc,
+          sc.short_name.clone(),
+          sc.display_path.clone(),
+          sc.fn_count,
+          tidx,
+          sid,
+          want_dl_inter,
+        )
+      if sid < prove_nids.len {
+        prove_nids[sid] = Some(pnid)
+      }
+      pr_nid_opt = Some(pnid)
+      if created {
+        newly_created_nodes = newly_created_nodes +% 1
+        if let Some(rnid) = rm_nid_opt { self.dag.add_dep_edge(rnid, pnid) }
+        self.dag.enqueue_if_ready(pnid)
+      }
+      if not done_now {
+        added_subtargets = added_subtargets +% 1
+      }
+    }
+    if want_compile and
+      not prep.pre_objs.contains(sc.obj_rel) and
+        not self.obj_store.contains(sc.obj_rel) and not dep_claimed_objs.contains(sc.obj_rel) {
+      let cp_key = String { bytes: format(f"compile|{sc.obj_rel}") }
+      let (cnid, created, done_now) = self
+        .dag
+        .ensure_node(
+          cp_key,
+          SkyNodeKind.CompileScc,
+          sc.short_name.clone(),
+          sc.display_path.clone(),
+          sc.fn_count,
+          tidx,
+          sid,
+          want_dl_inter,
+        )
+      if sid < compile_nids.len {
+        compile_nids[sid] = Some(cnid)
+      }
+      if created {
+        newly_created_nodes = newly_created_nodes +% 1
+        if let Some(rnid) = rm_nid_opt { self.dag.add_dep_edge(rnid, cnid) }
+        if let Some(pnid) = pr_nid_opt { self.dag.add_dep_edge(pnid, cnid) }
+        self.dag.enqueue_if_ready(cnid)
+      }
+      if not done_now {
+        added_subtargets = added_subtargets +% 1
+      }
+    }
+  }
+
+  fn collect_transitive_dep_targets(self, g_snap: BzlGraph, tidx: usize) -> Vec<usize> ! Alloc {
+    let dep_adj = g_snap.targets.as_slice.map(t => t.dep_indices.clone()).to_vec()
+    sky_collect_transitive_deps_adj(dep_adj, tidx)
+  }
+
+  fn collect_dep_batch_maps(
+    self,
+    g_snap: BzlGraph,
+    tidx: usize,
+    mut pre_rm: IndexMap<String, BzlOutArtifact>,
+    mut pre_ob: IndexMap<String, BzlOutArtifact>,
+  ) ! Alloc {
+    let tgts = g_snap.targets.as_slice
+    let n = tgts.len
+    if tidx >= n {
+      return ()
+    }
+    var visited: Vec<u8> = Vec.filled(n, 0)
+    var stack: Vec<usize> = Vec.with_capacity(n)
+    visited[tidx] = 1
+    tgts[tidx]
+      .dep_indices
+      .for_each(d => {
+        if d < n and visited[d] == 0 {
+          visited[d] = 1
+          if stack.len < n { stack.push(d) }
+        }
+      })
+    var fuel: usize = n
+    while stack.len > 0 and fuel > 0
+        decreases fuel {
+      fuel = fuel - 1
+      let Some(cur) = stack.pop else {
+        break
+      }
+      if cur < self.target_rmeta_maps.len {
+        let rm_m = self.target_rmeta_maps[cur]
+        for ki in 0..rm_m.keys.len {
+          if ki < rm_m.vals.len {
+            sky_insert_canonical_artifact(&pre_rm, rm_m.keys[ki], rm_m.vals[ki])
+          }
+        }
+      }
+      if cur < self.target_obj_maps.len {
+        let ob_m = self.target_obj_maps[cur]
+        for ki in 0..ob_m.keys.len {
+          if ki < ob_m.vals.len {
+            sky_insert_canonical_artifact(&pre_ob, ob_m.keys[ki], ob_m.vals[ki])
+          }
+        }
+      }
+      if cur < n {
+        tgts[cur]
+          .dep_indices
+          .for_each(nxt => {
+            if nxt < n and visited[nxt] == 0 {
+              visited[nxt] = 1
+              if stack.len < n { stack.push(nxt) }
+            }
+          })
+      }
+    }
+  }
+
+  fn ensure_batch_node(
+    mut self,
+    own key: String,
+    kind: SkyNodeKind,
+    own short_name: String,
+    own lbl_s: String,
+    total_unbuilt_fns: usize,
+    tidx: usize,
+    want_dl_inter: bool,
+    unbuilt_all: Vec<usize>,
+    own b_rmeta: String,
+    own b_obj: String,
+    mut added_subtargets: usize,
+    mut newly_created_nodes: usize,
+  ) -> usize ! Alloc
+    ensures hts: self.target_states.len == old(self.target_states.len)
+  {
+    let (nid, created, done_now) =
+      self.dag.ensure_node(key, kind, short_name, lbl_s, total_unbuilt_fns, tidx, 0, want_dl_inter)
+    if nid < self.dag.nodes.len and created {
+      self.dag.nodes[nid].batch_sids = unbuilt_all.clone()
+      self.dag.nodes[nid].batch_rmeta_rel = b_rmeta
+      self.dag.nodes[nid].batch_obj_rel = b_obj
+    }
+    if created {
+      newly_created_nodes = newly_created_nodes +% 1
+      self.dag.enqueue_if_ready(nid)
+    }
+    if not done_now {
+      added_subtargets = added_subtargets +% 1
+    }
+    nid
+  }
+
+  fn wire_batched_target_nodes(
+    mut self,
+    t: BzlTarget,
+    own lbl_s: String,
+    tidx: usize,
+    rel_tag: str,
+    lto_tag: u8,
+    target_triple: String,
+    want_dl_inter: bool,
+    unbuilt_all: Vec<usize>,
+    total_unbuilt_fns: usize,
+    mut rmeta_nids: Vec<usize?>,
+    mut compile_nids: Vec<usize?>,
+    mut added_subtargets: usize,
+    mut newly_created_nodes: usize,
+  ) -> (usize?, usize?) ! Alloc
+    ensures hts: self.target_states.len == old(self.target_states.len)
+  {
+    let san_lbl = bzl_sanitize_ident_seg(lbl_s.as_bytes)
+    let b_rmeta = if t.kind is TargetKind.GodelLib {
+      String { bytes: format(f"out/__lib/{san_lbl}.{rel_tag}_{lto_tag}.grmeta") }
+    } else {
+      String.new()
+    }
+    let b_obj =
+      String { bytes: format(f"out/__lib/{san_lbl}.{rel_tag}_{lto_tag}_{target_triple}.o") }
+    let split_rmeta = t.kind is TargetKind.GodelLib and
+      not b_rmeta.is_empty and (unbuilt_all.len >= 3 or total_unbuilt_fns >= 128)
+    if split_rmeta {
+      let rm_key =
+        String { bytes: format(f"rmeta_batch|{lbl_s}|{rel_tag}|{lto_tag}|{target_triple}") }
+      let rm_nid = self.ensure_batch_node(
+        rm_key,
+        SkyNodeKind.EmitRmetaBatch,
+        t.label.name.clone(),
+        lbl_s.clone(),
+        total_unbuilt_fns,
+        tidx,
+        want_dl_inter,
+        unbuilt_all,
+        b_rmeta,
+        String.new(),
+        &added_subtargets,
+        &newly_created_nodes,
+      )
+      let cp_key =
+        String { bytes: format(f"obj_batch|{lbl_s}|{rel_tag}|{lto_tag}|{target_triple}") }
+      let cp_nid = self.ensure_batch_node(
+        cp_key,
+        SkyNodeKind.CompileBatch,
+        t.label.name.clone(),
+        lbl_s,
+        total_unbuilt_fns,
+        tidx,
+        want_dl_inter,
+        unbuilt_all,
+        String.new(),
+        b_obj,
+        &added_subtargets,
+        &newly_created_nodes,
+      )
+      for bsid in unbuilt_all {
+        if bsid < compile_nids.len {
+          compile_nids[bsid] = Some(cp_nid)
+        }
+        if bsid < rmeta_nids.len {
+          rmeta_nids[bsid] = Some(rm_nid)
+        }
+      }
+      return (Some(rm_nid), Some(cp_nid))
+    }
+    let b_key = String { bytes: format(f"batch|{lbl_s}|{rel_tag}|{lto_tag}|{target_triple}") }
+    let bnid = self.ensure_batch_node(
+      b_key,
+      SkyNodeKind.CompileBatch,
+      t.label.name.clone(),
+      lbl_s,
+      total_unbuilt_fns,
+      tidx,
+      want_dl_inter,
+      unbuilt_all,
+      b_rmeta,
+      b_obj,
+      &added_subtargets,
+      &newly_created_nodes,
+    )
+    for bsid in unbuilt_all {
+      if bsid < compile_nids.len {
+        compile_nids[bsid] = Some(bnid)
+      }
+      if bsid < rmeta_nids.len and t.kind is TargetKind.GodelLib {
+        rmeta_nids[bsid] = Some(bnid)
+      }
+    }
+    if t.kind is TargetKind.GodelLib { (Some(bnid), Some(bnid)) } else { (None, None) }
+  }
+
+  fn activate_scc_target(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+    g_snap: BzlGraph,
+    tidx: usize,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    if tidx >= g_snap.targets.as_slice.len {
+      return Ok()
+    }
+    let prep0 = prepare_godel_target_scc_graph(
+      &st,
+      self.cas_root,
+      g_snap,
+      tidx,
+      self.target_outs,
+      &self.target_staged_srcs,
+      self.tc_sysroot_inputs,
+      self.salt,
+      self.scc_enabled,
+      self.opts,
+    )?
+    var pre_rm = prep0.pre_rmetas
+    var pre_ob = prep0.pre_objs
+    self.collect_dep_batch_maps(g_snap, tidx, &pre_rm, &pre_ob)
+    let prep = BzlSccTargetPrep {
+      scc_g: prep0.scc_g,
+      out_base: prep0.out_base,
+      target_triple: prep0.target_triple,
+      unchk: prep0.unchk,
+      prune_to_entry: prep0.prune_to_entry,
+      pre_rmetas: pre_rm,
+      pre_objs: pre_ob,
+      pre_proves: prep0.pre_proves,
+    }
+    self.seed_stores_from_prep(prep)
+    let scc_g = prep.scc_g
+    let sccs_sl = scc_g.sccs.as_slice
+    let ns = sccs_sl.len
+    if ns == 0 {
+      if tidx < self.target_states.len {
+        self.target_states[tidx].phase = SkyTargetPhase.Done
+      }
+      self.notify_done_rdeps_once(tidx)
+      return Ok()
+    }
+    if tidx >= self.graph_targets.len or tidx >= self.target_states.len {
+      return Ok()
+    }
+    let t = self.graph_targets[tidx]
+    let is_top = self.target_states[tidx].is_requested
+    let want_dl_inter = self.opts.remote_dl_mode.want_download(false)
+    let want_dl_top = self.opts.remote_dl_mode.want_download(is_top)
+    let lbl_s_outer = self.target_states[tidx].label_str.clone()
+    let is_std_pkg = t.label.repo.is_empty and t.label.pkg.eq_str("std")
+    let want_prove = self.opts.prove_only and (is_top or not is_std_pkg) or
+      not self.opts.prove_only and
+        not self.opts.check_only and self.opts.release_mode and t.is_proved
+    let want_compile = not self.opts.prove_only and not self.opts.check_only
+    let want_link = want_compile and prep.prune_to_entry
+    let eff_lto = self.opts.lto_mode.resolve(self.opts.release_mode, false)
+    let rel_tag = if self.opts.release_mode { "rel" } else { "dbg" }
+    let lto_tag = eff_lto.to_wire_u8
+    let use_batched_target = want_compile and
+      not want_prove and
+        (self.scc_caps & SCC_CAP_COMBINED_RMETA) != 0 and not self.opts.scc_mode is SccMode.ForceOn
+    let dep_tidxs = self.collect_transitive_dep_targets(g_snap, tidx)
+    var dep_claimed_objs: IndexSet<String> = IndexSet.new()
+    var own_claimed: IndexSet<String> = IndexSet.new()
+    for di in dep_tidxs {
+      if di < self.target_states.len {
+        let dc = self.target_states[di].claimed_obj_rels
+        for oi in 0..dc.keys.len {
+          @[allow(loop_clone)]
+          let _ = dep_claimed_objs.insert(dc.keys[oi].clone())
+          @[allow(loop_clone)]
+          let _ = own_claimed.insert(dc.keys[oi].clone())
+        }
+      }
+    }
+    var rmeta_nids: Vec<usize?> = Vec.filled(ns, None)
+    var compile_nids: Vec<usize?> = Vec.filled(ns, None)
+    var prove_nids: Vec<usize?> = Vec.filled(ns, None)
+    var batch_rm_opt: usize? = None
+    var batch_cp_opt: usize? = None
+    var added_subtargets: usize = 0
+    var newly_created_nodes: usize = 0
+    if use_batched_target {
+      var unbuilt_all: Vec<usize> = Vec.new()
+      var total_unbuilt_fns: usize = 0
+      for sid in 0..ns {
+        let sc = sccs_sl[sid]
+        if not prep.pre_objs.contains(sc.obj_rel) and not dep_claimed_objs.contains(sc.obj_rel) {
+          unbuilt_all.push(sid)
+          total_unbuilt_fns = total_unbuilt_fns +% sc.fn_count
+          @[allow(loop_clone)]
+          let _ = own_claimed.insert(sc.obj_rel.clone())
+        }
+      }
+      if not unbuilt_all.is_empty {
+        let (brm, bcp) = self.wire_batched_target_nodes(
+          t,
+          lbl_s_outer.clone(),
+          tidx,
+          rel_tag,
+          lto_tag,
+          prep.target_triple.clone(),
+          want_dl_inter,
+          unbuilt_all,
+          total_unbuilt_fns,
+          &rmeta_nids,
+          &compile_nids,
+          &added_subtargets,
+          &newly_created_nodes,
+        )
+        batch_rm_opt = brm
+        batch_cp_opt = bcp
+      }
+    } else {
+      for sid in 0..ns
+          invariant hts: tidx < self.target_states.len {
+        self.wire_one_scc_nodes(
+          prep,
+          sccs_sl[sid],
+          tidx,
+          sid,
+          rel_tag,
+          lto_tag,
+          prep.target_triple,
+          want_dl_inter,
+          want_compile,
+          want_prove,
+          dep_claimed_objs,
+          &rmeta_nids,
+          &compile_nids,
+          &prove_nids,
+          &added_subtargets,
+          &newly_created_nodes,
+        )
+      }
+    }
+    var link_nid_opt: usize? = None
+    if want_link {
+      let lbl_s = lbl_s_outer.clone()
+      let lk_key = String { bytes: format(f"link|{lbl_s}") }
+      let (lnid, created, done_now) = self
+        .dag
+        .ensure_node(lk_key, SkyNodeKind.LinkObjs, lbl_s.clone(), lbl_s, 0, tidx, 0, want_dl_top)
+      link_nid_opt = Some(lnid)
+      if created {
+        newly_created_nodes = newly_created_nodes +% 1
+        compile_nids.for_each(cn_opt => {
+          if let Some(cnid) = cn_opt { self.dag.add_dep_edge(cnid, lnid) }
+        })
+        dep_tidxs.for_each(dt => {
+          if dt < self.target_states.len {
+            if let Some(dep_cp) = self.target_states[dt].batch_compile_nid {
+              self.dag.add_dep_edge(dep_cp, lnid)
+            }
+          }
+        })
+        self.dag.enqueue_if_ready(lnid)
+      }
+      if not done_now {
+        added_subtargets = added_subtargets +% 1
+      }
+    }
+    self.target_states[tidx].scc_prep = Some(prep)
+    self.target_states[tidx].scc_rmeta_nids = rmeta_nids
+    self.target_states[tidx].scc_compile_nids = compile_nids
+    self.target_states[tidx].scc_prove_nids = prove_nids
+    self.target_states[tidx].claimed_obj_rels = own_claimed
+    self.target_states[tidx].batch_rmeta_nid = batch_rm_opt
+    self.target_states[tidx].batch_compile_nid = batch_cp_opt
+    self.target_states[tidx].link_nid = link_nid_opt
+    self.target_states[tidx].rem_subtargets = added_subtargets
+    self.target_states[tidx].phase = SkyTargetPhase.Active
+    if newly_created_nodes > 0 { ws.prog_add_discovered(newly_created_nodes) }
+    if added_subtargets == 0 {
+      return self.finish_target(&st, &ws, tidx)
+    }
+    if let Some(rm_nid) = batch_rm_opt {
+      if rm_nid < self.dag.nodes.len and self.dag.nodes[rm_nid].state is SkyNodeState.Done {
+        self.notify_rmeta_rdeps_once(tidx)
+      }
+    }
+    Ok()
+  }
+
+  /// Lazily construct the `BzlActionSpec` for ready node `nid` once all its upstream artifacts
+  /// exist.
+  fn build_spec_for_link_node(
+    self,
+    tidx: usize,
+    prep: BzlSccTargetPrep,
+    eff_lto: LtoMode,
+  ) -> Result<BzlActionSpec, String> ! Alloc {
+    let scc_g = prep.scc_g
+    var live_rm: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+    var live_ob: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+    for ki in 0..prep.pre_objs.keys.len {
+      if ki < prep.pre_objs.vals.len {
+        sky_insert_canonical_artifact(&live_ob, prep.pre_objs.keys[ki], prep.pre_objs.vals[ki])
+      }
+    }
+    self.collect_dep_batch_maps(self.snapshot_graph, tidx, &live_rm, &live_ob)
+    let sccs_sl = scc_g.sccs.as_slice
+    let empty_ob: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+    var scc_objs: Vec<BzlOutArtifact?> = if tidx < self.target_states.len {
+      let own_ob = self.target_states[tidx].own_objs
+      sccs_sl
+        .map(sc => sky_resolve_scoped_artifact(sc.obj_rel, own_ob, live_ob, self.obj_store))
+        .to_vec
+    } else {
+      sccs_sl
+        .map(sc => sky_resolve_scoped_artifact(sc.obj_rel, live_ob, empty_ob, self.obj_store))
+        .to_vec
+    }
+    var extra_map: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+    live_ob
+      .keys
+      .for_each(k => {
+        let rb = k.as_bytes
+        var covered = false
+        if let Some(rest) = rb.strip_prefix("out/__scc/".as_bytes) {
+          if let Some(dot) = rest.index_of(b'.') {
+            if dot <= rest.len {
+              let stem = rest[0..dot]
+              covered = sccs_sl.any(sc => sc.scc_key.as_bytes.eq(stem))
+            }
+          }
+        }
+        if not covered {
+          let ob_opt = sky_resolve_scoped_artifact(k, live_ob, empty_ob, self.obj_store)
+          if let Some(ob) = ob_opt {
+            if not extra_map.contains(ob.rel_path) {
+              let _ = extra_map.insert(ob.rel_path.clone(), ob)
+            }
+          }
+        }
+      })
+    var ob_rels = extra_map.keys.clone()
+    ob_rels.sort()
+    ob_rels.for_each(rp => if let Some(ob) = extra_map.get_clone(rp) { scc_objs.push(Some(ob)) })
+    Ok(
+      build_scc_link_action(
+        scc_objs,
+        scc_g.entry_mod_name,
+        self.opts.release_mode,
+        eff_lto,
+        prep.target_triple,
+        prep.out_base,
+        self.salt,
+      ),
+    )
+  }
+
+  fn build_spec_for_ready_node(self, nid: usize) -> Result<BzlActionSpec, String> ! Alloc {
+    if nid >= self.dag.nodes.len {
+      return Err("internal error: sky node index out of bounds".to_string())
+    }
+    let node = self.dag.nodes[nid]
+    if let Some(existing) = node.spec {
+      return Ok(existing.clone())
+    }
+    let tidx = node.owner_tidx
+    if tidx >= self.target_states.len {
+      return Err("internal error: sky node owner target out of bounds".to_string())
+    }
+    let Some(prep) = self.target_states[tidx].scc_prep else {
+      return Err("internal error: missing scc_prep on sky node".to_string())
+    }
+    let scc_g = prep.scc_g
+    let sccs_sl = scc_g.sccs.as_slice
+    let ns = sccs_sl.len
+    let sid = node.scc_sid
+    let eff_lto = self.opts.lto_mode.resolve(self.opts.release_mode, false)
+    match node.kind {
+      SkyNodeKind.EmitRmeta | SkyNodeKind.CompileScc | SkyNodeKind.ProveScc => {
+        if sid >= ns {
+          return Err("internal error: scc sid out of bounds".to_string())
+        }
+        let empty_rm: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+        let scc_rmetas: Vec<BzlOutArtifact?> = sccs_sl
+          .map(sc => {
+            sky_resolve_scoped_artifact(sc.rmeta_rel, prep.pre_rmetas, empty_rm, self.rmeta_store)
+          })
+          .to_vec
+        match node.kind {
+          SkyNodeKind.EmitRmeta => {
+            Ok(
+              build_scc_emit_rmeta_action(
+                scc_g,
+                sid,
+                scc_rmetas,
+                self.opts.release_mode,
+                eff_lto,
+                prep.target_triple,
+                self.salt,
+              ),
+            )
+          }
+          SkyNodeKind.CompileScc => {
+            let want_prv = tidx < self.graph_targets.len and
+              self.opts.release_mode and
+                self.graph_targets[tidx].is_proved and not self.opts.check_only and not prep.unchk
+            let scc_proves: Vec<BzlOutArtifact?> = if want_prv {
+              sccs_sl
+                .map(sc => {
+                  if not sc.is_std_only { self.prove_store.get_clone(sc.prove_rel) } else { None }
+                })
+                .to_vec
+            } else {
+              Vec.new()
+            }
+            Ok(
+              build_scc_compile_action(
+                scc_g,
+                sid,
+                scc_rmetas,
+                scc_proves,
+                self.opts.release_mode,
+                prep.unchk,
+                prep.target_triple,
+                self.salt,
+              ),
+            )
+          }
+          _ => {
+            Ok(build_scc_prove_action(scc_g, sid, scc_rmetas, self.opts.slow_vc_ms, self.salt))
+          }
+        }
+      }
+      SkyNodeKind.EmitRmetaBatch | SkyNodeKind.CompileBatch => {
+        let own_rm = self.target_states[tidx].own_rmetas
+        let scc_rmetas: Vec<BzlOutArtifact?> = sccs_sl
+          .map(sc => {
+            sky_resolve_scoped_artifact(sc.rmeta_rel, prep.pre_rmetas, own_rm, self.rmeta_store)
+          })
+          .to_vec
+        var rm_dedup: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+        prep
+          .pre_rmetas
+          .vals
+          .for_each(a => {
+            let resolved = self.rmeta_store.get_clone(a.rel_path) ?: a.clone()
+            if not rm_dedup.contains(resolved.rel_path) {
+              let _ = rm_dedup.insert(resolved.rel_path.clone(), resolved)
+            }
+          })
+        var rm_rels = rm_dedup.keys.clone()
+        rm_rels.sort()
+        let extra_rmetas: Vec<BzlOutArtifact> =
+          rm_rels.filter_map(rp => rm_dedup.get_clone(rp)).to_vec
+        if node.kind is SkyNodeKind.EmitRmetaBatch {
+          let batch_thin = (self.scc_caps & SCC_CAP_EMIT_RMETA_BATCH_THIN) != 0
+          Ok(
+            build_scc_emit_rmeta_batch_action(
+              scc_g,
+              node.batch_sids,
+              scc_rmetas,
+              extra_rmetas,
+              self.opts.release_mode,
+              eff_lto,
+              batch_thin,
+              prep.target_triple,
+              node.batch_rmeta_rel.clone(),
+              self.salt,
+            ),
+          )
+        } else {
+          Ok(
+            build_scc_batched_action(
+              scc_g,
+              node.batch_sids,
+              scc_rmetas,
+              extra_rmetas,
+              self.opts.release_mode,
+              prep.unchk,
+              eff_lto,
+              prep.target_triple,
+              node.batch_rmeta_rel.clone(),
+              node.batch_obj_rel.clone(),
+              self.salt,
+            ),
+          )
+        }
+      }
+      SkyNodeKind.LinkObjs => self.build_spec_for_link_node(tidx, prep, eff_lto)
+      _ => Err("internal error: missing action spec on monolithic/test node".to_string())
+    }
+  }
+
+  /// Emit a pipe-mode module status line for completed SCC node `nid` when not on a TTY.
+  fn emit_pipe_node_line(
+    self,
+    mut ws: BzlWaveRunState,
+    nid: usize,
+    wr: BzlActionResult,
+    dt_ms: u64,
+  ) ! {IO, Alloc} {
+    if wr.status != 0 or not ws.pipe_mod_lines or nid >= self.dag.nodes.len {
+      return ()
+    }
+    let node = self.dag.nodes[nid]
+    if wr.cached and not self.opts.verbose {
+      return ()
+    }
+    let (emit_it, is_prv) = match node.kind {
+      SkyNodeKind.CompileScc | SkyNodeKind.CompileBatch => (true, false)
+      SkyNodeKind.ProveScc => (true, true)
+      SkyNodeKind.EmitRmeta => (self.opts.check_only and self.opts.verbose, false)
+      _ => (false, false)
+    }
+    if not emit_it or node.disp_path.is_empty {
+      return ()
+    }
+    let cnt = if is_prv {
+      parse_gprove_proved(self.cas_root, wr, node.fn_count)
+    } else {
+      node.fn_count
+    }
+    let line = format_scc_mod_line(
+      node.disp_path,
+      cnt,
+      dt_ms,
+      wr.cached,
+      wr.remote_exec,
+      is_prv,
+      self.opts.color,
+    )
+    ws.prog_println_out(line.as_bytes)
+  }
+
+  /// Handle completion of `SkyActionNode` `nid`, storing outputs, unlocking waiters, and finishing
+  /// completed targets.
+  fn on_node_completed(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+    nid: usize,
+    own wr: BzlActionResult,
+    dt_ms: u64,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    if nid >= self.dag.nodes.len {
+      return Ok()
+    }
+    let node_kind = self.dag.nodes[nid].kind
+    let owners = self.dag.nodes[nid].owner_targets.clone()
+    let is_test_node = node_kind is SkyNodeKind.RunTest
+    if is_test_node {
+      self.tested_count = self.tested_count +% 1
+      if wr.cached {
+        self.test_cached_count = self.test_cached_count +% 1
+      }
+      if wr.remote_exec {
+        ws.remote_count = ws.remote_count +% 1
+      }
+    } else {
+      var dummy_b = false
+      var dummy_r = false
+      ws.record_action_metrics(wr, &dummy_b, &dummy_r)
+    }
+    for oi in 0..owners.len {
+      let tidx = owners[oi]
+      if tidx < self.target_states.len {
+        if not wr.cached {
+          self.target_states[tidx].any_built = true
+        }
+        if wr.remote_exec {
+          self.target_states[tidx].any_remote = true
+        }
+      }
+    }
+    if wr.status != 0 {
+      self.dag.nodes[nid].state = SkyNodeState.Failed
+      self.failed = true
+      let ot = self.dag.nodes[nid].owner_tidx
+      let lbl_s = if ot < self.target_states.len {
+        self.target_states[ot].label_str.clone()
+      } else {
+        "<target>".to_string()
+      }
+      let phase_s = match node_kind {
+        SkyNodeKind.EmitRmeta | SkyNodeKind.EmitRmetaBatch => "emit-rmeta"
+        SkyNodeKind.CompileScc => "compile-scc"
+        SkyNodeKind.CompileBatch => "compile-lib"
+        SkyNodeKind.ProveScc => "prove-scc"
+        SkyNodeKind.LinkObjs => "link-objs"
+        SkyNodeKind.RunTest => "test"
+        SkyNodeKind.Monolithic => "build"
+      }
+      let tag = if is_test_node { "[FAIL]" } else { "[fail]" }
+      let prov = if wr.remote_exec {
+        let ep = if not ws.rem_ep_label.is_empty {
+          ws.rem_ep_label.clone()
+        } else {
+          "rbe".to_string()
+        }
+        String { bytes: format(f"[remote {ep}]") }
+      } else {
+        let gp = if not self.godel_tc.is_empty {
+          self.godel_tc.clone()
+        } else {
+          "$GODEL".to_string()
+        }
+        String { bytes: format(f"[local {gp}]") }
+      }
+      ws.err_log.write(f"{tag} {lbl_s} ({phase_s}) {prov}\n")
+      ws.err_log.extend_from_slice(wr.stdout)
+      ws.err_log.extend_from_slice(wr.stderr)
+      return Ok()
+    }
+    if wr.outputs.len > 0 {
+      if node_kind is SkyNodeKind.EmitRmetaBatch or node_kind is SkyNodeKind.CompileBatch {
+        let ot = self.dag.nodes[nid].owner_tidx
+        self.refresh_compile_batch_stores(nid, ot, wr)
+      } else {
+        let art = wr.outputs[0].clone()
+        let rk = art.rel_path.clone()
+        match node_kind {
+          SkyNodeKind.EmitRmeta => {
+            let _ = self.rmeta_store.insert(rk, art)
+          }
+          SkyNodeKind.CompileScc => {
+            let _ = self.obj_store.insert(rk, art)
+          }
+          SkyNodeKind.ProveScc => {
+            let _ = self.prove_store.insert(rk, art)
+          }
+          _ => ()
+        }
+      }
+    }
+    self.emit_pipe_node_line(&ws, nid, wr, dt_ms)
+    let _ = self.dag.mark_done_and_unlock(nid, wr)
+    for oi in 0..owners.len {
+      let tidx = owners[oi]
+      if tidx < self.target_states.len {
+        let wake_rmeta = Some(nid) == self.target_states[tidx].batch_rmeta_nid
+        if self.target_states[tidx].rem_subtargets > 0 {
+          self.target_states[tidx].rem_subtargets = self.target_states[tidx].rem_subtargets - 1
+        }
+        if wake_rmeta { self.notify_rmeta_rdeps_once(tidx) }
+        if tidx < self.target_states.len and
+          self.target_states[tidx].rem_subtargets == 0 and
+            self.target_states[tidx].phase is SkyTargetPhase.Active {
+          self.finish_target(&st, &ws, tidx)?
+        }
+      }
+    }
+    self.tick_progress_bar(&ws, false)
+    Ok()
+  }
+
+  fn enqueue_target_test(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+    tidx: usize,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    if tidx >= self.target_states.len {
+      return Ok()
+    }
+    self.target_states[tidx].test_enqueued = true
+    let g_snap = self.snapshot_graph
+    let tact = lower_target_test(
+      &st,
+      self.cas_root,
+      g_snap,
+      tidx,
+      self.target_outs,
+      self.target_staged_srcs,
+      self.salt,
+    )?
+    let lbl_s = self.target_states[tidx].label_str.clone()
+    let tkey = String { bytes: format(f"test|{lbl_s}") }
+    let (tnid, created, _) = self
+      .dag
+      .ensure_node(
+        tkey,
+        SkyNodeKind.RunTest,
+        lbl_s.clone(),
+        lbl_s,
+        0,
+        tidx,
+        0,
+        self.opts.remote_dl_mode.want_download(false),
+      )
+    if tnid < self.dag.nodes.len {
+      self.dag.nodes[tnid].spec = Some(tact)
+    }
+    if created { ws.prog_add_discovered(1) }
+    self.target_states[tidx].test_nid = Some(tnid)
+    self.target_states[tidx].phase = SkyTargetPhase.Active
+    self.target_states[tidx].rem_subtargets = self.target_states[tidx].rem_subtargets +% 1
+    self.dag.enqueue_if_ready(tnid)
+    Ok()
+  }
+
+  fn exec_one_local_with_tools(
+    mut self,
+    mut st: BzlServerState,
+    ws: BzlWaveRunState,
+    spec: BzlActionSpec,
+  ) -> Result<BzlActionResult, String> ! {IO, Alloc} {
+    if let Some(hit) = probe_one_action_cache(
+      &st,
+      ws,
+      self.cas_root,
+      self.ac_root,
+      spec,
+      self.opts,
+    ) {
+      if hit.status == 0 and hit.outputs.all(o => has(self.cas_root, o.digest)) {
+        return Ok(hit)
+      }
+    }
+    let one_vec = Vec.with_capacity(1).push(spec.clone())
+    ensure_local_inputs_from_remote(
+      ws.orig_rem_addr,
+      self.cas_root,
+      one_vec,
+      self.opts.remote_auth_token,
+    )
+    let tools = bzl_stage_isolated_tools_with_godel(self.sbx_root, self.self_godel, self.godel_tc)
+    st.req_seq = st.req_seq +% 1
+    let lr = bzl_exec_action_with_tools(
+      self.cas_root,
+      self.sbx_root,
+      tools,
+      spec.clone(),
+      st.req_seq,
+    )?
+    if lr.status == 0 {
+      st.mem_ac_put(spec.action_digest, lr)
+      bzl_ac_store(self.ac_root, spec.action_digest, lr)
+    }
+    Ok(lr)
+  }
+
+  @[allow(loop_clone)]
+  fn refresh_compile_batch_stores(mut self, di: usize, ot: usize, lr: BzlActionResult) ! Alloc
+    requires di < self.dag.nodes.len
+  {
+    let bsids = self.dag.nodes[di].batch_sids.clone()
+    var rm_art_opt: BzlOutArtifact? = None
+    var ob_art_opt: BzlOutArtifact? = None
+    for out_a in lr.outputs {
+      if out_a.rel_path.ends_with(".grmeta") {
+        rm_art_opt = Some(out_a.clone())
+      } else if out_a.rel_path.ends_with(".o") {
+        ob_art_opt = Some(out_a.clone())
+      }
+    }
+    var rm_keys: Vec<String> = Vec.new()
+    var ob_keys: Vec<String> = Vec.new()
+    if let Some(rm_a) = rm_art_opt {
+      let _ = self.rmeta_store.insert(rm_a.rel_path.clone(), rm_a.clone())
+      if ot < self.target_rmeta_maps.len {
+        let _ = self.target_rmeta_maps[ot].insert(rm_a.rel_path.clone(), rm_a.clone())
+      }
+      rm_keys.push(rm_a.rel_path.clone())
+    }
+    if let Some(ob_a) = ob_art_opt {
+      let _ = self.obj_store.insert(ob_a.rel_path.clone(), ob_a.clone())
+      if ot < self.target_obj_maps.len {
+        let _ = self.target_obj_maps[ot].insert(ob_a.rel_path.clone(), ob_a.clone())
+      }
+      ob_keys.push(ob_a.rel_path.clone())
+    }
+    if ot < self.target_states.len {
+      if let Some(prep) = self.target_states[ot].scc_prep {
+        let sccs = prep.scc_g.sccs.as_slice
+        for sid in bsids {
+          if sid < sccs.len {
+            if let Some(rm_a) = rm_art_opt {
+              let rk = sccs[sid].rmeta_rel.clone()
+              let _ = self.target_states[ot].own_rmetas.insert(rk.clone(), rm_a.clone())
+              if ot < self.target_rmeta_maps.len {
+                let _ = self.target_rmeta_maps[ot].insert(rk.clone(), rm_a.clone())
+              }
+              rm_keys.push(rk)
+            }
+            if let Some(ob_a) = ob_art_opt {
+              let ok = sccs[sid].obj_rel.clone()
+              let _ = self.target_states[ot].own_objs.insert(ok.clone(), ob_a.clone())
+              if ot < self.target_obj_maps.len {
+                let _ = self.target_obj_maps[ot].insert(ok.clone(), ob_a.clone())
+              }
+              ob_keys.push(ok)
+            }
+          }
+        }
+      }
+    }
+    if ot < self.target_outs.len {
+      for oi in 0..self.target_outs[ot].len {
+        if let Some(rm_a) = rm_art_opt {
+          if self.target_outs[ot][oi].rel_path.eq(rm_a.rel_path) {
+            self.target_outs[ot][oi] = rm_a.clone()
+          }
+        }
+        if let Some(ob_a) = ob_art_opt {
+          if self.target_outs[ot][oi].rel_path.eq(ob_a.rel_path) {
+            self.target_outs[ot][oi] = ob_a.clone()
+          }
+        }
+      }
+    }
+  }
+
+  fn refresh_materialized_node_stores(mut self, di: usize, lr: BzlActionResult) ! Alloc {
+    if di >= self.dag.nodes.len {
+      return ()
+    }
+    self.dag.nodes[di].result = Some(lr.clone())
+    let kind = self.dag.nodes[di].kind
+    let ot = self.dag.nodes[di].owner_tidx
+    if lr.outputs.len == 0 {
+      return ()
+    }
+    if kind is SkyNodeKind.EmitRmetaBatch or kind is SkyNodeKind.CompileBatch {
+      self.refresh_compile_batch_stores(di, ot, lr)
+      return ()
+    }
+    let art = lr.outputs[0].clone()
+    let rk = art.rel_path.clone()
+    match kind {
+      SkyNodeKind.EmitRmeta => {
+        let _ = self.rmeta_store.insert(rk, art)
+      }
+      SkyNodeKind.CompileScc => {
+        let _ = self.obj_store.insert(rk, art)
+      }
+      SkyNodeKind.ProveScc => {
+        let _ = self.prove_store.insert(rk, art)
+      }
+      SkyNodeKind.LinkObjs | SkyNodeKind.Monolithic => {
+        if ot < self.target_outs.len {
+          self.target_outs[ot] = lr.outputs.clone()
+        }
+      }
+      _ => ()
+    }
+  }
+
+  fn materialize_done_target_host_outputs(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+    tidx: usize,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    if tidx >= self.target_states.len or tidx >= self.target_outs.len {
+      return Ok()
+    }
+    let node_opt = match self.target_states[tidx].link_nid {
+      Some(ln) => Some(ln)
+      None => self.target_states[tidx].mono_nid
+    }
+    let Some(nid) = node_opt else {
+      return Ok()
+    }
+    if self.target_outs[tidx].is_empty {
+      return Ok()
+    }
+    if nid < self.dag.nodes.len and
+      self.target_outs[tidx].any(o => not has(self.cas_root, o.digest)) {
+      let spec = match self.dag.nodes[nid].spec {
+        Some(sp) => sp.clone()
+        None => self.build_spec_for_ready_node(nid)?
+      }
+      let lr = self.exec_one_local_with_tools(&st, ws, spec)?
+      if lr.status != 0 {
+        let dp = if nid < self.dag.nodes.len {
+          self.dag.nodes[nid].disp_path.clone()
+        } else {
+          String.new()
+        }
+        let se = String.from_bytes(lr.stderr)
+        return Err(String { bytes: format(f"local output materialization failed for {dp}: {se}") })
+      }
+      self.refresh_materialized_node_stores(nid, lr)
+    }
+    if tidx < self.target_outs.len {
+      let mp = materialize_host_outputs(self.cas_root, self.ws_root, self.target_outs[tidx])
+      if self.primary_out.is_empty and not mp.is_empty {
+        self.primary_out = mp
+      }
+    }
+    Ok()
+  }
+
+  fn backfill_requested_prove(mut self, mut ws: BzlWaveRunState, tidx: usize) -> bool ! Alloc {
+    if tidx >= self.target_states.len {
+      return false
+    }
+    let Some(prep) = self.target_states[tidx].scc_prep else {
+      return false
+    }
+    let sccs = prep.scc_g.sccs.as_slice
+    let ns = sccs.len
+    var prove_nids = self.target_states[tidx].scc_prove_nids.clone()
+    let rmeta_nids = self.target_states[tidx].scc_rmeta_nids.clone()
+    while prove_nids.len < ns
+        decreases ns - prove_nids.len { prove_nids.push(None) }
+    let want_dl_inter = self.opts.remote_dl_mode.want_download(false)
+    var added_subtargets: usize = 0
+    var newly_created: usize = 0
+    for sid in 0..ns {
+      let sc = sccs[sid]
+      if not sc.is_std_only and
+        sid < prove_nids.len and
+          prove_nids[sid] == None and not self.prove_store.contains(sc.prove_rel) {
+        let pr_key = String { bytes: format(f"prove|{sc.scc_key}|{self.opts.slow_vc_ms}") }
+        @[allow(loop_clone)]
+        let (pnid, created, done_now) = self
+          .dag
+          .ensure_node(
+            pr_key,
+            SkyNodeKind.ProveScc,
+            sc.short_name.clone(),
+            sc.display_path.clone(),
+            sc.fn_count,
+            tidx,
+            sid,
+            want_dl_inter,
+          )
+        prove_nids[sid] = Some(pnid)
+        if created {
+          newly_created = newly_created +% 1
+          if sid < rmeta_nids.len {
+            if let Some(rnid) = rmeta_nids[sid] {
+              if rnid < self.dag.nodes.len and not self.dag.nodes[rnid].state is SkyNodeState.Done {
+                self.dag.add_dep_edge(rnid, pnid)
+              }
+            }
+          }
+          self.dag.enqueue_if_ready(pnid)
+        }
+        if not done_now {
+          added_subtargets = added_subtargets +% 1
+        }
+      }
+    }
+    self.target_states[tidx].scc_prove_nids = prove_nids
+    if newly_created > 0 { ws.prog_add_discovered(newly_created) }
+    if added_subtargets > 0 {
+      self.target_states[tidx].rem_subtargets =
+        self.target_states[tidx].rem_subtargets +% added_subtargets
+      self.target_states[tidx].phase = SkyTargetPhase.Active
+      return true
+    }
+    false
+  }
+
+  /// Backfill proof, top-level download/materialization, or test execution if a target already in
+  /// `Active` or `Done` transitions from dependency-only to explicitly requested.
+  fn backfill_requested_target(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+    tidx: usize,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    if tidx >= self.graph_targets.len or tidx >= self.target_states.len {
+      return Ok()
+    }
+    let want_dl_top = self.opts.remote_dl_mode.want_download(true)
+    if want_dl_top {
+      if let Some(lnid) = self.target_states[tidx].link_nid {
+        if lnid < self.dag.nodes.len {
+          self.dag.nodes[lnid].want_dl = true
+        }
+      }
+      if let Some(mnid) = self.target_states[tidx].mono_nid {
+        if mnid < self.dag.nodes.len {
+          self.dag.nodes[mnid].want_dl = true
+        }
+      }
+    }
+    let t = self.graph_targets[tidx]
+    if self.opts.prove_only and
+      is_godel_target_kind(t.kind) and self.backfill_requested_prove(&ws, tidx) {
+      return Ok()
+    }
+    if tidx < self.target_states.len and self.target_states[tidx].phase is SkyTargetPhase.Done {
+      if want_dl_top {
+        self.materialize_done_target_host_outputs(&st, &ws, tidx)?
+      }
+      if self.opts.run_tests and
+        bzl_is_test_kind(t.kind) and
+          tidx < self.target_states.len and not self.target_states[tidx].test_enqueued {
+        self.enqueue_target_test(&st, &ws, tidx)?
+      }
+    }
+    Ok()
+  }
+
+  /// Finalize a target whose `rem_subtargets == 0`: collect outputs (`.grmeta`/`.o`/`.gprove` for
+  /// `GodelLib`),
+  /// materialize top-level binaries, emit permanent `[ok] //pkg:target`, enqueue `RunTest` if
+  /// needed, and wake rdeps.
+  fn finish_target(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+    tidx: usize,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    if tidx >= self.graph_targets.len or tidx >= self.target_states.len {
+      return Ok()
+    }
+    let t = self.graph_targets[tidx]
+    let is_top = self.target_states[tidx].is_requested
+    if let Some(tnid) = self.target_states[tidx].test_nid {
+      if tnid < self.dag.nodes.len and self.dag.nodes[tnid].state is SkyNodeState.Done {
+        self.target_states[tidx].phase = SkyTargetPhase.Done
+        if not self.opts.quiet {
+          let (tc, tr) = match self.dag.nodes[tnid].result {
+            Some(r) => (r.cached, r.remote_exec)
+            None => (false, false)
+          }
+          ws.prog_emit_target_ok(format_target_line(self.opts.color, t.label, tc, tr, "PASS"))
+        }
+        self.notify_done_rdeps_once(tidx)
+        return Ok()
+      }
+    }
+    var outs: Vec<BzlOutArtifact> = Vec.new()
+    if let Some(mnid) = self.target_states[tidx].mono_nid {
+      if mnid < self.dag.nodes.len {
+        if let Some(mr) = self.dag.nodes[mnid].result {
+          outs = mr.outputs.clone()
+        }
+      }
+    } else if let Some(lnid) = self.target_states[tidx].link_nid {
+      if lnid < self.dag.nodes.len {
+        if let Some(lr) = self.dag.nodes[lnid].result {
+          outs = lr.outputs.clone()
+        }
+      }
+    } else if let Some(prep) = self.target_states[tidx].scc_prep {
+      let own_rm = self.target_states[tidx].own_rmetas
+      let own_ob = self.target_states[tidx].own_objs
+      var out_rm_map: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+      var out_ob_map: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+      prep
+        .scc_g
+        .sccs
+        .as_slice
+        .for_each(sc => {
+          if let Some(a) = sky_resolve_scoped_artifact(
+            sc.rmeta_rel,
+            own_rm,
+            prep.pre_rmetas,
+            self.rmeta_store,
+          ) {
+            let _ = out_rm_map.insert(sc.rmeta_rel.clone(), a.clone())
+            let _ = out_rm_map.insert(a.rel_path.clone(), a.clone())
+            outs.push(a)
+          }
+          if let Some(o) = sky_resolve_scoped_artifact(
+            sc.obj_rel,
+            own_ob,
+            prep.pre_objs,
+            self.obj_store,
+          ) {
+            let _ = out_ob_map.insert(sc.obj_rel.clone(), o.clone())
+            let _ = out_ob_map.insert(o.rel_path.clone(), o.clone())
+            outs.push(o)
+          }
+          if let Some(p) = self.prove_store.get_clone(sc.prove_rel) { outs.push(p) }
+        })
+      if tidx < self.target_rmeta_maps.len {
+        self.target_rmeta_maps[tidx] = out_rm_map
+      }
+      if tidx < self.target_obj_maps.len {
+        self.target_obj_maps[tidx] = out_ob_map
+      }
+    }
+    if tidx < self.target_outs.len {
+      self.target_outs[tidx] = outs.clone()
+    }
+    let want_dl_top = self.opts.remote_dl_mode.want_download(is_top)
+    if is_top and
+      want_dl_top and
+        not outs.is_empty and
+          (self.target_states[tidx].link_nid != None or self.target_states[tidx].mono_nid != None) {
+      let mp = materialize_host_outputs(self.cas_root, self.ws_root, outs)
+      if self.primary_out.is_empty and not mp.is_empty {
+        self.primary_out = mp
+      }
+    }
+    if not self.opts.quiet {
+      let verb = if self.opts.prove_only { "prove" } else { "build" }
+      ws.prog_emit_target_ok(
+        format_target_line(
+          self.opts.color,
+          t.label,
+          not self.target_states[tidx].any_built,
+          self.target_states[tidx].any_remote,
+          verb,
+        ),
+      )
+    }
+    if self.opts.run_tests and
+      is_top and bzl_is_test_kind(t.kind) and not self.target_states[tidx].test_enqueued {
+      self.enqueue_target_test(&st, &ws, tidx)?
+      return Ok()
+    }
+    self.target_states[tidx].phase = SkyTargetPhase.Done
+    self.notify_done_rdeps_once(tidx)
+    Ok()
+  }
+
+  fn notify_rmeta_rdeps_once(mut self, tidx: usize) ! Alloc
+    ensures hts: self.target_states.len == old(self.target_states.len)
+  {
+    sky_notify_rmeta_rdeps_once(&self.target_states, &self.ready_targets, tidx)
+  }
+
+  fn notify_done_rdeps_once(mut self, tidx: usize) ! Alloc
+    ensures hts: self.target_states.len == old(self.target_states.len)
+  {
+    sky_notify_done_rdeps_once(&self.target_states, &self.ready_targets, tidx)
+  }
+
+  fn step_activate_one_ready_target(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+  ) -> Result<bool, String> ! {IO, Alloc} {
+    while self.ready_targets_head < self.ready_targets.len
+        decreases self.ready_targets.len - self.ready_targets_head {
+      let tidx = self.ready_targets[self.ready_targets_head]
+      self.ready_targets_head = self.ready_targets_head + 1
+      if tidx < self.target_states.len and
+        self.target_states[tidx].phase is SkyTargetPhase.WaitingOnDeps {
+        self.activate_target(&st, &ws, tidx)?
+        return Ok(true)
+      }
+    }
+    Ok(false)
+  }
+
+  /// Dispatch ready actions: resolve cache hits immediately (0 thread spawn), submit local cache
+  /// misses
+  /// to free `SkyLocalPool` slots, or batch remote cache misses to the active remote ObjFS cluster.
+  fn dispatch_ready_nodes(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+  ) -> Result<bool, String> ! {IO, Alloc} {
+    var progressed = false
+    var remote_batch_nids: Vec<usize> = Vec.new()
+    var remote_batch_acts: Vec<BzlActionSpec> = Vec.new()
+    var remote_batch_dls: Vec<bool> = Vec.new()
+    var rem: usize = self.dag.nodes.len
+    while self.dag.has_ready and not self.failed and rem > 0
+        decreases rem {
+      rem = rem - 1
+      let use_remote_exec = ws.active_rem_addr != None and not self.opts.remote_read_only
+      let use_remote_ro_probe =
+        ws.active_rem_addr != None and self.opts.remote_read_only and not self.opts.no_cache
+      if not use_remote_exec and self.pool.started and self.pool.free_slot is None {
+        if let Some(next_idx) = self.dag.peek_ready {
+          if next_idx < self.dag.nodes.len and
+            self.dag.nodes[next_idx].state is SkyNodeState.Ready and
+              (not use_remote_ro_probe or self.dag.nodes[next_idx].ro_probed) {
+            let spec_peek = self.build_spec_for_ready_node(next_idx)?
+            if probe_one_action_cache(
+              &st,
+              ws,
+              self.cas_root,
+              self.ac_root,
+              spec_peek,
+              self.opts,
+            ) == None {
+              break
+            }
+          }
+        }
+      }
+      let Some(nid) = self.dag.pop_ready else {
+        break
+      }
+      let spec = self.build_spec_for_ready_node(nid)?
+      if nid < self.dag.nodes.len {
+        @[allow(loop_clone)]
+        self.dag.nodes[nid].spec = Some(spec.clone())
+      }
+      if let Some(hit) = probe_one_action_cache(
+        &st,
+        ws,
+        self.cas_root,
+        self.ac_root,
+        spec,
+        self.opts,
+      ) {
+        progressed = true
+        self.on_node_completed(&st, &ws, nid, hit, 0)?
+        continue
+      }
+      let batch_remote = use_remote_exec or
+        use_remote_ro_probe and nid < self.dag.nodes.len and not self.dag.nodes[nid].ro_probed
+      if batch_remote {
+        if nid < self.dag.nodes.len {
+          self.dag.nodes[nid].state = SkyNodeState.InFlight
+          remote_batch_nids.push(nid)
+          remote_batch_acts.push(spec)
+          remote_batch_dls.push(self.dag.nodes[nid].want_dl)
+        }
+        progressed = true
+      } else {
+        if not self.pool.started {
+          st.req_seq = st.req_seq +% 1
+          self
+            .pool
+            .ensure_started(
+              self.cas_root,
+              self.sbx_root,
+              self.ac_root,
+              self.self_godel,
+              self.godel_tc,
+              self.opts.jobs,
+              st.req_seq,
+            )?
+        }
+        let Some(wid) = self.pool.free_slot else {
+          if nid < self.dag.nodes.len {
+            self.dag.nodes[nid].state = SkyNodeState.Ready
+            self.dag.push_ready_nid(nid)
+          }
+          break
+        }
+        @[allow(loop_clone)]
+        let one_vec = Vec.with_capacity(1).push(spec.clone())
+        ensure_local_inputs_from_remote(
+          ws.orig_rem_addr,
+          self.cas_root,
+          one_vec,
+          self.opts.remote_auth_token,
+        )
+        st.req_seq = st.req_seq +% 1
+        if nid < self.dag.nodes.len {
+          self.dag.nodes[nid].state = SkyNodeState.InFlight
+        }
+        let act_jobs = compute_local_action_jobs(
+          self.opts.jobs,
+          self.pool.in_flight,
+          self.dag.approx_ready_count,
+        )
+        self.pool.submit(wid, nid, st.req_seq, spec, act_jobs)?
+        progressed = true
+      }
+    }
+    if not remote_batch_nids.is_empty {
+      self.exec_remote_batch(&st, &ws, remote_batch_nids, remote_batch_acts, remote_batch_dls)?
+    }
+    Ok(progressed)
+  }
+
+  fn exec_remote_batch(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+    nids: Vec<usize>,
+    acts: Vec<BzlActionSpec>,
+    dls: Vec<bool>,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    let Some((rip, rport)) = ws.active_rem_addr else {
+      nids.for_each(nid => {
+        if nid < self.dag.nodes.len {
+          self.dag.nodes[nid].state = SkyNodeState.Ready
+          self.dag.push_ready_nid(nid)
+        }
+      })
+      return Ok()
+    }
+    let tok = self.opts.remote_auth_token
+    let plat = self.opts.effective_remote_platform
+    if self.opts.remote_read_only {
+      let m = acts.len
+      if nids.len != m or dls.len != m {
+        return Err("internal error: remote read-only batch length mismatch".to_string())
+      }
+      var slots: Vec<BzlActionResult?> = Vec.with_capacity(m)
+      var miss_idxs: Vec<usize> = Vec.with_capacity(m)
+      for zi in 0..m
+          invariant hzi: slots.len == zi and miss_idxs.len == zi {
+        slots.push(None)
+        miss_idxs.push(zi)
+      }
+      let _ = probe_remote_batch_ac_ro(
+        &st,
+        &ws,
+        rip,
+        rport,
+        self.cas_root,
+        self.ac_root,
+        &slots,
+        miss_idxs,
+        acts,
+        dls,
+        tok,
+        plat,
+        self.opts,
+      )?
+      let sc = if nids.len < slots.len { nids.len } else { slots.len }
+      for si in 0..sc {
+        let nid = nids[si]
+        if let Some(hit) = slots[si] {
+          @[allow(loop_clone)]
+          self.on_node_completed(&st, &ws, nid, hit.clone(), 0)?
+        } else if nid < self.dag.nodes.len {
+          self.dag.nodes[nid].ro_probed = true
+          self.dag.nodes[nid].state = SkyNodeState.Ready
+          self.dag.push_ready_nid(nid)
+        }
+      }
+      if ws.active_rem_addr == None {
+        self.materialize_remote_done_nodes_local(&st, &ws)?
+      }
+      return Ok()
+    }
+    let env_ro = gmk_client_read_only_from_env()
+    let t0 = clock_ns()
+    match bzl_remote_exec_wave_ex(
+      rip,
+      rport,
+      self.cas_root,
+      acts.clone(),
+      dls.clone(),
+      tok,
+      plat,
+      env_ro,
+    ) {
+      Ok(r_outs) => {
+        let t1 = clock_ns()
+        let dt_ms: u64 = if t1 >= t0 { (t1 - t0) / 1000000 } else { 0 }
+        let mc = if nids.len < r_outs.len { nids.len } else { r_outs.len }
+        var skew_idx: usize? = None
+        if self.opts.remote_fallback_local {
+          for mi in 0..mc {
+            if mi < acts.len and
+              (acts[mi].program.eq_str("$GODEL") or
+                acts[mi].program.eq_str("$GBUILD") or acts[mi].program.eq_str("$GMK")) and
+                is_remote_toolchain_skew_result(r_outs[mi]) {
+              skew_idx = Some(mi)
+              break
+            }
+          }
+        }
+        if skew_idx is Some(_) {
+          ws.record_remote_fallback(
+            "remote worker toolchain mismatch (unknown subcommand/option or .grmeta skew); falling back to local execution".to_string(),
+          )
+          self.materialize_remote_done_nodes_local(&st, &ws)?
+          nids.for_each(nid => {
+            if nid < self.dag.nodes.len {
+              self.dag.nodes[nid].spec = None
+              self.dag.nodes[nid].state = SkyNodeState.Ready
+              self.dag.push_ready_nid(nid)
+            }
+          })
+          return Ok()
+        }
+        for mi in 0..mc {
+          let nid = nids[mi]
+          let rr = r_outs[mi]
+          if mi < acts.len and rr.status == 0 and mi < dls.len and dls[mi] {
+            st.mem_ac_put(acts[mi].action_digest, rr)
+            bzl_ac_store(self.ac_root, acts[mi].action_digest, rr)
+          }
+          @[allow(loop_clone)]
+          self.on_node_completed(&st, &ws, nid, rr.clone(), dt_ms)?
+        }
+        Ok()
+      }
+      Err(re) => {
+        if not (self.opts.remote_fallback_local and is_remote_network_err(re)) {
+          return Err(re)
+        }
+        ws.record_remote_fallback(re)
+        self.materialize_remote_done_nodes_local(&st, &ws)?
+        nids.for_each(nid => {
+          if nid < self.dag.nodes.len {
+            self.dag.nodes[nid].spec = None
+            self.dag.nodes[nid].state = SkyNodeState.Ready
+            self.dag.push_ready_nid(nid)
+          }
+        })
+        Ok()
+      }
+    }
+  }
+
+  /// Materialize locally in topological order any already-`Done` remote outputs missing from local
+  /// CAS
+  /// when a mid-build `--remote-fallback=local` drops the remote endpoint under
+  /// Build-Without-the-Bytes,
+  /// refreshing all artifact stores and clearing stale cached specs on non-Done downstream nodes.
+  @[allow(loop_clone)]
+  fn materialize_remote_done_nodes_local(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    var any_refreshed = false
+    let n_nodes = self.dag.nodes.len
+    for di in 0..n_nodes {
+      let missing = if di < self.dag.nodes.len and self.dag.nodes[di].state is SkyNodeState.Done {
+        match self.dag.nodes[di].result {
+          None => false
+          Some(r) => r.outputs.any(o => not has(self.cas_root, o.digest))
+        }
+      } else {
+        false
+      }
+      if missing and di < self.dag.nodes.len {
+        self.dag.nodes[di].spec = None
+        let spec = self.build_spec_for_ready_node(di)?
+        if di < self.dag.nodes.len {
+          self.dag.nodes[di].spec = Some(spec.clone())
+        }
+        let lr = self.exec_one_local_with_tools(&st, ws, spec)?
+        if lr.status != 0 {
+          let dp = if di < self.dag.nodes.len {
+            self.dag.nodes[di].disp_path.clone()
+          } else {
+            String.new()
+          }
+          let se = String.from_bytes(lr.stderr)
+          return Err(String {
+            bytes: format(f"local fallback materialization failed for {dp}: {se}"),
+          })
+        }
+        self.refresh_materialized_node_stores(di, lr)
+        any_refreshed = true
+      }
+    }
+    if any_refreshed {
+      for k in 0..self.dag.nodes.len {
+        if not self.dag.nodes[k].state is SkyNodeState.Done {
+          self.dag.nodes[k].spec = None
+        }
+      }
+    }
+    Ok()
+  }
+
+  /// Drain all completed local worker slots, updating RAM AC, optional remote AC upload, and DAG
+  /// waiters.
+  @[allow(loop_clone)]
+  fn drain_local_pool(
+    mut self,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+  ) -> Result<bool, String> ! {IO, Alloc} {
+    let done_items = self.pool.poll_completed
+    if done_items.is_empty {
+      return Ok(false)
+    }
+    let allow_ul = self.opts.remote_upload_local_results and
+      not self.opts.remote_read_only and not gmk_client_read_only_from_env()
+    let tok = self.opts.remote_auth_token
+    for di in 0..done_items.len {
+      let item = done_items[di]
+      let nid = item.nid
+      let dt_ms = item.dt_ms
+      match item.res {
+        Err(err_s) => {
+          return Err(err_s.clone())
+        }
+        Ok(lr) => {
+          let sp_opt: BzlActionSpec? = if nid < self.dag.nodes.len {
+            match self.dag.nodes[nid].spec {
+              Some(s) => Some(s.clone())
+              None => None
+            }
+          } else {
+            None
+          }
+          if let Some(sp) = sp_opt {
+            st.mem_ac_put(sp.action_digest, lr)
+            if allow_ul {
+              if let Some((rip, rport)) = ws.active_rem_addr {
+                remote_upload_action_result(rip, rport, self.cas_root, sp.action_digest, lr, tok)
+              }
+            }
+          }
+          @[allow(loop_clone)]
+          self.on_node_completed(&st, &ws, nid, lr.clone(), dt_ms)?
+        }
+      }
+    }
+    Ok(true)
+  }
+
+  fn has_unfinished_targets(self) -> bool {
+    self
+      .target_states
+      .any(ts => not (ts.phase is SkyTargetPhase.Done or ts.phase is SkyTargetPhase.Failed))
+  }
+
+  /// Run the interleaved streaming discovery + reactive execution event loop to completion.
+  fn run_loop(
+    mut self,
+    doc_env: DocEnv,
+    mut st: BzlServerState,
+    mut ws: BzlWaveRunState,
+  ) -> Result<Unit, String> ! {IO, Alloc} {
+    defer self.pool.shutdown
+    var idle_ticks: usize = 0
+    for _ in 0usize..usize.max {
+      if self.failed {
+        break
+      }
+      var any_prog = self.drain_local_pool(&st, &ws)?
+      if self.failed {
+        break
+      }
+      if self.step_discover_one_dir {
+        any_prog = true
+      } else if self.step_eval_one_pkg(doc_env, &st, &ws)? {
+        any_prog = true
+      } else if self.step_activate_one_ready_target(&st, &ws)? {
+        any_prog = true
+      } else if self.step_resolve_targets(doc_env, &st, &ws)? {
+        any_prog = true
+      }
+      if not self.discovery_locked and not self.has_pending_discovery {
+        self.discovery_locked = true
+        ws.prog_lock_discovery
+      }
+      let did_disp = self.dispatch_ready_nodes(&st, &ws)?
+      if did_disp {
+        any_prog = true
+      }
+      self.tick_progress_bar(&ws, false)
+      let still_work = self.loading_pkgs_count > 0 or
+        not self.pending_resolve.is_empty or
+          self.ready_targets_head < self.ready_targets.len or
+            self.dag.has_ready or self.pool.in_flight > 0
+      if not still_work {
+        if self.has_unfinished_targets and not self.failed {
+          for ti in 0..self.target_states.len {
+            if self.target_states[ti].phase is SkyTargetPhase.WaitingOnDeps {
+              let lbl_s = self.target_states[ti].label_str
+              return Err(String {
+                bytes: format(f"dependency cycle detected involving target {lbl_s}"),
+              })
+            }
+          }
+        }
+        break
+      }
+      if any_prog {
+        idle_ticks = 0
+      } else {
+        idle_ticks = idle_ticks +% 1
+        if idle_ticks >= 7200000 {
+          break
+        }
+        if self.pool.in_flight > 0 {
+          var ts = Sys.pack_timespec(0, 500000)
+          let _ = sys_nanosleep(slice_ptr(ts), 0)
+        }
+      }
+    }
+    self.tick_progress_bar(&ws, true)
+    if not self.failed and self.has_unfinished_targets {
+      return Err("sky engine fuel exhausted with unfinished targets".to_string())
+    }
+    Ok()
+  }
+}
+
+/// Return `true` iff a remote action failure indicates a remote worker toolchain mismatch
+/// (such as `unknown subcommand 'emit-rmeta'`, `unknown option: --emit-rmeta`, or `.grmeta` skew).
+fn is_remote_toolchain_skew_result(wr: BzlActionResult) -> bool {
+  if wr.status == 0 {
+    return false
+  }
+  let pats = [
+    "unknown subcommand", "unknown command", "unknown option: --emit-rmeta",
+    "unknown option: --batch-thin", "invalid binary GCMT03", "invalid or corrupted .grmeta",
+    "No such file or directory", "cannot execute", "failed to spawn",
+  ]
+  pats.any(p => {
+    bzl_find_substr(wr.stderr, p.as_bytes) != None or
+      bzl_find_substr(wr.stdout, p.as_bytes) != None
+  })
+}
+
+fn rel_pkg_dir_for_spec(ws_root: String, cwd: String) -> String ! Alloc {
+  if ws_root.eq(cwd) {
+    return String.new()
+  }
+  let wb = ws_root.bytes
+  let cb = cwd.bytes
+  if cb.len > wb.len and cb[0..wb.len].eq(wb) and cb[wb.len] == b'/' {
+    return bzl_trim_slashes(cb[wb.len + 1..cb.len])
+  }
+  String.new()
+}
+
+fn pkg_is_in_dir(pkg: String, dir: str) -> bool {
+  pkg.eq_str(dir) or pkg.starts_with(dir) and pkg.bytes.len > dir.len and pkg.bytes[dir.len] == b'/'
+}
+
+fn spec_resolved_pkg_for_bootstrap(s: String, cur_pkg: String) -> String? ! Alloc {
+  match bzl_parse_target_spec(s, cur_pkg) {
+    Ok(SpecAllWorkspace) => None
+    Ok(SpecSubtree(base_rel)) => if base_rel.is_empty { None } else { Some(base_rel) }
+    Ok(SpecCurrentDir(cp)) => if cp.is_empty { None } else { Some(cp) }
+    Ok(SpecPkgAll(r, p)) => if r.is_empty { Some(p) } else { None }
+    Ok(SpecLabel(lbl)) => if lbl.repo.is_empty { Some(lbl.pkg) } else { None }
+    Ok(SpecBare(raw_s, is_rel, rel_pkg)) => {
+      if is_rel {
+        Some(rel_pkg)
+      } else if raw_s.eq_str("all") {
+        Some(cur_pkg.clone())
+      } else {
+        Some(rel_pkg)
+      }
+    }
+    Err(_) => None
+  }
+}
+
+fn spec_is_in_bootstrap_pkg(s: String, cur_pkg: String) -> bool ! Alloc {
+  let Some(pkg) = spec_resolved_pkg_for_bootstrap(s, cur_pkg) else {
+    return false
+  }
+  pkg_is_in_dir(pkg, "std") or pkg_is_in_dir(pkg, "gkernel") or pkg_is_in_dir(pkg, "godelc")
+}
+
+fn spec_targets_compiler_directly(s: String, cur_pkg: String) -> bool ! Alloc {
+  let Some(pkg) = spec_resolved_pkg_for_bootstrap(s, cur_pkg) else {
+    return false
+  }
+  pkg_is_in_dir(pkg, "godelc")
+}
+
+/// Return `true` iff building the Stage-1 registered `godelc:godel` toolchain before `raw_specs`
+/// should be skipped: either a spec directly targets the compiler package (preventing a cycle)
+/// or every requested spec lies inside the bootstrap closure (`std`, `gkernel`, `godelc`).
+/// Workspace-wide specs (`...`, `./...` at root) return `false` so Stage-1 builds first with
+/// `@godel_seed`.
+fn specs_skip_stage1_toolchain(
+  raw_specs: Vec<String>,
+  ws_root: String,
+  cwd: String,
+) -> bool ! Alloc {
+  let cur_pkg = rel_pkg_dir_for_spec(ws_root, cwd)
+  if raw_specs.is_empty {
+    return pkg_is_in_dir(cur_pkg, "std") or
+      pkg_is_in_dir(cur_pkg, "gkernel") or pkg_is_in_dir(cur_pkg, "godelc")
+  }
+  if raw_specs.any(s => spec_targets_compiler_directly(s, cur_pkg)) {
+    return true
+  }
+  raw_specs.all(s => spec_is_in_bootstrap_pkg(s, cur_pkg))
+}
+
+fn split_toolchain_label(lbl: String) -> (String, String)? ! Alloc {
+  let bs = lbl.as_bytes
+  let rest = if bs.len >= 2 and bs.starts_with("//".as_bytes) {
+    String.from_bytes(bs[2..bs.len])
+  } else {
+    lbl.clone()
+  }
+  match rest.split_once(":") {
+    Some((pkg, nm)) => {
+      if nm.len == 0 {
+        None
+      } else {
+        Some((bzl_trim_slashes(pkg), String.from_bytes(nm)))
+      }
+    }
+    None => None
+  }
+}
+
+@[allow(loop_clone)]
+fn resolve_registered_godel_compiler_target(
+  doc_env: DocEnv,
+  mut st: BzlServerState,
+  ws_root: String,
+  ws_cfg: BzlWorkspaceCfg,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+) -> String? ! {IO, Alloc} {
+  for tc_lbl in ws_cfg.toolchains {
+    if let Some((pkg, tname)) = split_toolchain_label(tc_lbl) {
+      if let Ok(pidx) = bzl_ensure_pkg_loaded(
+        doc_env,
+        &st.doc_cache,
+        ws_root,
+        ws_cfg,
+        &st.pkg_cache,
+        String.new(),
+        pkg.clone(),
+        os_code,
+        arch_code,
+        mode_code,
+        flag_keys,
+        flag_vals,
+      ) {
+        if pidx < st.pkg_cache.len {
+          for t in st.pkg_cache[pidx].targets {
+            if t.label.name.eq(tname) {
+              if let TargetSpec.Toolchain(compiler, tc_kind, _, _, _) = t.spec {
+                if tc_kind.eq_str("godel") and not compiler.is_empty {
+                  if compiler.starts_with(":") {
+                    return Some(String { bytes: format(f"{pkg}{compiler}") })
+                  }
+                  return Some(compiler.clone())
+                }
+              } else if t.kind is TargetKind.GodelBin {
+                return Some(tc_lbl.clone())
+              }
+            }
+          }
+        }
+      }
+    }
+    if tc_lbl.eq_str("godelc:toolchain") or tc_lbl.eq_str("//godelc:toolchain") {
+      return Some("godelc:godel".to_string())
+    }
+  }
+  None
+}
+
+fn sky_execute_workspace_specs_inner(
+  doc_env: DocEnv,
+  mut st: BzlServerState,
+  own ws_root: String,
+  own cwd: String,
+  own cache_root: String,
+  own self_godel: String,
+  own godel_override: String,
+  own raw_specs: Vec<String>,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  own flag_keys: Vec<String>,
+  own flag_vals: Vec<String>,
+  own opts: BzlExecOpts,
+  is_run: bool,
+  tc_depth: usize,
+) -> Result<BzlExecSummary, String> ! {IO, Alloc}
+  decreases tc_depth
+{
+  var ws = BzlWaveRunState.new(opts.remote_ep.clone(), opts)
+  defer ws.prog_end_unified
+  ws.prog_begin_unified(sky_bar_verb(opts), "loading workspace...".to_string())
+  let ws_cfg = bzl_load_effective_ws_cfg(
+    doc_env,
+    &st.doc_cache,
+    &st.ws_cache,
+    ws_root,
+    &st.pkg_cache,
+    os_code,
+    arch_code,
+    mode_code,
+    flag_keys,
+    flag_vals,
+  )?
+  let cas_root = bzl_join_str(cache_root, "cas")
+  let ac_root = bzl_join_str(cache_root, "ac")
+  let sbx_root = bzl_join_str(cache_root, "sandboxes")
+  let _ = Sbx.Sandbox.mkdir_p(cas_root.as_bytes)
+  let _ = Sbx.Sandbox.mkdir_p(ac_root.as_bytes)
+  let _ = Sbx.Sandbox.mkdir_p(sbx_root.as_bytes)
+  let env_rem = env_remote_endpoint()
+  let eff_rem = if not opts.remote_ep.is_empty {
+    opts.remote_ep.clone()
+  } else if not ws_cfg.remote_endpoint.is_empty {
+    ws_cfg.remote_endpoint.clone()
+  } else {
+    env_rem
+  }
+  ws.rem_ep_label = eff_rem
+  ws.prog_tick_unified(0, "resolving toolchain...".to_string(), false)
+  resolve_initial_remote(ws.rem_ep_label, opts, &ws)?
+  var eff_godel = godel_override.clone()
+  let has_env_godel = match Env.get_var("GODEL") {
+    Some(v) => v.len > 0
+    None => false
+  }
+  if eff_godel.is_empty and not has_env_godel and not ws_cfg.bootstrap_toolchains.is_empty {
+    let (host_os, host_arch) = detect_host_os_arch()
+    if let Some(seed_bin) = resolve_bootstrap_seed_toolchain(
+      ws_cfg,
+      cas_root,
+      host_os,
+      host_arch,
+    )? {
+      eff_godel = seed_bin
+      if tc_depth > 0 and
+        not opts.check_only and not specs_skip_stage1_toolchain(raw_specs, ws_root, cwd) {
+        let host_os_c = target_os_code(host_os)
+        let host_arch_c = target_arch_code(host_arch)
+        if let Some(tc_bin_lbl) = resolve_registered_godel_compiler_target(
+          doc_env,
+          &st,
+          ws_root,
+          ws_cfg,
+          host_os_c,
+          host_arch_c,
+          mode_code,
+          flag_keys,
+          flag_vals,
+        ) {
+          ws.prog_tick_unified(
+            0,
+            String { bytes: format(f"building toolchain {tc_bin_lbl}...") },
+            true,
+          )
+          let tc_opts: BzlExecOpts = {
+            ...opts.clone_opts,
+            target_os: host_os,
+            target_arch: host_arch,
+            remote_dl_mode: RemoteDownloadMode.TopLevel,
+            run_tests: false,
+            prove_only: false,
+            check_only: false,
+            quiet: true,
+          }
+          let tc_sum = sky_execute_workspace_specs_inner(
+            doc_env,
+            &st,
+            ws_root.clone(),
+            cwd.clone(),
+            cache_root.clone(),
+            self_godel.clone(),
+            eff_godel.clone(),
+            Vec.with_capacity(1).push(tc_bin_lbl.clone()),
+            host_os_c,
+            host_arch_c,
+            mode_code,
+            flag_keys.clone(),
+            flag_vals.clone(),
+            tc_opts,
+            false,
+            tc_depth - 1,
+          )?
+          if not tc_sum.ok or tc_sum.primary_out_path.is_empty {
+            let err_tail = String.from_bytes(tc_sum.stderr_buf)
+            return Err(String {
+              bytes: format(f"failed building registered toolchain {tc_bin_lbl}:\n{err_tail}"),
+            })
+          }
+          eff_godel = tc_sum.primary_out_path
+        }
+      }
+    }
+  }
+  let dummy_g = BzlGraph.from_vecs(
+    ws_root.clone(),
+    ws_cfg.clone(),
+    Vec.new(),
+    Vec.new(),
+    Vec.new(),
+    Vec.new(),
+    Vec.new(),
+  )
+  let (salt, godel_tc, tc_sysroot_inputs) =
+    compute_build_salt_with_godel(&st, cas_root, dummy_g, self_godel, eff_godel, opts)
+  let (scc_enabled, scc_caps) = st.probe_godel_scc_support_ex(cas_root, godel_tc, opts.scc_mode)
+  ws.prog_tick_unified(0, "loading pkgs".to_string(), false)
+  var eng = SkyEngine {
+    ws_root,
+    cwd,
+    cache_root,
+    cas_root,
+    ac_root,
+    sbx_root,
+    self_godel,
+    godel_tc,
+    ws_cfg: ws_cfg.clone(),
+    os_code,
+    arch_code,
+    mode_code,
+    flag_keys,
+    flag_vals,
+    salt,
+    tc_sysroot_inputs,
+    scc_enabled,
+    scc_caps,
+    opts,
+    discover_queue: Vec.new(),
+    discover_seen: IndexSet.new(),
+    eval_queue: Vec.new(),
+    eval_seen: IndexSet.new(),
+    loaded_pkgs: IndexMap.new(),
+    all_deps_decl: ws_cfg.deps_decl.map(d => d.clone()).to_vec,
+    resolved_deps: Vec.new(),
+    graph_targets: Vec.new(),
+    target_idx_map: IndexMap.new(),
+    target_states: Vec.new(),
+    target_outs: Vec.new(),
+    target_staged_srcs: Vec.new(),
+    target_rmeta_maps: Vec.new(),
+    target_obj_maps: Vec.new(),
+    requested: Vec.new(),
+    pending_resolve: Vec.new(),
+    ready_targets: Vec.new(),
+    dag: SkyDagTracker.new(),
+    rmeta_store: IndexMap.new(),
+    obj_store: IndexMap.new(),
+    prove_store: IndexMap.new(),
+    pool: SkyLocalPool.empty(),
+    primary_out: String.new(),
+    ..
+  }
+  eng.seed_specs(doc_env, &st, raw_specs)?
+  eng.run_loop(doc_env, &st, &ws)?
+  if is_run {
+    if eng.requested.len != 1 {
+      return Err(
+        "gbuild run expects exactly one runnable target (e.g. `gbuild run app:main` or `gbuild run --bin <name>`)".to_string(),
+      )
+    }
+    let ridx = eng.requested[0]
+    if ridx >= eng.graph_targets.len or
+      not (bzl_is_runnable_kind(eng.graph_targets[ridx].kind) or
+        eng.graph_targets[ridx].kind is TargetKind.GodelBench) {
+      return Err("target is not an executable binary, test, or bench".to_string())
+    }
+  }
+  let snap_p = bzl_join_str(eng.cache_root, "last_defs.gdef")
+  bzl_save_def_snapshot(snap_p, eng.snapshot_graph)
+  ws.prog_end_unified
+  Ok(BzlExecSummary {
+    ok: not eng.failed,
+    built_count: ws.built_count,
+    cached_count: ws.cached_count,
+    remote_count: ws.remote_count,
+    tested_count: eng.tested_count,
+    test_cached_count: eng.test_cached_count,
+    primary_out_path: eng.primary_out,
+    stdout_buf: ws.out_log.clone(),
+    stderr_buf: ws.err_log.clone(),
+  })
+}
+
+/// Construct a `SkyEngine` and execute a workspace command (`build`, `test`, `prove`, `check`,
+/// `run`, `bench`, `install`) via Blaze/Skyframe streaming discovery and reactive execution.
+pub fn sky_execute_workspace_specs(
+  doc_env: DocEnv,
+  mut st: BzlServerState,
+  own ws_root: String,
+  own cwd: String,
+  own cache_root: String,
+  own self_godel: String,
+  own raw_specs: Vec<String>,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  own flag_keys: Vec<String>,
+  own flag_vals: Vec<String>,
+  own opts: BzlExecOpts,
+  is_run: bool,
+) -> Result<BzlExecSummary, String> ! {IO, Alloc} {
+  sky_execute_workspace_specs_inner(
+    doc_env,
+    &st,
+    ws_root,
+    cwd,
+    cache_root,
+    self_godel,
+    String.new(),
+    raw_specs,
+    os_code,
+    arch_code,
+    mode_code,
+    flag_keys,
+    flag_vals,
+    opts,
+    is_run,
+    1,
+  )
+}
+
+test "SkyDagTracker deduplicates shared SCCs workspace-wide and unlocks waiters immediately" {
+  var dag = SkyDagTracker.new()
+  let (rm0, c0, d0) = dag.ensure_node(
+    "rmeta|std_io".to_string(),
+    SkyNodeKind.EmitRmeta,
+    "io".to_string(),
+    "std/io.gl".to_string(),
+    5,
+    0,
+    0,
+    false,
+  )
+  assert_eq(c0, true)
+  assert_eq(d0, false)
+  let (rm0_dup, c0_dup, d0_dup) = dag.ensure_node(
+    "rmeta|std_io".to_string(),
+    SkyNodeKind.EmitRmeta,
+    "io".to_string(),
+    "std/io.gl".to_string(),
+    5,
+    1,
+    0,
+    false,
+  )
+  assert_eq(rm0_dup, rm0)
+  assert_eq(c0_dup, false)
+  assert_eq(d0_dup, false)
+  assert_eq(dag.nodes[rm0].owner_targets.len, 2 as usize)
+  let (cp0, _, _) = dag.ensure_node(
+    "compile|std_io".to_string(),
+    SkyNodeKind.CompileScc,
+    "io".to_string(),
+    "std/io.gl".to_string(),
+    5,
+    0,
+    0,
+    false,
+  )
+  dag.add_dep_edge(rm0, cp0)
+  let (rm_app, _, _) = dag.ensure_node(
+    "rmeta|app".to_string(),
+    SkyNodeKind.EmitRmeta,
+    "app".to_string(),
+    "app/main.gl".to_string(),
+    2,
+    0,
+    1,
+    false,
+  )
+  dag.add_dep_edge(rm0, rm_app)
+  dag.enqueue_if_ready(rm0)
+  dag.enqueue_if_ready(cp0)
+  dag.enqueue_if_ready(rm_app)
+  assert_eq(dag.pop_ready, Some(rm0))
+  assert_eq(dag.pop_ready, None)
+  let ok_r: BzlActionResult = {
+    status: 0,
+    cached: false,
+    remote_exec: false,
+    outputs: Vec.new(),
+    stdout: Vec.new(),
+    stderr: Vec.new(),
+  }
+  let unlocked = dag.mark_done_and_unlock(rm0, ok_r)
+  assert_eq(unlocked.len, 2 as usize)
+  assert_eq(dag.pop_ready, Some(rm_app))
+  assert_eq(dag.pop_ready, Some(cp0))
+  let (rm0_late, c_late, d_late) = dag.ensure_node(
+    "rmeta|std_io".to_string(),
+    SkyNodeKind.EmitRmeta,
+    "io".to_string(),
+    "std/io.gl".to_string(),
+    5,
+    2,
+    0,
+    false,
+  )
+  assert_eq(rm0_late, rm0)
+  assert_eq(c_late, false)
+  assert_eq(d_late, true)
+}
+
+test "collect_upstream_scc_artifacts extracts GodelLib .grmeta, .o, and .gprove for downstream reuse" {
+  var outs: Vec<BzlOutArtifact> = Vec.new()
+  outs.push({
+    rel_path: "out/__scc/gkernel_seal_abc.grmeta".to_string(),
+    digest: [1; 32],
+    is_exec: false,
+  })
+  outs.push({
+    rel_path: "out/__scc/gkernel_seal_abc.dbg_chk_aarch64-linux.o".to_string(),
+    digest: [2; 32],
+    is_exec: false,
+  })
+  outs.push({
+    rel_path: "out/__scc/gkernel_seal_abc.gprove".to_string(),
+    digest: [3; 32],
+    is_exec: false,
+  })
+  let (rm, ob, pr) = collect_upstream_scc_artifacts(outs)
+  assert rm.contains("out/__scc/gkernel_seal_abc.grmeta")
+  assert ob.contains("out/__scc/gkernel_seal_abc.dbg_chk_aarch64-linux.o")
+  assert pr.contains("out/__scc/gkernel_seal_abc.gprove")
+}
+
+test "sky_encode_pool_tools and sky_decode_pool_tools round-trip String paths" {
+  let encoded = sky_encode_pool_tools(
+    "/tmp/cas".to_string(),
+    "/tmp/sbx".to_string(),
+    "/tmp/ac".to_string(),
+    ("/bin/gbuild".to_string(), "/bin/godel".to_string(), "/lib/rt.a".to_string()),
+  )
+  let dec_opt = sky_decode_pool_tools(encoded)
+  assert_some(dec_opt)
+  if let Some(pt) = dec_opt {
+    assert_eq(pt.cas_root, "/tmp/cas".to_string())
+    assert_eq(pt.sbx_root, "/tmp/sbx".to_string())
+    assert_eq(pt.ac_root, "/tmp/ac".to_string())
+    assert_eq(pt.tools.0, "/bin/gbuild".to_string())
+    assert_eq(pt.tools.1, "/bin/godel".to_string())
+    assert_eq(pt.tools.2, "/lib/rt.a".to_string())
+  }
+}
+
+test "sky_discovery_still_open stays open for WaitingOnDeps targets and un-enqueued tests" {
+  let ph_wait: [SkyTargetPhase; 2] = [SkyTargetPhase.Active, SkyTargetPhase.WaitingOnDeps]
+  assert_eq(sky_discovery_still_open(0, 0, 0, ph_wait, false), true)
+  let ph_res: [SkyTargetPhase; 1] = [SkyTargetPhase.ResolvingDeps]
+  assert_eq(sky_discovery_still_open(0, 0, 0, ph_res, false), true)
+  let ph_act: [SkyTargetPhase; 2] = [SkyTargetPhase.Active, SkyTargetPhase.Done]
+  assert_eq(sky_discovery_still_open(0, 0, 0, ph_act, true), true)
+  assert_eq(sky_discovery_still_open(0, 0, 0, ph_act, false), false)
+}
+
+test "sky_enqueue_eval_pkg_dedup drops duplicate target and package requests" {
+  var q: Vec<SkyEvalPkgReq> = Vec.new()
+  var seen: IndexSet<String> = IndexSet.new()
+  assert_eq(
+    sky_enqueue_eval_pkg_dedup(
+      &q,
+      &seen,
+      "".to_string(),
+      "std".to_string(),
+      false,
+      Vec.new().push("core".to_string()),
+      false,
+    ),
+    true,
+  )
+  assert_eq(
+    sky_enqueue_eval_pkg_dedup(
+      &q,
+      &seen,
+      "".to_string(),
+      "std".to_string(),
+      false,
+      Vec.new().push("core".to_string()),
+      false,
+    ),
+    false,
+  )
+  assert_eq(q.len, 1 as usize)
+  assert_eq(
+    sky_enqueue_eval_pkg_dedup(
+      &q,
+      &seen,
+      "".to_string(),
+      "std".to_string(),
+      false,
+      Vec.new().push("core".to_string()).push("json".to_string()),
+      false,
+    ),
+    true,
+  )
+  assert_eq(q.len, 2 as usize)
+  assert_eq(q[1].wanted_names.len, 1 as usize)
+  assert_eq(q[1].wanted_names[0], "json".to_string())
+  assert_eq(
+    sky_enqueue_eval_pkg_dedup(
+      &q,
+      &seen,
+      "".to_string(),
+      "std".to_string(),
+      false,
+      Vec.new().push("core".to_string()),
+      true,
+    ),
+    true,
+  )
+  assert_eq(q.len, 3 as usize)
+  assert_eq(
+    sky_enqueue_eval_pkg_dedup(
+      &q,
+      &seen,
+      "".to_string(),
+      "std".to_string(),
+      true,
+      Vec.new(),
+      false,
+    ),
+    true,
+  )
+  assert_eq(
+    sky_enqueue_eval_pkg_dedup(
+      &q,
+      &seen,
+      "".to_string(),
+      "std".to_string(),
+      true,
+      Vec.new(),
+      false,
+    ),
+    false,
+  )
+  assert_eq(
+    sky_enqueue_eval_pkg_dedup(
+      &q,
+      &seen,
+      "".to_string(),
+      "std".to_string(),
+      false,
+      Vec.new().push("toml".to_string()),
+      false,
+    ),
+    false,
+  )
+  assert_eq(q.len, 4 as usize)
+}
+
+test "is_remote_toolchain_skew_result detects unknown subcommand and option skew" {
+  let ok_r: BzlActionResult = {
+    status: 0,
+    cached: false,
+    remote_exec: true,
+    outputs: Vec.new(),
+    stdout: Vec.new(),
+    stderr: Vec.new(),
+  }
+  assert_eq(is_remote_toolchain_skew_result(ok_r), false)
+  let skew1: BzlActionResult = {
+    status: 1,
+    cached: false,
+    remote_exec: true,
+    outputs: Vec.new(),
+    stdout: Vec.new(),
+    stderr: format(f"error: unknown subcommand 'emit-rmeta'\n"),
+  }
+  assert_eq(is_remote_toolchain_skew_result(skew1), true)
+  let skew2: BzlActionResult = {
+    status: 1,
+    cached: false,
+    remote_exec: true,
+    outputs: Vec.new(),
+    stdout: Vec.new(),
+    stderr: format(f"compile-scc: unknown option: --emit-rmeta\n"),
+  }
+  assert_eq(is_remote_toolchain_skew_result(skew2), true)
+  let real_err: BzlActionResult = {
+    status: 1,
+    cached: false,
+    remote_exec: true,
+    outputs: Vec.new(),
+    stdout: Vec.new(),
+    stderr: format(f"error: type mismatch in foo.gl\n"),
+  }
+  assert_eq(is_remote_toolchain_skew_result(real_err), false)
+}
+
+test "specs_skip_stage1_toolchain skips bootstrap closure and builds Stage-1 for workspace and non-bootstrap specs" {
+  let ws = "/repo".to_string()
+  assert_eq(specs_skip_stage1_toolchain(Vec.new().push("std:core".to_string()), ws, ws), true)
+  assert_eq(specs_skip_stage1_toolchain(Vec.new().push("//std:core".to_string()), ws, ws), true)
+  assert_eq(
+    specs_skip_stage1_toolchain(Vec.new().push("gkernel:gkernel".to_string()), ws, ws),
+    true,
+  )
+  assert_eq(specs_skip_stage1_toolchain(Vec.new().push("godelc:godel".to_string()), ws, ws), true)
+  assert_eq(
+    specs_skip_stage1_toolchain(
+      Vec.new().push(":godel".to_string()),
+      ws,
+      "/repo/godelc".to_string(),
+    ),
+    true,
+  )
+  assert_eq(
+    specs_skip_stage1_toolchain(Vec.new().push("./...".to_string()), ws, "/repo/std".to_string()),
+    true,
+  )
+  assert_eq(specs_skip_stage1_toolchain(Vec.new().push("...".to_string()), ws, ws), false)
+  assert_eq(specs_skip_stage1_toolchain(Vec.new().push("./...".to_string()), ws, ws), false)
+  assert_eq(specs_skip_stage1_toolchain(Vec.new().push("gbuild:gbuild".to_string()), ws, ws), false)
+  assert_eq(specs_skip_stage1_toolchain(Vec.new().push("deploy:deploy".to_string()), ws, ws), false)
+  assert_eq(
+    split_toolchain_label("godelc:toolchain".to_string()),
+    Some(("godelc".to_string(), "toolchain".to_string())),
+  )
+  assert_eq(
+    split_toolchain_label("//godelc:toolchain".to_string()),
+    Some(("godelc".to_string(), "toolchain".to_string())),
+  )
+  assert_eq(split_toolchain_label("bad".to_string()), None)
+}
+
+test "SkyDagTracker prioritizes EmitRmetaBatch and LinkObjs ahead of CompileBatch" {
+  var dag = SkyDagTracker.new()
+  let (cp0, _, _) = dag.ensure_node(
+    "obj_batch|//godelc:front".to_string(),
+    SkyNodeKind.CompileBatch,
+    "front".to_string(),
+    "//godelc:front".to_string(),
+    500,
+    0,
+    0,
+    false,
+  )
+  let (rm0, _, _) = dag.ensure_node(
+    "rmeta_batch|//godelc:front".to_string(),
+    SkyNodeKind.EmitRmetaBatch,
+    "front".to_string(),
+    "//godelc:front".to_string(),
+    500,
+    0,
+    0,
+    false,
+  )
+  dag.enqueue_if_ready(cp0)
+  dag.enqueue_if_ready(rm0)
+  assert_eq(dag.approx_ready_count, 2 as usize)
+  assert_eq(dag.peek_ready, Some(rm0))
+  assert_eq(dag.pop_ready, Some(rm0))
+  assert_eq(dag.pop_ready, Some(cp0))
+  assert_eq(dag.pop_ready, None)
+}
+
+test "rmeta-ready notification wakes SCC rdeps early while keeping full-output genrules waiting for Done" {
+  var states: Vec<SkyTargetState> = Vec.new()
+  for lbl in ["//pkg:lib", "//pkg:scc_bin", "//pkg:gen_early", "//pkg:gen_late", "//pkg:scc_late"] {
+    states.push(SkyTargetState {
+      label_str: lbl.to_string(),
+      phase: SkyTargetPhase.WaitingOnDeps,
+      rmeta_rdep_targets: Vec.new(),
+      full_rdep_targets: Vec.new(),
+      scc_rmeta_nids: Vec.new(),
+      scc_compile_nids: Vec.new(),
+      scc_prove_nids: Vec.new(),
+      ..
+    })
+  }
+  states[0].phase = SkyTargetPhase.Active
+  assert_eq(sky_subscribe_target_dep(&states, 0, 1, true), true)
+  states[1].unfinished_target_deps = 1
+  assert_eq(sky_subscribe_target_dep(&states, 0, 2, false), true)
+  states[2].unfinished_target_deps = 1
+  var ready: Vec<usize> = Vec.new()
+  sky_notify_rmeta_rdeps_once(&states, &ready, 0)
+  assert_eq(ready, Vec.new().push(1 as usize))
+  assert_eq(states[1].unfinished_target_deps, 0 as usize)
+  assert_eq(states[2].unfinished_target_deps, 1 as usize)
+  assert_eq(sky_subscribe_target_dep(&states, 0, 4, true), false)
+  assert_eq(sky_subscribe_target_dep(&states, 0, 3, false), true)
+  states[3].unfinished_target_deps = 1
+  states[0].phase = SkyTargetPhase.Done
+  sky_notify_done_rdeps_once(&states, &ready, 0)
+  assert_eq(states[1].unfinished_target_deps, 0 as usize)
+  assert_eq(states[2].unfinished_target_deps, 0 as usize)
+  assert_eq(states[3].unfinished_target_deps, 0 as usize)
+  assert_eq(ready.len, 3 as usize)
+  assert_eq(ready[1], 2 as usize)
+  assert_eq(ready[2], 3 as usize)
+}
+
+test "monolithic activation guard blocks genrule C -> SCC lib B -> SCC lib A until transitive A finishes" {
+  var states: Vec<SkyTargetState> = Vec.new()
+  for lbl in ["//pkg:lib_a", "//pkg:lib_b", "//pkg:gen_c"] {
+    states.push(SkyTargetState {
+      label_str: lbl.to_string(),
+      phase: SkyTargetPhase.WaitingOnDeps,
+      rmeta_rdep_targets: Vec.new(),
+      full_rdep_targets: Vec.new(),
+      scc_rmeta_nids: Vec.new(),
+      scc_compile_nids: Vec.new(),
+      scc_prove_nids: Vec.new(),
+      ..
+    })
+  }
+  var dep_adj: Vec<Vec<usize>> = Vec.new()
+  dep_adj.push(Vec.new())
+  dep_adj.push(Vec.new().push(0 as usize))
+  dep_adj.push(Vec.new().push(1 as usize))
+  states[0].phase = SkyTargetPhase.Active
+  assert_eq(sky_subscribe_target_dep(&states, 0, 1, true), true)
+  states[1].unfinished_target_deps = 1
+  assert_eq(sky_subscribe_target_dep(&states, 1, 2, false), true)
+  states[2].unfinished_target_deps = 1
+  var ready: Vec<usize> = Vec.new()
+  sky_notify_rmeta_rdeps_once(&states, &ready, 0)
+  assert_eq(ready, Vec.new().push(1 as usize))
+  states[1].phase = SkyTargetPhase.Done
+  sky_notify_done_rdeps_once(&states, &ready, 1)
+  assert_eq(ready.len, 2 as usize)
+  assert_eq(ready[1], 2 as usize)
+  let c_trans = sky_collect_transitive_deps_adj(dep_adj, 2)
+  assert_eq(c_trans.len, 2 as usize)
+  let wait_full = sky_subscribe_full_dep_closure(&states, c_trans, 2)
+  assert_eq(wait_full, 1 as usize)
+  states[2].unfinished_target_deps = wait_full
+  states[0].phase = SkyTargetPhase.Done
+  sky_notify_done_rdeps_once(&states, &ready, 0)
+  assert_eq(states[2].unfinished_target_deps, 0 as usize)
+  assert_eq(ready.len, 3 as usize)
+  assert_eq(ready[2], 2 as usize)
+}
+
+test "canonical artifact merge and global store isolation prevent cross-target batch leakage" {
+  let d_vec: [u8; 32] = [1; 32]
+  let d_gen: [u8; 32] = [2; 32]
+  let d_scc: [u8; 32] = [3; 32]
+  let d_fresh: [u8; 32] = [4; 32]
+  let scc_k = "out/__scc/std_prelude.grmeta".to_string()
+  let vec_art = BzlOutArtifact {
+    rel_path: "out/__lib/math_vec_math.dbg_0.grmeta".to_string(),
+    digest: d_vec,
+    is_exec: false,
+  }
+  let gen_art = BzlOutArtifact {
+    rel_path: "out/__lib/math_gen_const_lib.dbg_0.grmeta".to_string(),
+    digest: d_gen,
+    is_exec: false,
+  }
+  let scc_art = BzlOutArtifact { rel_path: scc_k.clone(), digest: d_scc, is_exec: false }
+  var m_vg: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  sky_insert_canonical_artifact(&m_vg, scc_k, vec_art)
+  sky_insert_canonical_artifact(&m_vg, scc_k, gen_art)
+  var m_gv: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  sky_insert_canonical_artifact(&m_gv, scc_k, gen_art)
+  sky_insert_canonical_artifact(&m_gv, scc_k, vec_art)
+  assert_eq(m_vg.get_clone(scc_k), Some(gen_art.clone()))
+  assert_eq(m_gv.get_clone(scc_k), Some(gen_art.clone()))
+  sky_insert_canonical_artifact(&m_vg, scc_k, scc_art)
+  assert_eq(m_vg.get_clone(scc_k), Some(scc_art.clone()))
+  var src: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  let _ = src.insert(scc_k.clone(), gen_art.clone())
+  let _ = src.insert(gen_art.rel_path.clone(), gen_art.clone())
+  var global_store: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  sky_seed_canonical_store(&global_store, src)
+  assert_none(global_store.get_clone(scc_k))
+  assert_eq(global_store.get_clone(gen_art.rel_path), Some(gen_art.clone()))
+  let fresh_vec =
+    BzlOutArtifact { rel_path: vec_art.rel_path.clone(), digest: d_fresh, is_exec: false }
+  let _ = global_store.insert(vec_art.rel_path.clone(), fresh_vec.clone())
+  var scoped: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  let _ = scoped.insert(scc_k.clone(), vec_art.clone())
+  let empty: IndexMap<String, BzlOutArtifact> = IndexMap.new()
+  assert_eq(sky_resolve_scoped_artifact(scc_k, scoped, empty, global_store), Some(fresh_vec))
+}

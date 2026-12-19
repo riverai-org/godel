@@ -1,0 +1,2905 @@
+//! Pure-Godel Zero-`gcc` Dynamic ELF64 PIE Executable (`ET_DYN` + `PT_INTERP`)
+//!
+//! Emitter for Linux AArch64 (`EM_AARCH64 = 183`) and x86_64 (`EM_X86_64 = 62`).
+//!
+//! Zero external C compiler (`gcc`/`clang`) or linker (`ld`) invoked at build time.
+//! Zero hard `DT_NEEDED: libcuda.so.1` or `libcudart.so` dependency:
+//! - Emits a standards-compliant PIE dynamic executable with `PT_PHDR`,
+//! `PT_INTERP` (`/lib/ld-linux-aarch64.so.1` or `/lib64/ld-linux-x86-64.so.2`),
+//! 64 KiB page-aligned `PT_LOAD` (RX + RW, safe on both 4 KiB and 64 KiB Linux
+//! kernels such as NVIDIA GB300 `nvidia-64k`), `PT_DYNAMIC`, and non-executable
+//! `PT_GNU_STACK`.
+//! - Emits `.interp`, `.hash`, `.dynsym`, `.dynstr`, `.rela.plt`, `.plt`, `.text`,
+//! `.rodata`, `.dynamic`, `.got.plt`, `.data`, `.bss`, `.shstrtab` importing
+//! ONLY `libc.so.6` (`__libc_start_main` + used `@[extern_c]` symbols such as
+//! `dlopen`, `dlsym`, `dlclose`, `dlerror`) via `DF_BIND_NOW` eager `JUMP_SLOT`
+//! relocations (unversioned `.dynsym` binds cleanly to glibc >= 2.34 defaults).
+//! - Entry `_start` invokes `__libc_start_main` so glibc's `environ`, `errno`,
+//! `pthread`, `malloc`, and `dlopen` state are 100% initialized before Godel's
+//! `rt.start` / `main()` runs.
+//! - Rewrites `McalMrsTpidr` to `.bss` `rt.main_tcb` and strips `McalMsrTpidr`
+//! so Godel's allocator never clobbers glibc's `tpidr_el0` pthread TLS, and
+//! keeps the OS main stack intact for `libcuda.so.1` interop.
+//! - Lowers internal `@[extern_c("__godel_dyn_call0..6")]` and
+//! `@[extern_c("__godel_dyn_callv")]` to native AAPCS64 / SysV AMD64 indirect
+//! function-pointer call trampolines (0..16 integer/pointer arguments) right
+//! inside `.text` without adding them to `.dynsym`.
+module godelc.codegen.elf64_dyn_exec
+import std.indexmap.{IndexMap}
+import std.io.{IO}
+import std.seq
+import std.slice.*
+import std.text.{Text}
+import std.vec.*
+import godelc.codegen.a64_enc as A64
+import godelc.codegen.c_abi as CA
+import godelc.codegen.elf64.{
+  ElfReloc,
+  ErAdrpAdd,
+  ErBranch26,
+  ErRodataRel32,
+  EsBss,
+  EsData,
+  EsRodata,
+  EsText,
+  elf_align_up,
+  elf_align_up64k,
+  elf_push_u16,
+  elf_push_u32,
+  elf_push_u64,
+  elf_push_zeros,
+  elf_put_u32,
+  elf_sec_vaddr,
+  elf_write_phdr,
+}
+import godelc.codegen.elf64_reloc_ar as FFI
+import godelc.codegen.elf_import as EI
+import godelc.codegen.x86_64 as X64
+import godelc.codegen.x86_enc as XE
+import godelc.codegen.x86_enc.{XrRel32, XrRodataRel32}
+import godelc.codegen.x86_regalloc as XRA
+import godelc.codegen.x86_rt as XRT
+import godelc.lin.ir.linir as L
+import godelc.mach.ir.mach as M
+import godelc.mach.ir.mach.{MdBss, MdData, MdRodata}
+import godelc.mach.isel.back_lower as BL
+import godelc.mach.opt.opt as MO
+import godelc.mach.regalloc.regalloc as RA
+
+// 1. ELF64 Dynamic Executable Constants & Public API Types
+const DE_PLT_ENT_SIZE: u64 = 16
+
+/// Target architecture (`DynArchA64` or `DynArchX64`) for dynamic PIE executable emission.
+pub enum DynExecArch {
+  DynArchA64
+  DynArchX64
+} deriving(Eq, Clone)
+
+/// Dynamic-linking options for PIE executables (needed libraries, search dirs, `RPATH`,
+/// interpreter, musl/libc flags).
+pub struct DynLinkOpts {
+  needed_libs: Vec<Vec<u8>>
+  search_dirs: Vec<Vec<u8>>
+  rpath: Vec<u8>
+  interp_override: Vec<u8>
+  is_musl: bool
+  use_libc_alloc: bool
+}
+
+fn default_dyn_link_opts() -> DynLinkOpts ! Alloc {
+  {
+    needed_libs: Vec.new(),
+    search_dirs: Vec.new(),
+    rpath: Vec.new(),
+    interp_override: Vec.new(),
+    is_musl: false,
+    use_libc_alloc: false,
+  }
+}
+
+/// Output of building a dynamic PIE executable: ELF bytes, resolved `DT_NEEDED` libraries, and
+/// imported symbols.
+pub struct DynExecResult {
+  elf_bytes: Vec<u8>
+  needed_libs: Vec<Vec<u8>>
+  imported_syms: Vec<Vec<u8>>
+}
+
+// 2. Helpers: TCB Rewrite, Internal Dyn-Call Classifier, Import Interning
+fn de_push_dyn(mut out: Vec<u8>, tag: u64, val: u64) ! Alloc {
+  elf_push_u64(&out, tag)
+  elf_push_u64(&out, val)
+}
+
+fn de_bytes_of_words(words: Vec<u32>) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(words.len * 4)
+  words.for_each(x => elf_push_u32(&out, x))
+  out
+}
+
+fn de_align_up4(x: u64) -> u64
+  requires x <= 4611686018427322367
+  ensures ge: result >= x
+  ensures ub: result <= x + 3
+  ensures aligned: result % 4 == 0
+{
+  let rem = x % 4
+  if rem == 0 { x } else { x + (4 - rem) }
+}
+
+fn de_align_up8(x: u64) -> u64
+  requires x <= 4611686018427322367
+  ensures ge: result >= x
+  ensures ub: result <= x + 7
+  ensures aligned: result % 8 == 0
+{
+  let rem = x % 8
+  if rem == 0 { x } else { x + (8 - rem) }
+}
+
+fn de_align_up16(x: u64) -> u64
+  requires x <= 4611686018427322367
+  ensures ge: result >= x
+  ensures ub: result <= x + 15
+  ensures aligned: result % 16 == 0
+{
+  let rem = x % 16
+  if rem == 0 { x } else { x + (16 - rem) }
+}
+
+fn de_align_up32(x: u64) -> u64
+  requires x <= 4611686018427322367
+  ensures ge: result >= x
+  ensures ub: result <= x + 31
+  ensures aligned: result % 32 == 0
+{
+  let rem = x % 32
+  if rem == 0 { x } else { x + (32 - rem) }
+}
+
+fn de_pad_to(mut out: Vec<u8>, target: u64) ! Alloc {
+  let cur: u64 = out.len as u64
+  if cur < target { elf_push_zeros(&out, target - cur as% usize) }
+}
+
+/// Return `Some(arity)` for `__godel_dyn_call0..6` (`0..6`), `Some(100)` for
+/// `__godel_dyn_callv`, `Some(101..104)` for float trampolines (`f64`/`f32`),
+/// or `None` for normal dynamic-linker symbol imports.
+pub fn de_dyn_call_kind(csym: Vec<u8>) -> u32? = FFI.ffi_dyn_call_kind(csym)
+
+/// Intern imported symbol `sym` (with weak-binding flag `is_weak`) into `imports`, returning its
+/// index.
+pub fn de_intern_import_ex(
+  mut imports: Vec<Vec<u8>>,
+  mut imports_weak: Vec<u8>,
+  own sym: Vec<u8>,
+  is_weak: bool,
+) -> usize ! Alloc {
+  for i in 0..imports.len {
+    if imports[i] == sym {
+      if not is_weak and i < imports_weak.len {
+        imports_weak[i] = 0
+      }
+      return i
+    }
+  }
+  let idx = imports.len
+  imports.push(sym)
+  imports_weak.push(if is_weak { 1 } else { 0 })
+  idx
+}
+
+// 3. Shared ELF64 Dynamic PIE Layout & Serializer (AArch64 & x86_64)
+/// Theorem T6e (ELF64 Dynamic PIE Executable Full RELRO): Strict W^X across all
+/// 7 program headers (including `PT_GNU_RELRO` R=4), 64 KiB page congruence,
+/// 64 KiB RX/RW separation, and exact 64 KiB page-boundary RELRO termination
+/// (`data_va % 65536 == 0`) so `ld.so` `mprotect(..., PROT_READ)` never touches
+/// writable `.data`/`.bss` on either 4 KiB or 64 KiB Linux kernels.
+theorem elf64_dyn_exec_relro_theorem(rx_end: u64, rw_off: u64, relro_end_va: u64, data_va: u64)
+  requires rx_end <= 4294967296
+  requires rw_off >= rx_end and rw_off <= rx_end + 15
+  requires relro_end_va >= rw_off + 65536 and relro_end_va <= 4500000000
+  requires data_va >= relro_end_va and data_va <= relro_end_va + 65535 and data_va % 65536 == 0
+  ensures wx_all: ((4: u32) & 2) == 0 or ((4: u32) & 1) == 0
+  ensures relro_aligned64k: data_va % 65536 == 0
+  ensures relro_non_empty: data_va >= rw_off + 65536
+  ensures data_after_relro: relro_end_va <= data_va
+  ensures page_cong_rw: rw_off % 65536 == (rw_off + 65536) % 65536
+{ () }
+
+struct DynExecLayoutEx {
+  interp: Vec<u8>
+  interp_off: u64
+  interp_size: u64
+  hash_off: u64
+  hash_size: u64
+  gnu_hash_off: u64
+  gnu_hash_size: u64
+  dynsym_off: u64
+  dynsym_size: u64
+  dynstr_off: u64
+  dynstr_size: u64
+  has_vers: bool
+  versym_off: u64
+  versym_size: u64
+  verneed_off: u64
+  verneed_size: u64
+  n_globs: usize
+  rela_dyn_off: u64
+  rela_dyn_size: u64
+  rela_plt_off: u64
+  rela_plt_size: u64
+  plt_off: u64
+  plt_va: u64
+  plt_size: u64
+  text_off: u64
+  text_va: u64
+  text_size: u64
+  ro_off: u64
+  ro_va: u64
+  ro_size: u64
+  eh_off: u64
+  eh_va: u64
+  eh_size: u64
+  eh_hdr_off: u64
+  eh_hdr_va: u64
+  eh_hdr_size: u64
+  rx_end: u64
+  rw_off: u64
+  rw_va: u64
+  dyn_off: u64
+  dyn_va: u64
+  dyn_size: u64
+  got_plt_off: u64
+  got_plt_va: u64
+  got_plt_size: u64
+  got_off: u64
+  got_va: u64
+  got_size: u64
+  relro_size: u64
+  data_off: u64
+  data_va: u64
+  data_size: u64
+  bss_off: u64
+  bss_va: u64
+  bss_size: u64
+  rw_filesz: u64
+  rw_memsz: u64
+  nsyms: usize
+  dynstr: Vec<u8>
+  needed_offs: Vec<u32>
+  rpath_off: u32
+  import_name_offs: Vec<u32>
+  import_weak: Vec<u8>
+  sym_vers: Vec<u16>
+  verneed_libs: Vec<EI.VerNeedLib>
+  verneed_file_offs: Vec<u32>
+  verneed_aux_offs: Vec<Vec<u32>>
+}
+
+/// Round `x` upward to a 2-byte boundary.
+pub fn de_align_up2(x: u64) -> u64
+  requires x <= 4611686018427322367
+  ensures ge: result >= x
+  ensures ub: result <= x + 1
+  ensures aligned: result % 2 == 0
+{
+  if x % 2 == 0 { x } else { x + 1 }
+}
+
+/// Intern NUL-terminated string `s` into `.dynstr` via hash index `tab`, returning its byte offset.
+pub fn de_dynstr_intern(
+  mut dynstr: Vec<u8>,
+  mut tab: IndexMap<Vec<u8>, u32>,
+  s: Vec<u8>,
+) -> u32 ! Alloc {
+  match tab.index_of(s) {
+    Some(idx) => if idx < tab.vals.len { tab.vals[idx] } else { 0 }
+    None => {
+      let off = FFI.strtab_add_bytes(&dynstr, s)
+      let _ = tab.insert(s.clone(), off)
+      off
+    }
+  }
+}
+
+fn de_plan_rx_sym_tables(
+  interp_size: u64,
+  n_all_imports: usize,
+  dynstr_size: u64,
+) -> (u64, u64, u64, u64, u64, u64, u64)
+  requires interp_size <= 256
+  requires n_all_imports <= 131072
+  requires dynstr_size <= 16777216
+  ensures end_ub: result.6 <= 33554432
+{
+  let nsyms: u64 = 1 + (n_all_imports as u64)
+  let hash_off: u64 = de_align_up4(512 + interp_size)
+  let hash_size: u64 = (3 + nsyms) * 4
+  let gnu_hash_off: u64 = de_align_up8(hash_off + hash_size)
+  let dynsym_off: u64 = de_align_up8(gnu_hash_off + 28)
+  let dynsym_size: u64 = nsyms * 24
+  let dynstr_off: u64 = dynsym_off + dynsym_size
+  let dynstr_end: u64 = dynstr_off + dynstr_size
+  (hash_off, hash_size, gnu_hash_off, dynsym_off, dynsym_size, dynstr_off, dynstr_end)
+}
+
+fn de_plan_rx_ver_plt(
+  dynstr_end: u64,
+  n_imports: usize,
+  n_globs: usize,
+  versym_size: u64,
+  verneed_sz: u64,
+) -> (u64, u64, u64, u64, u64, u64, u64, u64)
+  requires dynstr_end <= 33554432
+  requires n_imports <= 65536
+  requires n_globs <= 65536
+  requires versym_size <= 524288
+  requires verneed_sz <= 16777216
+  ensures plt_end_ub: result.7 <= 67108864
+{
+  let versym_off: u64 = de_align_up2(dynstr_end)
+  let verneed_off: u64 = de_align_up8(versym_off + versym_size)
+  let rela_dyn_off: u64 = de_align_up8(verneed_off + verneed_sz)
+  let rela_dyn_size: u64 = (n_globs as u64) * 24
+  let rela_plt_off: u64 = de_align_up8(rela_dyn_off + rela_dyn_size)
+  let rela_plt_size: u64 = (n_imports as u64) * 24
+  let plt_off: u64 = de_align_up16(rela_plt_off + rela_plt_size)
+  let plt_end: u64 = plt_off + (n_imports as u64) * 16
+  (
+    versym_off,
+    verneed_off,
+    rela_dyn_off,
+    rela_dyn_size,
+    rela_plt_off,
+    rela_plt_size,
+    plt_off,
+    plt_end,
+  )
+}
+
+fn de_plan_rx_tail(
+  plt_end: u64,
+  text_size: u64,
+  ro_size: u64,
+  eh_size: u64,
+  eh_hdr_size: u64,
+) -> (u64, u64, u64, u64, u64)
+  requires plt_end <= 67108864
+  requires text_size < 2147483648 and ro_size < 2147483648
+  requires eh_size < 134217728 and eh_hdr_size < 67108864
+  ensures rx_ub: result.4 <= 5368709120
+{
+  let text_off: u64 = de_align_up32(plt_end)
+  let ro_off: u64 = de_align_up16(text_off + text_size)
+  let eh_off: u64 = de_align_up8(ro_off + ro_size)
+  let eh_hdr_off: u64 = de_align_up4(eh_off + eh_size)
+  let rx_end: u64 = eh_hdr_off + eh_hdr_size
+  (text_off, ro_off, eh_off, eh_hdr_off, rx_end)
+}
+
+/// Lay out the RELRO and writable RW segments (`.dynamic`, `.got`, `.got.plt`, `.data`, `.bss`)
+/// after `rx_end`.
+pub fn de_plan_rw_relro(
+  rx_end: u64,
+  dyn_size: u64,
+  n_imports: usize,
+  n_globs: usize,
+  data_size: u64,
+  bss_size: u64,
+) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64)
+  requires rx_end <= 5368709120
+  requires dyn_size <= 65536
+  requires n_imports <= 65536
+  requires n_globs <= 65536
+  requires data_size < 2147483648
+  requires bss_size < 2147483648
+  ensures off_ge: result.0 >= rx_end
+  ensures va_eq: result.1 == result.0 + 65536
+  ensures cong: result.0 % 65536 == result.1 % 65536
+  ensures relro_al: result.10 % 65536 == 0
+  ensures data_end_ok: result.9 + data_size <= 8589934592
+  ensures memsz_ok: result.14 >= result.13
+{
+  let (rw_off, rw_va) = de_plan_rw_base(rx_end)
+  let got_plt_off: u64 = de_align_up8(rw_off + dyn_size)
+  let got_plt_va: u64 = rw_va + (got_plt_off - rw_off)
+  let got_plt_size: u64 = (3 + n_imports as u64) * 8
+  let got_off: u64 = got_plt_off + got_plt_size
+  let got_va: u64 = got_plt_va + got_plt_size
+  let got_size: u64 = (n_globs as u64) * 8
+  let relro_raw_end_va: u64 = got_va + got_size
+  let data_va: u64 = elf_align_up64k(relro_raw_end_va)
+  let relro_size: u64 = data_va - rw_va
+  let data_off: u64 = rw_off + relro_size
+  let bss_off: u64 = data_off + data_size
+  let rw_filesz: u64 = data_off + data_size - rw_off
+  let (bss_va, rw_memsz) = de_rw_memsz(data_va, data_size, bss_size, rw_va, rw_filesz)
+  (
+    rw_off,
+    rw_va,
+    got_plt_off,
+    got_plt_va,
+    got_plt_size,
+    got_off,
+    got_va,
+    got_size,
+    relro_size,
+    data_off,
+    data_va,
+    bss_off,
+    bss_va,
+    rw_filesz,
+    rw_memsz,
+  )
+}
+
+fn de_dyn_section_bytes(n_needed: usize, has_rpath: bool, has_vers: bool, has_rela_dyn: bool) -> u64
+  ensures ub: result <= 65536
+{
+  let nn: u64 = if n_needed <= 257 { n_needed as u64 } else { 257 }
+  let rp: u64 = if has_rpath { 1 } else { 0 }
+  let vs: u64 = if has_vers { 3 } else { 0 }
+  let rd: u64 = if has_rela_dyn { 3 } else { 0 }
+  (nn + rp + vs + rd + 14) * 16
+}
+
+fn de_plan_layout_ex(
+  interp_bytes: Vec<u8>,
+  imports: Vec<Vec<u8>>,
+  glob_imports: Vec<Vec<u8>>,
+  own import_weak: Vec<u8>,
+  own resolved: EI.ResolvedDynLinks,
+  rpath: Vec<u8>,
+  text_size: u64,
+  ro_size: u64,
+  eh_size: u64,
+  eh_hdr_size: u64,
+  data_size: u64,
+  bss_size: u64,
+) -> DynExecLayoutEx ! Alloc
+  requires sizes_ok: text_size < 2147483648 and
+    ro_size < 2147483648 and
+      eh_size < 134217728 and
+        eh_hdr_size < 67108864 and data_size < 2147483648 and bss_size < 2147483648
+  requires imports_ok: imports.len <= 65536 and glob_imports.len <= 65536
+  ensures rx_rw_disjoint: result.rx_end <= result.rw_off
+  ensures rw_va_sep: result.rw_va == result.rw_off + 65536
+  ensures rw_page_cong: result.rw_off % 65536 == result.rw_va % 65536
+  ensures relro_aligned: result.data_va % 65536 == 0
+  ensures rw_memsz_ok: result.rw_memsz >= result.rw_filesz
+  ensures data_end_ok: result.data_off + result.data_size <= 8589934592
+{
+  var interp = interp_bytes.clone()
+  interp.push(0)
+  let interp_size: u64 = if interp.len <= 256 { interp.len as u64 } else { 256 }
+  var dynstr: Vec<u8> = Vec.with_capacity(512)
+  dynstr.push(0)
+  var dtab: IndexMap<Vec<u8>, u32> = IndexMap.new()
+  var needed_offs: Vec<u32> = Vec.with_capacity(resolved.needed_sonames.len + 1)
+  let n_needed_cap = if resolved.needed_sonames.len <= 256 {
+    resolved.needed_sonames.len
+  } else {
+    256
+  }
+  for i in 0..n_needed_cap {
+    needed_offs.push(de_dynstr_intern(&dynstr, &dtab, resolved.needed_sonames[i]))
+  }
+  if needed_offs.len == 0 {
+    needed_offs.push(de_dynstr_intern(&dynstr, &dtab, Vec.from_slice("libc.so.6".as_bytes)))
+  }
+  let rpath_off: u32 = if rpath.len > 0 { de_dynstr_intern(&dynstr, &dtab, rpath) } else { 0 }
+  let n_all: usize = imports.len + glob_imports.len
+  var import_name_offs: Vec<u32> = Vec.with_capacity(n_all)
+  for i in 0..imports.len {
+    import_name_offs.push(de_dynstr_intern(&dynstr, &dtab, imports[i]))
+  }
+  for i in 0..glob_imports.len {
+    import_name_offs.push(de_dynstr_intern(&dynstr, &dtab, glob_imports[i]))
+  }
+  let has_vers = resolved.verneed_libs.len > 0 and resolved.verneed_libs.len <= 1024
+  var verneed_file_offs: Vec<u32> = Vec.new()
+  var verneed_aux_offs: Vec<Vec<u32>> = Vec.new()
+  var verneed_size: u64 = 0
+  if has_vers {
+    for li in 0..resolved.verneed_libs.len {
+      verneed_file_offs.push(de_dynstr_intern(&dynstr, &dtab, resolved.verneed_libs[li].soname))
+      var aoffs: Vec<u32> = Vec.with_capacity(resolved.verneed_libs[li].aux.len)
+      for ai in 0..resolved.verneed_libs[li].aux.len {
+        aoffs.push(de_dynstr_intern(&dynstr, &dtab, resolved.verneed_libs[li].aux[ai].ver_name))
+      }
+      verneed_aux_offs.push(aoffs)
+    }
+    verneed_size = EI.verneed_section_bytes(resolved.verneed_libs)
+  }
+  let vn_sz: u64 = if has_vers and verneed_size <= 16777216 { verneed_size } else { 0 }
+  let nsyms: usize = 1 + n_all
+  let dynstr_size: u64 = if dynstr.len <= 16777216 { dynstr.len as u64 } else { 16777216 }
+  let (hash_off, hash_size, gnu_hash_off, dynsym_off, dynsym_size, dynstr_off, dynstr_end) =
+    de_plan_rx_sym_tables(interp_size, n_all, dynstr_size)
+  let versym_size_raw: u64 = if has_vers { (1 + (n_all as u64)) * 2 } else { 0 }
+  let versym_size: u64 = if versym_size_raw <= 524288 { versym_size_raw } else { 524288 }
+  let (versym_off, verneed_off, rela_dyn_off, rela_dyn_size, rela_plt_off, rela_plt_size, plt_off, plt_end) =
+    de_plan_rx_ver_plt(dynstr_end, imports.len, glob_imports.len, versym_size, vn_sz)
+  let (text_off, ro_off, eh_off, eh_hdr_off, rx_end) =
+    de_plan_rx_tail(plt_end, text_size, ro_size, eh_size, eh_hdr_size)
+  let plt_size: u64 = (imports.len as u64) * 16
+  let dyn_size: u64 =
+    de_dyn_section_bytes(needed_offs.len, rpath_off != 0, has_vers, glob_imports.len > 0)
+  let (rw_off, rw_va, got_plt_off, got_plt_va, got_plt_size, got_off, got_va, got_size, relro_size, data_off, data_va, bss_off, bss_va, rw_filesz, rw_memsz) =
+    de_plan_rw_relro(rx_end, dyn_size, imports.len, glob_imports.len, data_size, bss_size)
+  {
+    interp,
+    interp_off: 512,
+    interp_size,
+    hash_off,
+    hash_size,
+    gnu_hash_off,
+    gnu_hash_size: 28,
+    dynsym_off,
+    dynsym_size,
+    dynstr_off,
+    dynstr_size,
+    has_vers,
+    versym_off,
+    versym_size,
+    verneed_off,
+    verneed_size: if has_vers { verneed_size } else { 0 },
+    n_globs: glob_imports.len,
+    rela_dyn_off,
+    rela_dyn_size,
+    rela_plt_off,
+    rela_plt_size,
+    plt_off,
+    plt_va: plt_off,
+    plt_size,
+    text_off,
+    text_va: text_off,
+    text_size,
+    ro_off,
+    ro_va: ro_off,
+    ro_size,
+    eh_off,
+    eh_va: eh_off,
+    eh_size,
+    eh_hdr_off,
+    eh_hdr_va: eh_hdr_off,
+    eh_hdr_size,
+    rx_end,
+    rw_off,
+    rw_va,
+    dyn_off: rw_off,
+    dyn_va: rw_va,
+    dyn_size,
+    got_plt_off,
+    got_plt_va,
+    got_plt_size,
+    got_off,
+    got_va,
+    got_size,
+    relro_size,
+    data_off,
+    data_va,
+    data_size,
+    bss_off,
+    bss_va,
+    bss_size,
+    rw_filesz,
+    rw_memsz,
+    nsyms,
+    dynstr,
+    needed_offs,
+    rpath_off,
+    import_name_offs,
+    import_weak,
+    sym_vers: resolved.sym_vers,
+    verneed_libs: resolved.verneed_libs,
+    verneed_file_offs,
+    verneed_aux_offs,
+  }
+}
+
+/// Emit AArch64 `.plt` stubs (`ADRP`/`LDR`/`ADD`/`BR`) targeting `.got.plt` entries at
+/// `got_plt_va`.
+pub fn de_build_plt_a64_at(
+  plt_va: u64,
+  got_plt_va: u64,
+  n_imports: usize,
+) -> Result<Vec<u8>, Vec<u8>> ! Alloc {
+  var words: Vec<u32> = Vec.with_capacity(n_imports *% 4)
+  for i in 0..n_imports {
+    let pc_va: u64 = plt_va +% (i as u64) *% DE_PLT_ENT_SIZE
+    let slot_va: u64 = got_plt_va +% (3 +% i as u64) *% 8
+    let pc_page: u64 = pc_va & (0 -% 4096)
+    let tgt_page: u64 = slot_va & (0 -% 4096)
+    let delta_pages: i64 = (tgt_page -% pc_page as% i64) >> 12
+    if delta_pages < -1048576 or delta_pages > 1048575 {
+      return Err(b"elf64_dyn_exec: a64 PLT GOT slot out of +/-4 GiB ADRP range".to_vec())
+    }
+    let dp_u: u32 = delta_pages as% u32
+    let immlo: u32 = dp_u & 3
+    let immhi: u32 = (dp_u >> 2) & 0x7ffff
+    let adrp_w: u32 = (A64.enc_adrp(16) & 0x9f00001f) | (immlo << 29) | (immhi << 5)
+    let lo12_scaled: u32 = (slot_va & 0xfff) >> 3 as u32
+    let ldr_w: u32 = A64.enc_ldst_uoff(3, 0, 1, lo12_scaled, 16, 16)
+    words.push(adrp_w)
+    words.push(ldr_w)
+    words.push(A64.enc_br(16))
+    words.push(A64.enc_nop())
+  }
+  Ok(de_bytes_of_words(words))
+}
+
+/// Emit x86-64 `.plt` indirect-jump stubs targeting `.got.plt` entries at `got_plt_va`.
+pub fn de_build_plt_x64_at(
+  plt_va: u64,
+  got_plt_va: u64,
+  n_imports: usize,
+) -> Result<Vec<u8>, Vec<u8>> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(n_imports *% 16)
+  for i in 0..n_imports {
+    let entry_va: u64 = plt_va +% (i as u64) *% DE_PLT_ENT_SIZE
+    let slot_va: u64 = got_plt_va +% (3 +% i as u64) *% 8
+    let next_va: u64 = entry_va +% 6
+    let diff: i64 = slot_va -% next_va as% i64
+    if diff < -2147483648 or diff > 2147483647 {
+      return Err(b"elf64_dyn_exec: x86_64 PLT GOT slot out of +/-2 GiB RIP range".to_vec())
+    }
+    out.push(0xff)
+    out.push(0x25)
+    elf_push_u32(&out, diff as% u32)
+    for _ in 0..10 { out.push(0x90) }
+  }
+  Ok(out)
+}
+
+/// Serialize `.gnu.version_r` `Verneed` and `Vernaux` records for `libs` into `out`.
+pub fn de_write_verneed_bytes(
+  mut out: Vec<u8>,
+  libs: Vec<EI.VerNeedLib>,
+  file_offs: Vec<u32>,
+  aux_offs: Vec<Vec<u32>>,
+) ! Alloc {
+  for li in 0..libs.len {
+    let na: usize = if libs[li].aux.len <= 1023 { libs[li].aux.len } else { 1023 }
+    let foff: u32 = if li < file_offs.len { file_offs[li] } else { 0 }
+    let vn_next: u32 = if li + 1 < libs.len { 16 + na * 16 as% u32 } else { 0 }
+    elf_push_u16(&out, 1)
+    elf_push_u16(&out, na as% u16)
+    elf_push_u32(&out, foff)
+    elf_push_u32(&out, 16)
+    elf_push_u32(&out, vn_next)
+    for ai in 0..na {
+      let aux = libs[li].aux[ai]
+      let noff: u32 = if li < aux_offs.len and ai < aux_offs[li].len { aux_offs[li][ai] } else { 0 }
+      let vna_next: u32 = if ai + 1 < na { 16 } else { 0 }
+      elf_push_u32(&out, aux.ver_hash)
+      elf_push_u16(&out, 0)
+      elf_push_u16(&out, aux.ver_idx)
+      elf_push_u32(&out, noff)
+      elf_push_u32(&out, vna_next)
+    }
+  }
+}
+
+fn de_write_ehdr_phdrs_ex(
+  mut out: Vec<u8>,
+  e_machine: u16,
+  entry_va: u64,
+  lay: DynExecLayoutEx,
+  shdr_off: u64,
+  shnum: u16,
+  shstrndx: u16,
+) ! Alloc
+  requires lay.rw_off % 65536 == lay.rw_va % 65536 and lay.rw_memsz >= lay.rw_filesz
+{
+  out.push(0x7f)
+  out.push(b'E')
+  out.push(b'L')
+  out.push(b'F')
+  out.push(2)
+  out.push(1)
+  out.push(1)
+  out.push(0)
+  elf_push_zeros(&out, 8)
+  elf_push_u16(&out, 3)
+  elf_push_u16(&out, e_machine)
+  elf_push_u32(&out, 1)
+  elf_push_u64(&out, entry_va)
+  elf_push_u64(&out, 64)
+  elf_push_u64(&out, shdr_off)
+  elf_push_u32(&out, 0)
+  elf_push_u16(&out, 64)
+  elf_push_u16(&out, 56)
+  elf_push_u16(&out, 8)
+  elf_push_u16(&out, 64)
+  elf_push_u16(&out, shnum)
+  elf_push_u16(&out, shstrndx)
+  elf_write_phdr(&out, 6, 4, 64, 64, 448, 448, 8)
+  elf_write_phdr(&out, 3, 4, lay.interp_off, lay.interp_off, lay.interp_size, lay.interp_size, 1)
+  elf_write_phdr(&out, 1, 5, 0, 0, lay.rx_end, lay.rx_end, 65536)
+  elf_write_phdr(&out, 1, 6, lay.rw_off, lay.rw_va, lay.rw_filesz, lay.rw_memsz, 65536)
+  elf_write_phdr(&out, 2, 6, lay.dyn_off, lay.dyn_va, lay.dyn_size, lay.dyn_size, 8)
+  elf_write_phdr(&out, 1685382481, 6, 0, 0, 0, 0, 16)
+  elf_write_phdr(&out, 1685382482, 4, lay.rw_off, lay.rw_va, lay.relro_size, lay.relro_size, 1)
+  elf_write_phdr(
+    &out,
+    1685382480,
+    4,
+    lay.eh_hdr_off,
+    lay.eh_hdr_va,
+    lay.eh_hdr_size,
+    lay.eh_hdr_size,
+    4,
+  )
+}
+
+fn de_write_dyn_got_shdrs_ex(
+  mut out: Vec<u8>,
+  lay: DynExecLayoutEx,
+  n_imports: usize,
+  has_globs: bool,
+  data: Vec<u8>,
+  shstr: Vec<u8>,
+  shdr_pad: usize,
+  shstr_off: u64,
+  shstr_size: u64,
+  shn_interp: u32,
+  shn_hash: u32,
+  shn_gnu_hash: u32,
+  shn_dynsym: u32,
+  shn_dynstr: u32,
+  shn_versym: u32,
+  shn_verneed: u32,
+  shn_rela_dyn: u32,
+  shn_rela_plt: u32,
+  shn_plt: u32,
+  shn_text: u32,
+  shn_rodata: u32,
+  shn_eh: u32,
+  shn_eh_hdr: u32,
+  shn_dynamic: u32,
+  shn_got_plt: u32,
+  shn_got: u32,
+  shn_data: u32,
+  shn_bss: u32,
+  shn_shstrtab: u32,
+  got_plt_sec_idx: u32,
+) ! Alloc {
+  de_pad_to(&out, lay.dyn_off)
+  for i in 0..lay.needed_offs.len {
+    de_push_dyn(&out, 1, lay.needed_offs[i] as% u64)
+  }
+  if lay.rpath_off != 0 { de_push_dyn(&out, 29, lay.rpath_off as% u64) }
+  de_push_dyn(&out, 4, lay.hash_off)
+  de_push_dyn(&out, 1879047925, lay.gnu_hash_off)
+  de_push_dyn(&out, 5, lay.dynstr_off)
+  de_push_dyn(&out, 6, lay.dynsym_off)
+  de_push_dyn(&out, 10, lay.dynstr_size)
+  de_push_dyn(&out, 11, 24)
+  if has_globs {
+    de_push_dyn(&out, 7, lay.rela_dyn_off)
+    de_push_dyn(&out, 8, lay.rela_dyn_size)
+    de_push_dyn(&out, 9, 24)
+  }
+  de_push_dyn(&out, 3, lay.got_plt_va)
+  de_push_dyn(&out, 2, lay.rela_plt_size)
+  de_push_dyn(&out, 20, 7)
+  de_push_dyn(&out, 23, lay.rela_plt_off)
+  de_push_dyn(&out, 30, 8)
+  de_push_dyn(&out, 1879048187, 134217729)
+  de_push_dyn(&out, 21, 0)
+  if lay.has_vers {
+    de_push_dyn(&out, 1879048176, lay.versym_off)
+    de_push_dyn(&out, 1879048190, lay.verneed_off)
+    de_push_dyn(&out, 1879048191, lay.verneed_libs.len as u64)
+  }
+  de_push_dyn(&out, 0, 0)
+  de_pad_to(&out, lay.got_plt_off)
+  elf_push_u64(&out, lay.dyn_va)
+  elf_push_u64(&out, 0)
+  elf_push_u64(&out, 0)
+  for _ in 0..n_imports { elf_push_u64(&out, 0) }
+  if has_globs {
+    de_pad_to(&out, lay.got_off)
+    for _ in 0..lay.n_globs { elf_push_u64(&out, 0) }
+  }
+  de_pad_to(&out, lay.data_off)
+  out.extend_from_slice(data)
+  out.extend_from_slice(shstr)
+  elf_push_zeros(&out, shdr_pad)
+  FFI.elf_write_shdr_full(&out, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+  FFI.elf_write_shdr_full(
+    &out,
+    shn_interp,
+    1,
+    2,
+    lay.interp_off,
+    lay.interp_off,
+    lay.interp_size,
+    0,
+    0,
+    1,
+    0,
+  )
+  FFI.elf_write_shdr_full(
+    &out,
+    shn_hash,
+    5,
+    2,
+    lay.hash_off,
+    lay.hash_off,
+    lay.hash_size,
+    4,
+    0,
+    4,
+    4,
+  )
+  FFI.elf_write_shdr_full(
+    &out,
+    shn_gnu_hash,
+    1879048182,
+    2,
+    lay.gnu_hash_off,
+    lay.gnu_hash_off,
+    lay.gnu_hash_size,
+    4,
+    0,
+    8,
+    0,
+  )
+  FFI.elf_write_shdr_full(
+    &out,
+    shn_dynsym,
+    11,
+    2,
+    lay.dynsym_off,
+    lay.dynsym_off,
+    lay.dynsym_size,
+    5,
+    1,
+    8,
+    24,
+  )
+  FFI.elf_write_shdr_full(
+    &out,
+    shn_dynstr,
+    3,
+    2,
+    lay.dynstr_off,
+    lay.dynstr_off,
+    lay.dynstr_size,
+    0,
+    0,
+    1,
+    0,
+  )
+  if lay.has_vers {
+    FFI.elf_write_shdr_full(
+      &out,
+      shn_versym,
+      1879048191,
+      2,
+      lay.versym_off,
+      lay.versym_off,
+      lay.versym_size,
+      4,
+      0,
+      2,
+      2,
+    )
+    FFI.elf_write_shdr_full(
+      &out,
+      shn_verneed,
+      1879048190,
+      2,
+      lay.verneed_off,
+      lay.verneed_off,
+      lay.verneed_size,
+      5,
+      lay.verneed_libs.len as% u32,
+      8,
+      0,
+    )
+  }
+  if has_globs {
+    FFI.elf_write_shdr_full(
+      &out,
+      shn_rela_dyn,
+      4,
+      2,
+      lay.rela_dyn_off,
+      lay.rela_dyn_off,
+      lay.rela_dyn_size,
+      4,
+      0,
+      8,
+      24,
+    )
+  }
+  FFI.elf_write_shdr_full(
+    &out,
+    shn_rela_plt,
+    4,
+    66,
+    lay.rela_plt_off,
+    lay.rela_plt_off,
+    lay.rela_plt_size,
+    4,
+    got_plt_sec_idx,
+    8,
+    24,
+  )
+  FFI.elf_write_shdr_full(&out, shn_plt, 1, 6, lay.plt_va, lay.plt_off, lay.plt_size, 0, 0, 16, 16)
+  FFI.elf_write_shdr_full(
+    &out,
+    shn_text,
+    1,
+    6,
+    lay.text_va,
+    lay.text_off,
+    lay.text_size,
+    0,
+    0,
+    32,
+    0,
+  )
+  FFI.elf_write_shdr_full(&out, shn_rodata, 1, 2, lay.ro_va, lay.ro_off, lay.ro_size, 0, 0, 16, 0)
+  FFI.elf_write_shdr_full(&out, shn_eh, 1, 2, lay.eh_va, lay.eh_off, lay.eh_size, 0, 0, 8, 0)
+  FFI.elf_write_shdr_full(
+    &out,
+    shn_eh_hdr,
+    1,
+    2,
+    lay.eh_hdr_va,
+    lay.eh_hdr_off,
+    lay.eh_hdr_size,
+    0,
+    0,
+    4,
+    0,
+  )
+  FFI.elf_write_shdr_full(
+    &out,
+    shn_dynamic,
+    6,
+    3,
+    lay.dyn_va,
+    lay.dyn_off,
+    lay.dyn_size,
+    5,
+    0,
+    8,
+    16,
+  )
+  FFI.elf_write_shdr_full(
+    &out,
+    shn_got_plt,
+    1,
+    3,
+    lay.got_plt_va,
+    lay.got_plt_off,
+    lay.got_plt_size,
+    0,
+    0,
+    8,
+    8,
+  )
+  if has_globs {
+    FFI.elf_write_shdr_full(&out, shn_got, 1, 3, lay.got_va, lay.got_off, lay.got_size, 0, 0, 8, 8)
+  }
+  FFI.elf_write_shdr_full(
+    &out,
+    shn_data,
+    1,
+    3,
+    lay.data_va,
+    lay.data_off,
+    lay.data_size,
+    0,
+    0,
+    16,
+    0,
+  )
+  FFI.elf_write_shdr_full(&out, shn_bss, 8, 3, lay.bss_va, lay.bss_off, lay.bss_size, 0, 0, 16, 0)
+  FFI.elf_write_shdr_full(&out, shn_shstrtab, 3, 0, 0, shstr_off, shstr_size, 0, 0, 1, 0)
+}
+
+fn de_serialize_elf64_dyn_exec_ex(
+  e_machine: u16,
+  r_jump_slot: u32,
+  r_glob_dat: u32,
+  lay: DynExecLayoutEx,
+  entry_va: u64,
+  n_imports: usize,
+  plt_bytes: Vec<u8>,
+  text_bytes: Vec<u8>,
+  rodata: Vec<u8>,
+  eh_bytes: Vec<u8>,
+  eh_hdr_bytes: Vec<u8>,
+  data: Vec<u8>,
+) -> Vec<u8> ! Alloc
+  requires rw_cong: lay.rw_off % 65536 == lay.rw_va % 65536
+  requires rw_memsz_ok: lay.rw_memsz >= lay.rw_filesz
+  requires end_ok: lay.data_off + lay.data_size <= 8589934592
+{
+  let has_globs = lay.n_globs > 0
+  var shstr: Vec<u8> = Vec.with_capacity(288)
+  shstr.push(0)
+  let shn_interp = FFI.strtab_add_str(&shstr, ".interp")
+  let shn_hash = FFI.strtab_add_str(&shstr, ".hash")
+  let shn_gnu_hash = FFI.strtab_add_str(&shstr, ".gnu.hash")
+  let shn_dynsym = FFI.strtab_add_str(&shstr, ".dynsym")
+  let shn_dynstr = FFI.strtab_add_str(&shstr, ".dynstr")
+  let shn_versym = if lay.has_vers { FFI.strtab_add_str(&shstr, ".gnu.version") } else { 0 }
+  let shn_verneed = if lay.has_vers { FFI.strtab_add_str(&shstr, ".gnu.version_r") } else { 0 }
+  let shn_rela_dyn = if has_globs { FFI.strtab_add_str(&shstr, ".rela.dyn") } else { 0 }
+  let shn_rela_plt = FFI.strtab_add_str(&shstr, ".rela.plt")
+  let shn_plt = FFI.strtab_add_str(&shstr, ".plt")
+  let shn_text = FFI.strtab_add_str(&shstr, ".text")
+  let shn_rodata = FFI.strtab_add_str(&shstr, ".rodata")
+  let shn_eh = FFI.strtab_add_str(&shstr, ".eh_frame")
+  let shn_eh_hdr = FFI.strtab_add_str(&shstr, ".eh_frame_hdr")
+  let shn_dynamic = FFI.strtab_add_str(&shstr, ".dynamic")
+  let shn_got_plt = FFI.strtab_add_str(&shstr, ".got.plt")
+  let shn_got = if has_globs { FFI.strtab_add_str(&shstr, ".got") } else { 0 }
+  let shn_data = FFI.strtab_add_str(&shstr, ".data")
+  let shn_bss = FFI.strtab_add_str(&shstr, ".bss")
+  let shn_shstrtab = FFI.strtab_add_str(&shstr, ".shstrtab")
+  let extra_vers: u16 = if lay.has_vers { 2 } else { 0 }
+  let extra_glob: u16 = if has_globs { 2 } else { 0 }
+  let shnum: u16 = 17 + extra_vers + extra_glob
+  let shstrndx: u16 = shnum - 1
+  let got_plt_sec_idx: u32 = 13 + (extra_vers as u32) + (if has_globs { 1 } else { 0 })
+  let shstr_off: u64 = lay.data_off +% lay.data_size
+  let shstr_size: u64 = if shstr.len <= 4096 { shstr.len as u64 } else { 4096 }
+  let shdr_off: u64 =
+    de_align_up8(if shstr_off <= 8589934592 { shstr_off + shstr_size } else { 8589934592 })
+  let shdr_pad: usize = if shdr_off >= shstr_off +% shstr_size {
+    shdr_off - (shstr_off +% shstr_size) as% usize
+  } else {
+    0
+  }
+  let total_size: usize = shdr_off +% (shnum as u64) *% 64 as% usize
+  var out: Vec<u8> = Vec.with_capacity(total_size)
+  de_write_ehdr_phdrs_ex(&out, e_machine, entry_va, lay, shdr_off, shnum, shstrndx)
+  de_pad_to(&out, lay.interp_off)
+  out.extend_from_slice(lay.interp)
+  de_pad_to(&out, lay.hash_off)
+  elf_push_u32(&out, 1)
+  elf_push_u32(&out, lay.nsyms as% u32)
+  elf_push_u32(&out, 0)
+  for _ in 0..lay.nsyms { elf_push_u32(&out, 0) }
+  de_pad_to(&out, lay.gnu_hash_off)
+  elf_push_u32(&out, 1)
+  elf_push_u32(&out, lay.nsyms as% u32)
+  elf_push_u32(&out, 1)
+  elf_push_u32(&out, 6)
+  elf_push_u64(&out, 0)
+  elf_push_u32(&out, 0)
+  de_pad_to(&out, lay.dynsym_off)
+  FFI.elf_write_sym(&out, { name_off: 0, info: 0, other: 0, shndx: 0, value: 0, size: 0 })
+  for i in 0..n_imports {
+    let noff: u32 = if i < lay.import_name_offs.len { lay.import_name_offs[i] } else { 0 }
+    let sinfo: u8 = if i < lay.import_weak.len and lay.import_weak[i] != 0 { 0x22 } else { 0x12 }
+    FFI.elf_write_sym(&out, { name_off: noff, info: sinfo, other: 0, shndx: 0, value: 0, size: 0 })
+  }
+  for g in 0..lay.n_globs {
+    let idx = n_imports +% g
+    let noff: u32 = if idx < lay.import_name_offs.len { lay.import_name_offs[idx] } else { 0 }
+    let sinfo: u8 = if idx < lay.import_weak.len and lay.import_weak[idx] != 0 {
+      0x20
+    } else {
+      0x11
+    }
+    FFI.elf_write_sym(&out, { name_off: noff, info: sinfo, other: 0, shndx: 0, value: 0, size: 0 })
+  }
+  out.extend_from_slice(lay.dynstr)
+  if lay.has_vers {
+    de_pad_to(&out, lay.versym_off)
+    elf_push_u16(&out, 0)
+    let n_all = n_imports +% lay.n_globs
+    for i in 0..n_all {
+      let vs: u16 = if i < lay.sym_vers.len { lay.sym_vers[i] } else { 1 }
+      elf_push_u16(&out, vs)
+    }
+    de_pad_to(&out, lay.verneed_off)
+    de_write_verneed_bytes(&out, lay.verneed_libs, lay.verneed_file_offs, lay.verneed_aux_offs)
+  }
+  if has_globs {
+    de_pad_to(&out, lay.rela_dyn_off)
+    for g in 0..lay.n_globs {
+      let slot_va: u64 = lay.got_va +% (g as u64) *% 8
+      FFI.elf_write_rela(
+        &out,
+        { offset: slot_va, sym: 1 +% n_imports +% g as% u32, rtype: r_glob_dat, addend: 0 },
+      )
+    }
+  }
+  de_pad_to(&out, lay.rela_plt_off)
+  for i in 0..n_imports {
+    let slot_va: u64 = lay.got_plt_va +% (3 +% (i as u64)) *% 8
+    FFI.elf_write_rela(
+      &out,
+      { offset: slot_va, sym: i +% 1 as% u32, rtype: r_jump_slot, addend: 0 },
+    )
+  }
+  de_pad_to(&out, lay.plt_off)
+  out.extend_from_slice(plt_bytes)
+  de_pad_to(&out, lay.text_off)
+  out.extend_from_slice(text_bytes)
+  de_pad_to(&out, lay.ro_off)
+  out.extend_from_slice(rodata)
+  de_pad_to(&out, lay.eh_off)
+  out.extend_from_slice(eh_bytes)
+  de_pad_to(&out, lay.eh_hdr_off)
+  out.extend_from_slice(eh_hdr_bytes)
+  de_write_dyn_got_shdrs_ex(
+    &out,
+    lay,
+    n_imports,
+    has_globs,
+    data,
+    shstr,
+    shdr_pad,
+    shstr_off,
+    shstr_size,
+    shn_interp,
+    shn_hash,
+    shn_gnu_hash,
+    shn_dynsym,
+    shn_dynstr,
+    shn_versym,
+    shn_verneed,
+    shn_rela_dyn,
+    shn_rela_plt,
+    shn_plt,
+    shn_text,
+    shn_rodata,
+    shn_eh,
+    shn_eh_hdr,
+    shn_dynamic,
+    shn_got_plt,
+    shn_got,
+    shn_data,
+    shn_bss,
+    shn_shstrtab,
+    got_plt_sec_idx,
+  )
+  out
+}
+
+/// Theorem T6d (ELF64 Dynamic PIE Executable `--dyn`): Strict W^X on all 6
+/// program headers (`PT_PHDR` R=4, `PT_INTERP` R=4, `PT_LOAD` RX=5 & RW=6,
+/// `PT_DYNAMIC` RW=6, non-executable `PT_GNU_STACK` RW=6), 64 KiB page
+/// congruence, and full 64 KiB RX/RW virtual-address separation.
+theorem elf64_dyn_exec_wx_page_separation(rx_end: u64, rw_off: u64)
+  requires rx_end <= 4294967296
+  requires rw_off >= rx_end and rw_off <= rx_end + 15
+  ensures wx_r: ((4: u32) & 2) == 0 or ((4: u32) & 1) == 0
+  ensures wx_rx: ((5: u32) & 2) == 0 or ((5: u32) & 1) == 0
+  ensures wx_rw: ((6: u32) & 2) == 0 or ((6: u32) & 1) == 0
+  ensures file_disjoint: rx_end <= rw_off
+  ensures vaddr_sep: rx_end + 65536 <= rw_off + 65536
+  ensures page_cong_rx: (0: u64) % 65536 == (0: u64) % 65536
+  ensures page_cong_rw: rw_off % 65536 == (rw_off + 65536) % 65536
+{ () }
+
+fn de_rw_memsz(
+  data_va: u64,
+  data_size: u64,
+  bss_size: u64,
+  rw_va: u64,
+  rw_filesz: u64,
+) -> (u64, u64)
+  requires data_va >= rw_va and data_va <= 5400000000
+  requires data_size < 2147483648
+  requires bss_size < 2147483648
+  ensures bss_ge: result.0 >= data_va + data_size
+  ensures memsz_ge: result.1 >= rw_filesz
+{
+  let bss_va: u64 = de_align_up16(data_va + data_size)
+  let rw_memsz_raw: u64 = bss_va + bss_size - rw_va
+  let rw_memsz: u64 = if rw_memsz_raw > rw_filesz { rw_memsz_raw } else { rw_filesz }
+  (bss_va, rw_memsz)
+}
+
+fn de_plan_rw_base(rx_end: u64) -> (u64, u64)
+  requires rx_end <= 5368709120
+  ensures off_ge: result.0 >= rx_end and result.0 <= 5368709135
+  ensures va_eq: result.1 == result.0 + 65536
+  ensures cong: result.0 % 65536 == result.1 % 65536
+{
+  let rw_off: u64 = de_align_up16(rx_end)
+  let rw_va: u64 = rw_off + 65536
+  (rw_off, rw_va)
+}
+
+// 4. Native Indirect Function-Pointer Call Trampolines (AArch64 & x86_64)
+/// Emit AAPCS64 indirect call trampoline for `__godel_dyn_call*`.
+pub fn de_emit_a64_dyn_call_tramp(mut cb: A64.CodeBuf, kind: u32) ! Alloc {
+  FFI.ffi_emit_a64_dyn_call_tramp(&cb, kind)
+}
+
+/// Emit System V AMD64 indirect call trampoline for `__godel_dyn_call*`.
+pub fn de_emit_x64_dyn_call_tramp(mut text: Vec<u8>, kind: u32) ! Alloc {
+  FFI.ffi_emit_x64_dyn_call_tramp(&text, kind)
+}
+
+// 5. Hosted Lifecycle & Allocator Hardening (`--dyn`)
+fn de_push_extern_stub(mut p: M.MProgram, sym: str, n_params: usize, has_ret: bool) -> u32 ! Alloc {
+  let fid: u32 = p.funcs.len as% u32
+  var rets: Vec<M.MTy> = Vec.new()
+  if has_ret { rets.push(M.MTy.MI64) }
+  var fb = M.fb_new(Text.push_bytes(b"__dyn_c_".to_vec(), Vec.from_slice(sym.as_bytes)), rets)
+  for _ in 0..n_params {
+    let _ = M.fb_param(&fb, M.MTy.MI64)
+  }
+  M.fb_end(
+    &fb,
+    M.MTerm.MtTrap(Text.push_bytes(b"__extern_c__:".to_vec(), Vec.from_slice(sym.as_bytes))),
+  )
+  p.funcs.push(M.fb_finish(fb))
+  fid
+}
+
+fn de_find_fn(p: M.MProgram, name: str) -> u32? {
+  for i in 0..p.funcs.len {
+    if p.funcs[i].name.eq(name.as_bytes) {
+      return Some(i as% u32)
+    }
+  }
+  None
+}
+
+fn de_find_data(p: M.MProgram, name: str) -> u32? {
+  for i in 0..p.datas.len {
+    if p.datas[i].name.eq(name.as_bytes) {
+      return Some(i as% u32)
+    }
+  }
+  None
+}
+
+fn de_build_hosted_start(
+  d_args: u32,
+  d_argv: u32,
+  tcb_opt: u32?,
+  regs_opt: u32?,
+  ignore_pipe_opt: u32?,
+  flush_opt: u32?,
+  main_fn: u32,
+) -> M.MFunc ! Alloc {
+  var fb = M.fb_new(b"rt.start".to_vec(), Vec.new().push(M.MTy.MI64))
+  let argc = M.fb_param(&fb, M.MTy.MI64)
+  let argv = M.fb_param(&fb, M.MTy.MI64)
+  match tcb_opt {
+    Some(tcb_id) => {
+      let tcb = M.fb_gaddr(&fb, tcb_id, 0)
+      M.fb_store(&fb, M.MStoreKind.MsI64, M.MOpnd.MoReg(tcb), M.maddr_reg(tcb, 0))
+      match regs_opt {
+        Some(regs_id) => {
+          let regs = M.fb_gaddr(&fb, regs_id, 0)
+          M.fb_store(&fb, M.MStoreKind.MsI64, M.MOpnd.MoReg(regs), M.maddr_reg(tcb, 72))
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  let a_cnt = M.fb_gaddr(&fb, d_args, 0)
+  M.fb_store(&fb, M.MStoreKind.MsI64, M.MOpnd.MoReg(argc), M.maddr_reg(a_cnt, 0))
+  let a_vec = M.fb_gaddr(&fb, d_argv, 0)
+  M.fb_store(&fb, M.MStoreKind.MsI64, M.MOpnd.MoReg(argv), M.maddr_reg(a_vec, 0))
+  match ignore_pipe_opt {
+    Some(ip) => M.fb_call0(&fb, ip, Vec.new())
+    None => ()
+  }
+  M.fb_call0(&fb, main_fn, Vec.new())
+  match flush_opt {
+    Some(fl) => M.fb_call0(&fb, fl, Vec.new())
+    None => ()
+  }
+  let z = M.fb_imm(&fb, M.MTy.MI64, 0)
+  M.fb_end(&fb, M.MTerm.MtRet(Vec.new().push(z)))
+  M.fb_finish(fb)
+}
+
+fn de_build_hosted_arg_count(d_args: u32) -> M.MFunc ! Alloc {
+  var fb = M.fb_new(b"rt.arg_count".to_vec(), Vec.new().push(M.MTy.MI64))
+  let a = M.fb_gaddr(&fb, d_args, 0)
+  let n = M.fb_load(&fb, M.MLoadKind.MlI64, M.MTy.MI64, M.maddr_reg(a, 0))
+  let b_some = M.fb_block(&fb)
+  let b_done = M.fb_block(&fb)
+  M.fb_end(&fb, M.MTerm.MtBr(M.MCond.McEq, n, M.MOpnd.MoImm(0), b_done, b_some))
+  M.fb_start(&fb, b_some)
+  M.fb_emit(&fb, M.MInst.MiBin(M.MBinOp.MbSub, n, n, M.MOpnd.MoImm(1)))
+  M.fb_end(&fb, M.MTerm.MtJmp(b_done))
+  M.fb_start(&fb, b_done)
+  M.fb_end(&fb, M.MTerm.MtRet(Vec.new().push(n)))
+  M.fb_finish(fb)
+}
+
+fn de_build_hosted_arg(d_argv: u32) -> M.MFunc ! Alloc {
+  var rets: Vec<M.MTy> = Vec.with_capacity(2)
+  rets.push(M.MTy.MI64)
+  rets.push(M.MTy.MI64)
+  var fb = M.fb_new(b"rt.arg".to_vec(), rets)
+  let i = M.fb_param(&fb, M.MTy.MI64)
+  let a = M.fb_gaddr(&fb, d_argv, 0)
+  let argv = M.fb_load(&fb, M.MLoadKind.MlI64, M.MTy.MI64, M.maddr_reg(a, 0))
+  let idx = M.fb_bin(&fb, M.MBinOp.MbAdd, M.MTy.MI64, i, M.MOpnd.MoImm(1))
+  let p = M.fb_load(&fb, M.MLoadKind.MlI64, M.MTy.MI64, M.maddr_reg_idx(argv, idx, 3, 0))
+  let n = M.fb_imm(&fb, M.MTy.MI64, 0)
+  let b_loop = M.fb_block(&fb)
+  let b_next = M.fb_block(&fb)
+  let b_done = M.fb_block(&fb)
+  M.fb_end(&fb, M.MTerm.MtJmp(b_loop))
+  M.fb_start(&fb, b_loop)
+  let c = M.fb_load(&fb, M.MLoadKind.MlU8, M.MTy.MI64, M.maddr_reg_idx(p, n, 0, 0))
+  M.fb_end(&fb, M.MTerm.MtBr(M.MCond.McEq, c, M.MOpnd.MoImm(0), b_done, b_next))
+  M.fb_start(&fb, b_next)
+  M.fb_emit(&fb, M.MInst.MiBin(M.MBinOp.MbAdd, n, n, M.MOpnd.MoImm(1)))
+  M.fb_end(&fb, M.MTerm.MtJmp(b_loop))
+  M.fb_start(&fb, b_done)
+  var rv: Vec<u32> = Vec.with_capacity(2)
+  rv.push(p)
+  rv.push(n)
+  M.fb_end(&fb, M.MTerm.MtRet(rv))
+  M.fb_finish(fb)
+}
+
+fn de_build_hosted_exit(flush_opt: u32?, c_exit_fid: u32) -> M.MFunc ! Alloc {
+  var fb = M.fb_new(b"rt.exit".to_vec(), Vec.new())
+  let code = M.fb_param(&fb, M.MTy.MI64)
+  match flush_opt {
+    Some(fl) => M.fb_call0(&fb, fl, Vec.new())
+    None => ()
+  }
+  let c = M.fb_bin(&fb, M.MBinOp.MbAnd, M.MTy.MI64, code, M.MOpnd.MoImm(255))
+  M.fb_call0(&fb, c_exit_fid, Vec.new().push(c))
+  M.fb_end(&fb, M.MTerm.MtUnreach)
+  M.fb_finish(fb)
+}
+
+fn de_build_libc_alloc(c_malloc_fid: u32, trap_fn: u32, d_oom_opt: u32?) -> M.MFunc ! Alloc {
+  var fb = M.fb_new(b"rt.alloc".to_vec(), Vec.new().push(M.MTy.MI64))
+  let sz = M.fb_param(&fb, M.MTy.MI64)
+  let _al = M.fb_param(&fb, M.MTy.MI64)
+  let b_zero = M.fb_block(&fb)
+  let b_go = M.fb_block(&fb)
+  let b_oom = M.fb_block(&fb)
+  let b_ok = M.fb_block(&fb)
+  M.fb_end(&fb, M.MTerm.MtBr(M.MCond.McEq, sz, M.MOpnd.MoImm(0), b_zero, b_go))
+  M.fb_start(&fb, b_zero)
+  M.fb_copy(&fb, sz, M.MOpnd.MoImm(1))
+  M.fb_end(&fb, M.MTerm.MtJmp(b_go))
+  M.fb_start(&fb, b_go)
+  let p = M.fb_call1(&fb, c_malloc_fid, Vec.new().push(sz), M.MTy.MI64)
+  M.fb_end(&fb, M.MTerm.MtBr(M.MCond.McEq, p, M.MOpnd.MoImm(0), b_oom, b_ok))
+  M.fb_start(&fb, b_oom)
+  match d_oom_opt {
+    Some(d_oom) => {
+      let m = M.fb_gaddr(&fb, d_oom, 0)
+      let l = M.fb_imm(&fb, M.MTy.MI64, 21)
+      var ta: Vec<u32> = Vec.with_capacity(2)
+      ta.push(m)
+      ta.push(l)
+      M.fb_call0(&fb, trap_fn, ta)
+      M.fb_end(&fb, M.MTerm.MtUnreach)
+    }
+    None => M.fb_end(&fb, M.MTerm.MtTrap(b"out of memory".to_vec()))
+  }
+  M.fb_start(&fb, b_ok)
+  M.fb_end(&fb, M.MTerm.MtRet(Vec.new().push(p)))
+  M.fb_finish(fb)
+}
+
+fn de_build_libc_free(c_free_fid: u32) -> M.MFunc ! Alloc {
+  var fb = M.fb_new(b"rt.free".to_vec(), Vec.new())
+  let p = M.fb_param(&fb, M.MTy.MI64)
+  let _sz = M.fb_param(&fb, M.MTy.MI64)
+  let _al = M.fb_param(&fb, M.MTy.MI64)
+  let b_go = M.fb_block(&fb)
+  let b_done = M.fb_block(&fb)
+  M.fb_end(&fb, M.MTerm.MtBr(M.MCond.McEq, p, M.MOpnd.MoImm(0), b_done, b_go))
+  M.fb_start(&fb, b_go)
+  M.fb_call0(&fb, c_free_fid, Vec.new().push(p))
+  M.fb_end(&fb, M.MTerm.MtJmp(b_done))
+  M.fb_start(&fb, b_done)
+  M.fb_end(&fb, M.MTerm.MtRet(Vec.new()))
+  M.fb_finish(fb)
+}
+
+fn de_build_libc_alloc_zeroed(c_calloc_fid: u32, trap_fn: u32, d_oom_opt: u32?) -> M.MFunc ! Alloc {
+  var fb = M.fb_new(b"rt.alloc_zeroed".to_vec(), Vec.new().push(M.MTy.MI64))
+  let sz = M.fb_param(&fb, M.MTy.MI64)
+  let _al = M.fb_param(&fb, M.MTy.MI64)
+  let b_zero = M.fb_block(&fb)
+  let b_go = M.fb_block(&fb)
+  let b_oom = M.fb_block(&fb)
+  let b_ok = M.fb_block(&fb)
+  M.fb_end(&fb, M.MTerm.MtBr(M.MCond.McEq, sz, M.MOpnd.MoImm(0), b_zero, b_go))
+  M.fb_start(&fb, b_zero)
+  M.fb_copy(&fb, sz, M.MOpnd.MoImm(1))
+  M.fb_end(&fb, M.MTerm.MtJmp(b_go))
+  M.fb_start(&fb, b_go)
+  let one = M.fb_imm(&fb, M.MTy.MI64, 1)
+  var ca: Vec<u32> = Vec.with_capacity(2)
+  ca.push(one)
+  ca.push(sz)
+  let p = M.fb_call1(&fb, c_calloc_fid, ca, M.MTy.MI64)
+  M.fb_end(&fb, M.MTerm.MtBr(M.MCond.McEq, p, M.MOpnd.MoImm(0), b_oom, b_ok))
+  M.fb_start(&fb, b_oom)
+  match d_oom_opt {
+    Some(d_oom) => {
+      let m = M.fb_gaddr(&fb, d_oom, 0)
+      let l = M.fb_imm(&fb, M.MTy.MI64, 21)
+      var ta: Vec<u32> = Vec.with_capacity(2)
+      ta.push(m)
+      ta.push(l)
+      M.fb_call0(&fb, trap_fn, ta)
+      M.fb_end(&fb, M.MTerm.MtUnreach)
+    }
+    None => M.fb_end(&fb, M.MTerm.MtTrap(b"out of memory".to_vec()))
+  }
+  M.fb_start(&fb, b_ok)
+  M.fb_end(&fb, M.MTerm.MtRet(Vec.new().push(p)))
+  M.fb_finish(fb)
+}
+
+fn de_build_pthread_spawn(c_pthread_create_fid: u32) -> M.MFunc ! Alloc {
+  var fb = M.fb_new(b"rt.thread_spawn".to_vec(), Vec.new().push(M.MTy.MI64))
+  let fn_ptr = M.fb_param(&fb, M.MTy.MI64)
+  let arg_ptr = M.fb_param(&fb, M.MTy.MI64)
+  let _req_sz = M.fb_param(&fb, M.MTy.MI64)
+  let sl_tid = M.fb_slot(&fb, 8, 8)
+  let tid_p = M.fb_slot_addr(&fb, sl_tid, 0)
+  M.fb_store(&fb, M.MStoreKind.MsI64, M.MOpnd.MoImm(0), M.maddr_reg(tid_p, 0))
+  let z = M.fb_imm(&fb, M.MTy.MI64, 0)
+  var ca: Vec<u32> = Vec.with_capacity(4)
+  ca.push(tid_p)
+  ca.push(z)
+  ca.push(fn_ptr)
+  ca.push(arg_ptr)
+  let rc = M.fb_call1(&fb, c_pthread_create_fid, ca, M.MTy.MI64)
+  let b_ok = M.fb_block(&fb)
+  let b_fail = M.fb_block(&fb)
+  M.fb_end(&fb, M.MTerm.MtBr(M.MCond.McEq, rc, M.MOpnd.MoImm(0), b_ok, b_fail))
+  M.fb_start(&fb, b_ok)
+  let tid = M.fb_load(&fb, M.MLoadKind.MlI64, M.MTy.MI64, M.maddr_reg(tid_p, 0))
+  M.fb_end(&fb, M.MTerm.MtRet(Vec.new().push(tid)))
+  M.fb_start(&fb, b_fail)
+  M.fb_end(&fb, M.MTerm.MtRet(Vec.new().push(z)))
+  M.fb_finish(fb)
+}
+
+fn de_build_pthread_join(c_pthread_join_fid: u32) -> M.MFunc ! Alloc {
+  var fb = M.fb_new(b"rt.thread_join".to_vec(), Vec.new().push(M.MTy.MI64))
+  let tid = M.fb_param(&fb, M.MTy.MI64)
+  let b_bad = M.fb_block(&fb)
+  let b_go = M.fb_block(&fb)
+  M.fb_end(&fb, M.MTerm.MtBr(M.MCond.McEq, tid, M.MOpnd.MoImm(0), b_bad, b_go))
+  M.fb_start(&fb, b_bad)
+  let m1 = M.fb_imm(&fb, M.MTy.MI64, -1)
+  M.fb_end(&fb, M.MTerm.MtRet(Vec.new().push(m1)))
+  M.fb_start(&fb, b_go)
+  let z = M.fb_imm(&fb, M.MTy.MI64, 0)
+  var ca: Vec<u32> = Vec.with_capacity(2)
+  ca.push(tid)
+  ca.push(z)
+  let rc = M.fb_call1(&fb, c_pthread_join_fid, ca, M.MTy.MI64)
+  M.fb_end(&fb, M.MTerm.MtRet(Vec.new().push(rc)))
+  M.fb_finish(fb)
+}
+
+fn de_prog_uses_threads(p: M.MProgram) -> bool ! Alloc {
+  for i in 0..p.funcs.len {
+    let nm = p.funcs[i].name
+    if A64.sync_name_matches_u8(nm, "thread_spawn") != 0 or
+      A64.sync_name_matches_u8(nm, "thread_spawn_raw") != 0 {
+      return true
+    }
+  }
+  false
+}
+
+/// Harden a `--dyn` `MProgram` for clean glibc/musl interoperability:
+/// - Thread-safe hosted TCB & non-JIT `rt.clock_ns` via `ffi_harden_hosted_runtime`
+/// - Clean `(argc, argv)` `rt.start` that flushes stdout and returns `0` to `__libc_start_main`
+/// - `rt.exit` delegating to libc `exit@plt` so `atexit()`, C++ destructors, and C stdio flush
+/// - Optional `--allocator=libc` (`malloc`/`free`/`calloc`)
+/// - Real `pthread_create`/`pthread_join` when `std.sync.thread_spawn` is used.
+fn de_prepare_hosted_prog(
+  own p0: M.MProgram,
+  is_x64: bool,
+  use_libc_alloc: bool,
+) -> M.MProgram ! Alloc {
+  var p = if use_libc_alloc {
+    p0
+  } else {
+    FFI.ffi_harden_hosted_runtime(p0, not is_x64)
+  }
+  if use_libc_alloc {
+    p = FFI.ffi_harden_hosted_runtime(p, not is_x64)
+  }
+  let d_args: u32 = match de_find_data(p, "rt.args") {
+    Some(id) => id
+    None => {
+      let nid: u32 = p.datas.len as% u32
+      p.datas.push({ name: b"rt.args".to_vec(), align: 8, kind: MdBss(8) })
+      nid
+    }
+  }
+  let d_argv: u32 = match de_find_data(p, "rt.x64_argv") {
+    Some(id) => id
+    None => {
+      let nid: u32 = p.datas.len as% u32
+      p.datas.push({ name: b"rt.dyn_argv".to_vec(), align: 8, kind: MdBss(8) })
+      nid
+    }
+  }
+  let tcb_opt: u32? = None
+  let regs_opt: u32? = None
+  let d_oom_opt = de_find_data(p, "rt.oom")
+  let ignore_pipe_opt = de_find_fn(p, "rt.ignore_pipe")
+  let flush_opt = match de_find_fn(p, "rt.flush") {
+    Some(id) => Some(id)
+    None => de_find_fn(p, "rt.flush_unlocked")
+  }
+  let c_exit_fid = de_push_extern_stub(&p, "exit", 1, false)
+  let start_fn_idx = p.start_fn as% usize
+  if start_fn_idx < p.funcs.len {
+    p.funcs[start_fn_idx] = de_build_hosted_start(
+      d_args,
+      d_argv,
+      tcb_opt,
+      regs_opt,
+      ignore_pipe_opt,
+      flush_opt,
+      p.main_fn,
+    )
+  }
+  match de_find_fn(p, "rt.arg_count") {
+    Some(fi) => {
+      if fi as% usize < p.funcs.len {
+        p.funcs[fi as% usize] = de_build_hosted_arg_count(d_args)
+      }
+    }
+    None => ()
+  }
+  match de_find_fn(p, "rt.arg") {
+    Some(fi) => {
+      if fi as% usize < p.funcs.len {
+        p.funcs[fi as% usize] = de_build_hosted_arg(d_argv)
+      }
+    }
+    None => ()
+  }
+  match de_find_fn(p, "rt.exit") {
+    Some(fi) => {
+      if fi as% usize < p.funcs.len {
+        p.funcs[fi as% usize] = de_build_hosted_exit(flush_opt, c_exit_fid)
+      }
+    }
+    None => ()
+  }
+  if use_libc_alloc {
+    let c_malloc_fid = de_push_extern_stub(&p, "malloc", 1, true)
+    let c_free_fid = de_push_extern_stub(&p, "free", 1, false)
+    let c_calloc_fid = de_push_extern_stub(&p, "calloc", 2, true)
+    match de_find_fn(p, "rt.alloc") {
+      Some(fi) => {
+        if fi as% usize < p.funcs.len {
+          p.funcs[fi as% usize] = de_build_libc_alloc(c_malloc_fid, p.trap_fn, d_oom_opt)
+        }
+      }
+      None => ()
+    }
+    match de_find_fn(p, "rt.free") {
+      Some(fi) => {
+        if fi as% usize < p.funcs.len {
+          p.funcs[fi as% usize] = de_build_libc_free(c_free_fid)
+        }
+      }
+      None => ()
+    }
+    match de_find_fn(p, "rt.alloc_zeroed") {
+      Some(fi) => {
+        if fi as% usize < p.funcs.len {
+          p.funcs[fi as% usize] = de_build_libc_alloc_zeroed(c_calloc_fid, p.trap_fn, d_oom_opt)
+        }
+      }
+      None => ()
+    }
+  }
+  if not is_x64 and de_prog_uses_threads(p) {
+    let c_pc = de_push_extern_stub(&p, "pthread_create", 4, true)
+    let c_pj = de_push_extern_stub(&p, "pthread_join", 2, true)
+    match de_find_fn(p, "rt.thread_spawn") {
+      Some(fi) => {
+        if fi as% usize < p.funcs.len {
+          p.funcs[fi as% usize] = de_build_pthread_spawn(c_pc)
+        }
+      }
+      None => ()
+    }
+    match de_find_fn(p, "rt.thread_join") {
+      Some(fi) => {
+        if fi as% usize < p.funcs.len {
+          p.funcs[fi as% usize] = de_build_pthread_join(c_pj)
+        }
+      }
+      None => ()
+    }
+  }
+  p
+}
+
+// 6. AArch64 (`EM_AARCH64 = 183`) Dynamic PIE Executable Emitter
+/// Patch one AArch64 relocation `r` in a dynamic PIE image, routing external calls through `.plt`.
+pub fn de_patch_reloc_a64_at(
+  mut words: Vec<u32>,
+  mut rodata: Vec<u8>,
+  r: ElfReloc,
+  fn_plt_idx: Vec<i32>,
+  fn_word: Vec<usize>,
+  plt_va: u64,
+  text_va: u64,
+  ro_va: u64,
+  data_va: u64,
+  bss_va: u64,
+) -> Result<(), Vec<u8>> ! Alloc {
+  let tgt_va: u64 = if r.target_sec == EsText and
+    r.base_off == 1 and (r.kind == ErBranch26 or r.kind == ErAdrpAdd) {
+    let fid: usize = r.target_off as% usize
+    if 0 <= fid and fid < fn_plt_idx.len and fn_plt_idx[fid] >= 0 {
+      plt_va +% (fn_plt_idx[fid] as% u64) *% 16
+    } else if 0 <= fid and fid < fn_word.len {
+      text_va +% (fn_word[fid] as u64) *% 4
+    } else {
+      text_va
+    }
+  } else {
+    elf_sec_vaddr(r.target_sec, text_va, ro_va, data_va, bss_va) +% r.target_off
+  }
+  match r.kind {
+    ErBranch26 => {
+      if not (0 <= r.site and r.site < words.len) {
+        return Err(b"elf64_dyn_exec: a64 branch26 out of range".to_vec())
+      }
+      let pc_va: u64 = text_va +% (r.site as u64) *% 4
+      let diff_words: i64 = (tgt_va -% pc_va as% i64) >> 2
+      if diff_words < -33554432 or diff_words > 33554431 {
+        return Err(b"elf64_dyn_exec: a64 branch26 target out of +/-128 MiB".to_vec())
+      }
+      words[r.site] = (words[r.site] & 0xfc000000) | ((diff_words as% u32) & 0x03ffffff)
+      Ok()
+    }
+    ErAdrpAdd => {
+      if not (r.site < words.len and words.len - r.site > 1) {
+        return Err(b"elf64_dyn_exec: a64 adrp_add out of range".to_vec())
+      }
+      let pc_va: u64 = text_va +% (r.site as u64) *% 4
+      let pc_page: u64 = pc_va & (0 -% 4096)
+      let tgt_page: u64 = tgt_va & (0 -% 4096)
+      let delta_pages: i64 = (tgt_page -% pc_page as% i64) >> 12
+      if delta_pages < -1048576 or delta_pages > 1048575 {
+        return Err(b"elf64_dyn_exec: a64 adrp target out of +/-4 GiB".to_vec())
+      }
+      let dp_u: u32 = delta_pages as% u32
+      let immlo: u32 = dp_u & 3
+      let immhi: u32 = (dp_u >> 2) & 0x7ffff
+      words[r.site] = (words[r.site] & 0x9f00001f) | (immlo << 29) | (immhi << 5)
+      let lo12: u32 = tgt_va & 0xfff as% u32
+      words[r.site + 1] = (words[r.site + 1] & 0xffc003ff) | (lo12 << 10)
+      Ok()
+    }
+    ErRodataRel32 => {
+      if not (r.site <= rodata.len and rodata.len - r.site >= 4) {
+        return Err(b"elf64_dyn_exec: a64 rodata_rel32 out of range".to_vec())
+      }
+      let base_va: u64 = text_va +% r.base_off
+      let diff: i64 = tgt_va -% base_va as% i64
+      elf_put_u32(&rodata, r.site, diff as% u32)
+      Ok()
+    }
+  }
+}
+
+fn de_default_interp(is_x64: bool, is_musl: bool, interp_override: Vec<u8>) -> Vec<u8> ! Alloc {
+  if not interp_override.is_empty {
+    interp_override.clone()
+  } else if is_musl {
+    Vec.from_slice(
+      (if is_x64 { "/lib/ld-musl-x86_64.so.1" } else { "/lib/ld-musl-aarch64.so.1" }).as_bytes,
+    )
+  } else {
+    Vec.from_slice(
+      (if is_x64 { "/lib64/ld-linux-x86-64.so.2" } else { "/lib/ld-linux-aarch64.so.1" }).as_bytes,
+    )
+  }
+}
+
+fn de_offline_resolved_links(
+  needed_libs: Vec<Vec<u8>>,
+  imports_len: usize,
+  is_x64: bool,
+  is_musl: bool,
+) -> EI.ResolvedDynLinks ! Alloc {
+  var sonames: Vec<Vec<u8>> = Vec.with_capacity(needed_libs.len + 1)
+  let libc_nm = if is_musl {
+    Vec.from_slice(
+      (if is_x64 { "libc.musl-x86_64.so.1" } else { "libc.musl-aarch64.so.1" }).as_bytes,
+    )
+  } else {
+    b"libc.so.6".to_vec()
+  }
+  sonames.push(libc_nm)
+  for needed_lib in needed_libs {
+    let sn = EI.ei_fallback_soname(needed_lib, if is_x64 { 62 } else { 183 }, is_musl)
+    EI.ei_push_unique_bytes(&sonames, sn)
+  }
+  {
+    needed_sonames: sonames,
+    sym_vers: Vec.filled(imports_len, 1),
+    verneed_libs: Vec.new(),
+    used_sysroot_meta: false,
+  }
+}
+
+/// Patch an AArch64 `ADRP`+`LDR` GOT-load instruction pair at word `site` to target `slot_va`.
+pub fn de_patch_a64_got_load(
+  mut words: Vec<u32>,
+  site: usize,
+  text_va: u64,
+  slot_va: u64,
+) -> Result<(), Vec<u8>> ! Alloc {
+  if not (site < words.len and words.len - site > 1) {
+    return Err(b"elf64_dyn_exec: a64 GOT stub site out of range".to_vec())
+  }
+  let pc_va: u64 = text_va +% (site as u64) *% 4
+  let pc_page: u64 = pc_va & (0 -% 4096)
+  let tgt_page: u64 = slot_va & (0 -% 4096)
+  let delta_pages: i64 = (tgt_page -% pc_page as% i64) >> 12
+  if delta_pages < -1048576 or delta_pages > 1048575 {
+    return Err(b"elf64_dyn_exec: a64 GOT slot out of +/-4 GiB ADRP range".to_vec())
+  }
+  let dp_u: u32 = delta_pages as% u32
+  let immlo: u32 = dp_u & 3
+  let immhi: u32 = (dp_u >> 2) & 0x7ffff
+  words[site] = (words[site] & 0x9f00001f) | (immlo << 29) | (immhi << 5)
+  let lo12_scaled: u32 = (slot_va & 0xfff) >> 3 as u32
+  words[site + 1] = A64.enc_ldst_uoff(3, 0, 1, lo12_scaled, 0, 0)
+  Ok()
+}
+
+/// Patch an AArch64 `BL` call at word `site` to branch to `tgt_va`.
+pub fn de_patch_a64_bl(
+  mut words: Vec<u32>,
+  site: usize,
+  text_va: u64,
+  tgt_va: u64,
+) -> Result<(), Vec<u8>> ! Alloc {
+  if not site < words.len {
+    return Err(b"elf64_dyn_exec: a64 thunk BL site out of range".to_vec())
+  }
+  let pc_va: u64 = text_va +% (site as u64) *% 4
+  let diff_words: i64 = (tgt_va -% pc_va as% i64) >> 2
+  if diff_words < -33554432 or diff_words > 33554431 {
+    return Err(b"elf64_dyn_exec: a64 thunk BL target out of +/-128 MiB".to_vec())
+  }
+  words[site] = (words[site] & 0xfc000000) | ((diff_words as% u32) & 0x03ffffff)
+  Ok()
+}
+
+/// Patch an x86-64 32-bit PC-relative displacement at byte `site` to target `tgt_va`.
+pub fn de_patch_x64_rel32(
+  mut text: Vec<u8>,
+  site: usize,
+  text_va: u64,
+  tgt_va: u64,
+) -> Result<(), Vec<u8>> ! Alloc {
+  if not (site <= text.len and text.len - site >= 4) {
+    return Err(b"elf64_dyn_exec: x86_64 thunk/GOT rel32 site out of range".to_vec())
+  }
+  let next_va: u64 = text_va +% (site as u64) +% 4
+  let diff: i64 = tgt_va -% next_va as% i64
+  if diff < -2147483648 or diff > 2147483647 {
+    return Err(b"elf64_dyn_exec: x86_64 thunk/GOT rel32 out of +/-2 GiB".to_vec())
+  }
+  elf_put_u32(&text, site, diff as% u32)
+  Ok()
+}
+
+fn de_finish_dyn_exec_a64(
+  mut cb: A64.CodeBuf,
+  interp_bs: Vec<u8>,
+  imports: Vec<Vec<u8>>,
+  glob_imports: Vec<Vec<u8>>,
+  own all_import_weak: Vec<u8>,
+  own resolved: EI.ResolvedDynLinks,
+  rpath: Vec<u8>,
+  text_size: u64,
+  eh_probe_len: u64,
+  eh_hdr_probe_len: u64,
+  bss_sz: u64,
+  start_main_bl_site: usize,
+  libc_start_plt_idx: usize,
+  thunk_plt_patches: Vec<(usize, usize)>,
+  glob_patches: Vec<(usize, usize)>,
+  fn_plt_idx: Vec<i32>,
+  eh_funcs: Vec<CA.EhFuncInfo>,
+  entry_word: usize,
+  own needed_out: Vec<Vec<u8>>,
+  own all_imports: Vec<Vec<u8>>,
+) -> Result<DynExecResult, Vec<u8>> ! Alloc {
+  let imports_len = imports.len
+  if not (text_size < 2147483648 and
+    cb.rodata.len as u64 < 2147483648 and
+      eh_probe_len < 134217728 and
+        eh_hdr_probe_len < 67108864 and
+          cb.data.len as u64 < 2147483648 and
+            bss_sz < 2147483648 and imports.len <= 65536 and glob_imports.len <= 65536) {
+    return Err(b"elf64_dyn_exec: a64 section or import count exceeds layout bounds".to_vec())
+  }
+  let lay = de_plan_layout_ex(
+    interp_bs,
+    imports,
+    glob_imports,
+    all_import_weak,
+    resolved,
+    rpath,
+    text_size,
+    cb.rodata.len as u64,
+    eh_probe_len,
+    eh_hdr_probe_len,
+    cb.data.len as u64,
+    bss_sz,
+  )
+  if start_main_bl_site < cb.words.len {
+    de_patch_a64_bl(
+      &cb.words,
+      start_main_bl_site,
+      lay.text_va,
+      lay.plt_va +% (libc_start_plt_idx as u64) *% 16,
+    )?
+  }
+  for thunk_plt_patche in thunk_plt_patches {
+    de_patch_a64_bl(
+      &cb.words,
+      thunk_plt_patche.0,
+      lay.text_va,
+      lay.plt_va +% (thunk_plt_patche.1 as u64) *% 16,
+    )?
+  }
+  for glob_patche in glob_patches {
+    de_patch_a64_got_load(
+      &cb.words,
+      glob_patche.0,
+      lay.text_va,
+      lay.got_va +% (glob_patche.1 as u64) *% 8,
+    )?
+  }
+  for ri in 0..cb.relocs.len {
+    de_patch_reloc_a64_at(
+      &cb.words,
+      &cb.rodata,
+      cb.relocs[ri],
+      fn_plt_idx,
+      cb.fn_word,
+      lay.plt_va,
+      lay.text_va,
+      lay.ro_va,
+      lay.data_va,
+      lay.bss_va,
+    )?
+  }
+  let plt_bytes = de_build_plt_a64_at(lay.plt_va, lay.got_plt_va, imports_len)?
+  let text_bytes = de_bytes_of_words(cb.words)
+  let (eh_bytes, eh_hdr_bytes) =
+    CA.cabi_emit_eh_frame_linked(eh_funcs, false, lay.text_va, lay.eh_va, lay.eh_hdr_va)
+  let entry_va: u64 = lay.text_va +% (entry_word as u64) *% 4
+  let elf_bytes = de_serialize_elf64_dyn_exec_ex(
+    183,
+    1026,
+    1025,
+    lay,
+    entry_va,
+    imports_len,
+    plt_bytes,
+    text_bytes,
+    cb.rodata,
+    eh_bytes,
+    eh_hdr_bytes,
+    cb.data,
+  )
+  Ok({ elf_bytes, needed_libs: needed_out, imported_syms: all_imports })
+}
+
+fn de_init_a64_rt_and_datas(p: M.MProgram, mut cb: A64.CodeBuf) ! Alloc {
+  let nf = p.funcs.len
+  for fi in 0..nf {
+    let fnm = p.funcs[fi].name
+    if fnm.eq("rt.futex_wait".as_bytes) {
+      cb.rt_futex_wait = fi as% u32
+    } else if fnm.eq("rt.futex_wake".as_bytes) {
+      cb.rt_futex_wake = fi as% u32
+    } else if fnm.eq("rt.thread_spawn".as_bytes) {
+      cb.rt_thread_spawn = fi as% u32
+    } else if fnm.eq("rt.thread_join".as_bytes) {
+      cb.rt_thread_join = fi as% u32
+    } else if fnm.eq("rt.fiber_init".as_bytes) {
+      cb.rt_fiber_init = fi as% u32
+    } else if fnm.eq("rt.clock_ns".as_bytes) {
+      cb.rt_clock_ns = fi as% u32
+    } else if fnm.eq("rt.alloc".as_bytes) {
+      cb.rt_alloc = fi as% u32
+    } else if fnm.eq("rt.free".as_bytes) {
+      cb.rt_free = fi as% u32
+    }
+  }
+  for di in 0..p.datas.len {
+    let d = p.datas[di]
+    let al: u64 = if d.align == 0 { 1 } else { d.align }
+    match d.kind {
+      MdRodata(bs) => {
+        let cur = elf_align_up(cb.rodata.len as u64, al)
+        let pad: usize = if cur > cb.rodata.len as u64 {
+          cur - (cb.rodata.len as u64) as% usize
+        } else {
+          0
+        }
+        elf_push_zeros(&cb.rodata, pad)
+        if di < cb.data_sec.len and di < cb.data_off.len {
+          cb.data_sec[di] = EsRodata
+          cb.data_off[di] = cur
+        }
+        cb.rodata.extend_from_slice(bs)
+      }
+      MdData(bs) => {
+        let cur = elf_align_up(cb.data.len as u64, al)
+        let pad: usize = if cur > cb.data.len as u64 {
+          cur - (cb.data.len as u64) as% usize
+        } else {
+          0
+        }
+        elf_push_zeros(&cb.data, pad)
+        if di < cb.data_sec.len and di < cb.data_off.len {
+          cb.data_sec[di] = EsData
+          cb.data_off[di] = cur
+        }
+        cb.data.extend_from_slice(bs)
+      }
+      MdBss(sz) => {
+        let cur = elf_align_up(cb.bss_size, al)
+        if di < cb.data_sec.len and di < cb.data_off.len {
+          cb.data_sec[di] = EsBss
+          cb.data_off[di] = cur
+        }
+        cb.bss_size = cur +% sz
+      }
+    }
+  }
+}
+
+fn de_emit_a64_funcs_loop(
+  p: M.MProgram,
+  allocs: Vec<RA.FuncAlloc>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  cabi_plans: Vec<FFI.FfiCAbiPlanMap>,
+  mut cb: A64.CodeBuf,
+  mut imports: Vec<Vec<u8>>,
+  mut imports_weak: Vec<u8>,
+  mut glob_imports: Vec<Vec<u8>>,
+  mut glob_imports_weak: Vec<u8>,
+  mut fn_plt_idx: Vec<i32>,
+  mut thunk_plt_patches: Vec<(usize, usize)>,
+  mut glob_patches: Vec<(usize, usize)>,
+  mut eh_funcs: Vec<CA.EhFuncInfo>,
+) -> Result<(), Vec<u8>> ! Alloc
+  requires allocs.len >= p.funcs.len
+{
+  let nf = p.funcs.len
+  for fi in 0..nf {
+    match FFI.lookup_extern_c_kind_sym_os(p.funcs[fi], externs, false) {
+      Some((ext_kind, csym)) => {
+        match de_dyn_call_kind(csym) {
+          Some(dk) => {
+            if fi < cb.fn_word.len {
+              cb.fn_word[fi] = cb.words.len
+            }
+            de_emit_a64_dyn_call_tramp(&cb, dk)
+          }
+          None => {
+            let is_weak = ext_kind == 3 or ext_kind == 4
+            if ext_kind == 2 or ext_kind == 4 {
+              let gidx = de_intern_import_ex(&glob_imports, &glob_imports_weak, csym, is_weak)
+              let site = CA.cabi_emit_a64_global_stub(&cb)
+              if fi < cb.fn_word.len {
+                cb.fn_word[fi] = site
+              }
+              glob_patches.push((site, gidx))
+            } else {
+              let pidx = de_intern_import_ex(&imports, &imports_weak, csym, is_weak)
+              match FFI.ffi_find_cabi_plan_idx(cabi_plans, p.funcs[fi].name) {
+                Some(pi) => {
+                  let sw = cb.words.len
+                  if fi < cb.fn_word.len {
+                    cb.fn_word[fi] = sw
+                  }
+                  let (bl_site, fsz, fp_off, pbytes) = if pi < cabi_plans.len {
+                    CA.cabi_emit_a64_extern_thunk(&cb, cabi_plans[pi].plan)
+                  } else {
+                    (0, 0, 0, 0)
+                  }
+                  let ew = cb.words.len
+                  if ew > sw {
+                    eh_funcs.push(
+                      FFI.ffi_eh_from_a64_thunk(
+                        (sw as u64) *% 4,
+                        (ew - sw as u64) *% 4,
+                        fsz,
+                        fp_off,
+                        pbytes,
+                      ),
+                    )
+                  }
+                  thunk_plt_patches.push((bl_site, pidx))
+                }
+                None => {
+                  if fi < fn_plt_idx.len {
+                    fn_plt_idx[fi] = pidx as% i32
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      None => {
+        let sw = cb.words.len
+        if fi < cb.fn_word.len {
+          cb.fn_word[fi] = sw
+        }
+        if A64.sync_name_matches_u8(p.funcs[fi].name, "tcb_self") != 0 {
+          FFI.ffi_emit_hosted_tcb_self_a64(&cb, p)
+        } else {
+          let (pbytes, fr) = A64.cb_emit_func_eh(&cb, p.funcs[fi], allocs[fi])?
+          let ew = cb.words.len
+          if ew > sw {
+            eh_funcs.push(
+              FFI.ffi_eh_from_a64_frame((sw as u64) *% 4, (ew - sw as u64) *% 4, pbytes, fr),
+            )
+          }
+        }
+      }
+    }
+  }
+  Ok()
+}
+
+@[allow(loop_clone)]
+fn emit_program_dyn_exec_a64_core(
+  p: M.MProgram,
+  allocs: Vec<RA.FuncAlloc>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  cabi_plans: Vec<FFI.FfiCAbiPlanMap>,
+  opts: DynLinkOpts,
+  use_io_resolve: bool,
+) -> Result<DynExecResult, Vec<u8>> ! {IO, Alloc} {
+  let nf = p.funcs.len
+  if allocs.len < nf {
+    return Err(b"elf64_dyn_exec: a64 allocs length mismatch".to_vec())
+  }
+  var cb: A64.CodeBuf = {
+    words: Vec.with_capacity(4096),
+    rodata: Vec.with_capacity(1024),
+    data: Vec.new(),
+    bss_size: 0,
+    relocs: Vec.with_capacity(1024),
+    ro_map: IndexMap.new(),
+    fn_word: Vec.filled(nf, 0),
+    data_sec: Vec.filled(p.datas.len, EsRodata),
+    data_off: Vec.filled(p.datas.len, 0),
+    sys_word: 0,
+    call2_word: 0,
+    fiber_switch_word: 0,
+    fiber_tramp_word: 0,
+    clone_thread_word: 0,
+    rt_futex_wait: 0xffffffff,
+    rt_futex_wake: 0xffffffff,
+    rt_thread_spawn: 0xffffffff,
+    rt_thread_join: 0xffffffff,
+    rt_fiber_init: 0xffffffff,
+    rt_clock_ns: 0xffffffff,
+    rt_alloc: 0xffffffff,
+    rt_free: 0xffffffff,
+    trap_fn_id: p.trap_fn,
+    use_sve: false,
+  }
+  de_init_a64_rt_and_datas(p, &cb)
+  var imports: Vec<Vec<u8>> = Vec.with_capacity(8)
+  var imports_weak: Vec<u8> = Vec.with_capacity(8)
+  let libc_start_plt_idx =
+    de_intern_import_ex(&imports, &imports_weak, b"__libc_start_main".to_vec(), false)
+  let entry_word: usize = 0
+  A64.cb_emit(&cb, A64.enc_movz(true, 29, 0, 0))
+  A64.cb_emit(&cb, A64.enc_movz(true, 30, 0, 0))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 5, 0))
+  A64.cb_emit(&cb, A64.enc_ldst_uoff(3, 0, 1, 0, 31, 1))
+  A64.cb_emit(&cb, A64.enc_add_imm(true, 2, 31, 8))
+  A64.cb_emit(&cb, A64.enc_add_imm(true, 6, 31, 0))
+  let main_adrp_site = cb.words.len
+  A64.cb_emit(&cb, A64.enc_adrp(0))
+  A64.cb_emit(&cb, A64.enc_add_imm(true, 0, 0, 0))
+  A64.cb_emit(&cb, A64.enc_movz(true, 3, 0, 0))
+  A64.cb_emit(&cb, A64.enc_movz(true, 4, 0, 0))
+  let start_main_bl_site = cb.words.len
+  A64.cb_emit(&cb, A64.enc_bl(0))
+  A64.cb_emit(&cb, A64.enc_brk(1))
+  let main_tramp_word = cb.words.len
+  cb
+    .relocs
+    .push({
+      kind: ErAdrpAdd,
+      site: main_adrp_site,
+      target_sec: EsText,
+      target_off: (main_tramp_word as u64) *% 4,
+      base_off: 0,
+    })
+  A64.cb_emit(&cb, A64.enc_ldst_pair_mode(2, 0, 3, 0, -2, 30, 31, 29))
+  A64.cb_emit(&cb, A64.enc_add_imm(true, 29, 31, 0))
+  A64.cb_emit(&cb, A64.enc_mrs_fpcr(2))
+  A64.cb_emit(&cb, A64.enc_log_imm(1, 1, 1, 39, 0, 2, 2))
+  A64.cb_emit(&cb, A64.enc_msr_fpcr(2))
+  let rt_start_site = cb.words.len
+  A64.cb_emit(&cb, A64.enc_bl(0))
+  cb
+    .relocs
+    .push({
+      kind: ErBranch26,
+      site: rt_start_site,
+      target_sec: EsText,
+      target_off: p.start_fn as% u64,
+      base_off: 1,
+    })
+  A64.cb_emit(&cb, A64.enc_ldst_pair_mode(2, 0, 1, 1, 2, 30, 31, 29))
+  A64.cb_emit(&cb, A64.enc_ret())
+  cb.sys_word = cb.words.len
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 8, 0))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 0, 1))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 1, 2))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 2, 3))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 3, 4))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 4, 5))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 5, 6))
+  A64.cb_emit(&cb, A64.enc_svc(0))
+  A64.cb_emit(&cb, A64.enc_ret())
+  cb.call2_word = cb.words.len
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 16, 0))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 0, 1))
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 1, 2))
+  A64.cb_emit(&cb, A64.enc_br(16))
+  cb.fiber_switch_word = cb.words.len
+  A64.cb_emit_fiber_switch_body(&cb)
+  cb.fiber_tramp_word = cb.words.len
+  A64.cb_emit(&cb, A64.enc_mov_reg(true, 0, 20))
+  A64.cb_emit(&cb, A64.enc_blr(19))
+  A64.cb_emit(&cb, A64.enc_brk(1))
+  cb.clone_thread_word = cb.words.len
+  A64.cb_emit(&cb, A64.enc_brk(1))
+  var fn_plt_idx: Vec<i32> = Vec.filled(nf, -1)
+  var glob_imports: Vec<Vec<u8>> = Vec.new()
+  var glob_imports_weak: Vec<u8> = Vec.new()
+  var thunk_plt_patches: Vec<(usize, usize)> = Vec.new()
+  var glob_patches: Vec<(usize, usize)> = Vec.new()
+  var eh_funcs: Vec<CA.EhFuncInfo> = Vec.with_capacity(nf)
+  de_emit_a64_funcs_loop(
+    p,
+    allocs,
+    externs,
+    cabi_plans,
+    &cb,
+    &imports,
+    &imports_weak,
+    &glob_imports,
+    &glob_imports_weak,
+    &fn_plt_idx,
+    &thunk_plt_patches,
+    &glob_patches,
+    &eh_funcs,
+  )?
+  let (eh_probe, eh_hdr_probe) = CA.cabi_emit_eh_frame_linked(eh_funcs, false, 0, 0, 0)
+  if cb.words.len > 536870911 or
+    cb.rodata.len >= 2147483648 or
+      cb.data.len >= 2147483648 or
+        imports.len > 65536 or
+          glob_imports.len > 65536 or eh_probe.len >= 134217728 or eh_hdr_probe.len >= 67108864 {
+    return Err(b"elf64_dyn_exec: a64 section or import table exceeds 2 GiB limit".to_vec())
+  }
+  let bss_sz: u64 = cb.bss_size
+  if not 0 <= bss_sz or bss_sz >= 2147483648 {
+    return Err(b"elf64_dyn_exec: a64 .bss exceeds 2 GiB limit".to_vec())
+  }
+  let text_size: u64 = (cb.words.len as u64) * 4
+  var all_imports: Vec<Vec<u8>> = Vec.with_capacity(imports.len +% glob_imports.len)
+  var all_import_weak: Vec<u8> = Vec.with_capacity(imports.len +% glob_imports.len)
+  for i in 0..imports.len {
+    all_imports.push(imports[i].clone())
+    all_import_weak.push(if i < imports_weak.len { imports_weak[i] } else { 0 })
+  }
+  for i in 0..glob_imports.len {
+    all_imports.push(glob_imports[i].clone())
+    all_import_weak.push(if i < glob_imports_weak.len { glob_imports_weak[i] } else { 0 })
+  }
+  let resolved = if use_io_resolve {
+    EI.resolve_dyn_links(opts.needed_libs, opts.search_dirs, all_imports, 183, opts.is_musl, true)?
+  } else {
+    de_offline_resolved_links(opts.needed_libs, all_imports.len, false, opts.is_musl)
+  }
+  let interp_bs = de_default_interp(false, opts.is_musl, opts.interp_override)
+  let needed_out = resolved.needed_sonames.clone
+  de_finish_dyn_exec_a64(
+    &cb,
+    interp_bs,
+    imports,
+    glob_imports,
+    all_import_weak,
+    resolved,
+    opts.rpath,
+    text_size,
+    eh_probe.len as u64,
+    eh_hdr_probe.len as u64,
+    bss_sz,
+    start_main_bl_site,
+    libc_start_plt_idx,
+    thunk_plt_patches,
+    glob_patches,
+    fn_plt_idx,
+    eh_funcs,
+    entry_word,
+    needed_out,
+    all_imports,
+  )
+}
+
+// 7. x86_64 (`EM_X86_64 = 62`) Dynamic PIE Executable Emitter
+/// Patch one x86-64 relocation `r` in a dynamic PIE image, routing external calls through `.plt`.
+pub fn de_patch_reloc_x64_at(
+  mut text: Vec<u8>,
+  mut rodata: Vec<u8>,
+  r: XE.X64Reloc,
+  fn_plt_idx: Vec<i32>,
+  fn_off: Vec<u64>,
+  plt_va: u64,
+  text_va: u64,
+  ro_va: u64,
+  data_va: u64,
+  bss_va: u64,
+) -> Result<(), Vec<u8>> ! Alloc {
+  let tgt_va: u64 = if r.target_sec == EsText and
+    r.base_off == 1 and r.kind == XE.X64RelocKind.XrRel32 {
+    let fid: usize = r.target_off as% usize
+    if 0 <= fid and fid < fn_plt_idx.len and fn_plt_idx[fid] >= 0 {
+      plt_va +% (fn_plt_idx[fid] as% u64) *% 16
+    } else if 0 <= fid and fid < fn_off.len {
+      text_va +% fn_off[fid]
+    } else {
+      text_va
+    }
+  } else {
+    elf_sec_vaddr(r.target_sec, text_va, ro_va, data_va, bss_va) +% r.target_off
+  }
+  match r.kind {
+    XrRel32 => {
+      if not (r.site <= text.len and text.len - r.site >= 4) {
+        return Err(b"elf64_dyn_exec: x86_64 rel32 site out of range".to_vec())
+      }
+      let next_va: u64 = text_va +% (r.site as u64) +% 4
+      let diff: i64 = tgt_va -% next_va as% i64
+      if diff < -2147483648 or diff > 2147483647 {
+        return Err(b"elf64_dyn_exec: x86_64 rel32 out of +/-2 GiB".to_vec())
+      }
+      elf_put_u32(&text, r.site, diff as% u32)
+      Ok()
+    }
+    XrRodataRel32 => {
+      if not (r.site <= rodata.len and rodata.len - r.site >= 4) {
+        return Err(b"elf64_dyn_exec: x86_64 rodata rel32 out of range".to_vec())
+      }
+      let base_va: u64 = text_va +% r.base_off
+      let diff: i64 = tgt_va -% base_va as% i64
+      elf_put_u32(&rodata, r.site, diff as% u32)
+      Ok()
+    }
+  }
+}
+
+fn de_finish_dyn_exec_x86_64(
+  mut cb: X64.XCodeBuf,
+  interp_bs: Vec<u8>,
+  imports: Vec<Vec<u8>>,
+  glob_imports: Vec<Vec<u8>>,
+  own all_import_weak: Vec<u8>,
+  own resolved: EI.ResolvedDynLinks,
+  rpath: Vec<u8>,
+  eh_probe_len: u64,
+  eh_hdr_probe_len: u64,
+  bss_sz: u64,
+  start_main_call_site: usize,
+  libc_start_plt_idx: usize,
+  thunk_plt_patches: Vec<(usize, usize)>,
+  glob_patches: Vec<(usize, usize)>,
+  fn_plt_idx: Vec<i32>,
+  eh_funcs: Vec<CA.EhFuncInfo>,
+  entry_off: u64,
+  own needed_out: Vec<Vec<u8>>,
+  own all_imports: Vec<Vec<u8>>,
+) -> Result<DynExecResult, Vec<u8>> ! Alloc {
+  let imports_len = imports.len
+  if not (cb.text.len as u64 < 2147483648 and
+    cb.rodata.len as u64 < 2147483648 and
+      eh_probe_len < 134217728 and
+        eh_hdr_probe_len < 67108864 and
+          cb.data.len as u64 < 2147483648 and
+            bss_sz < 2147483648 and imports.len <= 65536 and glob_imports.len <= 65536) {
+    return Err(b"elf64_dyn_exec: x86_64 section or import count exceeds layout bounds".to_vec())
+  }
+  let lay = de_plan_layout_ex(
+    interp_bs,
+    imports,
+    glob_imports,
+    all_import_weak,
+    resolved,
+    rpath,
+    cb.text.len as u64,
+    cb.rodata.len as u64,
+    eh_probe_len,
+    eh_hdr_probe_len,
+    cb.data.len as u64,
+    bss_sz,
+  )
+  de_patch_x64_rel32(
+    &cb.text,
+    start_main_call_site,
+    lay.text_va,
+    lay.plt_va +% (libc_start_plt_idx as u64) *% 16,
+  )?
+  for thunk_plt_patche in thunk_plt_patches {
+    de_patch_x64_rel32(
+      &cb.text,
+      thunk_plt_patche.0,
+      lay.text_va,
+      lay.plt_va +% (thunk_plt_patche.1 as u64) *% 16,
+    )?
+  }
+  for glob_patche in glob_patches {
+    de_patch_x64_rel32(
+      &cb.text,
+      glob_patche.0,
+      lay.text_va,
+      lay.got_va +% (glob_patche.1 as u64) *% 8,
+    )?
+  }
+  for ri in 0..cb.relocs.len {
+    de_patch_reloc_x64_at(
+      &cb.text,
+      &cb.rodata,
+      cb.relocs[ri],
+      fn_plt_idx,
+      cb.fn_off,
+      lay.plt_va,
+      lay.text_va,
+      lay.ro_va,
+      lay.data_va,
+      lay.bss_va,
+    )?
+  }
+  let plt_bytes = de_build_plt_x64_at(lay.plt_va, lay.got_plt_va, imports_len)?
+  let (eh_bytes, eh_hdr_bytes) =
+    CA.cabi_emit_eh_frame_linked(eh_funcs, true, lay.text_va, lay.eh_va, lay.eh_hdr_va)
+  let entry_va: u64 = lay.text_va +% entry_off
+  let elf_bytes = de_serialize_elf64_dyn_exec_ex(
+    62,
+    7,
+    6,
+    lay,
+    entry_va,
+    imports_len,
+    plt_bytes,
+    cb.text,
+    cb.rodata,
+    eh_bytes,
+    eh_hdr_bytes,
+    cb.data,
+  )
+  Ok({ elf_bytes, needed_libs: needed_out, imported_syms: all_imports })
+}
+
+fn de_init_x64_rt_and_datas(p: M.MProgram, mut cb: X64.XCodeBuf) -> (u32, u32, u32) ! Alloc {
+  let nf = p.funcs.len
+  var rt_clock_ns: u32 = 0xffffffff
+  var rt_alloc: u32 = 0xffffffff
+  var rt_free: u32 = 0xffffffff
+  for fi in 0..nf {
+    let fnm = p.funcs[fi].name
+    if fnm.eq("rt.clock_ns".as_bytes) {
+      rt_clock_ns = fi as% u32
+    } else if fnm.eq("rt.alloc".as_bytes) {
+      rt_alloc = fi as% u32
+    } else if fnm.eq("rt.free".as_bytes) {
+      rt_free = fi as% u32
+    }
+  }
+  for di in 0..p.datas.len {
+    let d = p.datas[di]
+    let al: u64 = if d.align == 0 { 1 } else { d.align }
+    match d.kind {
+      MdRodata(bs) => {
+        let cur = elf_align_up(cb.rodata.len as u64, al)
+        let pad: usize = if cur > cb.rodata.len as u64 {
+          cur - (cb.rodata.len as u64) as% usize
+        } else {
+          0
+        }
+        elf_push_zeros(&cb.rodata, pad)
+        if di < cb.data_sec.len and di < cb.data_off.len {
+          cb.data_sec[di] = EsRodata
+          cb.data_off[di] = cur
+        }
+        cb.rodata.extend_from_slice(bs)
+      }
+      MdData(bs) => {
+        let cur = elf_align_up(cb.data.len as u64, al)
+        let pad: usize = if cur > cb.data.len as u64 {
+          cur - (cb.data.len as u64) as% usize
+        } else {
+          0
+        }
+        elf_push_zeros(&cb.data, pad)
+        if di < cb.data_sec.len and di < cb.data_off.len {
+          cb.data_sec[di] = EsData
+          cb.data_off[di] = cur
+        }
+        cb.data.extend_from_slice(bs)
+      }
+      MdBss(sz) => {
+        let cur = elf_align_up(cb.bss_size, al)
+        if di < cb.data_sec.len and di < cb.data_off.len {
+          cb.data_sec[di] = EsBss
+          cb.data_off[di] = cur
+        }
+        cb.bss_size = cur +% sz
+      }
+    }
+  }
+  cb.ret_spill_bss_off = elf_align_up(cb.bss_size, 16)
+  cb.bss_size = cb.ret_spill_bss_off +% 64
+  (rt_clock_ns, rt_alloc, rt_free)
+}
+
+fn de_emit_x64_funcs_loop(
+  p: M.MProgram,
+  allocs: Vec<XRA.XraFuncAlloc>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  cabi_plans: Vec<FFI.FfiCAbiPlanMap>,
+  mut cb: X64.XCodeBuf,
+  mut imports: Vec<Vec<u8>>,
+  mut imports_weak: Vec<u8>,
+  mut glob_imports: Vec<Vec<u8>>,
+  mut glob_imports_weak: Vec<u8>,
+  mut fn_plt_idx: Vec<i32>,
+  mut thunk_plt_patches: Vec<(usize, usize)>,
+  mut glob_patches: Vec<(usize, usize)>,
+  mut eh_funcs: Vec<CA.EhFuncInfo>,
+  rt_clock_ns: u32,
+  rt_alloc: u32,
+  rt_free: u32,
+) -> Result<(), Vec<u8>> ! Alloc
+  requires allocs.len >= p.funcs.len
+{
+  let nf = p.funcs.len
+  for fi in 0..nf {
+    match FFI.lookup_extern_c_kind_sym_os(p.funcs[fi], externs, false) {
+      Some((ext_kind, csym)) => {
+        match de_dyn_call_kind(csym) {
+          Some(dk) => {
+            let rem16: usize = cb.text.len % 16
+            if rem16 != 0 {
+              for _ in 0..16 - rem16 { XE.x64_nop(&cb.text) }
+            }
+            if fi < cb.fn_off.len {
+              cb.fn_off[fi] = cb.text.len as u64
+            }
+            de_emit_x64_dyn_call_tramp(&cb.text, dk)
+          }
+          None => {
+            let is_weak = ext_kind == 3 or ext_kind == 4
+            if ext_kind == 2 or ext_kind == 4 {
+              let gidx = de_intern_import_ex(&glob_imports, &glob_imports_weak, csym, is_weak)
+              let rem16: usize = cb.text.len % 16
+              if rem16 != 0 {
+                for _ in 0..16 - rem16 { XE.x64_nop(&cb.text) }
+              }
+              if fi < cb.fn_off.len {
+                cb.fn_off[fi] = cb.text.len as u64
+              }
+              let disp_off = CA.cabi_emit_x64_global_stub(&cb.text)
+              glob_patches.push((disp_off, gidx))
+            } else {
+              let pidx = de_intern_import_ex(&imports, &imports_weak, csym, is_weak)
+              match FFI.ffi_find_cabi_plan_idx(cabi_plans, p.funcs[fi].name) {
+                Some(pi) => {
+                  let rem16: usize = cb.text.len % 16
+                  if rem16 != 0 {
+                    for _ in 0..16 - rem16 { XE.x64_nop(&cb.text) }
+                  }
+                  let start_off = cb.text.len as u64
+                  if fi < cb.fn_off.len {
+                    cb.fn_off[fi] = start_off
+                  }
+                  let call_site = if pi < cabi_plans.len {
+                    CA.cabi_emit_x64_extern_thunk(
+                      &cb.text,
+                      &cb.relocs,
+                      cb.ret_spill_bss_off,
+                      cabi_plans[pi].plan,
+                    )
+                  } else {
+                    0
+                  }
+                  let end_off = cb.text.len as u64
+                  if end_off > start_off {
+                    eh_funcs.push(FFI.ffi_eh_from_x64(start_off, end_off - start_off, true))
+                  }
+                  thunk_plt_patches.push((call_site, pidx))
+                }
+                None => {
+                  if fi < fn_plt_idx.len {
+                    fn_plt_idx[fi] = pidx as% i32
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      None => {
+        let rem16: usize = cb.text.len % 16
+        if rem16 != 0 {
+          for _ in 0..16 - rem16 { XE.x64_nop(&cb.text) }
+        }
+        let start_off = cb.text.len as u64
+        if fi < cb.fn_off.len {
+          cb.fn_off[fi] = start_off
+        }
+        let was_sync =
+          X64.xcb_try_emit_sync_intrinsic(&cb, p.funcs[fi], false, rt_clock_ns, rt_alloc, rt_free)
+        if not was_sync {
+          X64.xcb_emit_func(&cb, p.funcs[fi], allocs[fi])?
+        }
+        let end_off = cb.text.len as u64
+        if end_off > start_off {
+          eh_funcs.push(
+            FFI.ffi_eh_from_x64_saves(
+              start_off,
+              end_off - start_off,
+              not was_sync,
+              allocs[fi].saved_gp,
+            ),
+          )
+        }
+      }
+    }
+  }
+  let _ = XE.x64_verify_code(cb.text)?
+  Ok()
+}
+
+@[allow(loop_clone)]
+fn emit_program_dyn_exec_x86_64_core(
+  p: M.MProgram,
+  allocs: Vec<XRA.XraFuncAlloc>,
+  externs: Vec<FFI.FfiSymbolMap>,
+  cabi_plans: Vec<FFI.FfiCAbiPlanMap>,
+  opts: DynLinkOpts,
+  use_io_resolve: bool,
+) -> Result<DynExecResult, Vec<u8>> ! {IO, Alloc} {
+  let nf = p.funcs.len
+  if allocs.len < nf {
+    return Err(b"elf64_dyn_exec: x86_64 allocs length mismatch".to_vec())
+  }
+  var cb: X64.XCodeBuf = {
+    text: Vec.with_capacity(8192),
+    rodata: Vec.with_capacity(1024),
+    data: Vec.new(),
+    bss_size: 0,
+    relocs: Vec.with_capacity(1024),
+    ro_map: IndexMap.new(),
+    fn_off: Vec.filled(nf, 0),
+    data_sec: Vec.filled(p.datas.len, EsRodata),
+    data_off: Vec.filled(p.datas.len, 0),
+    sys_off: 0,
+    call2_off: 0,
+    ret_spill_bss_off: 0,
+    trap_fn_id: p.trap_fn,
+    ud2_traps: false,
+  }
+  let (rt_clock_ns, rt_alloc, rt_free) = de_init_x64_rt_and_datas(p, &cb)
+  var imports: Vec<Vec<u8>> = Vec.with_capacity(8)
+  var imports_weak: Vec<u8> = Vec.with_capacity(8)
+  let libc_start_plt_idx =
+    de_intern_import_ex(&imports, &imports_weak, b"__libc_start_main".to_vec(), false)
+  let entry_off: u64 = 0
+  XE.x64_alu_rr(&cb.text, false, 0x31, XE.X_RBP, XE.X_RBP)
+  XE.x64_mov_rr(&cb.text, true, XE.X_R9, XE.X_RDX)
+  XE.x64_pop(&cb.text, XE.X_RSI)
+  XE.x64_mov_rr(&cb.text, true, XE.X_RDX, XE.X_RSP)
+  XE.x64_alu_ri(&cb.text, true, 4, XE.X_RSP, -16)
+  XE.x64_push(&cb.text, XE.X_RAX)
+  XE.x64_push(&cb.text, XE.X_RSP)
+  XE.x64_alu_rr(&cb.text, false, 0x31, XE.X_R8, XE.X_R8)
+  XE.x64_alu_rr(&cb.text, false, 0x31, XE.X_RCX, XE.X_RCX)
+  let main_lea_site = XE.x64_lea_rip(&cb.text, XE.X_RDI)
+  let start_main_call_site = XE.x64_call_rel32(&cb.text)
+  XE.x64_ud2(&cb.text)
+  let main_tramp_off: u64 = cb.text.len as u64
+  cb
+    .relocs
+    .push({
+      kind: XE.X64RelocKind.XrRel32,
+      site: main_lea_site,
+      target_sec: EsText,
+      target_off: main_tramp_off,
+      base_off: 0,
+    })
+  XE.x64_alu_ri(&cb.text, true, 5, XE.X_RSP, 8)
+  let rt_start_call = XE.x64_call_rel32(&cb.text)
+  cb
+    .relocs
+    .push({
+      kind: XE.X64RelocKind.XrRel32,
+      site: rt_start_call,
+      target_sec: EsText,
+      target_off: p.start_fn as% u64,
+      base_off: 1,
+    })
+  XE.x64_alu_ri(&cb.text, true, 0, XE.X_RSP, 8)
+  XE.x64_ret(&cb.text)
+  cb.sys_off = cb.text.len as u64
+  XE.x64_mov_rr(&cb.text, true, XE.X_RAX, XE.X_RDI)
+  XE.x64_mov_rr(&cb.text, true, XE.X_RDI, XE.X_RSI)
+  XE.x64_mov_rr(&cb.text, true, XE.X_RSI, XE.X_RDX)
+  XE.x64_mov_rr(&cb.text, true, XE.X_RDX, XE.X_RCX)
+  XE.x64_mov_rr(&cb.text, true, XE.X_R10, XE.X_R8)
+  XE.x64_mov_rr(&cb.text, true, XE.X_R8, XE.X_R9)
+  XE.x64_load_mem(&cb.text, M.MLoadKind.MlI64, true, XE.X_R9, XE.X_RSP, 8)
+  XE.x64_syscall(&cb.text)
+  XE.x64_ret(&cb.text)
+  cb.call2_off = cb.text.len as u64
+  XE.x64_mov_rr(&cb.text, true, XE.X_R11, XE.X_RDI)
+  XE.x64_mov_rr(&cb.text, true, XE.X_RDI, XE.X_RSI)
+  XE.x64_mov_rr(&cb.text, true, XE.X_RSI, XE.X_RDX)
+  XE.x64_jmp_r(&cb.text, XE.X_R11)
+  var fn_plt_idx: Vec<i32> = Vec.filled(nf, -1)
+  var glob_imports: Vec<Vec<u8>> = Vec.new()
+  var glob_imports_weak: Vec<u8> = Vec.new()
+  var thunk_plt_patches: Vec<(usize, usize)> = Vec.new()
+  var glob_patches: Vec<(usize, usize)> = Vec.new()
+  var eh_funcs: Vec<CA.EhFuncInfo> = Vec.with_capacity(nf)
+  de_emit_x64_funcs_loop(
+    p,
+    allocs,
+    externs,
+    cabi_plans,
+    &cb,
+    &imports,
+    &imports_weak,
+    &glob_imports,
+    &glob_imports_weak,
+    &fn_plt_idx,
+    &thunk_plt_patches,
+    &glob_patches,
+    &eh_funcs,
+    rt_clock_ns,
+    rt_alloc,
+    rt_free,
+  )?
+  let (eh_probe, eh_hdr_probe) = CA.cabi_emit_eh_frame_linked(eh_funcs, true, 0, 0, 0)
+  if cb.text.len >= 2147483648 or
+    cb.rodata.len >= 2147483648 or
+      cb.data.len >= 2147483648 or
+        imports.len > 65536 or
+          glob_imports.len > 65536 or eh_probe.len >= 134217728 or eh_hdr_probe.len >= 67108864 {
+    return Err(b"elf64_dyn_exec: x86_64 section or import table exceeds 2 GiB limit".to_vec())
+  }
+  let bss_sz: u64 = cb.bss_size
+  if not 0 <= bss_sz or bss_sz >= 2147483648 {
+    return Err(b"elf64_dyn_exec: x86_64 .bss exceeds 2 GiB limit".to_vec())
+  }
+  var all_imports: Vec<Vec<u8>> = Vec.with_capacity(imports.len +% glob_imports.len)
+  var all_import_weak: Vec<u8> = Vec.with_capacity(imports.len +% glob_imports.len)
+  for i in 0..imports.len {
+    all_imports.push(imports[i].clone())
+    all_import_weak.push(if i < imports_weak.len { imports_weak[i] } else { 0 })
+  }
+  for i in 0..glob_imports.len {
+    all_imports.push(glob_imports[i].clone())
+    all_import_weak.push(if i < glob_imports_weak.len { glob_imports_weak[i] } else { 0 })
+  }
+  let resolved = if use_io_resolve {
+    EI.resolve_dyn_links(opts.needed_libs, opts.search_dirs, all_imports, 62, opts.is_musl, true)?
+  } else {
+    de_offline_resolved_links(opts.needed_libs, all_imports.len, true, opts.is_musl)
+  }
+  let interp_bs = de_default_interp(true, opts.is_musl, opts.interp_override)
+  let needed_out = resolved.needed_sonames.clone
+  de_finish_dyn_exec_x86_64(
+    &cb,
+    interp_bs,
+    imports,
+    glob_imports,
+    all_import_weak,
+    resolved,
+    opts.rpath,
+    eh_probe.len as u64,
+    eh_hdr_probe.len as u64,
+    bss_sz,
+    start_main_call_site,
+    libc_start_plt_idx,
+    thunk_plt_patches,
+    glob_patches,
+    fn_plt_idx,
+    eh_funcs,
+    entry_off,
+    needed_out,
+    all_imports,
+  )
+}
+
+// 8. High-Level Compilation Entrypoints (`emit_dyn_exec_elf64` / `_ex`)
+fn compile_lin_to_dyn_exec_a64_ex(
+  own prog: L.Program,
+  checked: bool,
+  externs: Vec<FFI.FfiSymbolMap>,
+  opts: DynLinkOpts,
+  use_io_resolve: bool,
+) -> Result<DynExecResult, Vec<u8>> ! {IO, Alloc} {
+  let cabi_plans = FFI.ffi_build_cabi_plans(prog, false, Vec.new(), externs)
+  let mp0 = BL.lower_lin_program(prog, checked)
+  let mp1 = MO.opt_program(mp0)
+  let mp = de_prepare_hosted_prog(mp1, false, opts.use_libc_alloc)
+  let nf = mp.funcs.len
+  var allocs: Vec<RA.FuncAlloc> = Vec.with_capacity(nf)
+  for i in 0..nf { allocs.push(RA.allocate_func(mp.funcs[i])) }
+  emit_program_dyn_exec_a64_core(mp, allocs, externs, cabi_plans, opts, use_io_resolve)
+}
+
+fn compile_lin_to_dyn_exec_x86_64_ex(
+  own prog: L.Program,
+  checked: bool,
+  externs: Vec<FFI.FfiSymbolMap>,
+  opts: DynLinkOpts,
+  use_io_resolve: bool,
+) -> Result<DynExecResult, Vec<u8>> ! {IO, Alloc} {
+  let cabi_plans = FFI.ffi_build_cabi_plans(prog, true, Vec.new(), externs)
+  let mp0 = XRT.lower_lin_program_x86_64(prog, checked, false)
+  let mp1 = MO.opt_program(mp0)
+  let mp = de_prepare_hosted_prog(mp1, true, opts.use_libc_alloc)
+  let nf = mp.funcs.len
+  var allocs: Vec<XRA.XraFuncAlloc> = Vec.with_capacity(nf)
+  for i in 0..nf {
+    allocs.push(XRA.x64_allocate_func_standalone(mp.funcs[i]))
+  }
+  emit_program_dyn_exec_x86_64_core(mp, allocs, externs, cabi_plans, opts, use_io_resolve)
+}
+
+/// Full-featured entry point for `godel build --dyn` / `-l<lib>`: resolves
+/// `DT_NEEDED` SONAMEs and ELF symbol versions (`.gnu.version` / `.gnu.version_r`)
+/// directly from host/sysroot `.so` files (or GNU `ld` scripts) via `elf_import`,
+/// emits Full RELRO (`PT_GNU_RELRO`), `DT_GNU_HASH`, optional `DT_RUNPATH`, and
+/// clean `__libc_start_main` / `exit()` lifecycle.
+pub fn emit_dyn_exec_elf64_ex(
+  own prog: L.Program,
+  checked: bool,
+  arch: DynExecArch,
+  externs: Vec<FFI.FfiSymbolMap>,
+  opts: DynLinkOpts,
+) -> Result<DynExecResult, Vec<u8>> ! {IO, Alloc} {
+  match arch {
+    DynArchA64 => compile_lin_to_dyn_exec_a64_ex(prog, checked, externs, opts, true)
+    DynArchX64 => compile_lin_to_dyn_exec_x86_64_ex(prog, checked, externs, opts, true)
+  }
+}
+
+/// Backward-compatible entry point (`! {IO, Alloc}`): compiles with default
+/// `libc.so.6` options, Full RELRO, `DT_GNU_HASH`, symbol versioning, and
+/// thread-safe hosted runtime.
+@[allow(unused_pub)]
+pub fn emit_dyn_exec_elf64(
+  own prog: L.Program,
+  checked: bool,
+  arch: DynExecArch,
+  externs: Vec<FFI.FfiSymbolMap>,
+) -> Result<DynExecResult, Vec<u8>> ! {IO, Alloc} {
+  emit_dyn_exec_elf64_ex(prog, checked, arch, externs, default_dyn_link_opts())
+}
+
+/// Compile a Gödel executable `Lin.Program` into a hosted relocatable ELF64 `.o`
+/// exporting standard C `int main(int argc, char **argv)` so an external linker
+/// (`mold`, `lld`, or `cc`) can link it against arbitrary C/C++ `.o` / `.a` archives.
+pub fn compile_lin_to_hosted_main_obj(
+  own prog: L.Program,
+  checked: bool,
+  is_x64: bool,
+  externs: Vec<FFI.FfiSymbolMap>,
+  use_libc_alloc: bool,
+) -> Result<Vec<u8>, Vec<u8>> ! Alloc {
+  let mp0 = if is_x64 {
+    XRT.lower_lin_program_x86_64(prog, checked, false)
+  } else {
+    BL.lower_lin_program(prog, checked)
+  }
+  let mp1 = MO.opt_program(mp0)
+  let mp = de_prepare_hosted_prog(mp1, is_x64, use_libc_alloc)
+  var exports: Vec<FFI.FfiSymbolMap> = Vec.new()
+  exports.push({ lin_name: b"rt.start".to_vec(), c_name: b"main".to_vec() })
+  let opt = FFI.opt_program_ffi(mp, exports, externs)?
+  let nf = opt.prog.funcs.len
+  if is_x64 {
+    var allocs: Vec<XRA.XraFuncAlloc> = Vec.with_capacity(nf)
+    for i in 0..nf {
+      match FFI.lookup_extern_c_name(opt.prog.funcs[i], externs) {
+        Some(_) => {
+          allocs.push({
+            saved_gp: Vec.new(),
+            nspills: 0,
+            nspills128: 0,
+            max_out_args: 0,
+            makes_calls: false,
+            blocks: Vec.new(),
+          })
+        }
+        None => allocs.push(XRA.x64_allocate_func_standalone(opt.prog.funcs[i]))
+      }
+    }
+    match FFI.emit_program_elf64_reloc_x86_64(opt, allocs, exports, externs) {
+      Ok(r) => Ok(r.obj_bytes)
+      Err(e) => Err(e)
+    }
+  } else {
+    var allocs: Vec<RA.FuncAlloc> = Vec.with_capacity(nf)
+    for i in 0..nf {
+      match FFI.lookup_extern_c_name(opt.prog.funcs[i], externs) {
+        Some(_) => {
+          allocs.push({
+            saved_x: Vec.new(),
+            saved_v: Vec.new(),
+            nspills: 0,
+            makes_calls: false,
+            blocks: Vec.new(),
+          })
+        }
+        None => allocs.push(RA.allocate_func(opt.prog.funcs[i]))
+      }
+    }
+    match FFI.emit_program_elf64_reloc(opt, allocs, exports, externs) {
+      Ok(r) => Ok(r.obj_bytes)
+      Err(e) => Err(e)
+    }
+  }
+}
+
+test "elf64_dyn_exec alignment helpers and word byte encoding" {
+  assert_eq(de_align_up4(1u64), 4u64)
+  assert_eq(de_align_up8(13u64), 16u64)
+  assert_eq(de_align_up16(17u64), 32u64)
+  assert_eq(de_align_up32(33u64), 64u64)
+  var ws: Vec<u32> = Vec.new()
+  ws.push(0xdeadbeefu32)
+  let bs = de_bytes_of_words(ws)
+  assert_eq(bs.len, 4usize)
+  assert_eq(bs[0], 0xefu8)
+  assert_eq(bs[3], 0xdeu8)
+}

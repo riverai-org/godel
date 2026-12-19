@@ -1,0 +1,3953 @@
+//! Polyhedral affine dependence analysis, VPlan SIMD vectorizability guard,
+//! hoist/sink fusion legality checks, and fused-body construction.
+//!
+//! Summarizes per-variable scalar reads/writes and per-container affine access
+//! sets (`base + stride * iv + offset` and 2D `iv * K + j` blocks) across both
+//! direct containers (`arr[idx]`) and value-semantics struct fields
+//! (`self.field[idx]`), enforces distance-0 / GCD-disjoint legality and VPlan
+//! SIMD preservation (`check_pair_fusion_legal`), and splices compatible loop
+//! bodies into a single fused body (`merge_loop_bodies`).
+module godelc.lin.vec.loop_fusion_dep
+import std.idx.{Id, IndexVec}
+import std.seq
+import std.vec.*
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.linir.{
+  ALit,
+  AVar,
+  ArgMut,
+  ArgOwn,
+  ArgRead,
+  LitInt,
+  OAtom,
+  OMut,
+  OpVecNew,
+  OpVecWithCapacity,
+  RArray,
+  RCall,
+  RCtor,
+  RExt,
+  RLit,
+  RMove,
+  RPrim,
+  RRead,
+  RRepeat,
+  RStatic,
+  RStruct,
+  RTuple,
+  SDrop,
+  SFor,
+  SJoin,
+  SLet,
+  SStore,
+  SVar,
+  TCase,
+  TContinue,
+  TJump,
+  TLoop,
+  TRet,
+  TTrap,
+  TYield,
+}
+import godelc.lin.ir.util as U
+import godelc.lin.vec.loop_fusion_match as M
+
+const AF_MAX_STRIDE: i64 = 1048576i64
+const AF_MAX_OFF: i64 = 1073741824i64
+const MAX_ACCESS_SIGS: usize = 8usize
+
+/// Classification of an index expression relative to a loop induction variable.
+pub enum AffineKind {
+  AfUnknown
+  AfAffine
+  AfBlock
+} deriving(Copy, Eq, Show)
+
+/// Canonical affine subscript `base? + stride * iv + offset` or 2D block `iv * block_k + j`.
+pub struct AffineIdx {
+  kind: AffineKind
+  has_base: bool
+  base: L.VarId
+  stride: i64
+  offset: i64
+  block_k: u64
+} deriving(Copy, Eq, Show)
+
+impl AffineIdx {
+  /// Unknown (non-affine or loop-variant) subscript.
+  pub fn unknown() -> AffineIdx {
+    { kind: .AfUnknown, has_base: false, base: Id.of(0), stride: 0i64, offset: 0i64, block_k: 0u64 }
+  }
+
+  /// Unit-stride induction variable subscript `1 * iv + 0`.
+  pub fn iv() -> AffineIdx {
+    { kind: .AfAffine, has_base: false, base: Id.of(0), stride: 1i64, offset: 0i64, block_k: 0u64 }
+  }
+
+  /// Exact 2D block subscript `base? + iv * k + inner_j + offset`.
+  fn block_at(k: u64, has_base: bool, base: L.VarId, offset: i64) -> AffineIdx {
+    if k == 0u64 or offset < 0i64 - AF_MAX_OFF or offset > AF_MAX_OFF {
+      AffineIdx.unknown()
+    } else {
+      { kind: .AfBlock, has_base, base, stride: 0i64, offset, block_k: k }
+    }
+  }
+
+  /// Exact 2D block subscript `iv * k + inner_j`.
+  fn block(k: u64) -> AffineIdx = AffineIdx.block_at(k, false, Id.of(0), 0i64)
+
+  /// Affine subscript `base? + stride * iv + offset`.
+  fn affine(has_base: bool, base: L.VarId, stride: i64, offset: i64) -> AffineIdx {
+    if stride == 0i64 or
+      stride < 0i64 - AF_MAX_STRIDE or
+        stride > AF_MAX_STRIDE or offset < 0i64 - AF_MAX_OFF or offset > AF_MAX_OFF {
+      AffineIdx.unknown()
+    } else {
+      { kind: .AfAffine, has_base, base, stride, offset, block_k: 0u64 }
+    }
+  }
+
+  fn add_const(self, c: i64) -> AffineIdx {
+    if self.kind != .AfAffine and self.kind != .AfBlock or
+      c < 0i64 - AF_MAX_OFF or
+        c > AF_MAX_OFF or self.offset < 0i64 - AF_MAX_OFF or self.offset > AF_MAX_OFF {
+      return AffineIdx.unknown()
+    }
+    let noff = self.offset + c
+    if noff < 0i64 - AF_MAX_OFF or noff > AF_MAX_OFF {
+      AffineIdx.unknown()
+    } else {
+      {
+        kind: self.kind,
+        has_base: self.has_base,
+        base: self.base,
+        stride: self.stride,
+        offset: noff,
+        block_k: self.block_k,
+      }
+    }
+  }
+
+  fn mul_const(self, k: i64) -> AffineIdx {
+    if self.kind != .AfAffine or
+      self.has_base or
+        k == 0i64 or
+          k < 0i64 - AF_MAX_STRIDE or
+            k > AF_MAX_STRIDE or
+              self.stride < 0i64 - AF_MAX_STRIDE or
+                self.stride > AF_MAX_STRIDE or
+                  self.offset < 0i64 - AF_MAX_STRIDE or self.offset > AF_MAX_STRIDE {
+      return AffineIdx.unknown()
+    }
+    let ns = self.stride *% k
+    let no = self.offset *% k
+    AffineIdx.affine(false, Id.of(0), ns, no)
+  }
+
+  fn with_base(self, b: L.VarId) -> AffineIdx {
+    if self.kind != .AfAffine and self.kind != .AfBlock or self.has_base {
+      AffineIdx.unknown()
+    } else {
+      {
+        kind: self.kind,
+        has_base: true,
+        base: b,
+        stride: self.stride,
+        offset: self.offset,
+        block_k: self.block_k,
+      }
+    }
+  }
+}
+
+/// Polyhedral exact distance-0 and GCD-disjointness test for two accesses to the
+/// same container when at least one access is a write.
+///
+/// Returns true iff for every pair of iterations `(i1, i2)`, either the two
+/// accesses never touch the same index (`(off1 - off2) % |stride| != 0`) or
+/// they touch the same index strictly on the same iteration (`dist == 0`).
+/// Rejects stencil shifts such as `tmp[i]` vs `tmp[i - 1]` or `tmp[i + 1]`.
+pub fn affine_pair_fusion_safe(a1: AffineIdx, a2: AffineIdx) -> bool {
+  if a1.kind == .AfBlock and a2.kind == .AfBlock {
+    return a1.block_k == a2.block_k and
+      a1.block_k > 0u64 and
+        a1.has_base == a2.has_base and
+          (not a1.has_base or a1.base == a2.base) and a1.offset == a2.offset
+  }
+  if a1.kind != .AfAffine or a2.kind != .AfAffine {
+    return false
+  }
+  if a1.has_base != a2.has_base or a1.has_base and a1.base != a2.base {
+    return false
+  }
+  if a1.stride != a2.stride or a1.stride == 0i64 {
+    return false
+  }
+  if a1.stride < 0i64 - AF_MAX_STRIDE or
+    a1.stride > AF_MAX_STRIDE or
+      a1.offset < 0i64 - AF_MAX_OFF or
+        a1.offset > AF_MAX_OFF or a2.offset < 0i64 - AF_MAX_OFF or a2.offset > AF_MAX_OFF {
+    return false
+  }
+  if a1.offset == a2.offset {
+    return true
+  }
+  let step: i64 = if a1.stride > 0i64 { a1.stride } else { 0i64 - a1.stride }
+  let diff: i64 = a1.offset - a2.offset
+  diff % step != 0i64
+}
+
+/// Intra-loop SSA tracker mapping local index temporaries to `AffineIdx`.
+pub struct AffineTracker {
+  local_def: Vec<u8>
+  affine: Vec<AffineIdx>
+  mul_k: Vec<u64>
+}
+
+impl AffineTracker {
+  /// Initialize an empty tracker for `nv` function variables.
+  pub fn new(nv: usize) -> AffineTracker ! Alloc {
+    {
+      local_def: Vec.filled(nv, 0u8),
+      affine: Vec.filled(nv, AffineIdx.unknown()),
+      mul_k: Vec.filled(nv, 0u64),
+    }
+  }
+
+  /// True when all internal tables match `nv`.
+  fn len_ok(self, nv: usize) -> bool {
+    self.local_def.len == nv and self.affine.len == nv and self.mul_k.len == nv
+  }
+
+  /// Mark `v` as defined inside the current loop body.
+  pub fn mark_local(mut self, v: L.VarId) {
+    let vi = U.lin_var_idx(v)
+    if vi < self.local_def.len {
+      self.local_def[vi] = 1u8
+    }
+  }
+
+  /// Clear any previously recorded affine or stride metadata for `v`.
+  pub fn invalidate(mut self, v: L.VarId) {
+    let vi = U.lin_var_idx(v)
+    if vi < self.affine.len {
+      self.affine[vi] = AffineIdx.unknown()
+    }
+    if vi < self.mul_k.len {
+      self.mul_k[vi] = 0u64
+    }
+  }
+
+  fn bind_unknown(mut self, v: L.VarId) {
+    self.mark_local(v)
+    self.invalidate(v)
+  }
+
+  /// Clear affine and stride metadata for every variable mutated via `OMut` or `ArgMut` in `r`.
+  fn invalidate_rhs_muts(mut self, r: L.Rhs) {
+    match r {
+      .RPrim(_, xs) => {
+        for o in xs {
+          if let .OMut(pl) = o { self.invalidate(pl.root) }
+        }
+      }
+      .RCall(_, args) | .RExt(_, args) => {
+        for arg in args {
+          if let .ArgMut(pl) = arg { self.invalidate(pl.root) }
+        }
+      }
+      _ => ()
+    }
+  }
+
+  fn is_local(self, v: L.VarId) -> bool {
+    let vi = U.lin_var_idx(v)
+    vi < self.local_def.len and self.local_def[vi] != 0u8
+  }
+
+  /// Look up the `AffineIdx` of atom `a` relative to `iv_cur`.
+  pub fn lookup(self, a: L.Atom, iv_cur: L.VarId) -> AffineIdx {
+    let .AVar(v) = a else {
+      return AffineIdx.unknown()
+    }
+    if v == iv_cur {
+      return AffineIdx.iv()
+    }
+    let vi = U.lin_var_idx(v)
+    if vi < self.affine.len { self.affine[vi] } else { AffineIdx.unknown() }
+  }
+
+  fn track_add(
+    mut self,
+    di: usize,
+    a0: L.Atom,
+    a1: L.Atom,
+    iv_cur: L.VarId,
+    inner_k: u64,
+    inner_j_opt: L.VarId?,
+  ) {
+    if di >= self.affine.len {
+      return ()
+    }
+    let af0 = self.lookup(a0, iv_cur)
+    let af1 = self.lookup(a1, iv_cur)
+    if af0.kind == .AfAffine or af0.kind == .AfBlock {
+      if let Some(c) = U.lin_atom_usize_lit(a1) {
+        if c <= AF_MAX_OFF as u64 {
+          self.affine[di] = af0.add_const(c as i64)
+          return ()
+        }
+      }
+      if let .AVar(bv) = a1 {
+        if bv != iv_cur and not self.is_local(bv) {
+          self.affine[di] = af0.with_base(bv)
+          return ()
+        }
+      }
+    }
+    if af1.kind == .AfAffine or af1.kind == .AfBlock {
+      if let Some(c) = U.lin_atom_usize_lit(a0) {
+        if c <= AF_MAX_OFF as u64 {
+          self.affine[di] = af1.add_const(c as i64)
+          return ()
+        }
+      }
+      if let .AVar(bv) = a0 {
+        if bv != iv_cur and not self.is_local(bv) {
+          self.affine[di] = af1.with_base(bv)
+          return ()
+        }
+      }
+    }
+    if inner_k > 0u64 {
+      if let (Some(ij), .AVar(v0), .AVar(v1)) = (inner_j_opt, a0, a1) {
+        let i0 = U.lin_var_idx(v0)
+        let i1 = U.lin_var_idx(v1)
+        if v1 == ij {
+          if af0.kind == .AfAffine and af0.stride > 0i64 and af0.stride as u64 == inner_k {
+            self.affine[di] = AffineIdx.block_at(inner_k, af0.has_base, af0.base, af0.offset)
+          } else if i0 < self.mul_k.len and self.mul_k[i0] == inner_k {
+            self.affine[di] = AffineIdx.block(inner_k)
+          }
+        } else if v0 == ij {
+          if af1.kind == .AfAffine and af1.stride > 0i64 and af1.stride as u64 == inner_k {
+            self.affine[di] = AffineIdx.block_at(inner_k, af1.has_base, af1.base, af1.offset)
+          } else if i1 < self.mul_k.len and self.mul_k[i1] == inner_k {
+            self.affine[di] = AffineIdx.block(inner_k)
+          }
+        }
+      }
+    }
+  }
+
+  fn track_sub(mut self, di: usize, a0: L.Atom, a1: L.Atom, iv_cur: L.VarId) {
+    if di >= self.affine.len {
+      return ()
+    }
+    let af0 = self.lookup(a0, iv_cur)
+    if af0.kind == .AfAffine or af0.kind == .AfBlock {
+      if let Some(c) = U.lin_atom_usize_lit(a1) {
+        if c <= AF_MAX_OFF as u64 {
+          self.affine[di] = af0.add_const(0i64 - (c as i64))
+          return ()
+        }
+      }
+    }
+    if let (.AVar(bv), .AVar(v1)) = (a0, a1) {
+      if v1 == iv_cur and bv != iv_cur and not self.is_local(bv) {
+        self.affine[di] = AffineIdx.affine(true, bv, -1i64, 0i64)
+      }
+    }
+  }
+
+  fn track_mul(mut self, di: usize, a0: L.Atom, a1: L.Atom, iv_cur: L.VarId) {
+    if di >= self.affine.len or di >= self.mul_k.len {
+      return ()
+    }
+    let af0 = self.lookup(a0, iv_cur)
+    let af1 = self.lookup(a1, iv_cur)
+    if af0.kind == .AfAffine {
+      if let Some(k) = U.lin_atom_usize_lit(a1) {
+        if k > 0u64 {
+          if let .AVar(v0) = a0 {
+            if v0 == iv_cur {
+              self.mul_k[di] = k
+            }
+          }
+          if k <= AF_MAX_STRIDE as u64 {
+            self.affine[di] = af0.mul_const(k as i64)
+          }
+        }
+        return ()
+      }
+    }
+    if af1.kind == .AfAffine {
+      if let Some(k) = U.lin_atom_usize_lit(a0) {
+        if k > 0u64 {
+          if let .AVar(v1) = a1 {
+            if v1 == iv_cur {
+              self.mul_k[di] = k
+            }
+          }
+          if k <= AF_MAX_STRIDE as u64 {
+            self.affine[di] = af1.mul_const(k as i64)
+          }
+        }
+      }
+    }
+  }
+
+  /// Record affine index metadata for `d = r` inside a loop with induction var `iv_cur`.
+  pub fn track_rhs(
+    mut self,
+    d: L.VarId,
+    r: L.Rhs,
+    iv_cur: L.VarId,
+    inner_k: u64,
+    inner_j_opt: L.VarId?,
+  ) {
+    self.invalidate_rhs_muts(r)
+    self.invalidate(d)
+    let di = U.lin_var_idx(d)
+    if di >= self.affine.len {
+      return ()
+    }
+    match r {
+      .RRead(pl) => {
+        if pl.projs.is_empty {
+          self.affine[di] = self.lookup(.AVar(pl.root), iv_cur)
+          let si = U.lin_var_idx(pl.root)
+          if si < self.mul_k.len and di < self.mul_k.len {
+            self.mul_k[di] = self.mul_k[si]
+          }
+        }
+      }
+      .RPrim(op, xs) if xs.len == 2 => {
+        let (.OAtom(a0), .OAtom(a1)) = (xs[0], xs[1]) else {
+          return ()
+        }
+        if op == .OpAdd or op == .OpAddWrap {
+          self.track_add(di, a0, a1, iv_cur, inner_k, inner_j_opt)
+        } else if op == .OpSub or op == .OpSubWrap {
+          self.track_sub(di, a0, a1, iv_cur)
+        } else if op == .OpMul or op == .OpMulWrap {
+          self.track_mul(di, a0, a1, iv_cur)
+        } else if op == .OpShl {
+          let af0 = self.lookup(a0, iv_cur)
+          if af0.kind == .AfAffine {
+            if let Some(sh) = U.lin_atom_usize_lit(a1) {
+              if sh >= 1u64 and sh <= 20u64 {
+                let k = 1u64 << sh
+                if let .AVar(v0) = a0 {
+                  if v0 == iv_cur and di < self.mul_k.len {
+                    self.mul_k[di] = k
+                  }
+                }
+                if k <= AF_MAX_STRIDE as u64 {
+                  self.affine[di] = af0.mul_const(k as i64)
+                }
+              }
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+struct ViewAffine {
+  view_ref: M.ContainerRef
+  af: AffineIdx
+} deriving(Copy, Eq, Show)
+
+struct ContainerAccess {
+  cref: M.ContainerRef
+  reads: Vec<ViewAffine>
+  writes: Vec<ViewAffine>
+  has_unknown_read: bool
+  has_unknown_write: bool
+  has_push: bool
+}
+
+impl ContainerAccess {
+  fn empty(cref: M.ContainerRef) -> ContainerAccess ! Alloc {
+    {
+      cref,
+      reads: Vec.new(),
+      writes: Vec.new(),
+      has_unknown_read: false,
+      has_unknown_write: false,
+      has_push: false,
+    }
+  }
+
+  fn is_read_only(self) -> bool {
+    self.writes.is_empty and not self.has_unknown_write and not self.has_push
+  }
+
+  fn has_write(self) -> bool = not self.is_read_only()
+
+  fn blocks_hoist(self) -> bool = self.has_write()
+
+  fn add_push(mut self, view_ref: M.ContainerRef) -> bool ! Alloc {
+    if self.has_push {
+      self.has_unknown_write = true
+      return false
+    }
+    self.has_push = true
+    self.add_access(view_ref, true, AffineIdx.iv())
+    true
+  }
+
+  fn add_access(mut self, view_ref: M.ContainerRef, is_write: bool, af: AffineIdx) ! Alloc {
+    if af.kind == .AfUnknown {
+      if is_write {
+        self.has_unknown_write = true
+      } else {
+        self.has_unknown_read = true
+      }
+      return ()
+    }
+    let va: ViewAffine = { view_ref, af }
+    if is_write {
+      if not self.writes.any(x => x == va) {
+        if self.writes.len < MAX_ACCESS_SIGS {
+          self.writes.push(va)
+        } else {
+          self.has_unknown_write = true
+        }
+      }
+    } else if not self.reads.any(x => x == va) {
+      if self.reads.len < MAX_ACCESS_SIGS {
+        self.reads.push(va)
+      } else {
+        self.has_unknown_read = true
+      }
+    }
+  }
+
+  fn finalize_bases(mut self, sc_w: Vec<u8>) {
+    for i in 0..self.reads.len {
+      let af = self.reads[i].af
+      if (af.kind == .AfAffine or af.kind == .AfBlock) and af.has_base {
+        let bi = U.lin_var_idx(af.base)
+        if bi < sc_w.len and sc_w[bi] != 0u8 {
+          self.reads[i] = { view_ref: self.reads[i].view_ref, af: AffineIdx.unknown() }
+          self.has_unknown_read = true
+        }
+      }
+    }
+    for i in 0..self.writes.len {
+      let af = self.writes[i].af
+      if (af.kind == .AfAffine or af.kind == .AfBlock) and af.has_base {
+        let bi = U.lin_var_idx(af.base)
+        if bi < sc_w.len and sc_w[bi] != 0u8 {
+          self.writes[i] = { view_ref: self.writes[i].view_ref, af: AffineIdx.unknown() }
+          self.has_unknown_write = true
+        }
+      }
+    }
+  }
+}
+
+fn view_affine_pair_safe(a1: ViewAffine, a2: ViewAffine) -> bool {
+  a1.view_ref == a2.view_ref and affine_pair_fusion_safe(a1.af, a2.af)
+}
+
+fn check_container_access_pair(c1: ContainerAccess, c2: ContainerAccess) -> bool {
+  if c1.is_read_only() and c2.is_read_only() {
+    return true
+  }
+  if c2.has_push or c1.has_push and c2.has_write() {
+    return false
+  }
+  if c1.has_unknown_write or c2.has_unknown_write {
+    return false
+  }
+  if c1.has_write() and c2.has_unknown_read or c2.has_write() and c1.has_unknown_read {
+    return false
+  }
+  if c1.cref != c2.cref {
+    return false
+  }
+  for w1 in c1.writes {
+    for r2 in c2.reads {
+      if not view_affine_pair_safe(w1, r2) {
+        return false
+      }
+    }
+    for w2 in c2.writes {
+      if not view_affine_pair_safe(w1, w2) {
+        return false
+      }
+    }
+  }
+  for r1 in c1.reads {
+    for w2 in c2.writes {
+      if not view_affine_pair_safe(r1, w2) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn var_is_scalar_prim(vars: IndexVec<L.VarTag, L.VarDecl>, v: L.VarId) -> bool {
+  let vi = U.lin_var_idx(v)
+  vi < vars.elems.len and
+    (vars.elems[vi].ty is .TyInt(_) or
+      vars.elems[vi].ty is .TyFloat(_) or
+        vars.elems[vi].ty is .TyBool or vars.elems[vi].ty is .TyUnit)
+}
+
+struct LfAccess {
+  sc_r: Vec<u8>
+  sc_w: Vec<u8>
+  containers: Vec<ContainerAccess>
+  stmt_count: usize = 0
+  has_inner_loop: bool = false
+  has_unknown_container_read: bool = false
+  unsafe_eff: bool = false
+  push_vecs: Vec<L.VarId>
+}
+
+impl LfAccess {
+  fn new(nv: usize) -> LfAccess ! Alloc {
+    LfAccess {
+      sc_r: Vec.filled(nv, 0u8),
+      sc_w: Vec.filled(nv, 0u8),
+      containers: Vec.new(),
+      push_vecs: Vec.new(),
+      ..
+    }
+  }
+
+  fn record_container(
+    mut self,
+    cref: M.ContainerRef,
+    view_ref: M.ContainerRef,
+    is_write: bool,
+    af: AffineIdx,
+  ) ! Alloc {
+    for i in 0..self.containers.len {
+      if self.containers[i].cref == cref {
+        self.containers[i].add_access(view_ref, is_write, af)
+        return ()
+      }
+    }
+    var ca = ContainerAccess.empty(cref)
+    ca.add_access(view_ref, is_write, af)
+    self.containers.push(ca)
+  }
+
+  fn record_container_push(
+    mut self,
+    cref: M.ContainerRef,
+    view_ref: M.ContainerRef,
+  ) -> bool ! Alloc {
+    for i in 0..self.containers.len {
+      if self.containers[i].cref == cref {
+        return self.containers[i].add_push(view_ref)
+      }
+    }
+    var ca = ContainerAccess.empty(cref)
+    let ok = ca.add_push(view_ref)
+    self.containers.push(ca)
+    ok
+  }
+
+  fn container_written_alias(self, cref: M.ContainerRef) -> bool {
+    self.containers.any(c => c.cref.may_alias(cref) and c.blocks_hoist())
+  }
+
+  fn has_any_container_write(self) -> bool = self.containers.any(c => c.has_write())
+
+  fn container_unknown_written_alias(self, cref: M.ContainerRef) -> bool {
+    self.containers.any(c => c.cref.may_alias(cref) and c.has_unknown_write)
+  }
+
+  fn record_atom_read(
+    mut self,
+    a: L.Atom,
+    vars: IndexVec<L.VarTag, L.VarDecl>,
+    alias: M.AliasInfo,
+    iv_cur: L.VarId,
+    iv_var: L.VarId,
+    local_def: Vec<u8>,
+  ) ! Alloc {
+    let .AVar(v) = a else {
+      return ()
+    }
+    let vi = U.lin_var_idx(v)
+    if v != iv_cur and v != iv_var and vi < self.sc_r.len {
+      let is_loc = vi < local_def.len and local_def[vi] != 0u8
+      if not is_loc {
+        if not var_is_scalar_prim(vars, v) {
+          if let Some(root_ref) = alias.resolve_var(v) {
+            self.record_container(root_ref, root_ref, false, AffineIdx.unknown())
+          } else {
+            self.has_unknown_container_read = true
+          }
+        }
+        if not M.var_is_container(vars, v) {
+          self.sc_r[vi] = 1u8
+        }
+      }
+    }
+  }
+
+  fn record_place(
+    mut self,
+    pl: L.Place,
+    is_write: bool,
+    vars: IndexVec<L.VarTag, L.VarDecl>,
+    alias: M.AliasInfo,
+    iv_cur: L.VarId,
+    iv_var: L.VarId,
+    scan: AffineTracker,
+  ) ! Alloc {
+    if let Some((root_ref, view_ref, ia, _)) = alias.resolve_indexed_place(pl, vars) {
+      self.record_atom_read(ia, vars, alias, iv_cur, iv_var, scan.local_def)
+      let af = if view_ref != root_ref and scan.is_local(pl.root) {
+        AffineIdx.unknown()
+      } else {
+        scan.lookup(ia, iv_cur)
+      }
+      self.record_container(root_ref, view_ref, is_write, af)
+      return ()
+    }
+    if pl.projs.len == 2 and pl.projs[0] is .PField(_) and pl.projs[1] is .PIndex(_, _) {
+      if is_write {
+        self.unsafe_eff = true
+      } else {
+        self.has_unknown_container_read = true
+      }
+      return ()
+    }
+    if pl.projs.len == 1 {
+      if let .PField(fi) = pl.projs[0] {
+        if let Some(base_ref) = alias.resolve_var(pl.root) {
+          if not base_ref.has_field {
+            let fref = M.ContainerRef.of_field(base_ref.root, fi)
+            self.record_container(fref, fref, is_write, AffineIdx.unknown())
+            return ()
+          }
+        }
+        if is_write {
+          self.unsafe_eff = true
+        } else {
+          self.has_unknown_container_read = true
+        }
+        return ()
+      }
+    }
+    let ri0 = U.lin_var_idx(pl.root)
+    if M.var_is_container(vars, pl.root) {
+      let Some(root_ref) = alias.resolve_var(pl.root) else {
+        if is_write {
+          self.unsafe_eff = true
+        } else {
+          self.has_unknown_container_read = true
+        }
+        return ()
+      }
+      self.record_container(root_ref, root_ref, is_write, AffineIdx.unknown())
+      return ()
+    }
+    if pl.root != iv_cur and pl.root != iv_var {
+      let is_loc = ri0 < scan.local_def.len and scan.local_def[ri0] != 0u8
+      if not is_loc {
+        if not var_is_scalar_prim(vars, pl.root) {
+          if let Some(root_ref) = alias.resolve_var(pl.root) {
+            self.record_container(root_ref, root_ref, is_write, AffineIdx.unknown())
+          } else if is_write {
+            self.unsafe_eff = true
+          } else {
+            self.has_unknown_container_read = true
+          }
+        }
+        if not pl.projs.is_empty and is_write {
+          self.unsafe_eff = true
+        } else if is_write {
+          if ri0 < self.sc_w.len {
+            self.sc_w[ri0] = 1u8
+          }
+        } else if ri0 < self.sc_r.len {
+          self.sc_r[ri0] = 1u8
+        }
+      } else if not pl.projs.is_empty and is_write {
+        self.unsafe_eff = true
+      }
+    }
+  }
+
+  fn record_prim_push(
+    mut self,
+    xs: Vec<L.Operand>,
+    vars: IndexVec<L.VarTag, L.VarDecl>,
+    alias: M.AliasInfo,
+    iv_cur: L.VarId,
+    iv_var: L.VarId,
+    local_def: Vec<u8>,
+    in_branch: bool,
+  ) ! Alloc {
+    if xs.len != 2 {
+      self.unsafe_eff = true
+      return ()
+    }
+    let (.OMut(mpl), .OAtom(va)) = (xs[0], xs[1]) else {
+      self.unsafe_eff = true
+      return ()
+    }
+    self.record_atom_read(va, vars, alias, iv_cur, iv_var, local_def)
+    if not in_branch and mpl.projs.is_empty and M.var_is_vec(vars, mpl.root) {
+      if let Some(root_ref) = alias.resolve_var(mpl.root) {
+        let view_ref = if alias.is_full_view(mpl.root) {
+          root_ref
+        } else {
+          M.ContainerRef.of_var(mpl.root)
+        }
+        let push_ok = self.record_container_push(root_ref, view_ref)
+        if push_ok and not U.lin_has_var(self.push_vecs, mpl.root) {
+          self.push_vecs.push(mpl.root)
+        } else {
+          self.unsafe_eff = true
+        }
+        return ()
+      }
+    }
+    self.unsafe_eff = true
+  }
+
+  fn record_prim(
+    mut self,
+    op: L.PrimOp,
+    xs: Vec<L.Operand>,
+    vars: IndexVec<L.VarTag, L.VarDecl>,
+    alias: M.AliasInfo,
+    iv_cur: L.VarId,
+    iv_var: L.VarId,
+    scan: AffineTracker,
+    in_branch: bool,
+  ) ! Alloc {
+    if op == .OpVecPush and xs.len == 2 {
+      self.record_prim_push(xs, vars, alias, iv_cur, iv_var, scan.local_def, in_branch)
+      return ()
+    }
+    if op == .OpVecPop or
+      op == .OpVecExtend or
+        op == .OpVecTruncate or
+          op == .OpSliceCopy or
+            op == .OpSliceCopyWithin or
+              op == .OpSimdStore or
+                op == .OpWindowStore or op == .OpWindowCopy or op == .OpSwap or op == .OpReplace {
+      self.unsafe_eff = true
+      return ()
+    }
+    if op == .OpLen and xs.len == 1 {
+      if let .OAtom(.AVar(sv)) = xs[0] {
+        if let Some(root_ref) = alias.resolve_var(sv) {
+          self.record_container(root_ref, root_ref, false, AffineIdx.unknown())
+        } else {
+          self.has_unknown_container_read = true
+        }
+      }
+      return ()
+    }
+    for o in xs {
+      match o {
+        OAtom(a) => self.record_atom_read(a, vars, alias, iv_cur, iv_var, scan.local_def)
+        OMut(pl) => {
+          self.record_place(pl, true, vars, alias, iv_cur, iv_var, scan)
+          self.unsafe_eff = true
+        }
+      }
+    }
+  }
+
+  fn record_call(
+    mut self,
+    fid: L.FnId,
+    args: Vec<L.Arg>,
+    vars: IndexVec<L.VarTag, L.VarDecl>,
+    alias: M.AliasInfo,
+    fn_no_mw: Vec<u8>,
+    iv_cur: L.VarId,
+    iv_var: L.VarId,
+    local_def: Vec<u8>,
+  ) ! Alloc {
+    let fi = U.lin_fn_idx(fid)
+    if fi >= fn_no_mw.len or fn_no_mw[fi] == 0u8 {
+      self.unsafe_eff = true
+    }
+    for arg in args {
+      match arg {
+        ArgRead(a) => {
+          self.record_atom_read(a, vars, alias, iv_cur, iv_var, local_def)
+          if let .AVar(av) = a {
+            if M.var_is_container(vars, av) {
+              if let Some(root_ref) = alias.resolve_var(av) {
+                self.record_container(root_ref, root_ref, false, AffineIdx.unknown())
+              } else {
+                self.has_unknown_container_read = true
+              }
+            }
+          }
+        }
+        ArgOwn(_) | ArgMut(_) => {
+          self.unsafe_eff = true
+        }
+      }
+    }
+  }
+
+  fn record_rhs(
+    mut self,
+    r: L.Rhs,
+    vars: IndexVec<L.VarTag, L.VarDecl>,
+    alias: M.AliasInfo,
+    fn_no_mw: Vec<u8>,
+    iv_cur: L.VarId,
+    iv_var: L.VarId,
+    scan: AffineTracker,
+    in_branch: bool,
+  ) ! Alloc {
+    match r {
+      RRead(pl) => self.record_place(pl, false, vars, alias, iv_cur, iv_var, scan)
+      RMove(pl) => {
+        self.record_place(pl, true, vars, alias, iv_cur, iv_var, scan)
+        let ri0 = U.lin_var_idx(pl.root)
+        if ri0 < scan.local_def.len and scan.local_def[ri0] == 0u8 {
+          self.unsafe_eff = true
+        }
+      }
+      RLit(_) | RStatic(_) => ()
+      RPrim(op, xs) => self.record_prim(op, xs, vars, alias, iv_cur, iv_var, scan, in_branch)
+      RCall(fid, args) => {
+        self.record_call(fid, args, vars, alias, fn_no_mw, iv_cur, iv_var, scan.local_def)
+      }
+      RExt(_, _) => {
+        self.unsafe_eff = true
+      }
+      RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => {
+        for a in xs {
+          self.record_atom_read(a, vars, alias, iv_cur, iv_var, scan.local_def)
+        }
+      }
+      RRepeat(a, _) => self.record_atom_read(a, vars, alias, iv_cur, iv_var, scan.local_def)
+    }
+  }
+
+  fn scan_nonjoin_stmt(
+    mut self,
+    st: L.Stmt,
+    vars: IndexVec<L.VarTag, L.VarDecl>,
+    alias: M.AliasInfo,
+    fn_no_mw: Vec<u8>,
+    iv_cur: L.VarId,
+    iv_var: L.VarId,
+    mut scan: AffineTracker,
+    inner_k: u64,
+    inner_j_opt: L.VarId?,
+    in_branch: bool,
+  ) ! Alloc {
+    match st {
+      SLet(dopt, r, _) => {
+        self.record_rhs(r, vars, alias, fn_no_mw, iv_cur, iv_var, scan, in_branch)
+        if let Some(d) = dopt {
+          scan.mark_local(d)
+          scan.track_rhs(d, r, iv_cur, inner_k, inner_j_opt)
+        } else {
+          scan.invalidate_rhs_muts(r)
+        }
+      }
+      SVar(d, r, _) => {
+        self.record_rhs(r, vars, alias, fn_no_mw, iv_cur, iv_var, scan, in_branch)
+        scan.invalidate_rhs_muts(r)
+        scan.bind_unknown(d)
+      }
+      SStore(pl, va, _) => {
+        self.record_atom_read(va, vars, alias, iv_cur, iv_var, scan.local_def)
+        self.record_place(pl, true, vars, alias, iv_cur, iv_var, scan)
+        scan.invalidate(pl.root)
+      }
+      SDrop(pl) => {
+        self.unsafe_eff = true
+        scan.invalidate(pl.root)
+      }
+      SFor(iv, _, _, _, args, _) => {
+        self.unsafe_eff = true
+        scan.invalidate(iv)
+        for a in args {
+          scan.invalidate(a.param.v)
+          scan.invalidate(a.out)
+        }
+      }
+      SJoin(_, _, _) => ()
+    }
+  }
+
+  fn scan_block(
+    mut self,
+    b: L.Block,
+    vars: IndexVec<L.VarTag, L.VarDecl>,
+    alias: M.AliasInfo,
+    fn_no_mw: Vec<u8>,
+    iv_cur: L.VarId,
+    iv_var: L.VarId,
+    latch_lbl: L.LabelId,
+    mut scan: AffineTracker,
+    inner_k: u64,
+    inner_j_opt: L.VarId?,
+    in_branch: bool,
+  ) ! Alloc
+    decreases b.size
+  {
+    for st in b.stmts {
+      self.stmt_count = self.stmt_count +% 1usize
+      if let .SJoin(jl, ps, jb) = st {
+        if jl != latch_lbl {
+          for p in ps { scan.bind_unknown(p.v) }
+          self.scan_block(
+            jb,
+            vars,
+            alias,
+            fn_no_mw,
+            iv_cur,
+            iv_var,
+            latch_lbl,
+            &scan,
+            inner_k,
+            inner_j_opt,
+            true,
+          )
+        }
+      } else {
+        self.scan_nonjoin_stmt(
+          st,
+          vars,
+          alias,
+          fn_no_mw,
+          iv_cur,
+          iv_var,
+          &scan,
+          inner_k,
+          inner_j_opt,
+          in_branch,
+        )
+      }
+    }
+    let _: () = match b.term {
+      TCase(sc, arms, def_) => {
+        self.record_atom_read(sc, vars, alias, iv_cur, iv_var, scan.local_def)
+        for arm in arms {
+          if let .PatCtor(_, binders) = arm.pat {
+            for bv in binders { scan.bind_unknown(bv) }
+          }
+          self.scan_block(
+            arm.body,
+            vars,
+            alias,
+            fn_no_mw,
+            iv_cur,
+            iv_var,
+            latch_lbl,
+            &scan,
+            inner_k,
+            inner_j_opt,
+            true,
+          )
+        }
+        if let Some(db) = def_ {
+          self.scan_block(
+            db,
+            vars,
+            alias,
+            fn_no_mw,
+            iv_cur,
+            iv_var,
+            latch_lbl,
+            &scan,
+            inner_k,
+            inner_j_opt,
+            true,
+          )
+        }
+      }
+      TLoop(_, ps, _, lb) => {
+        for p in ps { scan.bind_unknown(p.v) }
+        let (sub_k, sub_j) = self.scan_inner_loop_info(b, vars, &scan)
+        self.scan_block(
+          lb,
+          vars,
+          alias,
+          fn_no_mw,
+          iv_cur,
+          iv_var,
+          latch_lbl,
+          &scan,
+          sub_k,
+          sub_j,
+          true,
+        )
+      }
+      TJump(_, as_) | TContinue(_, as_) => {
+        for a in as_ {
+          self.record_atom_read(a, vars, alias, iv_cur, iv_var, scan.local_def)
+        }
+      }
+      TRet(_) | TYield(_) => {
+        self.unsafe_eff = true
+      }
+      TTrap(_, _) => ()
+    }
+  }
+
+  fn scan_inner_loop_info(
+    mut self,
+    b: L.Block,
+    vars: IndexVec<L.VarTag, L.VarDecl>,
+    mut scan: AffineTracker,
+  ) -> (u64, L.VarId?) ! Alloc {
+    self.has_inner_loop = true
+    if let Some(ilp) = M.LfLoop.match_in_block(b, vars) {
+      if let Some(kv) = U.lin_atom_usize_lit(ilp.hi_atom) {
+        if U.lin_atom_usize_lit(ilp.lo_atom) == Some(0u64) and kv > 0u64 {
+          scan.bind_unknown(ilp.iv_cur)
+          scan.bind_unknown(ilp.iv_var)
+          return (kv, Some(ilp.iv_cur))
+        }
+      }
+      return (0u64, None)
+    }
+    self.unsafe_eff = true
+    (0u64, None)
+  }
+
+  fn analyze(
+    lp: M.LfLoop,
+    vars: IndexVec<L.VarTag, L.VarDecl>,
+    alias: M.AliasInfo,
+    fn_no_mw: Vec<u8>,
+  ) -> LfAccess ! Alloc {
+    let nv = vars.elems.len
+    var acc = LfAccess.new(nv)
+    var scan = AffineTracker.new(nv)
+    if scan.len_ok(nv) {
+      acc.record_atom_read(lp.lo_atom, vars, alias, lp.iv_cur, lp.iv_var, scan.local_def)
+      acc.record_atom_read(lp.hi_atom, vars, alias, lp.iv_cur, lp.iv_var, scan.local_def)
+      scan.mark_local(lp.iv_cur)
+      acc.scan_block(
+        lp.body_blk,
+        vars,
+        alias,
+        fn_no_mw,
+        lp.iv_cur,
+        lp.iv_var,
+        lp.latch_lbl,
+        &scan,
+        0u64,
+        None,
+        false,
+      )
+      for i in 0..acc.containers.len { acc.containers[i].finalize_bases(acc.sc_w) }
+    } else {
+      acc.unsafe_eff = true
+    }
+    acc
+  }
+}
+
+/// VPlan SIMD vectorizability profile for a counted loop body (`TLoop` or `SFor`).
+pub struct VecProfile {
+  is_simd_eligible: bool = false
+  has_simd_hazard: bool = false
+  has_call_or_ext: bool = false
+  has_inner_loop: bool = false
+  has_scalar_div_rem: bool = false
+  has_serial_rec: bool = false
+  has_push: bool = false
+  has_gather_scatter: bool = false
+  has_count_if: bool = false
+  branch_count: usize = 0
+  stream_count: usize = 0
+  red_count: usize = 0
+  min_elem_bytes: u16 = 0u16
+  max_elem_bytes: u16 = 0u16
+} deriving(Copy, Eq)
+
+fn scalar_ty_elem_bytes(ty: L.Ty) -> u16 {
+  match ty {
+    .TyInt(.TU8) | .TyInt(.TI8) => 1u16
+    .TyInt(.TU16) | .TyInt(.TI16) => 2u16
+    .TyInt(.TU32) | .TyInt(.TI32) | .TyFloat(.TF32) => 4u16
+    .TyInt(.TU64) | .TyInt(.TI64) | .TyFloat(.TF64) => 8u16
+    _ => 0u16
+  }
+}
+
+fn var_elem_bytes(vars: IndexVec<L.VarTag, L.VarDecl>, v: L.VarId) -> u16 {
+  let vi = U.lin_var_idx(v)
+  if vi < vars.elems.len { scalar_ty_elem_bytes(vars.elems[vi].ty) } else { 0u16 }
+}
+
+fn atom_elem_bytes(vars: IndexVec<L.VarTag, L.VarDecl>, a: L.Atom) -> u16 {
+  match a {
+    .AVar(v) => var_elem_bytes(vars, v)
+    .ALit(.LitInt(it, _)) => scalar_ty_elem_bytes(.TyInt(it))
+    .ALit(.LitFloat(ft, _)) => scalar_ty_elem_bytes(.TyFloat(ft))
+    .ALit(_) => 0u16
+  }
+}
+
+fn is_int_div_rem_op(op: L.PrimOp) -> bool {
+  op == .OpDiv or op == .OpRem or op == .OpDivFloor or op == .OpModFloor
+}
+
+fn var_is_float_ty(vars: IndexVec<L.VarTag, L.VarDecl>, dopt: L.VarId?) -> bool {
+  if let Some(dv) = dopt {
+    let di = U.lin_var_idx(dv)
+    di < vars.elems.len and vars.elems[di].ty is .TyFloat(_)
+  } else {
+    false
+  }
+}
+
+/// Detect a non-vectorizable serial integer multiply-xor hash recurrence inside `b`.
+fn block_has_serial_mul_xor_hash(b: L.Block) -> bool {
+  var has_mul_c: u8 = 0u8
+  var has_xor: u8 = 0u8
+  var has_sc_st: u8 = 0u8
+  b.walk_stmts(st => {
+    match st {
+      SLet(_, RPrim(op, xs), _) => {
+        if op == .OpMulWrap and xs.len == 2 {
+          match (xs[0], xs[1]) {
+            (OAtom(ALit(LitInt(_, z))), _) | (_, OAtom(ALit(LitInt(_, z)))) => {
+              if z.mag > 256u64 {
+                has_mul_c = 1u8
+              }
+            }
+            _ => ()
+          }
+        } else if op == .OpXor {
+          has_xor = 1u8
+        }
+      }
+      SStore(pl, _, _) => {
+        if pl.projs.is_empty {
+          has_sc_st = 1u8
+        }
+      }
+      _ => ()
+    }
+  })
+  has_mul_c != 0u8 and has_xor != 0u8 and has_sc_st != 0u8
+}
+
+fn vec_profile_note_bytes(mut vp: VecProfile, eb: u16) {
+  if eb == 0u16 {
+    return ()
+  }
+  if vp.min_elem_bytes == 0u16 or eb < vp.min_elem_bytes {
+    vp.min_elem_bytes = eb
+  }
+  if eb > vp.max_elem_bytes {
+    vp.max_elem_bytes = eb
+  }
+}
+
+fn vec_profile_scan_rhs(
+  mut vp: VecProfile,
+  dopt: L.VarId?,
+  r: L.Rhs,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  iv_cur: L.VarId,
+  scan: AffineTracker,
+  in_branch: bool,
+) ! Alloc {
+  match r {
+    .RRead(pl) => {
+      if let Some((_, ia, _)) = M.extract_indexed_place(pl, vars) {
+        vp.stream_count = vp.stream_count +% 1usize
+        if let Some(dv) = dopt {
+          vec_profile_note_bytes(&vp, var_elem_bytes(vars, dv))
+        }
+        if scan.lookup(ia, iv_cur).kind == .AfUnknown {
+          vp.has_gather_scatter = true
+        }
+      }
+    }
+    .RPrim(op, xs) => {
+      if op == .OpVecPush {
+        vp.has_push = true
+      } else if is_int_div_rem_op(op) and not var_is_float_ty(vars, dopt) {
+        vp.has_scalar_div_rem = true
+      } else if in_branch and (op == .OpAdd or op == .OpAddWrap) and xs.len == 2 {
+        match (xs[0], xs[1]) {
+          (.OAtom(a0), .OAtom(a1)) => {
+            if U.lin_atom_usize_lit(a0) == Some(1u64) or U.lin_atom_usize_lit(a1) == Some(1u64) {
+              vp.has_count_if = true
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    .RCall(_, _) | .RExt(_, _) => {
+      vp.has_call_or_ext = true
+    }
+    _ => ()
+  }
+}
+
+fn vec_profile_scan_block(
+  mut vp: VecProfile,
+  b: L.Block,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  iv_cur: L.VarId,
+  latch_lbl_opt: L.LabelId?,
+  mut scan: AffineTracker,
+  in_branch: bool,
+) ! Alloc
+  decreases b.size
+{
+  for st in b.stmts {
+    match st {
+      .SJoin(jl, ps, jb) => {
+        let is_latch = if let Some(ll) = latch_lbl_opt { jl == ll } else { false }
+        if not is_latch {
+          for p in ps { scan.bind_unknown(p.v) }
+          vec_profile_scan_block(&vp, jb, vars, iv_cur, latch_lbl_opt, &scan, true)
+        }
+      }
+      .SLet(dopt, r, _) => {
+        vec_profile_scan_rhs(&vp, dopt, r, vars, iv_cur, scan, in_branch)
+        if let Some(d) = dopt {
+          scan.mark_local(d)
+          scan.track_rhs(d, r, iv_cur, 0u64, None)
+        } else {
+          scan.invalidate_rhs_muts(r)
+        }
+      }
+      .SVar(d, r, _) => {
+        vec_profile_scan_rhs(&vp, Some(d), r, vars, iv_cur, scan, in_branch)
+        scan.invalidate_rhs_muts(r)
+        scan.bind_unknown(d)
+      }
+      .SStore(pl, va, _) => {
+        if let Some((_, ia, _)) = M.extract_indexed_place(pl, vars) {
+          vp.stream_count = vp.stream_count +% 1usize
+          vec_profile_note_bytes(&vp, atom_elem_bytes(vars, va))
+          if scan.lookup(ia, iv_cur).kind == .AfUnknown {
+            vp.has_gather_scatter = true
+          }
+        } else if pl.projs.is_empty {
+          vp.red_count = vp.red_count +% 1usize
+          vec_profile_note_bytes(&vp, atom_elem_bytes(vars, va))
+        }
+        scan.invalidate(pl.root)
+      }
+      .SFor(iv, _, _, _, args, _) => {
+        vp.has_inner_loop = true
+        scan.invalidate(iv)
+        for a in args {
+          scan.invalidate(a.param.v)
+          scan.invalidate(a.out)
+        }
+      }
+      .SDrop(pl) => scan.invalidate(pl.root)
+    }
+  }
+  let _: () = match b.term {
+    .TCase(_, arms, def_) => {
+      vp.branch_count = vp.branch_count +% 1usize
+      for arm in arms {
+        if let .PatCtor(_, binders) = arm.pat {
+          for bv in binders { scan.bind_unknown(bv) }
+        }
+        vec_profile_scan_block(&vp, arm.body, vars, iv_cur, latch_lbl_opt, &scan, true)
+      }
+      if let Some(db) = def_ {
+        vec_profile_scan_block(&vp, db, vars, iv_cur, latch_lbl_opt, &scan, true)
+      }
+    }
+    .TLoop(_, _, _, _) => {
+      vp.has_inner_loop = true
+    }
+    _ => ()
+  }
+}
+
+/// Analyze a loop body (`TLoop` or `SFor`) to classify its VPlan SIMD vectorizability
+/// and scalar-only hazards.
+pub fn analyze_vec_profile(
+  body: L.Block,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  iv_cur: L.VarId,
+  latch_lbl_opt: L.LabelId?,
+  extra_reds: usize,
+) -> VecProfile ! Alloc {
+  var vp = VecProfile { red_count: extra_reds, .. }
+  var scan = AffineTracker.new(vars.elems.len)
+  scan.mark_local(iv_cur)
+  vec_profile_scan_block(&vp, body, vars, iv_cur, latch_lbl_opt, &scan, false)
+  if block_has_serial_mul_xor_hash(body) {
+    vp.has_serial_rec = true
+  }
+  vp.has_simd_hazard = vp.has_call_or_ext or
+    vp.has_inner_loop or
+      vp.has_scalar_div_rem or
+        vp.has_serial_rec or vp.has_push or vp.has_gather_scatter or vp.branch_count >= 2usize
+  vp.is_simd_eligible =
+    vp.stream_count > 0usize and not vp.has_simd_hazard and vp.max_elem_bytes > 0u16
+  vp
+}
+
+impl VecProfile {
+  fn only_push_hazard(self) -> bool {
+    self.has_push and
+      not self.has_call_or_ext and
+        not self.has_inner_loop and
+          not self.has_scalar_div_rem and
+            not self.has_serial_rec and not self.has_gather_scatter and self.branch_count < 2usize
+  }
+}
+
+/// VPlan preservation guard: refuse to fuse a SIMD-vectorizable loop with a loop
+/// carrying scalar-only hazards, conflicting branches, mismatched `VrCountIf`
+/// element widths, or excessive register pressure.
+pub fn vec_profiles_compatible(
+  p1: VecProfile,
+  p2: VecProfile,
+  refs_l1: usize,
+  has_shared: bool,
+  push1_deforests: bool,
+) -> bool {
+  let h1 = p1.has_simd_hazard and not (p1.only_push_hazard() and push1_deforests)
+  let h2 = p2.has_simd_hazard
+  if p1.is_simd_eligible and h2 or p2.is_simd_eligible and h1 {
+    return false
+  }
+  if p1.is_simd_eligible or p2.is_simd_eligible {
+    if p1.branch_count > 0usize or p2.branch_count > 0usize or refs_l1 > 1usize {
+      return false
+    }
+    if (p1.has_count_if or p2.has_count_if) and
+      (p1.max_elem_bytes != p2.max_elem_bytes or p1.min_elem_bytes != p2.min_elem_bytes) {
+      return false
+    }
+    if p1.is_simd_eligible and p2.is_simd_eligible {
+      if not has_shared and
+        (p1.max_elem_bytes != p2.max_elem_bytes or p1.min_elem_bytes != p2.min_elem_bytes) {
+        return false
+      }
+      if p1.stream_count +% p2.stream_count > 8usize or p1.red_count +% p2.red_count > 8usize {
+        return false
+      }
+    }
+  }
+  true
+}
+
+/// Canonical symbolic upper-bound key for proving `hi1 == hi2` across copies, subslices,
+/// struct fields, and full views.
+pub enum BoundKey {
+  BkAtom(a: L.Atom)
+  BkLen(cref: M.ContainerRef)
+  BkVarLen(v: L.VarId)
+  BkFieldLen(base: L.VarId, field: u32)
+  BkPushLen(v: L.VarId)
+} deriving(Eq)
+
+fn find_last_def_rhs(stmts: Vec<L.Stmt>, target: L.VarId) -> (bool, L.Rhs?) ! Alloc {
+  var found = false
+  var hit_idx: usize? = None
+  for i in 0..stmts.len {
+    match stmts[i] {
+      .SLet(Some(dv), _, _) if dv == target => {
+        found = true
+        hit_idx = Some(i)
+      }
+      .SVar(dv, _, _) if dv == target => {
+        found = true
+        hit_idx = None
+      }
+      .SStore(pl, _, _) if pl.root == target => {
+        found = true
+        hit_idx = None
+      }
+      _ => ()
+    }
+  }
+  if let Some(hi) = hit_idx {
+    if hi < stmts.len {
+      if let .SLet(_, r, _) = stmts[hi] {
+        return (true, Some(r.clone()))
+      }
+    }
+  }
+  (found, None)
+}
+
+fn find_slet_rhs_2(s1: Vec<L.Stmt>, s2: Vec<L.Stmt>, target: L.VarId) -> L.Rhs? ! Alloc {
+  let (in_s2, r2) = find_last_def_rhs(s2, target)
+  if in_s2 {
+    r2
+  } else {
+    let (_, r1) = find_last_def_rhs(s1, target)
+    r1
+  }
+}
+
+/// Resolve loop bound `a` to a canonical `BoundKey` across immutable copies,
+/// `PRange(0, hi)` subslice lengths, and `OpLen` of full views.
+pub fn resolve_bound_key(
+  a: L.Atom,
+  stmts1: Vec<L.Stmt>,
+  stmts2: Vec<L.Stmt>,
+  alias: M.AliasInfo,
+  sc_w1: Vec<u8>,
+  ok_push_vecs: Vec<L.VarId>,
+) -> BoundKey ! Alloc {
+  var cur = a.clone()
+  for _ in 0..6usize {
+    let .AVar(v) = cur else {
+      return .BkAtom(cur)
+    }
+    let Some(rhs) = find_slet_rhs_2(stmts1, stmts2, v) else {
+      return .BkAtom(cur)
+    }
+    match rhs {
+      .RRead(pl) if pl.projs.is_empty => {
+        let ri = U.lin_var_idx(pl.root)
+        if ri < sc_w1.len and sc_w1[ri] != 0u8 {
+          return .BkAtom(cur)
+        }
+        cur = .AVar(pl.root)
+      }
+      .RPrim(.OpLen, xs) if xs.len == 1 => {
+        let .OAtom(.AVar(sv)) = xs[0] else {
+          return .BkAtom(cur)
+        }
+        if U.lin_has_var(ok_push_vecs, sv) {
+          return .BkPushLen(sv)
+        }
+        if let Some(rl) = alias.resolve_range_len(sv) {
+          let rl_ok = match rl {
+            .ALit(_) => true
+            .AVar(rv) => {
+              let ri = U.lin_var_idx(rv)
+              ri >= sc_w1.len or sc_w1[ri] == 0u8
+            }
+          }
+          if rl_ok {
+            cur = rl
+            continue
+          }
+        }
+        if let Some(.RRead(spl)) = find_slet_rhs_2(stmts1, stmts2, sv) {
+          if not spl.projs.is_empty {
+            if let .PRange(rlo, rhi, _) = spl.projs[spl.projs.len - 1] {
+              if U.lin_atom_usize_lit(rlo) == Some(0u64) {
+                cur = rhi.clone()
+                continue
+              }
+            }
+          }
+          if spl.projs.len == 1 {
+            if let .PField(fi) = spl.projs[0] {
+              let bi = U.lin_var_idx(spl.root)
+              if bi >= sc_w1.len or sc_w1[bi] == 0u8 {
+                return .BkFieldLen(spl.root, fi)
+              }
+            }
+          }
+        }
+        if alias.is_full_view(sv) {
+          if let Some(cr) = alias.resolve_var(sv) {
+            if let Some(fl) = alias.resolve_filled_len(cr) {
+              cur = fl
+              continue
+            }
+            return .BkLen(cr)
+          }
+        }
+        let svi = U.lin_var_idx(sv)
+        if alias.is_imm_var(sv) and (svi >= sc_w1.len or sc_w1[svi] == 0u8) {
+          return .BkVarLen(sv)
+        }
+        return .BkAtom(cur)
+      }
+      _ => {
+        return .BkAtom(cur)
+      }
+    }
+  }
+  .BkAtom(cur)
+}
+
+fn is_empty_vec_let_before(stmts: Vec<L.Stmt>, limit: usize, src: L.VarId) -> bool {
+  let hi = if limit <= stmts.len { limit } else { stmts.len }
+  for j in 0..hi {
+    if let .SLet(Some(sd), .RPrim(op, _), _) = stmts[j] {
+      if sd == src and (op == .OpVecNew or op == .OpVecWithCapacity) {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn stmt_inits_empty_vec(stmts: Vec<L.Stmt>, i: usize, target: L.VarId) -> bool {
+  if i >= stmts.len {
+    return false
+  }
+  match stmts[i] {
+    SLet(Some(d), RPrim(OpVecNew, _), _) | SLet(Some(d), RPrim(OpVecWithCapacity, _), _) => {
+      d == target
+    }
+    SVar(d, RPrim(OpVecNew, _), _) | SVar(d, RPrim(OpVecWithCapacity, _), _) => d == target
+    SVar(d, RMove(pl), _) => {
+      d == target and pl.projs.is_empty and is_empty_vec_let_before(stmts, i, pl.root)
+    }
+    _ => false
+  }
+}
+
+/// True when `target` is freshly initialized empty in `stmts` with no intervening use before the
+/// terminator.
+fn is_fresh_empty_vec(stmts: Vec<L.Stmt>, target: L.VarId) -> bool {
+  var hit_idx: usize? = None
+  for i in 0..stmts.len {
+    if stmt_inits_empty_vec(stmts, i, target) {
+      hit_idx = Some(i)
+    }
+  }
+  let Some(hi) = hit_idx else {
+    return false
+  }
+  if hi < stmts.len {
+    for k in hi + 1..stmts.len {
+      let bad = if stmts[k] is .SJoin(_, _, _) { false } else { U.stmt_uses_var(stmts[k], target) }
+      if bad {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn prim_nontrapping_inter(op: L.PrimOp, is_float: bool) -> bool {
+  match op {
+    .OpAddWrap | .OpSubWrap | .OpMulWrap | .OpNegWrap | .OpAnd | .OpOr | .OpXor | .OpNot | .OpEq |
+    .OpNe | .OpLt | .OpLe | .OpGt | .OpGe | .OpBitcast | .OpTrunc => true
+    .OpAdd | .OpSub | .OpMul | .OpNeg | .OpConv => is_float
+    _ => false
+  }
+}
+
+fn rhs_uses_mask(r: L.Rhs, mask: Vec<u8>) -> bool {
+  var hit = false
+  for v in 0..mask.len {
+    if mask[v] != 0u8 and U.rhs_uses_var(r, Id.of(v)) {
+      hit = true
+    }
+  }
+  hit
+}
+
+fn collect_rhs_scalar_reads(r: L.Rhs, mut reads: Vec<u8>)
+  ensures len_eq: reads.len == old(reads).len
+{
+  match r {
+    .RRead(pl) | .RMove(pl) => {
+      U.lin_set_u8_checked(&reads, U.lin_var_idx(pl.root), 1u8)
+      for p in pl.projs {
+        match p {
+          .PIndex(.AVar(v), _) => U.lin_set_u8_checked(&reads, U.lin_var_idx(v), 1u8)
+          .PRange(a0, a1, _) => {
+            if let .AVar(v0) = a0 {
+              U.lin_set_u8_checked(&reads, U.lin_var_idx(v0), 1u8)
+            }
+            if let .AVar(v1) = a1 {
+              U.lin_set_u8_checked(&reads, U.lin_var_idx(v1), 1u8)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    .RPrim(_, xs) => {
+      for o in xs {
+        if let .OAtom(.AVar(v)) = o {
+          U.lin_set_u8_checked(&reads, U.lin_var_idx(v), 1u8)
+        }
+      }
+    }
+    .RCall(_, args) => {
+      for a in args {
+        if let .ArgRead(.AVar(v)) = a {
+          U.lin_set_u8_checked(&reads, U.lin_var_idx(v), 1u8)
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn inter_prim_hoistable(
+  op: L.PrimOp,
+  xs: Vec<L.Operand>,
+  dopt: L.VarId?,
+  acc1: LfAccess,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  alias: M.AliasInfo,
+  ok_push_vecs: Vec<L.VarId>,
+  checked: bool,
+) -> (bool, bool) {
+  if op == .OpLen and xs.len == 1 {
+    let .OAtom(.AVar(sv)) = xs[0] else {
+      return (false, false)
+    }
+    if U.lin_has_var(ok_push_vecs, sv) {
+      return (true, true)
+    }
+    if let Some(cr) = alias.resolve_var(sv) {
+      if not acc1.container_unknown_written_alias(cr) {
+        return (true, false)
+      }
+    } else {
+      let svi = U.lin_var_idx(sv)
+      if not acc1.has_any_container_write() and
+        not acc1.unsafe_eff and svi < acc1.sc_w.len and acc1.sc_w[svi] == 0u8 {
+        return (true, false)
+      }
+    }
+    return (false, false)
+  }
+  let ok_op = op == .OpVecNew or
+    op == .OpVecWithCapacity or
+      prim_nontrapping_inter(op, var_is_float_ty(vars, dopt)) or not checked and op == .OpConv
+  if not ok_op {
+    return (false, false)
+  }
+  for o in xs {
+    match o {
+      OAtom(AVar(av)) => {
+        let ai = U.lin_var_idx(av)
+        if ai >= acc1.sc_w.len or acc1.sc_w[ai] != 0u8 {
+          return (false, false)
+        }
+      }
+      OAtom(ALit(_)) => ()
+      OMut(_) => {
+        return (false, false)
+      }
+    }
+  }
+  (true, false)
+}
+
+fn inter_call_hoistable(
+  fid: L.FnId,
+  args: Vec<L.Arg>,
+  acc1: LfAccess,
+  fn_is_filled: Vec<u8>,
+) -> bool {
+  let fi = U.lin_fn_idx(fid)
+  if fi >= fn_is_filled.len or fn_is_filled[fi] == 0u8 or args.len != 2 {
+    return false
+  }
+  for k in 0..2 {
+    match args[k] {
+      ArgRead(AVar(av)) => {
+        let ai = U.lin_var_idx(av)
+        if ai >= acc1.sc_w.len or acc1.sc_w[ai] != 0u8 {
+          return false
+        }
+      }
+      ArgRead(ALit(_)) => ()
+      _ => {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn inter_read_hoistable(
+  pl: L.Place,
+  dopt: L.VarId?,
+  acc1: LfAccess,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  alias: M.AliasInfo,
+  checked: bool,
+) -> bool {
+  let ri = U.lin_var_idx(pl.root)
+  if ri >= acc1.sc_w.len or acc1.sc_w[ri] != 0u8 {
+    return false
+  }
+  let acc1_ro = not acc1.has_any_container_write() and not acc1.unsafe_eff
+  if pl.projs.is_empty {
+    if not var_is_scalar_prim(vars, pl.root) {
+      if let Some(cr) = alias.resolve_var(pl.root) {
+        return not acc1.container_written_alias(cr)
+      }
+      return acc1_ro
+    }
+    return true
+  }
+  if pl.projs.len == 1 {
+    match pl.projs[0] {
+      .PField(fi) => {
+        if let Some(base_ref) = alias.resolve_var(pl.root) {
+          if base_ref.has_field {
+            return false
+          }
+          let fref = M.ContainerRef.of_field(base_ref.root, fi)
+          return not acc1.container_written_alias(fref)
+        }
+        return acc1_ro
+      }
+      .PRange(rlo, rhi, unchk) => {
+        let cr_ok = if let Some(cr) = alias.resolve_var(pl.root) {
+          not acc1.container_written_alias(cr)
+        } else {
+          acc1_ro
+        }
+        if not cr_ok {
+          return false
+        }
+        let full_ok = if let Some(dv) = dopt { alias.is_full_view(dv) } else { false }
+        let trap_ok = not checked or unchk or full_ok
+        let lo_ok = if let .AVar(v0) = rlo {
+          let i0 = U.lin_var_idx(v0)
+          i0 < acc1.sc_w.len and acc1.sc_w[i0] == 0u8
+        } else {
+          true
+        }
+        let hi_ok = if let .AVar(v1) = rhi {
+          let i1 = U.lin_var_idx(v1)
+          i1 < acc1.sc_w.len and acc1.sc_w[i1] == 0u8
+        } else {
+          true
+        }
+        return trap_ok and lo_ok and hi_ok
+      }
+      _ => {
+        return false
+      }
+    }
+  }
+  if pl.projs.len == 2 {
+    let (.PField(fi), .PRange(rlo, rhi, unchk)) = (pl.projs[0], pl.projs[1]) else {
+      return false
+    }
+    let cr_ok = if let Some(base_ref) = alias.resolve_var(pl.root) {
+      if base_ref.has_field {
+        false
+      } else {
+        not acc1.container_written_alias(M.ContainerRef.of_field(base_ref.root, fi))
+      }
+    } else {
+      acc1_ro
+    }
+    if not cr_ok {
+      return false
+    }
+    let trap_ok = not checked or unchk
+    let lo_ok = if let .AVar(v0) = rlo {
+      let i0 = U.lin_var_idx(v0)
+      i0 < acc1.sc_w.len and acc1.sc_w[i0] == 0u8
+    } else {
+      true
+    }
+    let hi_ok = if let .AVar(v1) = rhi {
+      let i1 = U.lin_var_idx(v1)
+      i1 < acc1.sc_w.len and acc1.sc_w[i1] == 0u8
+    } else {
+      true
+    }
+    return trap_ok and lo_ok and hi_ok
+  }
+  false
+}
+
+fn inter_rhs_hoistable(
+  r: L.Rhs,
+  dopt: L.VarId?,
+  acc1: LfAccess,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  alias: M.AliasInfo,
+  fn_is_filled: Vec<u8>,
+  hoist_def: Vec<u8>,
+  ok_push_vecs: Vec<L.VarId>,
+  checked: bool,
+) -> (bool, bool) {
+  match r {
+    RLit(_) | RStatic(_) => (true, false)
+    RRead(pl) => (inter_read_hoistable(pl, dopt, acc1, vars, alias, checked), false)
+    RMove(pl) => {
+      if not pl.projs.is_empty {
+        return (false, false)
+      }
+      let ri = U.lin_var_idx(pl.root)
+      if ri < hoist_def.len and hoist_def[ri] != 0u8 { (true, false) } else { (false, false) }
+    }
+    RPrim(op, xs) => inter_prim_hoistable(op, xs, dopt, acc1, vars, alias, ok_push_vecs, checked)
+    RCall(fid, args) => (inter_call_hoistable(fid, args, acc1, fn_is_filled), false)
+    _ => (false, false)
+  }
+}
+
+fn inter_rhs_sinkable(
+  r: L.Rhs,
+  dopt: L.VarId?,
+  acc2: LfAccess,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  checked: bool,
+) -> bool {
+  match r {
+    .RLit(_) | .RStatic(_) => true
+    .RRead(pl) => {
+      if pl.projs.is_empty and var_is_scalar_prim(vars, pl.root) {
+        let ri = U.lin_var_idx(pl.root)
+        ri < acc2.sc_w.len and acc2.sc_w[ri] == 0u8
+      } else if pl.projs.is_empty and not M.var_is_container(vars, pl.root) {
+        let ri = U.lin_var_idx(pl.root)
+        ri < acc2.sc_w.len and
+          acc2.sc_w[ri] == 0u8 and
+            not acc2.containers.any(c => c.cref.root == pl.root and c.has_write())
+      } else if pl.projs.len == 1 and pl.projs[0] is .PField(_) {
+        let ri = U.lin_var_idx(pl.root)
+        ri < acc2.sc_w.len and
+          acc2.sc_w[ri] == 0u8 and
+            not acc2.containers.any(c => c.cref.root == pl.root and c.has_write())
+      } else {
+        false
+      }
+    }
+    .RPrim(op, xs) => {
+      let op_ok = not checked or prim_nontrapping_inter(op, var_is_float_ty(vars, dopt))
+      if not op_ok {
+        return false
+      }
+      for o in xs {
+        match o {
+          .OAtom(.AVar(v)) => {
+            let vi = U.lin_var_idx(v)
+            if vi >= acc2.sc_w.len or acc2.sc_w[vi] != 0u8 {
+              return false
+            }
+          }
+          .OAtom(.ALit(_)) => ()
+          .OMut(_) => {
+            return false
+          }
+        }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+/// Result of `check_pair_fusion_legal`: exact hoist/sink partition for `exit1_blk.stmts`.
+/// `hoist_mask[i]`: `1` = hoist before Loop 1, `2` = sink after Loop 2,
+/// `3` = hoist before Loop 1 and rewrite pushed-Vec `OpLen` to Loop 1's trip count.
+/// `need_len_guard`: true when fusion is guarded at runtime by `hi1 == hi2` with an exact
+/// fallback path for `hi1 != hi2`.
+pub struct PairFusionPlan {
+  hoist_mask: Vec<u8>
+  ok_push_vecs: Vec<L.VarId>
+  need_len_guard: bool = false
+}
+
+fn check_one_inter_rhs(
+  dopt: L.VarId?,
+  r: L.Rhs,
+  acc1: LfAccess,
+  acc2: LfAccess,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  alias: M.AliasInfo,
+  fn_is_filled: Vec<u8>,
+  ok_push_vecs: Vec<L.VarId>,
+  checked: bool,
+  mut hoist_def: Vec<u8>,
+  mut sunk_def: Vec<u8>,
+  mut sunk_reads: Vec<u8>,
+  mut len_rw_vars: Vec<L.VarId>,
+) -> u8 ! Alloc {
+  if let Some(d) = dopt {
+    let di = U.lin_var_idx(d)
+    if di < acc1.sc_r.len and acc1.sc_r[di] != 0u8 or di < acc1.sc_w.len and acc1.sc_w[di] != 0u8 {
+      return 0u8
+    }
+  }
+  let reads_sunk = rhs_uses_mask(r, sunk_def)
+  if reads_sunk {
+    if not inter_rhs_sinkable(r, dopt, acc2, vars, checked) {
+      return 0u8
+    }
+    if let Some(d) = dopt {
+      let di = U.lin_var_idx(d)
+      if di < acc2.sc_r.len and acc2.sc_r[di] != 0u8 or
+        di < acc2.sc_w.len and acc2.sc_w[di] != 0u8 {
+        return 0u8
+      }
+      if di < sunk_def.len {
+        sunk_def[di] = 1u8
+      }
+    }
+    collect_rhs_scalar_reads(r, &sunk_reads)
+    return 2u8
+  }
+  let (ok, is_pv_len) =
+    inter_rhs_hoistable(r, dopt, acc1, vars, alias, fn_is_filled, hoist_def, ok_push_vecs, checked)
+  if not ok {
+    return 0u8
+  }
+  if let Some(d) = dopt {
+    let di = U.lin_var_idx(d)
+    if di < sunk_def.len and sunk_def[di] != 0u8 or di < sunk_reads.len and sunk_reads[di] != 0u8 {
+      return 0u8
+    }
+    if di < hoist_def.len {
+      hoist_def[di] = 1u8
+    }
+    if is_pv_len {
+      len_rw_vars.push(d)
+      return 3u8
+    }
+  } else if is_pv_len {
+    return 0u8
+  }
+  1u8
+}
+
+fn check_one_inter_stmt(
+  st: L.Stmt,
+  acc1: LfAccess,
+  acc2: LfAccess,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  alias: M.AliasInfo,
+  fn_is_filled: Vec<u8>,
+  ok_push_vecs: Vec<L.VarId>,
+  checked: bool,
+  mut hoist_def: Vec<u8>,
+  mut sunk_def: Vec<u8>,
+  mut sunk_reads: Vec<u8>,
+  mut len_rw_vars: Vec<L.VarId>,
+) -> u8 ! Alloc {
+  match st {
+    .SLet(d, r, _) => {
+      check_one_inter_rhs(
+        d,
+        r,
+        acc1,
+        acc2,
+        vars,
+        alias,
+        fn_is_filled,
+        ok_push_vecs,
+        checked,
+        &hoist_def,
+        &sunk_def,
+        &sunk_reads,
+        &len_rw_vars,
+      )
+    }
+    .SVar(d, r, _) => {
+      check_one_inter_rhs(
+        Some(d),
+        r,
+        acc1,
+        acc2,
+        vars,
+        alias,
+        fn_is_filled,
+        ok_push_vecs,
+        checked,
+        &hoist_def,
+        &sunk_def,
+        &sunk_reads,
+        &len_rw_vars,
+      )
+    }
+    _ => 0u8
+  }
+}
+
+fn scalars_disjoint(acc1: LfAccess, acc2: LfAccess, nv: usize) -> bool {
+  if acc1.sc_r.len != nv or acc1.sc_w.len != nv or acc2.sc_r.len != nv or acc2.sc_w.len != nv {
+    return false
+  }
+  for v in 0..nv {
+    if acc1.sc_w[v] != 0u8 and (acc2.sc_r[v] != 0u8 or acc2.sc_w[v] != 0u8) {
+      return false
+    }
+    if acc2.sc_w[v] != 0u8 and (acc1.sc_r[v] != 0u8 or acc1.sc_w[v] != 0u8) {
+      return false
+    }
+  }
+  true
+}
+
+fn ca_has_block(c: ContainerAccess) -> bool {
+  c.reads.any(a => a.af.kind == .AfBlock) or c.writes.any(a => a.af.kind == .AfBlock)
+}
+
+fn check_all_containers(acc1: LfAccess, acc2: LfAccess) -> (bool, bool, bool) {
+  let w1 = acc1.containers.any(c => c.has_write())
+  let w2 = acc2.containers.any(c => c.has_write())
+  if w1 and acc2.has_unknown_container_read or w2 and acc1.has_unknown_container_read {
+    return (false, false, false)
+  }
+  for c1 in acc1.containers {
+    let r1 = U.lin_var_idx(c1.cref.root)
+    if r1 < acc2.sc_w.len and acc2.sc_w[r1] != 0u8 or
+      c1.has_write() and r1 < acc2.sc_r.len and acc2.sc_r[r1] != 0u8 {
+      return (false, false, false)
+    }
+  }
+  for c2 in acc2.containers {
+    let r2 = U.lin_var_idx(c2.cref.root)
+    if r2 < acc1.sc_w.len and acc1.sc_w[r2] != 0u8 or
+      c2.has_write() and r2 < acc1.sc_r.len and acc1.sc_r[r2] != 0u8 {
+      return (false, false, false)
+    }
+  }
+  var has_shared = false
+  var has_shared_blk = false
+  for c1 in acc1.containers {
+    for c2 in acc2.containers {
+      if c1.cref.may_alias(c2.cref) {
+        if not check_container_access_pair(c1, c2) {
+          return (false, false, false)
+        }
+        has_shared = true
+        if ca_has_block(c1) and ca_has_block(c2) {
+          has_shared_blk = true
+        }
+      }
+    }
+  }
+  (true, has_shared, has_shared_blk)
+}
+
+fn block_uses_any_mask(b: L.Block, mask: Vec<u8>, acc1_sc_w: Vec<u8>) -> bool {
+  for v in 0..mask.len {
+    if mask[v] != 0u8 and
+      (v >= acc1_sc_w.len or acc1_sc_w[v] == 0u8) and U.lin_block_uses_var(b, Id.of(v)) {
+      return true
+    }
+  }
+  false
+}
+
+fn atom_uses_any_mask(a: L.Atom, mask: Vec<u8>) -> bool {
+  let .AVar(v) = a else {
+    return false
+  }
+  let vi = U.lin_var_idx(v)
+  vi < mask.len and mask[vi] != 0u8
+}
+
+fn place_is_trap_free(pl: L.Place, checked: bool) -> bool {
+  if not checked {
+    return true
+  }
+  pl
+    .projs
+    .all(p => {
+      match p {
+        .PField(_) => true
+        .PIndex(_, unchk) | .PRange(_, _, unchk) => unchk
+        _ => false
+      }
+    })
+}
+
+fn rhs_is_trap_free(
+  r: L.Rhs,
+  dopt: L.VarId?,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  checked: bool,
+) -> bool {
+  match r {
+    .RLit(_) | .RStatic(_) | .RTuple(_) | .RArray(_) | .RStruct(_, _) | .RCtor(_, _, _) |
+    .RRepeat(_, _) => true
+    .RRead(pl) | .RMove(pl) => place_is_trap_free(pl, checked)
+    .RPrim(op, _) => {
+      if not checked {
+        not is_int_div_rem_op(op) or var_is_float_ty(vars, dopt)
+      } else {
+        op == .OpLen or prim_nontrapping_inter(op, var_is_float_ty(vars, dopt))
+      }
+    }
+    .RCall(_, _) | .RExt(_, _) => false
+  }
+}
+
+fn block_is_trap_free(b: L.Block, vars: IndexVec<L.VarTag, L.VarDecl>, checked: bool) -> bool
+  decreases b.size
+{
+  let stmts_ok = b
+    .stmts
+    .all(st => {
+      match st {
+        .SLet(dopt, r, _) => rhs_is_trap_free(r, dopt, vars, checked)
+        .SVar(d, r, _) => rhs_is_trap_free(r, Some(d), vars, checked)
+        .SStore(pl, _, _) => place_is_trap_free(pl, checked)
+        .SJoin(_, _, jb) => block_is_trap_free(jb, vars, checked)
+        .SDrop(_) | .SFor(_, _, _, _, _, _) => false
+      }
+    })
+  if not stmts_ok {
+    return false
+  }
+  match b.term {
+    .TJump(_, _) | .TContinue(_, _) => true
+    .TCase(_, arms, def_) => {
+      let a_ok = arms.all(arm => block_is_trap_free(arm.body, vars, checked))
+      let d_ok = if let Some(db) = def_ { block_is_trap_free(db, vars, checked) } else { true }
+      a_ok and d_ok
+    }
+    _ => false
+  }
+}
+
+fn can_guarded_red_fuse(
+  lp1: M.LfLoop,
+  lp2: M.LfLoop,
+  acc1: LfAccess,
+  acc2: LfAccess,
+  p1: VecProfile,
+  p2: VecProfile,
+  hoist_mask: Vec<u8>,
+  hoist_def: Vec<u8>,
+  sunk_def: Vec<u8>,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  checked: bool,
+) -> bool {
+  if lp1.lo_atom != lp2.lo_atom or lp1.hi_atom is .ALit(_) and lp2.hi_atom is .ALit(_) {
+    return false
+  }
+  if atom_uses_any_mask(lp1.lo_atom, hoist_def) or
+    atom_uses_any_mask(lp1.hi_atom, hoist_def) or
+      atom_uses_any_mask(lp1.lo_atom, sunk_def) or
+        atom_uses_any_mask(lp1.hi_atom, sunk_def) or atom_uses_any_mask(lp2.hi_atom, sunk_def) {
+    return false
+  }
+  if acc1.has_any_container_write() or
+    acc2.has_any_container_write() or
+      not acc1.push_vecs.is_empty or
+        not acc2.push_vecs.is_empty or
+          acc1.has_inner_loop or acc2.has_inner_loop or hoist_mask.any(c => c == 3u8) {
+    return false
+  }
+  if p1.red_count == 0usize or
+    p2.red_count == 0usize or p1.branch_count > 0usize or p2.branch_count > 0usize {
+    return false
+  }
+  block_is_trap_free(lp1.body_blk, vars, checked) and
+    block_is_trap_free(lp2.body_blk, vars, checked)
+}
+
+fn check_fusion_legal(
+  cur_stmts: Vec<L.Stmt>,
+  lp1: M.LfLoop,
+  lp2: M.LfLoop,
+  acc1: LfAccess,
+  acc2: LfAccess,
+  exit1_blk: L.Block,
+  exit2_blk: L.Block,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  alias: M.AliasInfo,
+  fn_is_filled: Vec<u8>,
+  checked: bool,
+) -> PairFusionPlan? ! Alloc {
+  if acc1.unsafe_eff or acc2.unsafe_eff or lp1.lo_atom != lp2.lo_atom {
+    return None
+  }
+  if lp1.iv_var == lp2.iv_var or lp1.iv_cur == lp2.iv_cur {
+    return None
+  }
+  var ok_push_vecs: Vec<L.VarId> = Vec.with_capacity(acc1.push_vecs.len)
+  for pv in acc1.push_vecs {
+    if U.lin_atom_usize_lit(lp1.lo_atom) == Some(0u64) and is_fresh_empty_vec(cur_stmts, pv) {
+      ok_push_vecs.push(pv)
+    } else {
+      return None
+    }
+  }
+  let nv = vars.elems.len
+  if not scalars_disjoint(acc1, acc2, nv) or acc1.has_inner_loop != acc2.has_inner_loop {
+    return None
+  }
+  let (c_ok, has_shared, has_shared_blk) = check_all_containers(acc1, acc2)
+  if not c_ok {
+    return None
+  }
+  if acc1.has_inner_loop and (not has_shared_blk or acc1.stmt_count +% acc2.stmt_count > 48usize) {
+    return None
+  }
+  var hoist_def: Vec<u8> = Vec.filled(nv, 0u8)
+  var sunk_def: Vec<u8> = acc1.sc_w.clone()
+  var sunk_reads: Vec<u8> = Vec.filled(nv, 0u8)
+  var hoist_mask: Vec<u8> = Vec.filled(exit1_blk.stmts.len, 0u8)
+  var len_rw_vars: Vec<L.VarId> = Vec.new()
+  for i in 0..exit1_blk.stmts.len {
+    if i != lp2.exit_join_idx and i != lp2.iv_init_idx {
+      let cls = check_one_inter_stmt(
+        exit1_blk.stmts[i],
+        acc1,
+        acc2,
+        vars,
+        alias,
+        fn_is_filled,
+        ok_push_vecs,
+        checked,
+        &hoist_def,
+        &sunk_def,
+        &sunk_reads,
+        &len_rw_vars,
+      )
+      if cls == 0u8 {
+        return None
+      }
+      if i < hoist_mask.len {
+        hoist_mask[i] = cls
+      }
+    }
+  }
+  if atom_uses_any_mask(lp2.lo_atom, sunk_def) or
+    atom_uses_any_mask(lp2.hi_atom, sunk_def) or
+      block_uses_any_mask(lp2.body_blk, sunk_def, acc1.sc_w) {
+    return None
+  }
+  if U.lin_block_uses_var(exit1_blk, lp1.iv_var) or U.lin_block_uses_var(exit2_blk, lp2.iv_var) {
+    return None
+  }
+  let p1 = analyze_vec_profile(lp1.body_blk, vars, lp1.iv_cur, Some(lp1.latch_lbl), 0usize)
+  let p2 = analyze_vec_profile(lp2.body_blk, vars, lp2.iv_cur, Some(lp2.latch_lbl), 0usize)
+  let bounds_exact = check_fusion_bounds_ok(
+    cur_stmts,
+    exit1_blk.stmts,
+    lp1,
+    lp2,
+    acc1,
+    alias,
+    ok_push_vecs,
+    len_rw_vars,
+    hoist_def,
+    sunk_def,
+  )
+  let need_len_guard = if bounds_exact {
+    false
+  } else if can_guarded_red_fuse(
+    lp1,
+    lp2,
+    acc1,
+    acc2,
+    p1,
+    p2,
+    hoist_mask,
+    hoist_def,
+    sunk_def,
+    vars,
+    checked,
+  ) {
+    true
+  } else {
+    return None
+  }
+  let refs_l1 = U.count_lbl_refs(lp1.body_blk, lp1.latch_lbl)
+  let push1_deforests =
+    not ok_push_vecs.is_empty and ok_push_vecs.all(pv => not U.lin_block_uses_var(exit2_blk, pv))
+  if not vec_profiles_compatible(p1, p2, refs_l1, has_shared, push1_deforests) {
+    return None
+  }
+  let profitable = has_shared or
+    not acc1.has_inner_loop and
+      not acc2.has_inner_loop and
+        acc1.stmt_count +% acc2.stmt_count <= 32usize and
+          (not p1.is_simd_eligible or
+            not p2.is_simd_eligible or p1.stream_count +% p2.stream_count <= 4usize)
+  if not profitable {
+    return None
+  }
+  Some({ hoist_mask, ok_push_vecs, need_len_guard })
+}
+
+fn check_fusion_bounds_ok(
+  cur_stmts: Vec<L.Stmt>,
+  exit1_stmts: Vec<L.Stmt>,
+  lp1: M.LfLoop,
+  lp2: M.LfLoop,
+  acc1: LfAccess,
+  alias: M.AliasInfo,
+  ok_push_vecs: Vec<L.VarId>,
+  len_rw_vars: Vec<L.VarId>,
+  hoist_def: Vec<u8>,
+  sunk_def: Vec<u8>,
+) -> bool ! Alloc {
+  if atom_uses_any_mask(lp1.lo_atom, hoist_def) or
+    atom_uses_any_mask(lp1.hi_atom, hoist_def) or
+      atom_uses_any_mask(lp1.lo_atom, sunk_def) or atom_uses_any_mask(lp1.hi_atom, sunk_def) {
+    return false
+  }
+  let hi_eq_exact = lp1.hi_atom == lp2.hi_atom or
+    (if let .AVar(h2) = lp2.hi_atom { U.lin_has_var(len_rw_vars, h2) } else { false })
+  if hi_eq_exact {
+    return true
+  }
+  let bk1 = resolve_bound_key(lp1.hi_atom, cur_stmts, Vec.new(), alias, acc1.sc_w, ok_push_vecs)
+  let bk2 = resolve_bound_key(lp2.hi_atom, cur_stmts, exit1_stmts, alias, acc1.sc_w, ok_push_vecs)
+  match (bk1, bk2) {
+    (.BkLen(cr1), .BkLen(cr2)) => {
+      cr1 == cr2 and
+        not acc1.container_unknown_written_alias(cr1) and
+          not atom_uses_any_mask(.AVar(cr1.root), hoist_def) and
+            not atom_uses_any_mask(.AVar(cr1.root), sunk_def)
+    }
+    (.BkVarLen(v1), .BkVarLen(v2)) => {
+      v1 == v2 and
+        not acc1.has_any_container_write() and
+          not atom_uses_any_mask(.AVar(v1), hoist_def) and
+            not atom_uses_any_mask(.AVar(v1), sunk_def)
+    }
+    (.BkFieldLen(b1, f1), .BkFieldLen(b2, f2)) => {
+      b1 == b2 and
+        f1 == f2 and
+          not acc1.has_any_container_write() and
+            not atom_uses_any_mask(.AVar(b1), hoist_def) and
+              not atom_uses_any_mask(.AVar(b1), sunk_def)
+    }
+    (.BkAtom(a1), .BkAtom(a2)) => {
+      a1 == a2 and not atom_uses_any_mask(a1, hoist_def) and not atom_uses_any_mask(a1, sunk_def)
+    }
+    (_, .BkPushLen(pv)) => {
+      U.lin_atom_usize_lit(lp1.lo_atom) == Some(0u64) and
+        not atom_uses_any_mask(.AVar(pv), hoist_def) and not atom_uses_any_mask(.AVar(pv), sunk_def)
+    }
+    _ => false
+  }
+}
+
+/// Analyze two adjacent counted loops and decide whether fusing them is legal and profitable.
+pub fn check_pair_fusion_legal(
+  cur_stmts: Vec<L.Stmt>,
+  lp1: M.LfLoop,
+  lp2: M.LfLoop,
+  exit1_blk: L.Block,
+  exit2_blk: L.Block,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  alias: M.AliasInfo,
+  fn_is_filled: Vec<u8>,
+  fn_no_mw: Vec<u8>,
+  checked: bool,
+) -> PairFusionPlan? ! Alloc {
+  let acc1 = LfAccess.analyze(lp1, vars, alias, fn_no_mw)
+  let acc2 = LfAccess.analyze(lp2, vars, alias, fn_no_mw)
+  check_fusion_legal(
+    cur_stmts,
+    lp1,
+    lp2,
+    acc1,
+    acc2,
+    exit1_blk,
+    exit2_blk,
+    vars,
+    alias,
+    fn_is_filled,
+    checked,
+  )
+}
+
+fn rewrite_body2(
+  nv: usize,
+  b: L.Block,
+  iv2_cur: L.VarId,
+  iv1_cur: L.VarId,
+  latch2: L.LabelId,
+  target_latch: L.LabelId,
+) -> L.Block ! Alloc {
+  var rh: Vec<u8> = Vec.filled(nv, 0u8)
+  var ra: Vec<L.Atom> = Vec.with_capacity(nv)
+  for _ in 0..nv { ra.push(.ALit(.LitUnit)) }
+  let oi = U.lin_var_idx(iv2_cur)
+  if oi < rh.len and oi < ra.len {
+    rh[oi] = 1u8
+    ra[oi] = .AVar(iv1_cur)
+  }
+  U.subst_block_tab(b, rh, ra, true, Some(latch2), Some(target_latch))
+}
+
+@[allow(loop_clone)]
+fn merge_general_body(lp1: M.LfLoop, b2_rw: L.Block, fused_latch: L.LabelId) -> L.Block ! Alloc {
+  var ss: Vec<L.Stmt> = Vec.with_capacity(lp1.body_blk.stmts.len + 1)
+  for i in 0..lp1.body_blk.stmts.len {
+    if i == lp1.latch_stmt_idx {
+      if let .SJoin(l1, ps, latch1_blk) = lp1.body_blk.stmts[i] {
+        ss.push(.SJoin(fused_latch, ps.clone(), latch1_blk.clone()))
+        ss.push(.SJoin(l1, Vec.new(), b2_rw.clone()))
+      } else {
+        ss.push(lp1.body_blk.stmts[i].clone())
+      }
+    } else {
+      ss.push(lp1.body_blk.stmts[i].clone())
+    }
+  }
+  { stmts: ss, term: lp1.body_blk.term.clone() }
+}
+
+/// Inline `b2_rw` directly at the single `TJump(latch1, [])` inside `blk`,
+/// keeping Loop 1's stores and Loop 2's reads in the same straight-line block.
+@[allow(loop_clone)]
+fn inline_at_latch_jump(blk: L.Block, latch1: L.LabelId, b2_rw: L.Block) -> L.Block ! Alloc
+  decreases blk.size
+{
+  if let .TJump(jl, as_) = blk.term {
+    if jl == latch1 and as_.is_empty {
+      var ss: Vec<L.Stmt> = Vec.with_capacity(blk.stmts.len + b2_rw.stmts.len)
+      for st in blk.stmts { ss.push(st.clone()) }
+      for st in b2_rw.stmts { ss.push(st.clone()) }
+      return { stmts: ss, term: b2_rw.term.clone() }
+    }
+  }
+  var ss: Vec<L.Stmt> = Vec.with_capacity(blk.stmts.len)
+  for st in blk.stmts {
+    if let .SJoin(jl, ps, jb) = st {
+      if jl == latch1 {
+        ss.push(st.clone())
+      } else {
+        ss.push(.SJoin(jl, ps.clone(), inline_at_latch_jump(jb, latch1, b2_rw)))
+      }
+    } else {
+      ss.push(st.clone())
+    }
+  }
+  let nt: L.Term = match blk.term {
+    TCase(sc, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for arm in arms {
+        nas.push({ pat: arm.pat.clone(), body: inline_at_latch_jump(arm.body, latch1, b2_rw) })
+      }
+      let nd = if let Some(db) = def_ {
+        Some(inline_at_latch_jump(db, latch1, b2_rw))
+      } else {
+        None
+      }
+      .TCase(sc.clone(), nas, nd)
+    }
+    TLoop(ll, ps, inits, lb) => {
+      .TLoop(ll, ps.clone(), inits.clone(), inline_at_latch_jump(lb, latch1, b2_rw))
+    }
+    other => other.clone()
+  }
+  { stmts: ss, term: nt }
+}
+
+/// Fuse `lp1.body_blk` followed by `lp2.body_blk` into a single loop body.
+pub fn merge_loop_bodies(
+  nv: usize,
+  lp1: M.LfLoop,
+  lp2: M.LfLoop,
+  mut labels: Vec<Vec<u8>>,
+) -> L.Block ! Alloc {
+  let refs_l1 = U.count_lbl_refs(lp1.body_blk, lp1.latch_lbl)
+  if refs_l1 == 1 {
+    let b2_rw =
+      rewrite_body2(nv, lp2.body_blk, lp2.iv_cur, lp1.iv_cur, lp2.latch_lbl, lp1.latch_lbl)
+    return inline_at_latch_jump(lp1.body_blk, lp1.latch_lbl, b2_rw)
+  }
+  let fused_latch = U.lin_fresh_label(&labels)
+  let b2_rw = rewrite_body2(nv, lp2.body_blk, lp2.iv_cur, lp1.iv_cur, lp2.latch_lbl, fused_latch)
+  merge_general_body(lp1, b2_rw, fused_latch)
+}
+
+test "polyhedral affine_pair_fusion_safe enforces dist-0 and GCD disjointness" {
+  let rb: L.VarId = Id.of(1)
+  let rb2: L.VarId = Id.of(2)
+  let iv = AffineIdx.iv()
+  let iv_m1 = iv.add_const(-1i64)
+  let iv_p1 = iv.add_const(1i64)
+  let row_iv = iv.with_base(rb)
+  let row_iv_p1 = row_iv.add_const(1i64)
+  let row2_iv = iv.with_base(rb2)
+  let even = AffineIdx.affine(false, Id.of(0), 2i64, 0i64)
+  let odd = AffineIdx.affine(false, Id.of(0), 2i64, 1i64)
+  let even2 = AffineIdx.affine(false, Id.of(0), 2i64, 2i64)
+  assert_eq(affine_pair_fusion_safe(iv, iv), true)
+  assert_eq(affine_pair_fusion_safe(iv, iv_m1), false)
+  assert_eq(affine_pair_fusion_safe(iv, iv_p1), false)
+  assert_eq(affine_pair_fusion_safe(row_iv, row_iv), true)
+  assert_eq(affine_pair_fusion_safe(row_iv, row_iv_p1), false)
+  assert_eq(affine_pair_fusion_safe(row_iv, row2_iv), false)
+  assert_eq(affine_pair_fusion_safe(even, odd), true)
+  assert_eq(affine_pair_fusion_safe(even, even2), false)
+  assert_eq(affine_pair_fusion_safe(AffineIdx.block(16u64), AffineIdx.block(16u64)), true)
+  assert_eq(affine_pair_fusion_safe(AffineIdx.block(16u64), AffineIdx.block(8u64)), false)
+}
+
+test "ContainerAccess checks RAR, dist-0 RAW, and rejects stencil shifts" {
+  let v0: L.VarId = Id.of(0)
+  let rb: L.VarId = Id.of(1)
+  let cr = M.ContainerRef.of_field(v0, 3u32)
+  var c1 = ContainerAccess.empty(cr)
+  c1.add_access(cr, true, AffineIdx.iv().with_base(rb))
+  var c2_same = ContainerAccess.empty(cr)
+  c2_same.add_access(cr, false, AffineIdx.iv().with_base(rb))
+  assert_eq(check_container_access_pair(c1, c2_same), true)
+  var c2_shift = ContainerAccess.empty(cr)
+  c2_shift.add_access(cr, false, AffineIdx.iv().with_base(rb).add_const(-1i64))
+  assert_eq(check_container_access_pair(c1, c2_shift), false)
+  var r1 = ContainerAccess.empty(cr)
+  r1.add_access(cr, false, AffineIdx.iv().add_const(-1i64))
+  var r2 = ContainerAccess.empty(cr)
+  r2.add_access(cr, false, AffineIdx.iv().add_const(1i64))
+  assert_eq(check_container_access_pair(r1, r2), true)
+}
+
+test "dependence scan rejects fusion across non-full slice view offset s = a[1..]" {
+  let a_v: L.VarId = Id.of(0)
+  let b_v: L.VarId = Id.of(1)
+  let n_v: L.VarId = Id.of(2)
+  let len_a: L.VarId = Id.of(3)
+  let s_off: L.VarId = Id.of(4)
+  let s_full: L.VarId = Id.of(5)
+  let iv1_v: L.VarId = Id.of(6)
+  let ic1_v: L.VarId = Id.of(7)
+  let iv2_v: L.VarId = Id.of(8)
+  let ic2_v: L.VarId = Id.of(9)
+  let tmp_v: L.VarId = Id.of(10)
+  let vec_u = L.Ty.TyVec(.TyInt(.TUsize))
+  let sl_u = L.Ty.TySlice(.TyInt(.TUsize))
+  let vars: IndexVec<L.VarTag, L.VarDecl> = {
+    elems: [
+      { name: b"a".to_vec(), ty: vec_u.clone() },
+      { name: b"b".to_vec(), ty: vec_u },
+      { name: b"n".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"len_a".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"s_off".to_vec(), ty: sl_u.clone() },
+      { name: b"s_full".to_vec(), ty: sl_u },
+      { name: b"iv1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"tmp".to_vec(), ty: .TyInt(.TUsize) },
+    ],
+  }
+  let setup_stmts: Vec<L.Stmt> = [
+    .SLet(Some(len_a), .RPrim(.OpLen, [.OAtom(.AVar(a_v))]), None),
+    .SLet(
+      Some(s_off),
+      .RRead({ root: a_v, projs: [.PRange(L.Atom.usize_lit(1u64), .AVar(len_a), true)] }),
+      None,
+    ),
+    .SLet(
+      Some(s_full),
+      .RRead({ root: a_v, projs: [.PRange(L.Atom.usize_lit(0u64), .AVar(len_a), true)] }),
+      None,
+    ),
+  ]
+  let f: L.Function = {
+    name: b"slice_off".to_vec(),
+    params: [{ v: a_v, mode: .MMut }, { v: b_v, mode: .MMut }, { v: n_v, mode: .MRead }],
+    ret: .TyUnit,
+    vars,
+    labels: Vec.new(),
+    body: { stmts: setup_stmts, term: .TRet(.ALit(.LitUnit)) },
+  }
+  let alias = M.compute_alias_roots(f, Vec.new())
+  let l_latch1: L.LabelId = Id.of(0)
+  let l_latch2: L.LabelId = Id.of(1)
+  let lp1: M.LfLoop = {
+    loop_lbl: Id.of(2),
+    exit_lbl: Id.of(3),
+    iv_var: iv1_v,
+    iv_cur: ic1_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n_v),
+    latch_lbl: l_latch1,
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [.SStore({ root: a_v, projs: [.PIndex(.AVar(ic1_v), true)] }, .AVar(ic1_v), None)],
+      term: .TJump(l_latch1, Vec.new()),
+    },
+    iv_init_idx: 0usize,
+    exit_join_idx: 0usize,
+    latch_stmt_idx: 0usize,
+  }
+  let lp2_off: M.LfLoop = {
+    loop_lbl: Id.of(4),
+    exit_lbl: Id.of(5),
+    iv_var: iv2_v,
+    iv_cur: ic2_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n_v),
+    latch_lbl: l_latch2,
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [
+        .SLet(Some(tmp_v), .RRead({ root: s_off, projs: [.PIndex(.AVar(ic2_v), true)] }), None),
+        .SStore({ root: b_v, projs: [.PIndex(.AVar(ic2_v), true)] }, .AVar(tmp_v), None),
+      ],
+      term: .TJump(l_latch2, Vec.new()),
+    },
+    iv_init_idx: 0usize,
+    exit_join_idx: 1usize,
+    latch_stmt_idx: 0usize,
+  }
+  let lp2_full: M.LfLoop = {
+    loop_lbl: Id.of(4),
+    exit_lbl: Id.of(5),
+    iv_var: iv2_v,
+    iv_cur: ic2_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n_v),
+    latch_lbl: l_latch2,
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [
+        .SLet(Some(tmp_v), .RRead({ root: s_full, projs: [.PIndex(.AVar(ic2_v), true)] }), None),
+        .SStore({ root: b_v, projs: [.PIndex(.AVar(ic2_v), true)] }, .AVar(tmp_v), None),
+      ],
+      term: .TJump(l_latch2, Vec.new()),
+    },
+    iv_init_idx: 0usize,
+    exit_join_idx: 1usize,
+    latch_stmt_idx: 0usize,
+  }
+  let empty_blk: L.Block = { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) }
+  let plan_off = check_pair_fusion_legal(
+    Vec.new(),
+    lp1,
+    lp2_off,
+    empty_blk.clone(),
+    empty_blk.clone(),
+    f.vars,
+    alias,
+    Vec.new(),
+    Vec.new(),
+    false,
+  )
+  assert_eq(plan_off is None, true)
+  let acc1 = LfAccess.analyze(lp1, f.vars, alias, Vec.new())
+  let acc2_off = LfAccess.analyze(lp2_off, f.vars, alias, Vec.new())
+  let acc2_full = LfAccess.analyze(lp2_full, f.vars, alias, Vec.new())
+  let (ok_off, _, _) = check_all_containers(acc1, acc2_off)
+  let (ok_full, shared_full, _) = check_all_containers(acc1, acc2_full)
+  assert_eq(ok_off, false)
+  assert_eq(ok_full, true)
+  assert_eq(shared_full, true)
+}
+
+test "AfBlock preserves 2D base and offset and rejects A[i*W+j] vs A[(i+1)*W+j]" {
+  let iv: L.VarId = Id.of(0)
+  let ij: L.VarId = Id.of(1)
+  let b1: L.VarId = Id.of(2)
+  let b2: L.VarId = Id.of(3)
+  let t_iw: L.VarId = Id.of(4)
+  let idx_0: L.VarId = Id.of(5)
+  let t_ip1: L.VarId = Id.of(6)
+  let t_ip1w: L.VarId = Id.of(7)
+  let idx_p1w: L.VarId = Id.of(8)
+  let idx_p1: L.VarId = Id.of(9)
+  let idx_b1: L.VarId = Id.of(10)
+  let idx_b2: L.VarId = Id.of(11)
+  var scan = AffineTracker.new(12usize)
+  scan.mark_local(iv)
+  scan.mark_local(ij)
+  scan.mark_local(t_iw)
+  scan.track_rhs(
+    t_iw,
+    U.lin_mk_bin(.OpMulWrap, .AVar(iv), L.Atom.usize_lit(16u64)),
+    iv,
+    16u64,
+    Some(ij),
+  )
+  scan.mark_local(idx_0)
+  scan.track_rhs(idx_0, U.lin_mk_bin(.OpAddWrap, .AVar(t_iw), .AVar(ij)), iv, 16u64, Some(ij))
+  scan.mark_local(t_ip1)
+  scan.track_rhs(
+    t_ip1,
+    U.lin_mk_bin(.OpAddWrap, .AVar(iv), L.Atom.usize_lit(1u64)),
+    iv,
+    16u64,
+    Some(ij),
+  )
+  scan.mark_local(t_ip1w)
+  scan.track_rhs(
+    t_ip1w,
+    U.lin_mk_bin(.OpMulWrap, .AVar(t_ip1), L.Atom.usize_lit(16u64)),
+    iv,
+    16u64,
+    Some(ij),
+  )
+  scan.mark_local(idx_p1w)
+  scan.track_rhs(idx_p1w, U.lin_mk_bin(.OpAddWrap, .AVar(t_ip1w), .AVar(ij)), iv, 16u64, Some(ij))
+  scan.mark_local(idx_p1)
+  scan.track_rhs(
+    idx_p1,
+    U.lin_mk_bin(.OpAddWrap, .AVar(idx_0), L.Atom.usize_lit(1u64)),
+    iv,
+    16u64,
+    Some(ij),
+  )
+  scan.mark_local(idx_b1)
+  scan.track_rhs(idx_b1, U.lin_mk_bin(.OpAddWrap, .AVar(b1), .AVar(idx_0)), iv, 16u64, Some(ij))
+  scan.mark_local(idx_b2)
+  scan.track_rhs(idx_b2, U.lin_mk_bin(.OpAddWrap, .AVar(b2), .AVar(idx_0)), iv, 16u64, Some(ij))
+  let af0 = scan.lookup(.AVar(idx_0), iv)
+  let af_p1w = scan.lookup(.AVar(idx_p1w), iv)
+  let af_p1 = scan.lookup(.AVar(idx_p1), iv)
+  let af_b1 = scan.lookup(.AVar(idx_b1), iv)
+  let af_b2 = scan.lookup(.AVar(idx_b2), iv)
+  assert_eq(af0.kind, .AfBlock)
+  assert_eq(af0.offset, 0i64)
+  assert_eq(af_p1w.kind, .AfBlock)
+  assert_eq(af_p1w.offset, 16i64)
+  assert_eq(af_p1.kind, .AfBlock)
+  assert_eq(af_p1.offset, 1i64)
+  assert_eq(affine_pair_fusion_safe(af0, af0), true)
+  assert_eq(affine_pair_fusion_safe(af0, af_p1w), false)
+  assert_eq(affine_pair_fusion_safe(af0, af_p1), false)
+  assert_eq(affine_pair_fusion_safe(af_b1, af_b1), true)
+  assert_eq(affine_pair_fusion_safe(af_b1, af_b2), false)
+  assert_eq(affine_pair_fusion_safe(af_b1, af0), false)
+  let cr = M.ContainerRef.of_var(Id.of(0))
+  var ca = ContainerAccess.empty(cr)
+  ca.add_access(cr, true, af_b1)
+  var sc_w: Vec<u8> = Vec.filled(12usize, 0u8)
+  sc_w[2usize] = 1u8
+  ca.finalize_bases(sc_w)
+  assert_eq(ca.has_unknown_write, true)
+}
+
+test "dependence scan rejects fusion when consumer reads unresolved slice-wrapper struct" {
+  let v_v: L.VarId = Id.of(0)
+  let out_v: L.VarId = Id.of(1)
+  let n_v: L.VarId = Id.of(2)
+  let len_v: L.VarId = Id.of(3)
+  let sl_v: L.VarId = Id.of(4)
+  let wrap_v: L.VarId = Id.of(5)
+  let iv1_v: L.VarId = Id.of(6)
+  let ic1_v: L.VarId = Id.of(7)
+  let iv2_v: L.VarId = Id.of(8)
+  let ic2_v: L.VarId = Id.of(9)
+  let tmp_v: L.VarId = Id.of(10)
+  let vec_u = L.Ty.TyVec(.TyInt(.TUsize))
+  let sl_u = L.Ty.TySlice(.TyInt(.TUsize))
+  let vars: IndexVec<L.VarTag, L.VarDecl> = {
+    elems: [
+      { name: b"v".to_vec(), ty: vec_u.clone() },
+      { name: b"out".to_vec(), ty: vec_u },
+      { name: b"n".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"len".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"sl".to_vec(), ty: sl_u },
+      { name: b"wrap".to_vec(), ty: .TyNamed(Id.of(0)) },
+      { name: b"iv1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"tmp".to_vec(), ty: .TyInt(.TUsize) },
+    ],
+  }
+  let setup: Vec<L.Stmt> = [
+    .SLet(Some(len_v), .RPrim(.OpLen, [.OAtom(.AVar(v_v))]), None),
+    .SLet(
+      Some(sl_v),
+      .RRead({ root: v_v, projs: [.PRange(L.Atom.usize_lit(0u64), .AVar(len_v), true)] }),
+      None,
+    ),
+    .SLet(Some(wrap_v), .RStruct(Id.of(0), [.AVar(sl_v)]), None),
+  ]
+  let f: L.Function = {
+    name: b"wrap_dep".to_vec(),
+    params: [{ v: v_v, mode: .MMut }, { v: out_v, mode: .MMut }, { v: n_v, mode: .MRead }],
+    ret: .TyUnit,
+    vars,
+    labels: Vec.new(),
+    body: { stmts: setup, term: .TRet(.ALit(.LitUnit)) },
+  }
+  let alias = M.compute_alias_roots(f, Vec.new())
+  assert_eq(alias.resolve_var(wrap_v), None)
+  let lp1: M.LfLoop = {
+    loop_lbl: Id.of(2),
+    exit_lbl: Id.of(3),
+    iv_var: iv1_v,
+    iv_cur: ic1_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n_v),
+    latch_lbl: Id.of(0),
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [.SStore({ root: v_v, projs: [.PIndex(.AVar(ic1_v), true)] }, .AVar(ic1_v), None)],
+      term: .TJump(Id.of(0), Vec.new()),
+    },
+    iv_init_idx: 0usize,
+    exit_join_idx: 0usize,
+    latch_stmt_idx: 0usize,
+  }
+  let lp2: M.LfLoop = {
+    loop_lbl: Id.of(4),
+    exit_lbl: Id.of(5),
+    iv_var: iv2_v,
+    iv_cur: ic2_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n_v),
+    latch_lbl: Id.of(1),
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [
+        .SLet(
+          Some(tmp_v),
+          .RRead({ root: wrap_v, projs: [.PField(0u32), .PIndex(.AVar(ic2_v), true)] }),
+          None,
+        ),
+        .SStore({ root: out_v, projs: [.PIndex(.AVar(ic2_v), true)] }, .AVar(tmp_v), None),
+      ],
+      term: .TJump(Id.of(1), Vec.new()),
+    },
+    iv_init_idx: 0usize,
+    exit_join_idx: 1usize,
+    latch_stmt_idx: 0usize,
+  }
+  let acc1 = LfAccess.analyze(lp1, f.vars, alias, Vec.new())
+  let acc2 = LfAccess.analyze(lp2, f.vars, alias, Vec.new())
+  assert_eq(acc2.has_unknown_container_read, true)
+  let (ok, _, _) = check_all_containers(acc1, acc2)
+  assert_eq(ok, false)
+}
+
+test "VPlan guard prevents fusing SIMD loop with call/branchy hazard loop" {
+  let simd_p = VecProfile {
+    is_simd_eligible: true,
+    stream_count: 2usize,
+    min_elem_bytes: 8u16,
+    max_elem_bytes: 8u16,
+    ..
+  }
+  let call_p = VecProfile {
+    has_simd_hazard: true,
+    has_call_or_ext: true,
+    stream_count: 1usize,
+    min_elem_bytes: 8u16,
+    max_elem_bytes: 8u16,
+    ..
+  }
+  let push_p = VecProfile {
+    has_simd_hazard: true,
+    has_push: true,
+    stream_count: 1usize,
+    min_elem_bytes: 8u16,
+    max_elem_bytes: 8u16,
+    ..
+  }
+  assert_eq(vec_profiles_compatible(simd_p, call_p, 1usize, true, false), false)
+  assert_eq(vec_profiles_compatible(call_p, simd_p, 1usize, true, false), false)
+  assert_eq(vec_profiles_compatible(simd_p, simd_p, 1usize, true, false), true)
+  assert_eq(vec_profiles_compatible(push_p, simd_p, 1usize, true, true), true)
+  assert_eq(vec_profiles_compatible(push_p, simd_p, 1usize, true, false), false)
+}
+
+test "confounder: VPlan VrCountIf width guard and mismatched independent SIMD width guard" {
+  let count_u8 = VecProfile {
+    is_simd_eligible: true,
+    has_count_if: true,
+    branch_count: 1usize,
+    stream_count: 1usize,
+    min_elem_bytes: 1u16,
+    max_elem_bytes: 1u16,
+    ..
+  }
+  let sum_u64 = VecProfile {
+    is_simd_eligible: true,
+    stream_count: 1usize,
+    min_elem_bytes: 1u16,
+    max_elem_bytes: 8u16,
+    ..
+  }
+  let map_f64 = VecProfile {
+    is_simd_eligible: true,
+    stream_count: 2usize,
+    min_elem_bytes: 8u16,
+    max_elem_bytes: 8u16,
+    ..
+  }
+  let map_f32 = VecProfile {
+    is_simd_eligible: true,
+    stream_count: 2usize,
+    min_elem_bytes: 4u16,
+    max_elem_bytes: 4u16,
+    ..
+  }
+  assert_eq(vec_profiles_compatible(count_u8, sum_u64, 1usize, true, false), false)
+  assert_eq(vec_profiles_compatible(map_f64, map_f32, 1usize, false, false), false)
+  assert_eq(vec_profiles_compatible(map_f64, map_f32, 1usize, true, false), true)
+  assert_eq(vec_profiles_compatible(count_u8, map_f64, 2usize, true, false), false)
+}
+
+test "inline_at_latch_jump splices straight-line bodies in order" {
+  let l_latch: L.LabelId = Id.of(1)
+  let v0: L.VarId = Id.of(0)
+  let v1: L.VarId = Id.of(1)
+  var s1: Vec<L.Stmt> = Vec.new()
+  s1.push(.SLet(Some(v0), .RLit(.LitUnit), None))
+  let b1: L.Block = { stmts: s1, term: .TJump(l_latch, Vec.new()) }
+  var s2: Vec<L.Stmt> = Vec.new()
+  s2.push(.SLet(Some(v1), .RLit(.LitUnit), None))
+  let b2: L.Block = { stmts: s2, term: .TJump(l_latch, Vec.new()) }
+  let merged = inline_at_latch_jump(b1, l_latch, b2)
+  assert_eq(merged.stmts.len, 2usize)
+}
+
+test "whole-aggregate store and read conflict with partner field-container accesses in both directions" {
+  let s_v: L.VarId = Id.of(0)
+  let fresh_s: L.VarId = Id.of(1)
+  let out_v: L.VarId = Id.of(2)
+  let out_s: L.VarId = Id.of(3)
+  let n_v: L.VarId = Id.of(4)
+  let iv1_v: L.VarId = Id.of(5)
+  let ic1_v: L.VarId = Id.of(6)
+  let iv2_v: L.VarId = Id.of(7)
+  let ic2_v: L.VarId = Id.of(8)
+  let tmp_v: L.VarId = Id.of(9)
+  let snap_v: L.VarId = Id.of(10)
+  let st_ty = L.Ty.TyNamed(Id.of(0))
+  let vars: IndexVec<L.VarTag, L.VarDecl> = {
+    elems: [
+      { name: b"s".to_vec(), ty: st_ty.clone() },
+      { name: b"fresh_s".to_vec(), ty: st_ty.clone() },
+      { name: b"out".to_vec(), ty: .TyVec(.TyInt(.TUsize)) },
+      { name: b"out_s".to_vec(), ty: .TyVec(st_ty.clone()) },
+      { name: b"n".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"tmp".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"snap".to_vec(), ty: st_ty },
+    ],
+  }
+  let lp_whole_w: M.LfLoop = {
+    loop_lbl: Id.of(2),
+    exit_lbl: Id.of(3),
+    iv_var: iv1_v,
+    iv_cur: ic1_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n_v),
+    latch_lbl: Id.of(0),
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [.SStore({ root: s_v, projs: Vec.new() }, .AVar(fresh_s), None)],
+      term: .TJump(Id.of(0), Vec.new()),
+    },
+    iv_init_idx: 0usize,
+    exit_join_idx: 0usize,
+    latch_stmt_idx: 0usize,
+  }
+  let lp_field_r: M.LfLoop = {
+    loop_lbl: Id.of(4),
+    exit_lbl: Id.of(5),
+    iv_var: iv2_v,
+    iv_cur: ic2_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n_v),
+    latch_lbl: Id.of(1),
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [
+        .SLet(
+          Some(tmp_v),
+          .RRead({ root: s_v, projs: [.PField(0u32), .PIndex(.AVar(ic2_v), true)] }),
+          None,
+        ),
+        .SStore({ root: out_v, projs: [.PIndex(.AVar(ic2_v), true)] }, .AVar(tmp_v), None),
+      ],
+      term: .TJump(Id.of(1), Vec.new()),
+    },
+    iv_init_idx: 0usize,
+    exit_join_idx: 1usize,
+    latch_stmt_idx: 0usize,
+  }
+  let f_dir_a: L.Function = {
+    name: b"dir_a".to_vec(),
+    params: [
+      { v: s_v, mode: .MMut },
+      { v: fresh_s, mode: .MRead },
+      { v: out_v, mode: .MMut },
+      { v: n_v, mode: .MRead },
+    ],
+    ret: .TyUnit,
+    vars: { elems: vars.elems.clone() },
+    labels: Vec.new(),
+    body: {
+      stmts: [.SStore({ root: s_v, projs: Vec.new() }, .AVar(fresh_s), None)],
+      term: .TRet(.ALit(.LitUnit)),
+    },
+  }
+  let alias_a = M.compute_alias_roots(f_dir_a, Vec.new())
+  let acc_ww_real = LfAccess.analyze(lp_whole_w, vars, alias_a, Vec.new())
+  assert_eq(acc_ww_real.unsafe_eff, true)
+  let f_resolved: L.Function = {
+    name: b"dir_b".to_vec(),
+    params: [
+      { v: s_v, mode: .MMut },
+      { v: fresh_s, mode: .MRead },
+      { v: out_v, mode: .MMut },
+      { v: out_s, mode: .MMut },
+      { v: n_v, mode: .MRead },
+    ],
+    ret: .TyUnit,
+    vars: { elems: vars.elems.clone() },
+    labels: Vec.new(),
+    body: { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) },
+  }
+  let alias_res = M.compute_alias_roots(f_resolved, Vec.new())
+  let acc_ww_res = LfAccess.analyze(lp_whole_w, vars, alias_res, Vec.new())
+  let acc_fr_res = LfAccess.analyze(lp_field_r, vars, alias_res, Vec.new())
+  let (ok_dir_a, _, _) = check_all_containers(acc_ww_res, acc_fr_res)
+  assert_eq(ok_dir_a, false)
+  let lp_field_w: M.LfLoop = {
+    loop_lbl: Id.of(2),
+    exit_lbl: Id.of(3),
+    iv_var: iv1_v,
+    iv_cur: ic1_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n_v),
+    latch_lbl: Id.of(0),
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [
+        .SStore(
+          { root: s_v, projs: [.PField(0u32), .PIndex(.AVar(ic1_v), true)] },
+          .AVar(ic1_v),
+          None,
+        ),
+      ],
+      term: .TJump(Id.of(0), Vec.new()),
+    },
+    iv_init_idx: 0usize,
+    exit_join_idx: 0usize,
+    latch_stmt_idx: 0usize,
+  }
+  let lp_whole_r: M.LfLoop = {
+    loop_lbl: Id.of(4),
+    exit_lbl: Id.of(5),
+    iv_var: iv2_v,
+    iv_cur: ic2_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n_v),
+    latch_lbl: Id.of(1),
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [.SLet(Some(snap_v), .RRead({ root: s_v, projs: Vec.new() }), None)],
+      term: .TJump(Id.of(1), Vec.new()),
+    },
+    iv_init_idx: 0usize,
+    exit_join_idx: 1usize,
+    latch_stmt_idx: 0usize,
+  }
+  let lp_atom_r: M.LfLoop = {
+    loop_lbl: Id.of(4),
+    exit_lbl: Id.of(5),
+    iv_var: iv2_v,
+    iv_cur: ic2_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n_v),
+    latch_lbl: Id.of(1),
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [.SStore({ root: out_s, projs: [.PIndex(.AVar(ic2_v), true)] }, .AVar(s_v), None)],
+      term: .TJump(Id.of(1), Vec.new()),
+    },
+    iv_init_idx: 0usize,
+    exit_join_idx: 1usize,
+    latch_stmt_idx: 0usize,
+  }
+  let acc_fw = LfAccess.analyze(lp_field_w, vars, alias_res, Vec.new())
+  let acc_wr = LfAccess.analyze(lp_whole_r, vars, alias_res, Vec.new())
+  let acc_ar = LfAccess.analyze(lp_atom_r, vars, alias_res, Vec.new())
+  let (ok_dir_b1, _, _) = check_all_containers(acc_fw, acc_wr)
+  let (ok_dir_b2, _, _) = check_all_containers(acc_fw, acc_ar)
+  assert_eq(ok_dir_b1, false)
+  assert_eq(ok_dir_b2, false)
+  assert_eq(
+    inter_read_hoistable(
+      { root: s_v, projs: Vec.new() },
+      Some(snap_v),
+      acc_fw,
+      vars,
+      alias_res,
+      true,
+    ),
+    false,
+  )
+}
+
+test "check_pair_fusion_legal marks every hoisted push-vec OpLen for trip-count rewrite" {
+  let xs_v: L.VarId = Id.of(0)
+  let pv_v: L.VarId = Id.of(1)
+  let n_v: L.VarId = Id.of(2)
+  let n1_v: L.VarId = Id.of(3)
+  let n2_v: L.VarId = Id.of(4)
+  let iv1_v: L.VarId = Id.of(5)
+  let ic1_v: L.VarId = Id.of(6)
+  let iv2_v: L.VarId = Id.of(7)
+  let ic2_v: L.VarId = Id.of(8)
+  let x1_v: L.VarId = Id.of(9)
+  let y2_v: L.VarId = Id.of(10)
+  let sum_v: L.VarId = Id.of(11)
+  let s_r: L.VarId = Id.of(12)
+  let s_n: L.VarId = Id.of(13)
+  let vars: IndexVec<L.VarTag, L.VarDecl> = {
+    elems: [
+      { name: b"xs".to_vec(), ty: .TySlice(.TyInt(.TUsize)) },
+      { name: b"pv".to_vec(), ty: .TyVec(.TyInt(.TUsize)) },
+      { name: b"n".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"n1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"n2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"x1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"y2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"sum".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"s_r".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"s_n".to_vec(), ty: .TyInt(.TUsize) },
+    ],
+  }
+  let cur_stmts: Vec<L.Stmt> = [.SVar(pv_v, .RPrim(.OpVecNew, Vec.new()), None)]
+  let f: L.Function = {
+    name: b"dup_push_len".to_vec(),
+    params: [{ v: xs_v, mode: .MRead }, { v: n_v, mode: .MRead }],
+    ret: .TyInt(.TUsize),
+    vars: { elems: vars.elems.clone() },
+    labels: Vec.new(),
+    body: { stmts: cur_stmts.clone(), term: .TRet(.AVar(n_v)) },
+  }
+  let alias = M.compute_alias_roots(f, Vec.new())
+  let lp1: M.LfLoop = {
+    loop_lbl: Id.of(2),
+    exit_lbl: Id.of(3),
+    iv_var: iv1_v,
+    iv_cur: ic1_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n_v),
+    latch_lbl: Id.of(0),
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [
+        .SLet(Some(x1_v), .RRead({ root: xs_v, projs: [.PIndex(.AVar(ic1_v), true)] }), None),
+        .SLet(
+          None,
+          .RPrim(.OpVecPush, [.OMut({ root: pv_v, projs: Vec.new() }), .OAtom(.AVar(x1_v))]),
+          None,
+        ),
+      ],
+      term: .TJump(Id.of(0), Vec.new()),
+    },
+    iv_init_idx: 0usize,
+    exit_join_idx: 0usize,
+    latch_stmt_idx: 0usize,
+  }
+  let lp2: M.LfLoop = {
+    loop_lbl: Id.of(4),
+    exit_lbl: Id.of(5),
+    iv_var: iv2_v,
+    iv_cur: ic2_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n2_v),
+    latch_lbl: Id.of(1),
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [
+        .SLet(Some(s_r), .RRead({ root: sum_v, projs: Vec.new() }), None),
+        .SLet(Some(y2_v), .RRead({ root: pv_v, projs: [.PIndex(.AVar(ic2_v), true)] }), None),
+        .SLet(Some(s_n), U.lin_mk_bin(.OpAddWrap, .AVar(s_r), .AVar(y2_v)), None),
+        .SStore({ root: sum_v, projs: Vec.new() }, .AVar(s_n), None),
+      ],
+      term: .TJump(Id.of(1), Vec.new()),
+    },
+    iv_init_idx: 2usize,
+    exit_join_idx: 3usize,
+    latch_stmt_idx: 0usize,
+  }
+  let exit1_blk: L.Block = {
+    stmts: [
+      .SLet(Some(n1_v), .RPrim(.OpLen, [.OAtom(.AVar(pv_v))]), None),
+      .SLet(Some(n2_v), .RPrim(.OpLen, [.OAtom(.AVar(pv_v))]), None),
+      .SVar(iv2_v, L.Atom.usize_lit(0u64) |> U.atom_to_rhs, None),
+      .SJoin(Id.of(5), Vec.new(), { stmts: Vec.new(), term: .TRet(.AVar(n1_v)) }),
+    ],
+    term: .TJump(Id.of(4), Vec.new()),
+  }
+  let exit2_blk: L.Block = { stmts: Vec.new(), term: .TRet(.AVar(n1_v)) }
+  let plan_opt = check_pair_fusion_legal(
+    cur_stmts,
+    lp1,
+    lp2,
+    exit1_blk,
+    exit2_blk,
+    vars,
+    alias,
+    Vec.new(),
+    Vec.new(),
+    true,
+  )
+  assert_eq(plan_opt is Some(_), true)
+  if let Some(plan) = plan_opt {
+    assert_eq(plan.hoist_mask[0], 3u8)
+    assert_eq(plan.hoist_mask[1], 3u8)
+  }
+}
+
+test "pair fusion rejects two loops pushing the same Vec and loop-2 push aliasing loop-1" {
+  let v_v: L.VarId = Id.of(0)
+  let a_v: L.VarId = Id.of(1)
+  let b_v: L.VarId = Id.of(2)
+  let out_v: L.VarId = Id.of(3)
+  let n_v: L.VarId = Id.of(4)
+  let iv1_v: L.VarId = Id.of(5)
+  let ic1_v: L.VarId = Id.of(6)
+  let iv2_v: L.VarId = Id.of(7)
+  let ic2_v: L.VarId = Id.of(8)
+  let t1_v: L.VarId = Id.of(9)
+  let t2_v: L.VarId = Id.of(10)
+  let vec_u = L.Ty.TyVec(.TyInt(.TUsize))
+  let vars: IndexVec<L.VarTag, L.VarDecl> = {
+    elems: [
+      { name: b"v".to_vec(), ty: vec_u.clone() },
+      { name: b"a".to_vec(), ty: vec_u.clone() },
+      { name: b"b".to_vec(), ty: vec_u.clone() },
+      { name: b"out".to_vec(), ty: vec_u },
+      { name: b"n".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"t1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"t2".to_vec(), ty: .TyInt(.TUsize) },
+    ],
+  }
+  let cur_stmts: Vec<L.Stmt> = [.SVar(v_v, .RPrim(.OpVecNew, Vec.new()), None)]
+  let f: L.Function = {
+    name: b"push_same_vec".to_vec(),
+    params: [
+      { v: a_v, mode: .MRead },
+      { v: b_v, mode: .MRead },
+      { v: out_v, mode: .MMut },
+      { v: n_v, mode: .MRead },
+    ],
+    ret: .TyUnit,
+    vars: { elems: vars.elems.clone() },
+    labels: Vec.new(),
+    body: { stmts: cur_stmts.clone(), term: .TRet(.ALit(.LitUnit)) },
+  }
+  let alias = M.compute_alias_roots(f, Vec.new())
+  let mk_lp = (iv: L.VarId, ic: L.VarId, latch: L.LabelId, stmts: Vec<L.Stmt>, ej: usize) => {
+    M.LfLoop {
+      loop_lbl: Id.of(2),
+      exit_lbl: Id.of(3),
+      iv_var: iv,
+      iv_cur: ic,
+      lo_atom: L.Atom.usize_lit(0u64),
+      hi_atom: .AVar(n_v),
+      latch_lbl: latch,
+      body_lbl_opt: None,
+      body_blk: { stmts, term: .TJump(latch, Vec.new()) },
+      iv_init_idx: 0usize,
+      exit_join_idx: ej,
+      latch_stmt_idx: 0usize,
+    }
+  }
+  let lp1_push = mk_lp(
+    iv1_v,
+    ic1_v,
+    Id.of(0),
+    [
+      .SLet(Some(t1_v), .RRead({ root: a_v, projs: [.PIndex(.AVar(ic1_v), true)] }), None),
+      .SLet(
+        None,
+        .RPrim(.OpVecPush, [.OMut({ root: v_v, projs: Vec.new() }), .OAtom(.AVar(t1_v))]),
+        None,
+      ),
+    ],
+    0usize,
+  )
+  let lp2_push = mk_lp(
+    iv2_v,
+    ic2_v,
+    Id.of(1),
+    [
+      .SLet(Some(t2_v), .RRead({ root: b_v, projs: [.PIndex(.AVar(ic2_v), true)] }), None),
+      .SLet(
+        None,
+        .RPrim(.OpVecPush, [.OMut({ root: v_v, projs: Vec.new() }), .OAtom(.AVar(t2_v))]),
+        None,
+      ),
+    ],
+    1usize,
+  )
+  let lp1_read = mk_lp(
+    iv1_v,
+    ic1_v,
+    Id.of(0),
+    [
+      .SLet(Some(t1_v), .RRead({ root: v_v, projs: [.PIndex(.AVar(ic1_v), true)] }), None),
+      .SStore({ root: out_v, projs: [.PIndex(.AVar(ic1_v), true)] }, .AVar(t1_v), None),
+    ],
+    0usize,
+  )
+  let lp2_store = mk_lp(
+    iv2_v,
+    ic2_v,
+    Id.of(1),
+    [
+      .SLet(Some(t2_v), .RRead({ root: b_v, projs: [.PIndex(.AVar(ic2_v), true)] }), None),
+      .SStore({ root: v_v, projs: [.PIndex(.AVar(ic2_v), true)] }, .AVar(t2_v), None),
+    ],
+    1usize,
+  )
+  let lp2_read = mk_lp(
+    iv2_v,
+    ic2_v,
+    Id.of(1),
+    [
+      .SLet(Some(t2_v), .RRead({ root: v_v, projs: [.PIndex(.AVar(ic2_v), true)] }), None),
+      .SStore({ root: out_v, projs: [.PIndex(.AVar(ic2_v), true)] }, .AVar(t2_v), None),
+    ],
+    1usize,
+  )
+  let empty_blk: L.Block = { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) }
+  let plan_both_push = check_pair_fusion_legal(
+    cur_stmts,
+    lp1_push,
+    lp2_push,
+    empty_blk.clone(),
+    empty_blk.clone(),
+    vars,
+    alias,
+    Vec.new(),
+    Vec.new(),
+    false,
+  )
+  assert_eq(plan_both_push is None, true)
+  let acc1_push = LfAccess.analyze(lp1_push, vars, alias, Vec.new())
+  let acc2_push = LfAccess.analyze(lp2_push, vars, alias, Vec.new())
+  let acc1_read = LfAccess.analyze(lp1_read, vars, alias, Vec.new())
+  let acc2_store = LfAccess.analyze(lp2_store, vars, alias, Vec.new())
+  let acc2_read = LfAccess.analyze(lp2_read, vars, alias, Vec.new())
+  let (ok_pp, _, _) = check_all_containers(acc1_push, acc2_push)
+  let (ok_rp, _, _) = check_all_containers(acc1_read, acc2_push)
+  let (ok_ps, _, _) = check_all_containers(acc1_push, acc2_store)
+  let (ok_pr, shared_pr, _) = check_all_containers(acc1_push, acc2_read)
+  assert_eq(ok_pp, false)
+  assert_eq(ok_rp, false)
+  assert_eq(ok_ps, false)
+  assert_eq(ok_pr, true)
+  assert_eq(shared_pr, true)
+}
+
+test "pair fusion rejects inter-loop scalar assignment overwriting loop bounds" {
+  let a_v: L.VarId = Id.of(0)
+  let b_v: L.VarId = Id.of(1)
+  let x_v: L.VarId = Id.of(2)
+  let n_v: L.VarId = Id.of(3)
+  let m_v: L.VarId = Id.of(4)
+  let lo_v: L.VarId = Id.of(5)
+  let k_v: L.VarId = Id.of(6)
+  let h1_v: L.VarId = Id.of(7)
+  let h2_v: L.VarId = Id.of(8)
+  let iv1_v: L.VarId = Id.of(9)
+  let ic1_v: L.VarId = Id.of(10)
+  let iv2_v: L.VarId = Id.of(11)
+  let ic2_v: L.VarId = Id.of(12)
+  let t1_v: L.VarId = Id.of(13)
+  let t2_v: L.VarId = Id.of(14)
+  let vec_u = L.Ty.TyVec(.TyInt(.TUsize))
+  let vars: IndexVec<L.VarTag, L.VarDecl> = {
+    elems: [
+      { name: b"a".to_vec(), ty: vec_u.clone() },
+      { name: b"b".to_vec(), ty: vec_u.clone() },
+      { name: b"x".to_vec(), ty: vec_u },
+      { name: b"n".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"m".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"lo".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"k".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"h1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"h2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"t1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"t2".to_vec(), ty: .TyInt(.TUsize) },
+    ],
+  }
+  let f: L.Function = {
+    name: b"bound_clobber".to_vec(),
+    params: [
+      { v: a_v, mode: .MMut },
+      { v: b_v, mode: .MMut },
+      { v: x_v, mode: .MRead },
+      { v: n_v, mode: .MRead },
+      { v: m_v, mode: .MRead },
+      { v: lo_v, mode: .MRead },
+      { v: k_v, mode: .MRead },
+    ],
+    ret: .TyUnit,
+    vars: { elems: vars.elems.clone() },
+    labels: Vec.new(),
+    body: { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) },
+  }
+  let alias = M.compute_alias_roots(f, Vec.new())
+  let mk_lp1 = (lo_a: L.Atom, hi_a: L.Atom) => {
+    M.LfLoop {
+      loop_lbl: Id.of(2),
+      exit_lbl: Id.of(3),
+      iv_var: iv1_v,
+      iv_cur: ic1_v,
+      lo_atom: lo_a,
+      hi_atom: hi_a,
+      latch_lbl: Id.of(0),
+      body_lbl_opt: None,
+      body_blk: {
+        stmts: [
+          .SLet(Some(t1_v), .RRead({ root: x_v, projs: [.PIndex(.AVar(ic1_v), true)] }), None),
+          .SStore({ root: a_v, projs: [.PIndex(.AVar(ic1_v), true)] }, .AVar(t1_v), None),
+        ],
+        term: .TJump(Id.of(0), Vec.new()),
+      },
+      iv_init_idx: 0usize,
+      exit_join_idx: 0usize,
+      latch_stmt_idx: 0usize,
+    }
+  }
+  let mk_lp2 = (lo_a: L.Atom, hi_a: L.Atom, init_i: usize, exit_i: usize) => {
+    M.LfLoop {
+      loop_lbl: Id.of(4),
+      exit_lbl: Id.of(5),
+      iv_var: iv2_v,
+      iv_cur: ic2_v,
+      lo_atom: lo_a,
+      hi_atom: hi_a,
+      latch_lbl: Id.of(1),
+      body_lbl_opt: None,
+      body_blk: {
+        stmts: [
+          .SLet(Some(t2_v), .RRead({ root: a_v, projs: [.PIndex(.AVar(ic2_v), true)] }), None),
+          .SStore({ root: b_v, projs: [.PIndex(.AVar(ic2_v), true)] }, .AVar(t2_v), None),
+        ],
+        term: .TJump(Id.of(1), Vec.new()),
+      },
+      iv_init_idx: init_i,
+      exit_join_idx: exit_i,
+      latch_stmt_idx: 0usize,
+    }
+  }
+  let empty_blk: L.Block = { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) }
+  let exit_var_n: L.Block = {
+    stmts: [
+      .SVar(n_v, .RRead({ root: m_v, projs: Vec.new() }), None),
+      .SVar(iv2_v, L.Atom.usize_lit(0u64) |> U.atom_to_rhs, None),
+      .SJoin(Id.of(5), Vec.new(), empty_blk.clone()),
+    ],
+    term: .TJump(Id.of(4), Vec.new()),
+  }
+  let exit_let_n: L.Block = {
+    stmts: [
+      .SLet(Some(n_v), .RRead({ root: m_v, projs: Vec.new() }), None),
+      .SVar(iv2_v, L.Atom.usize_lit(0u64) |> U.atom_to_rhs, None),
+      .SJoin(Id.of(5), Vec.new(), empty_blk.clone()),
+    ],
+    term: .TJump(Id.of(4), Vec.new()),
+  }
+  let exit_var_lo: L.Block = {
+    stmts: [
+      .SVar(lo_v, .RRead({ root: m_v, projs: Vec.new() }), None),
+      .SVar(iv2_v, .RRead({ root: lo_v, projs: Vec.new() }), None),
+      .SJoin(Id.of(5), Vec.new(), empty_blk.clone()),
+    ],
+    term: .TJump(Id.of(4), Vec.new()),
+  }
+  let cur_alias_k: Vec<L.Stmt> = [.SLet(Some(h1_v), .RRead({ root: k_v, projs: Vec.new() }), None)]
+  let exit_alias_k: L.Block = {
+    stmts: [
+      .SVar(k_v, .RRead({ root: m_v, projs: Vec.new() }), None),
+      .SLet(Some(h2_v), .RRead({ root: k_v, projs: Vec.new() }), None),
+      .SVar(iv2_v, L.Atom.usize_lit(0u64) |> U.atom_to_rhs, None),
+      .SJoin(Id.of(5), Vec.new(), empty_blk.clone()),
+    ],
+    term: .TJump(Id.of(4), Vec.new()),
+  }
+  let lp1_n = mk_lp1(L.Atom.usize_lit(0u64), .AVar(n_v))
+  let lp2_n = mk_lp2(L.Atom.usize_lit(0u64), .AVar(n_v), 1usize, 2usize)
+  let p_var_n = check_pair_fusion_legal(
+    Vec.new(),
+    lp1_n,
+    lp2_n,
+    exit_var_n,
+    empty_blk.clone(),
+    vars,
+    alias,
+    Vec.new(),
+    Vec.new(),
+    false,
+  )
+  let p_let_n = check_pair_fusion_legal(
+    Vec.new(),
+    lp1_n,
+    lp2_n,
+    exit_let_n,
+    empty_blk.clone(),
+    vars,
+    alias,
+    Vec.new(),
+    Vec.new(),
+    false,
+  )
+  let p_var_lo = check_pair_fusion_legal(
+    Vec.new(),
+    mk_lp1(.AVar(lo_v), .AVar(n_v)),
+    mk_lp2(.AVar(lo_v), .AVar(n_v), 1usize, 2usize),
+    exit_var_lo,
+    empty_blk.clone(),
+    vars,
+    alias,
+    Vec.new(),
+    Vec.new(),
+    false,
+  )
+  let p_alias_k = check_pair_fusion_legal(
+    cur_alias_k,
+    mk_lp1(L.Atom.usize_lit(0u64), .AVar(h1_v)),
+    mk_lp2(L.Atom.usize_lit(0u64), .AVar(h2_v), 2usize, 3usize),
+    exit_alias_k,
+    empty_blk.clone(),
+    vars,
+    alias,
+    Vec.new(),
+    Vec.new(),
+    false,
+  )
+  let p_clean = check_pair_fusion_legal(
+    Vec.new(),
+    lp1_n,
+    mk_lp2(L.Atom.usize_lit(0u64), .AVar(n_v), 0usize, 1usize),
+    empty_blk.clone(),
+    empty_blk.clone(),
+    vars,
+    alias,
+    Vec.new(),
+    Vec.new(),
+    false,
+  )
+  assert_eq(p_var_n is None, true)
+  assert_eq(p_let_n is None, true)
+  assert_eq(p_var_lo is None, true)
+  assert_eq(p_alias_k is None, true)
+  assert_eq(p_clean is Some(_), true)
+}
+
+test "AffineTracker invalidates affine and mul_k on unrecognized RHS and mut operands" {
+  let iv: L.VarId = Id.of(0)
+  let ij: L.VarId = Id.of(1)
+  let p_v: L.VarId = Id.of(2)
+  let k_v: L.VarId = Id.of(3)
+  let idx_v: L.VarId = Id.of(4)
+  var scan = AffineTracker.new(6usize)
+  scan.mark_local(iv)
+  scan.mark_local(ij)
+  scan.mark_local(k_v)
+  scan.mark_local(idx_v)
+  let mul16_rhs = U.lin_mk_bin(.OpMulWrap, .AVar(iv), L.Atom.usize_lit(16u64))
+  let bad_rhss: Vec<L.Rhs> = [
+    .RRead({ root: p_v, projs: [.PIndex(.AVar(iv), true)] }),
+    U.lin_mk_bin(.OpDiv, .AVar(iv), L.Atom.usize_lit(2u64)),
+    U.lin_mk_bin(.OpRem, .AVar(iv), L.Atom.usize_lit(2u64)),
+    .RPrim(.OpNeg, [.OAtom(.AVar(iv))]),
+    U.lin_mk_bin(.OpShr, .AVar(iv), L.Atom.usize_lit(1u64)),
+    U.lin_mk_bin(.OpSub, L.Atom.usize_lit(0u64), .AVar(iv)),
+    .RCall(Id.of(0), [.ArgRead(.AVar(iv))]),
+  ]
+  for r in bad_rhss {
+    scan.track_rhs(k_v, mul16_rhs, iv, 16u64, Some(ij))
+    assert_eq(scan.lookup(.AVar(k_v), iv).kind, .AfAffine)
+    scan.track_rhs(k_v, r, iv, 16u64, Some(ij))
+    assert_eq(scan.lookup(.AVar(k_v), iv).kind, .AfUnknown)
+    scan.track_rhs(idx_v, U.lin_mk_bin(.OpAddWrap, .AVar(k_v), .AVar(ij)), iv, 16u64, Some(ij))
+    assert_eq(scan.lookup(.AVar(idx_v), iv).kind, .AfUnknown)
+  }
+  scan.track_rhs(k_v, mul16_rhs, iv, 16u64, Some(ij))
+  scan.invalidate_rhs_muts(
+    .RPrim(.OpReplace, [.OMut({ root: k_v, projs: Vec.new() }), .OAtom(.AVar(iv))]),
+  )
+  assert_eq(scan.lookup(.AVar(k_v), iv).kind, .AfUnknown)
+  scan.track_rhs(k_v, mul16_rhs, iv, 16u64, Some(ij))
+  scan.invalidate_rhs_muts(.RCall(Id.of(0), [.ArgMut({ root: k_v, projs: Vec.new() })]))
+  assert_eq(scan.lookup(.AVar(k_v), iv).kind, .AfUnknown)
+}
+
+test "pair fusion rejects stale affine index after unrecognized rebind, SVar mutation, SStore, and SJoin" {
+  let a_v: L.VarId = Id.of(0)
+  let b_v: L.VarId = Id.of(1)
+  let p_v: L.VarId = Id.of(2)
+  let n_v: L.VarId = Id.of(3)
+  let iv1_v: L.VarId = Id.of(4)
+  let ic1_v: L.VarId = Id.of(5)
+  let iv2_v: L.VarId = Id.of(6)
+  let ic2_v: L.VarId = Id.of(7)
+  let k_v: L.VarId = Id.of(8)
+  let t1_v: L.VarId = Id.of(9)
+  let t2_v: L.VarId = Id.of(10)
+  let vec_u = L.Ty.TyVec(.TyInt(.TUsize))
+  let vars: IndexVec<L.VarTag, L.VarDecl> = {
+    elems: [
+      { name: b"a".to_vec(), ty: vec_u.clone() },
+      { name: b"b".to_vec(), ty: vec_u.clone() },
+      { name: b"p".to_vec(), ty: vec_u },
+      { name: b"n".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"k".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"t1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"t2".to_vec(), ty: .TyInt(.TUsize) },
+    ],
+  }
+  let f: L.Function = {
+    name: b"stale_idx".to_vec(),
+    params: [
+      { v: a_v, mode: .MMut },
+      { v: b_v, mode: .MMut },
+      { v: p_v, mode: .MRead },
+      { v: n_v, mode: .MRead },
+    ],
+    ret: .TyUnit,
+    vars: { elems: vars.elems.clone() },
+    labels: Vec.new(),
+    body: { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) },
+  }
+  let alias = M.compute_alias_roots(f, Vec.new())
+  let l_latch1: L.LabelId = Id.of(0)
+  let l_latch2: L.LabelId = Id.of(1)
+  let mk_lp1 = (body_blk: L.Block) => {
+    M.LfLoop {
+      loop_lbl: Id.of(2),
+      exit_lbl: Id.of(3),
+      iv_var: iv1_v,
+      iv_cur: ic1_v,
+      lo_atom: L.Atom.usize_lit(0u64),
+      hi_atom: .AVar(n_v),
+      latch_lbl: l_latch1,
+      body_lbl_opt: None,
+      body_blk,
+      iv_init_idx: 0usize,
+      exit_join_idx: 0usize,
+      latch_stmt_idx: 0usize,
+    }
+  }
+  let lp2: M.LfLoop = {
+    loop_lbl: Id.of(4),
+    exit_lbl: Id.of(5),
+    iv_var: iv2_v,
+    iv_cur: ic2_v,
+    lo_atom: L.Atom.usize_lit(0u64),
+    hi_atom: .AVar(n_v),
+    latch_lbl: l_latch2,
+    body_lbl_opt: None,
+    body_blk: {
+      stmts: [
+        .SLet(Some(t2_v), .RRead({ root: a_v, projs: [.PIndex(.AVar(ic2_v), true)] }), None),
+        .SStore({ root: b_v, projs: [.PIndex(.AVar(ic2_v), true)] }, .AVar(t2_v), None),
+      ],
+      term: .TJump(l_latch2, Vec.new()),
+    },
+    iv_init_idx: 0usize,
+    exit_join_idx: 1usize,
+    latch_stmt_idx: 0usize,
+  }
+  let empty_blk: L.Block = { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) }
+  let check_lp1 = (lp1: M.LfLoop) => {
+    check_pair_fusion_legal(
+      Vec.new(),
+      lp1,
+      lp2,
+      empty_blk.clone(),
+      empty_blk.clone(),
+      vars,
+      alias,
+      Vec.new(),
+      Vec.new(),
+      false,
+    )
+  }
+  let lp1_ok = mk_lp1({
+    stmts: [
+      .SLet(Some(k_v), .RRead({ root: ic1_v, projs: Vec.new() }), None),
+      .SStore({ root: a_v, projs: [.PIndex(.AVar(k_v), true)] }, .AVar(ic1_v), None),
+    ],
+    term: .TJump(l_latch1, Vec.new()),
+  })
+  assert_eq(check_lp1(lp1_ok) is Some(_), true)
+  let lp1_rebind = mk_lp1({
+    stmts: [
+      .SLet(Some(k_v), .RRead({ root: ic1_v, projs: Vec.new() }), None),
+      .SLet(Some(k_v), .RRead({ root: p_v, projs: [.PIndex(.AVar(ic1_v), true)] }), None),
+      .SStore({ root: a_v, projs: [.PIndex(.AVar(k_v), true)] }, .AVar(ic1_v), None),
+    ],
+    term: .TJump(l_latch1, Vec.new()),
+  })
+  assert_eq(check_lp1(lp1_rebind) is None, true)
+  let vp_rebind = analyze_vec_profile(lp1_rebind.body_blk, vars, ic1_v, Some(l_latch1), 0usize)
+  assert_eq(vp_rebind.has_gather_scatter, true)
+  let lp1_svar = mk_lp1({
+    stmts: [
+      .SVar(k_v, .RRead({ root: ic1_v, projs: Vec.new() }), None),
+      .SLet(Some(t1_v), .RRead({ root: p_v, projs: [.PIndex(.AVar(ic1_v), true)] }), None),
+      .SStore({ root: k_v, projs: Vec.new() }, .AVar(t1_v), None),
+      .SStore({ root: a_v, projs: [.PIndex(.AVar(k_v), true)] }, .AVar(ic1_v), None),
+    ],
+    term: .TJump(l_latch1, Vec.new()),
+  })
+  assert_eq(check_lp1(lp1_svar) is None, true)
+  let lp1_sstore = mk_lp1({
+    stmts: [
+      .SLet(Some(k_v), .RRead({ root: ic1_v, projs: Vec.new() }), None),
+      .SLet(Some(t1_v), .RRead({ root: p_v, projs: [.PIndex(.AVar(ic1_v), true)] }), None),
+      .SStore({ root: k_v, projs: Vec.new() }, .AVar(t1_v), None),
+      .SStore({ root: a_v, projs: [.PIndex(.AVar(k_v), true)] }, .AVar(ic1_v), None),
+    ],
+    term: .TJump(l_latch1, Vec.new()),
+  })
+  assert_eq(check_lp1(lp1_sstore) is None, true)
+  let j_lbl: L.LabelId = Id.of(6)
+  let lp1_sjoin = mk_lp1({
+    stmts: [
+      .SLet(Some(k_v), .RRead({ root: ic1_v, projs: Vec.new() }), None),
+      .SLet(Some(t1_v), .RRead({ root: p_v, projs: [.PIndex(.AVar(ic1_v), true)] }), None),
+      .SJoin(
+        j_lbl,
+        [{ v: k_v, read: false }],
+        {
+          stmts: [
+            .SStore({ root: a_v, projs: [.PIndex(.AVar(k_v), true)] }, .AVar(ic1_v), None),
+          ],
+          term: .TJump(l_latch1, Vec.new()),
+        },
+      ),
+    ],
+    term: .TJump(j_lbl, [.AVar(t1_v)]),
+  })
+  assert_eq(check_lp1(lp1_sjoin) is None, true)
+}
+
+test "check_pair_fusion_legal allows guarded fusion for trap-free distinct-length reductions and rejects checked traps" {
+  let y_v: L.VarId = Id.of(0)
+  let dx_v: L.VarId = Id.of(1)
+  let ny_v: L.VarId = Id.of(2)
+  let ndx_v: L.VarId = Id.of(3)
+  let acc1_v: L.VarId = Id.of(4)
+  let acc2_v: L.VarId = Id.of(5)
+  let iv1_v: L.VarId = Id.of(6)
+  let ic1_v: L.VarId = Id.of(7)
+  let iv2_v: L.VarId = Id.of(8)
+  let ic2_v: L.VarId = Id.of(9)
+  let t1_v: L.VarId = Id.of(10)
+  let t2_v: L.VarId = Id.of(11)
+  let sl_f64 = L.Ty.TySlice(.TyFloat(.TF64))
+  let vars: IndexVec<L.VarTag, L.VarDecl> = {
+    elems: [
+      { name: b"y".to_vec(), ty: sl_f64.clone() },
+      { name: b"dx".to_vec(), ty: sl_f64 },
+      { name: b"ny".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ndx".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"acc1".to_vec(), ty: .TyFloat(.TF64) },
+      { name: b"acc2".to_vec(), ty: .TyFloat(.TF64) },
+      { name: b"iv1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic1".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"iv2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"ic2".to_vec(), ty: .TyInt(.TUsize) },
+      { name: b"t1".to_vec(), ty: .TyFloat(.TF64) },
+      { name: b"t2".to_vec(), ty: .TyFloat(.TF64) },
+    ],
+  }
+  let f: L.Function = {
+    name: b"gred".to_vec(),
+    params: [{ v: y_v, mode: .MRead }, { v: dx_v, mode: .MRead }],
+    ret: .TyUnit,
+    vars,
+    labels: Vec.new(),
+    body: {
+      stmts: [
+        .SLet(Some(ny_v), .RPrim(.OpLen, [.OAtom(.AVar(y_v))]), None),
+        .SLet(Some(ndx_v), .RPrim(.OpLen, [.OAtom(.AVar(dx_v))]), None),
+      ],
+      term: .TRet(.ALit(.LitUnit)),
+    },
+  }
+  let alias = M.compute_alias_roots(f, Vec.new())
+  let l_latch1: L.LabelId = Id.of(0)
+  let l_latch2: L.LabelId = Id.of(1)
+  let mk_lp = (iv: L.VarId, ic: L.VarId, hi: L.VarId, arr: L.VarId, acc: L.VarId, tmp: L.VarId, latch: L.LabelId, unchk: bool) => {
+    M.LfLoop {
+      loop_lbl: Id.of(2),
+      exit_lbl: Id.of(3),
+      iv_var: iv,
+      iv_cur: ic,
+      lo_atom: L.Atom.usize_lit(0u64),
+      hi_atom: .AVar(hi),
+      latch_lbl: latch,
+      body_lbl_opt: None,
+      body_blk: {
+        stmts: [
+          .SLet(Some(tmp), .RRead({ root: arr, projs: [.PIndex(.AVar(ic), unchk)] }), None),
+          .SStore({ root: acc, projs: Vec.new() }, .AVar(tmp), None),
+        ],
+        term: .TJump(latch, Vec.new()),
+      },
+      iv_init_idx: 0usize,
+      exit_join_idx: 1usize,
+      latch_stmt_idx: 0usize,
+    }
+  }
+  let lp1_u = mk_lp(iv1_v, ic1_v, ny_v, y_v, acc1_v, t1_v, l_latch1, true)
+  let lp2_u = mk_lp(iv2_v, ic2_v, ndx_v, dx_v, acc2_v, t2_v, l_latch2, true)
+  let lp1_c = mk_lp(iv1_v, ic1_v, ny_v, y_v, acc1_v, t1_v, l_latch1, false)
+  let empty_blk: L.Block = { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) }
+  let plan_ok = check_pair_fusion_legal(
+    f.body.stmts,
+    lp1_u,
+    lp2_u,
+    empty_blk.clone(),
+    empty_blk.clone(),
+    f.vars,
+    alias,
+    Vec.new(),
+    Vec.new(),
+    true,
+  )
+  let is_guarded = if let Some(p) = plan_ok { p.need_len_guard } else { false }
+  assert_eq(is_guarded, true)
+  let plan_chk_rej = check_pair_fusion_legal(
+    f.body.stmts,
+    lp1_c,
+    lp2_u,
+    empty_blk.clone(),
+    empty_blk,
+    f.vars,
+    alias,
+    Vec.new(),
+    Vec.new(),
+    true,
+  )
+  assert_eq(plan_chk_rej is None, true)
+}

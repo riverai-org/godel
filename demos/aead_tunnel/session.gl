@@ -1,0 +1,456 @@
+//! Constant-time bidirectional AEAD transport session (`TunnelSession`) with
+//! forward-secrecy BLAKE3 epoch rekeying and verified 64-packet anti-replay.
+module demos.aead_tunnel.session
+import std.aead.{ChaCha20Poly1305.open_ct, ChaCha20Poly1305.seal}
+import std.bits
+import std.blake3.{Blake3.derive_key, Blake3.hash}
+import std.secret.{
+  Secret.ct_eq_slice_declassify,
+  Secret.declassify_bool,
+  Secret.zeroize,
+  SecretMask8,
+}
+import std.slice
+import std.x25519
+import demos.aead_tunnel.handshake.{HandshakeKeys}
+import demos.aead_tunnel.spec.{
+  MAGIC,
+  MAX_PAYLOAD_LEN,
+  MSG_TRANSPORT_DATA,
+  ReplayWindow,
+  ReplayWindow.new,
+  ReplayWindow.pack_slots,
+  TransportHdr,
+  TransportHdr.read_at,
+  replay_accept_slots,
+  transport_frame_len,
+  transport_payload_len,
+  write_le16,
+  write_nonce,
+}
+
+/// Transport-layer rejection reasons.
+pub enum SessionError {
+  PayloadTooLarge
+  BufferTooSmall
+  FrameTruncated
+  BadHeader
+  StaleEpoch
+  EpochJumpTooLarge
+  ReplayRejected
+  AuthFailed
+} deriving(Eq, Show)
+
+/// Maximum epoch ratchet steps permitted in a single incoming frame (anti-DoS bound).
+pub const MAX_EPOCH_JUMP: u16 = 8
+
+// Machine-Audited `@[constant_time]` Transport Data-Plane Primitives
+/// `@[constant_time]` Encrypt & authenticate `plaintext` into a `TransportFrame`
+/// (`16 B TransportHdr || ciphertext || 16 B Poly1305 tag`).
+/// Authenticates the full 16-byte wire header (`magic`, `msg_type`, `epoch`, `counter`) as AAD.
+@[constant_time]
+pub fn seal_ct(
+  key: Slice<u8>,
+  epoch: u16,
+  counter: u64,
+  plaintext: Slice<u8>,
+  mut frame_out: Slice<u8>,
+)
+  requires key.len == 32
+  requires plaintext.len <= 4096
+  requires frame_out.len == 16 + plaintext.len + 16
+  ensures len_eq: frame_out.len == old(frame_out).len
+{
+  let pt_len = plaintext.len
+  let ct_end = 16 + pt_len
+  let hdr: TransportHdr =
+    { magic: MAGIC, msg_type: MSG_TRANSPORT_DATA, reserved: 0, epoch, counter }
+  hdr.write_at(&frame_out, 0)
+  var nonce: [u8; 12] = [0; 12]
+  write_nonce(&nonce[..], epoch, counter)
+  var hdr_aad: [u8; 16] = [0; 16]
+  for i in 0..16 {
+    hdr_aad[i] = frame_out[i]
+  }
+  var tag: [u8; 16] = [0; 16]
+  ChaCha20Poly1305.seal(key, nonce, hdr_aad, plaintext, &frame_out[16..ct_end], &tag[..])
+  for i in 0..16 {
+    frame_out[ct_end + i] = tag[i]
+  }
+  Secret.zeroize(&nonce[..])
+  Secret.zeroize(&tag[..])
+}
+
+/// `@[constant_time]` Authenticate & decrypt a `TransportFrame` into `plaintext_out`.
+/// Verifies the 16-byte Poly1305 tag over `(hdr_aad, ciphertext)` via `Secret.ct_eq_slice`
+/// and branchlessly masks every byte of `plaintext_out` with `ok_mask.mask` (`0xFF` valid,
+/// `0x00` forged — guaranteeing zero plaintext leakage on any bit-flip or tag forgery).
+@[constant_time]
+pub fn open_ct(
+  key: Slice<u8>,
+  frame_in: Slice<u8>,
+  epoch: u16,
+  counter: u64,
+  mut plaintext_out: Slice<u8>,
+) -> SecretMask8
+  requires key.len == 32
+  requires 32 <= frame_in.len
+  requires frame_in.len <= 4128
+  requires plaintext_out.len == frame_in.len - 32
+  ensures pt_len: plaintext_out.len == old(plaintext_out).len
+  ensures wf: result.wf
+{
+  let pt_len = frame_in.len - 32
+  let ct_end = 16 + pt_len
+  let tag_end = ct_end + 16
+  var nonce: [u8; 12] = [0; 12]
+  write_nonce(&nonce[..], epoch, counter)
+  let ok_mask = ChaCha20Poly1305.open_ct(
+    key,
+    nonce,
+    frame_in[0..16],
+    frame_in[16..ct_end],
+    frame_in[ct_end..tag_end],
+    &plaintext_out,
+  )
+  Secret.zeroize(&nonce[..])
+  ok_mask
+}
+
+/// `@[constant_time]` Forward-secrecy key-erasure ratchet (`BLAKE3.derive_key`):
+/// replaces `(key, chain)` in place with newly derived epoch material and zeroizes all
+/// intermediate buffers so past session keys cannot be recovered after rekeying.
+@[constant_time]
+pub fn rekey_ct(mut key: Slice<u8>, mut chain: Slice<u8>, new_epoch: u16)
+  requires key.len == 32
+  requires chain.len == 32
+  ensures key_len: key.len == 32
+  ensures chain_len: chain.len == 32
+{
+  var mat: [u8; 66] = [0; 66]
+  for i in 0..32 {
+    mat[i] = chain[i]
+    mat[32 + i] = key[i]
+  }
+  write_le16(&mat[..], 64, new_epoch)
+  var derived: [u8; 64] = [0; 64]
+  let ctx: Slice<u8> = "GDT1_KEY_RATCHET"
+  Blake3.derive_key(ctx, mat, &derived[..])
+  for i in 0..32 {
+    key[i] = derived[i]
+    chain[i] = derived[32 + i]
+  }
+  Secret.zeroize(&mat[..])
+  Secret.zeroize(&derived[..])
+}
+
+// Bidirectional Stateful Transport Session (`TunnelSession`)
+/// Bidirectional encrypted authenticated tunnel endpoint state.
+pub struct TunnelSession {
+  tx_key: [u8; 32]
+  rx_key: [u8; 32]
+  tx_chain: [u8; 32]
+  rx_chain: [u8; 32]
+  tx_counter: u64
+  tx_epoch: u16
+  rx_epoch: u16
+  rekey_interval: u64
+  tx_since_rekey: u64
+  rx_window: ReplayWindow
+  local_idx: u32
+  peer_idx: u32
+}
+
+impl TunnelSession {
+  /// Construct a `TunnelSession` from completed `HandshakeKeys` with automatic key-erasure
+  /// rekeying every `rekey_interval` sent messages (`0` disables automatic rekey).
+  pub fn from_keys(keys: HandshakeKeys, rekey_interval: u64) -> TunnelSession {
+    {
+      tx_key: keys.tx_key,
+      rx_key: keys.rx_key,
+      tx_chain: keys.tx_chain,
+      rx_chain: keys.rx_chain,
+      tx_counter: 1,
+      tx_epoch: 0,
+      rx_epoch: 0,
+      rekey_interval,
+      tx_since_rekey: 0,
+      rx_window: ReplayWindow.new(),
+      local_idx: keys.local_idx,
+      peer_idx: keys.peer_idx,
+    }
+  }
+
+  /// Zeroize all secret keys and ratchet chains held by this session.
+  pub fn zeroize(mut self) {
+    Secret.zeroize(&self.tx_key[..])
+    Secret.zeroize(&self.rx_key[..])
+    Secret.zeroize(&self.tx_chain[..])
+    Secret.zeroize(&self.rx_chain[..])
+  }
+
+  /// Explicitly trigger a forward-secrecy transmit key ratchet (`tx_epoch += 1`).
+  pub fn rekey_tx(mut self) {
+    let next_ep: u16 = self.tx_epoch +% 1
+    rekey_ct(&self.tx_key[..], &self.tx_chain[..], next_ep)
+    self.tx_epoch = next_ep
+    self.tx_since_rekey = 0
+  }
+
+  /// Encrypt & authenticate `plaintext` into `frame_out[0..frame_len)`, automatically
+  /// performing forward-secrecy key-erasure rekeying when `tx_since_rekey >= rekey_interval`.
+  /// Returns `ok frame_len` (`plaintext.len + 32`).
+  pub fn seal_frame(
+    mut self,
+    plaintext: Slice<u8>,
+    mut frame_out: Slice<u8>,
+  ) -> Result<usize, SessionError> {
+    if plaintext.len > MAX_PAYLOAD_LEN {
+      return Err(PayloadTooLarge)
+    }
+    let frame_len = transport_frame_len(plaintext.len)
+    if frame_out.len < frame_len {
+      return Err(BufferTooSmall)
+    }
+    if self.rekey_interval > 0 and self.tx_since_rekey >= self.rekey_interval {
+      TunnelSession.rekey_tx(&self)
+    }
+    let seq = self.tx_counter
+    let ep = self.tx_epoch
+    seal_ct(self.tx_key, ep, seq, plaintext, &frame_out[0..frame_len])
+    self.tx_counter = seq +% 1
+    self.tx_since_rekey = self.tx_since_rekey +% 1
+    Ok(frame_len)
+  }
+
+  /// Authenticate, anti-replay check, and decrypt a received `TransportFrame` into `plaintext_out`.
+  /// Security guarantees:
+  /// 1. Rejects stale epochs (`hdr.epoch < self.rx_epoch`, whose keys were already erased).
+  /// 2. Rejects duplicate replays and ancient packets (`seq + 64 <= max_seq`) BEFORE decryption.
+  /// 3. Verifies Poly1305 tag in constant time (`open_ct`) and branchlessly zeroizes
+  /// `plaintext_out` on ANY forgery, ciphertext bit-flip, or header AAD mutation.
+  /// 4. Commits `ReplayWindow.accept` and epoch key ratchet ONLY AFTER Poly1305 succeeds
+  /// (forged frames can never pollute the anti-replay window or force a spurious rekey!).
+  pub fn open_frame(
+    mut self,
+    frame_in: Slice<u8>,
+    mut plaintext_out: Slice<u8>,
+  ) -> Result<usize, SessionError> {
+    let pt_len_opt = transport_payload_len(frame_in.len)
+    var pt_len: usize = 0
+    match pt_len_opt {
+      Some(n) => {
+        pt_len = n
+      }
+      None => {
+        return Err(FrameTruncated)
+      }
+    }
+    if plaintext_out.len < pt_len {
+      return Err(BufferTooSmall)
+    }
+    let hdr = TransportHdr.read_at(frame_in, 0)
+    if hdr.magic != MAGIC or hdr.msg_type != MSG_TRANSPORT_DATA or hdr.reserved != 0 {
+      Secret.zeroize(&plaintext_out[0..pt_len])
+      return Err(BadHeader)
+    }
+    if hdr.epoch < self.rx_epoch {
+      Secret.zeroize(&plaintext_out[0..pt_len])
+      return Err(StaleEpoch)
+    }
+    if not self.rx_window.would_accept(hdr.counter) {
+      Secret.zeroize(&plaintext_out[0..pt_len])
+      return Err(ReplayRejected)
+    }
+    if hdr.epoch == self.rx_epoch {
+      let ok_mask =
+        open_ct(self.rx_key, frame_in, hdr.epoch, hdr.counter, &plaintext_out[0..pt_len])
+      if not Secret.declassify_bool(ok_mask) {
+        return Err(AuthFailed)
+      }
+      let _ = self.rx_window.accept(hdr.counter)
+      return Ok(pt_len)
+    }
+    let delta_ep: u16 = hdr.epoch - self.rx_epoch
+    if delta_ep > MAX_EPOCH_JUMP {
+      Secret.zeroize(&plaintext_out[0..pt_len])
+      return Err(EpochJumpTooLarge)
+    }
+    var cand_key = self.rx_key
+    var cand_chain = self.rx_chain
+    var cur_ep = self.rx_epoch
+    while cur_ep < hdr.epoch
+        decreases hdr.epoch - cur_ep {
+      cur_ep = cur_ep + 1
+      rekey_ct(&cand_key[..], &cand_chain[..], cur_ep)
+    }
+    let ok_mask = open_ct(cand_key, frame_in, hdr.epoch, hdr.counter, &plaintext_out[0..pt_len])
+    if not Secret.declassify_bool(ok_mask) {
+      Secret.zeroize(&cand_key[..])
+      Secret.zeroize(&cand_chain[..])
+      return Err(AuthFailed)
+    }
+    self.rx_key = cand_key
+    self.rx_chain = cand_chain
+    self.rx_epoch = hdr.epoch
+    Secret.zeroize(&cand_key[..])
+    Secret.zeroize(&cand_chain[..])
+    let _ = self.rx_window.accept(hdr.counter)
+    Ok(pt_len)
+  }
+}
+
+/// Deterministic symmetric test fixture establishing a paired `(client, server)` session
+/// with directional BLAKE3-derived keys (keeps unit tests well inside the 2M-step interpreter
+/// budget).
+pub fn test_pair(rekey_interval: u64) -> (TunnelSession, TunnelSession) {
+  let s1: Slice<u8> = "GDT1_TEST_I2R_KEY"
+  let s2: Slice<u8> = "GDT1_TEST_R2I_KEY"
+  let s3: Slice<u8> = "GDT1_TEST_I2R_CHAIN"
+  let s4: Slice<u8> = "GDT1_TEST_R2I_CHAIN"
+  let i2r_k = Blake3.hash(s1)
+  let r2i_k = Blake3.hash(s2)
+  let i2r_c = Blake3.hash(s3)
+  let r2i_c = Blake3.hash(s4)
+  let ik: HandshakeKeys =
+    { tx_key: i2r_k, rx_key: r2i_k, tx_chain: i2r_c, rx_chain: r2i_c, local_idx: 77, peer_idx: 88 }
+  let rk: HandshakeKeys =
+    { tx_key: r2i_k, rx_key: i2r_k, tx_chain: r2i_c, rx_chain: i2r_c, local_idx: 88, peer_idx: 77 }
+  (TunnelSession.from_keys(ik, rekey_interval), TunnelSession.from_keys(rk, rekey_interval))
+}
+
+test "bidirectional encrypted transport, bit-flip/forgery zeroization, and anti-replay window" {
+  let (cli0, srv0) = test_pair(100)
+  var cli = cli0
+  var srv = srv0
+  let msg_c: Slice<u8> = "Godel constant-time authenticated tunnel payload #1"
+  let msg_s: Slice<u8> = "Responder encrypted ACK with verified Poly1305 tag"
+  var frame: [u8; 128] = [0; 128]
+  var dec: [u8; 128] = [0; 128]
+  let flen1 = match cli.seal_frame(msg_c, &frame[..]) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  assert_eq(flen1, msg_c.len + 32)
+  let dlen1 = match srv.open_frame(frame[0..flen1], &dec[..]) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  assert_eq(dlen1, msg_c.len)
+  assert_eq(Secret.ct_eq_slice_declassify(dec[0..dlen1], msg_c), true)
+  assert_eq(srv.open_frame(frame[0..flen1], &dec[..]), Err(ReplayRejected))
+  let flen2 = match srv.seal_frame(msg_s, &frame[..]) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  assert_eq(flen2, msg_s.len + 32)
+  let dlen2 = match cli.open_frame(frame[0..flen2], &dec[..]) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  assert_eq(dlen2, msg_s.len)
+  assert_eq(Secret.ct_eq_slice_declassify(dec[0..dlen2], msg_s), true)
+  let flen3 = match cli.seal_frame(msg_c, &frame[..]) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  var bad_ct = frame
+  bad_ct[20] = bad_ct[20] ^ 0x80
+  var poison: [u8; 128] = [0xee; 128]
+  assert_eq(srv.open_frame(bad_ct[0..flen3], &poison[..]), Err(AuthFailed))
+  for i in 0..msg_c.len { assert_eq(poison[i], 0) }
+  assert_eq(srv.open_frame(frame[0..flen3], &dec[..]), Ok(msg_c.len))
+  let flen4 = match cli.seal_frame(msg_c, &frame[..]) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  var bad_tag = frame
+  bad_tag[flen4 - 1] = bad_tag[flen4 - 1] ^ 1
+  var poison2: [u8; 128] = [0xdd; 128]
+  assert_eq(srv.open_frame(bad_tag[0..flen4], &poison2[..]), Err(AuthFailed))
+  for i in 0..msg_c.len { assert_eq(poison2[i], 0) }
+}
+
+test "out-of-order window delivery, ancient rejection, and forward-secrecy epoch rekey" {
+  let (cli0, srv0) = test_pair(4)
+  var cli = cli0
+  var srv = srv0
+  let pt: Slice<u8> = "packet-payload-0123456789"
+  var f1: [u8; 96] = [0; 96]
+  var f2: [u8; 96] = [0; 96]
+  var f3: [u8; 96] = [0; 96]
+  var f4: [u8; 96] = [0; 96]
+  var f5: [u8; 96] = [0; 96]
+  var dec: [u8; 96] = [0; 96]
+  let n1 = match cli.seal_frame(pt, &f1[..]) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  let n2 = match cli.seal_frame(pt, &f2[..]) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  let n3 = match cli.seal_frame(pt, &f3[..]) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  let n4 = match cli.seal_frame(pt, &f4[..]) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  assert_eq(cli.tx_epoch, 0)
+  let key_epoch0 = cli.tx_key
+  let n5 = match cli.seal_frame(pt, &f5[..]) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  assert_eq(cli.tx_epoch, 1)
+  assert_eq(Secret.ct_eq_slice_declassify(cli.tx_key, key_epoch0), false)
+  assert_eq(srv.open_frame(f4[0..n4], &dec[..]), Ok(pt.len))
+  assert_eq(srv.open_frame(f2[0..n2], &dec[..]), Ok(pt.len))
+  assert_eq(srv.open_frame(f3[0..n3], &dec[..]), Ok(pt.len))
+  assert_eq(srv.open_frame(f2[0..n2], &dec[..]), Err(ReplayRejected))
+  assert_eq(srv.open_frame(f5[0..n5], &dec[..]), Ok(pt.len))
+  assert_eq(srv.rx_epoch, 1)
+  assert_eq(Secret.ct_eq_slice_declassify(dec[0..pt.len], pt), true)
+  assert_eq(srv.open_frame(f1[0..n1], &dec[..]), Err(StaleEpoch))
+  var rw = ReplayWindow.new()
+  var slots: [u8; 64] = [0; 64]
+  var meta: [u64; 2] = [0, 0]
+  let seqs: [u64; 14] = [10, 15, 12, 12, 10, 14, 75, 11, 12, 74, 75, 150, 86, 87]
+  for k in 0..14 {
+    let s = seqs[k]
+    let got_bm = rw.accept(s)
+    let got_spec = replay_accept_slots(&slots[..], &meta[..], s)
+    assert_eq(if got_bm { (1: u8) } else { 0 }, got_spec)
+    assert_eq(rw.max_seq, meta[1])
+    assert_eq(rw.bitmap, ReplayWindow.pack_slots(slots))
+  }
+}
+
+test "forged high-counter window pollution and spoofed epoch-jump DoS are rejected cleanly" {
+  let (cli0, srv0) = test_pair(100)
+  var cli = cli0
+  var srv = srv0
+  let pt: Slice<u8> = "anti-pollution-verified-payload"
+  var f1: [u8; 96] = [0; 96]
+  var dec: [u8; 96] = [0; 96]
+  let n1 = match cli.seal_frame(pt, &f1[..]) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+  var bad_ctr = f1
+  let h_ctr: TransportHdr =
+    { magic: MAGIC, msg_type: MSG_TRANSPORT_DATA, reserved: 0, epoch: 0, counter: 99999 }
+  h_ctr.write_at(&bad_ctr[..], 0)
+  assert_eq(srv.open_frame(bad_ctr[0..n1], &dec[..]), Err(AuthFailed))
+  assert_eq(srv.rx_window.initialized, 0)
+  var bad_ep = f1
+  let h_ep: TransportHdr =
+    { magic: MAGIC, msg_type: MSG_TRANSPORT_DATA, reserved: 0, epoch: 99, counter: 1 }
+  h_ep.write_at(&bad_ep[..], 0)
+  assert_eq(srv.open_frame(bad_ep[0..n1], &dec[..]), Err(EpochJumpTooLarge))
+  assert_eq(srv.rx_epoch, 0)
+  assert_eq(srv.open_frame(f1[0..n1], &dec[..]), Ok(pt.len))
+  assert_eq(Secret.ct_eq_slice_declassify(dec[0..pt.len], pt), true)
+}

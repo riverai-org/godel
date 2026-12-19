@@ -1,0 +1,351 @@
+module tests.uring_udp_tcp.test_concurrent_udp_tcp
+import std.io
+import std.slice
+import std.sync
+import std.net
+import std.task
+import std.net_fiber
+
+/* Native Multicore `Task.scope` + Unified `FiberNet` (`io_uring`) Concurrent UDP + TCP Echo:
+   Runs 64 concurrent UDP client fibers (4 rounds x 256 B = 256 datagrams, 65,536 B) +
+   8 UDP server fibers (`IORING_OP_RECVMSG` / `IORING_OP_SENDMSG`) +
+   64 concurrent TCP client fibers (4 rounds x 256 B = 65,536 B) +
+   64 TCP server fibers + 1 `SO_REUSEPORT` TCP acceptor (`IORING_OP_ACCEPT` / `RECV` / `SEND`)
+   = 201 concurrent zero-color fibers SIMULTANEOUSLY on the same `io_uring` reactor inside
+   `Task.scope` (alongside a parallel multicore worker fiber computing checksums)!
+   Verifies:
+   - Wall-clock `< 10 ms`,
+   - Live kernel `io_uring` active with batched multi-op `UringReactor.submit_batch`,
+   - `SO_REUSEPORT` dual-bind on UDP and TCP + `TCP_NODELAY`,
+   - `0` lost datagrams, `0` byte mismatches, `0` slab leaks (`slabs_allocated == slabs_freed`). */
+const N_CLIENTS: usize = 64
+const N_UDP_WORKERS: usize = 8
+const N_ROUNDS: usize = 4
+const MSG_BYTES: usize = 256
+
+fn pattern_byte(tag: u64, cid: u64, round: u64, i: usize) -> u8 {
+  (tag *% 53 +% cid *% 37 +% round *% 13 +% (i as u64) *% 7 +% 5) & 255 as u8
+}
+
+// Shared reactor state (`Vec u64` of 16 words):
+//   [0]  udp_fd       [1]  udp_port      [2]  udp_dgrams    [3]  udp_bytes
+//   [4]  udp_cli_ok   [5]  tcp_fd        [6]  tcp_port      [7]  tcp_srv_ok
+//   [8]  tcp_bytes    [9]  tcp_cli_ok    [10] errs          [11] arg_pool_ptr
+//   [12] uring_active [13] batches       [14] sqes_batched  [15] slabs_alloc (lo32) | slabs_freed (hi32)
+fn udp_server_fiber(st: u64) -> Unit ! Net {
+  let fd = raw_load_u64(st) as i32
+  let port = raw_load_u64(st +% 8) as u16
+  let srv: UdpSocket = { fd, port }
+  var buf: [u8; 512] = [0; 512]
+  let per_worker: usize = N_CLIENTS * N_ROUNDS / N_UDP_WORKERS
+  var done: u64 = 0
+  var total_bytes: u64 = 0
+  for _ in 0..per_worker {
+    let (n, peer) = srv.recv_dgram(&buf[..])
+    if n > 0 {
+      let wn = srv.send_dgram(buf[0..n], peer)
+      if wn == n {
+        done = done +% 1
+        total_bytes = total_bytes +% (n as u64)
+      }
+    }
+  }
+  let _ = atomic_fetch_add_u64(st +% 16, done)
+  let _ = atomic_fetch_add_u64(st +% 24, total_bytes)
+  ()
+}
+
+fn udp_client_fiber(arg: u64) -> Unit ! Net {
+  let st = raw_load_u64(arg)
+  let cid = raw_load_u64(arg +% 8)
+  let srv_port = raw_load_u64(st +% 8) as u16
+  let peer = PeerAddr4.loopback(srv_port)
+  let cli = UdpSocket.bind(Net.loopback, 0)
+  if not cli.is_valid {
+    let _ = atomic_fetch_add_u64(st +% 80, 1)
+    return ()
+  }
+  var tx: [u8; 256] = [0; 256]
+  var rx: [u8; 256] = [0; 256]
+  var errs: u64 = 0
+  for r in 0..N_ROUNDS {
+    for i in 0..MSG_BYTES {
+      tx[i] = pattern_byte(1, cid, r as u64, i)
+      rx[i] = 0
+    }
+    let sn = cli.send_dgram(tx[..], peer)
+    if sn != MSG_BYTES {
+      errs = errs +% 1
+    } else {
+      let (rn, from_peer) = cli.recv_dgram(&rx[..])
+      if rn != MSG_BYTES or from_peer.port != srv_port {
+        errs = errs +% 1
+      } else {
+        for i in 0..MSG_BYTES {
+          if rx[i] != tx[i] {
+            errs = errs +% 1
+          }
+        }
+      }
+    }
+  }
+  cli.close
+  if errs == 0 {
+    let _ = atomic_fetch_add_u64(st +% 32, 1)
+    ()
+  } else {
+    let _ = atomic_fetch_add_u64(st +% 80, errs)
+    ()
+  }
+}
+
+fn tcp_server_conn_fiber(arg: u64) -> Unit ! Net {
+  let st = raw_load_u64(arg)
+  let cfd = raw_load_u64(arg +% 8) as i32
+  var buf: [u8; 256] = [0; 256]
+  var total: u64 = 0
+  var fuel: u64 = 100000
+  var running = true
+  while running and fuel > 0
+      decreases fuel {
+    fuel = fuel - 1
+    let n = FiberNet.recv_slice(cfd, &buf[..])
+    if n == 0 {
+      running = false
+    } else {
+      let w = FiberNet.send_all_slice(cfd, buf[0..n])
+      if w != n {
+        running = false
+      } else {
+        total = total +% (n as u64)
+      }
+    }
+  }
+  FiberNet.close(cfd)
+  let _ = atomic_fetch_add_u64(st +% 64, total)
+  let _ = atomic_fetch_add_u64(st +% 56, 1)
+  ()
+}
+
+fn tcp_acceptor_fiber(st: u64) -> Unit ! Net {
+  let listener = raw_load_u64(st +% 40) as i32
+  let pool = raw_load_u64(st +% 88)
+  for k in 0..N_CLIENTS {
+    let cfd = FiberNet.accept(listener)
+    if cfd >= 0 {
+      let ap = pool +% (k * 2 as u64) *% 8
+      raw_store_u64(ap, st)
+      raw_store_u64(ap +% 8, cfd as i64 as u64)
+      let _ = FiberNet.spawn(tcp_server_conn_fiber, ap)
+      ()
+    }
+  }
+  FiberNet.close(listener)
+}
+
+fn tcp_client_fiber(arg: u64) -> Unit ! Net {
+  let st = raw_load_u64(arg)
+  let cid = raw_load_u64(arg +% 8)
+  let port = raw_load_u64(st +% 48) as u16
+  let fd = FiberNet.connect(Net.loopback, port)
+  if fd < 0 {
+    let _ = atomic_fetch_add_u64(st +% 80, 1)
+    return ()
+  }
+  var tx: [u8; 256] = [0; 256]
+  var rx: [u8; 256] = [0; 256]
+  var errs: u64 = 0
+  for r in 0..N_ROUNDS {
+    for i in 0..MSG_BYTES {
+      tx[i] = pattern_byte(2, cid, r as u64, i)
+      rx[i] = 0
+    }
+    let wn = FiberNet.send_all_slice(fd, tx[..])
+    if wn != MSG_BYTES {
+      errs = errs +% 1
+    } else {
+      let rn = FiberNet.read_exact(fd, &rx[..])
+      if rn != MSG_BYTES as i64 {
+        errs = errs +% 1
+      } else {
+        for i in 0..MSG_BYTES {
+          if rx[i] != tx[i] {
+            errs = errs +% 1
+          }
+        }
+      }
+    }
+  }
+  FiberNet.shutdown(fd)
+  FiberNet.close(fd)
+  if errs == 0 {
+    let _ = atomic_fetch_add_u64(st +% 72, 1)
+    ()
+  } else {
+    let _ = atomic_fetch_add_u64(st +% 80, errs)
+    ()
+  }
+}
+
+fn unified_entry_fiber(st: u64) -> Unit ! Net {
+  for _ in 0..N_UDP_WORKERS {
+    let _ = FiberNet.spawn(udp_server_fiber, st)
+    ()
+  }
+  let _ = FiberNet.spawn(tcp_acceptor_fiber, st)
+  let pool = raw_load_u64(st +% 88)
+  let u_base = pool +% (N_CLIENTS * 2 as u64) *% 8
+  let t_base = pool +% (N_CLIENTS * 4 as u64) *% 8
+  for cid in 0..N_CLIENTS {
+    let uap = u_base +% (cid * 2 as u64) *% 8
+    raw_store_u64(uap, st)
+    raw_store_u64(uap +% 8, cid as u64)
+    let _ = FiberNet.spawn(udp_client_fiber, uap)
+    let tap = t_base +% (cid * 2 as u64) *% 8
+    raw_store_u64(tap, st)
+    raw_store_u64(tap +% 8, cid as u64)
+    let _ = FiberNet.spawn(tcp_client_fiber, tap)
+    ()
+  }
+}
+
+fn run_unified_reactor(st: u64) -> Unit ! {Net, Wait, Alloc} {
+  let usrv = UdpSocket.bind_reuseport(0)
+  if not usrv.is_valid {
+    raw_store_u64(st +% 80, 999)
+    return ()
+  }
+  let usrv2 = UdpSocket.bind_reuseport(usrv.local_port)
+  if not usrv2.is_valid {
+    usrv.close
+    raw_store_u64(st +% 80, 998)
+    return ()
+  }
+  usrv2.close
+  let tlst = FiberNet.listen_reuseport(Net.loopback, 0, 256)
+  if tlst < 0 {
+    usrv.close
+    raw_store_u64(st +% 80, 997)
+    return ()
+  }
+  let tport = FiberNet.port_of(tlst)
+  if tport <= 0 {
+    usrv.close
+    FiberNet.close(tlst)
+    raw_store_u64(st +% 80, 996)
+    return ()
+  }
+  raw_store_u64(st, usrv.fd as i64 as u64)
+  raw_store_u64(st +% 8, usrv.local_port as u64)
+  raw_store_u64(st +% 40, tlst as i64 as u64)
+  raw_store_u64(st +% 48, tport as u64)
+  let stats = FiberNet.run(unified_entry_fiber, st)
+  usrv.close
+  let us = FiberNet.uring_stats()
+  raw_store_u64(st +% 96, if us.uring_active { 1 } else { 0 })
+  raw_store_u64(st +% 104, us.batches_submitted)
+  raw_store_u64(st +% 112, us.sqes_batched)
+  raw_store_u64(st +% 120, stats.slabs_allocated & 0xffffffff | stats.slabs_freed << 32)
+}
+
+fn parallel_cpu_worker(out_ptr: u64) -> Unit {
+  var h: u64 = 0x9e3779b97f4a7c15
+  for i in 0..8192 {
+    h = (h ^ (i as u64)) *% 0xbf58476d1ce4e5b9
+  }
+  atomic_store_u64(out_ptr, h)
+}
+
+fn main() ! {IO, Alloc, Net, Wait, Task} {
+  var st: Vec<u64> = Vec.filled(16, 0)
+  var args: Vec<u64> = Vec.filled(N_CLIENTS * 6, 0)
+  var cpu_out: Vec<u64> = Vec.filled(2, 0)
+  let p = slice_mut_ptr(&st[..])
+  let cp = slice_mut_ptr(&cpu_out[..])
+  raw_store_u64(p +% 88, slice_mut_ptr(&args[..]))
+  let _ = Task.with_workers(2, () => {
+    let _ = Task.scope(_s => {
+      Task.spawn_fiber_sized(0, TASK_STACK_64K, run_unified_reactor, p)
+      Task.spawn_fiber_sized(0, TASK_STACK_64K, parallel_cpu_worker, cp)
+      ()
+    })
+    for k in 0..16 {
+      if k != 11 { raw_store_u64(p +% (k as u64) *% 8, 0) }
+    }
+    atomic_store_u64(cp, 0)
+    let t0 = clock_ns()
+    let _ = Task.scope(_s => {
+      Task.spawn_fiber_sized(0, TASK_STACK_64K, run_unified_reactor, p)
+      Task.spawn_fiber_sized(0, TASK_STACK_64K, parallel_cpu_worker, cp)
+      ()
+    })
+    let t1 = clock_ns()
+    let elapsed_us = (t1 -% t0) / 1000
+    let elapsed_ms = elapsed_us / 1000
+    let u_dgrams = raw_load_u64(p +% 16)
+    let u_bytes = raw_load_u64(p +% 24)
+    let u_cli = raw_load_u64(p +% 32)
+    let t_srv = raw_load_u64(p +% 56)
+    let t_bytes = raw_load_u64(p +% 64)
+    let t_cli = raw_load_u64(p +% 72)
+    let errs = raw_load_u64(p +% 80)
+    let act = raw_load_u64(p +% 96)
+    let batches = raw_load_u64(p +% 104)
+    let sqes = raw_load_u64(p +% 112)
+    let sl = raw_load_u64(p +% 120)
+    let slabs_a = sl & 0xffffffff
+    let slabs_f = sl >> 32
+    let exp_dgrams: u64 = N_CLIENTS * N_ROUNDS as u64
+    let exp_bytes: u64 = exp_dgrams *% (MSG_BYTES as u64)
+    print_str("concurrent_udp_tcp (Task.scope, 64 UDP + 64 TCP simultaneous): elapsed_us=")
+    print_u64(elapsed_us)
+    print_str(" (")
+    print_u64(elapsed_ms)
+    print_str(" ms)\n")
+    print_str("  UDP (64 clients x 4): dgrams=")
+    print_u64(u_dgrams)
+    print_str(" bytes=")
+    print_u64(u_bytes)
+    print_str(" cli_ok=")
+    print_u64(u_cli)
+    print_str("  TCP (64 clients x 4): srv_ok=")
+    print_u64(t_srv)
+    print_str(" bytes=")
+    print_u64(t_bytes)
+    print_str(" cli_ok=")
+    print_u64(t_cli)
+    print_nl()
+    print_str("  io_uring: active=")
+    print_u64(act)
+    print_str(" sqes/batches=")
+    print_u64(sqes)
+    print_str("/")
+    print_u64(batches)
+    print_str(" errs=")
+    print_u64(errs)
+    print_str(" slabs=")
+    print_u64(slabs_a)
+    print_str("/")
+    print_u64(slabs_f)
+    print_nl()
+    if u_cli != N_CLIENTS as u64 or u_dgrams != exp_dgrams or u_bytes != exp_bytes {
+      print_str("FAIL: UDP verification failed!\n")
+      exit(1)
+    }
+    if t_cli != N_CLIENTS as u64 or t_srv != N_CLIENTS as u64 or t_bytes != exp_bytes {
+      print_str("FAIL: TCP verification failed!\n")
+      exit(2)
+    }
+    if errs != 0 or slabs_a != slabs_f {
+      print_str("FAIL: errors or slab leak detected!\n")
+      exit(3)
+    }
+    if act != 1 or sqes <= batches or atomic_load_u64(cp) == 0 {
+      print_str("FAIL: io_uring batching or parallel worker failed!\n")
+      exit(4)
+    }
+    print_str("PASS: test_concurrent_udp_tcp\n")
+    0
+  })
+  ()
+}

@@ -1,0 +1,331 @@
+module bench.gb300.p6_mamba_fla_ssm.gb78_mamba1_selective_scan_fwd
+import std.gpu.{Block, DevMem, Gpu, Simt, Vec4F32, Vec4U32}
+import std.gpu.tensor.{TensorCore}
+
+/* GB300 Pack 6 — Deliverable GB78: Mamba-1 selective scan forward with fused `z` gate, exact semantics
+   of `mamba_ssm.ops.selective_scan_interface.selective_scan_fn(u, delta, A, B, C, D, z, delta_bias,
+   delta_softplus=True)` (variable `B`, `C` with one group):
+
+     dt_t = softplus(delta[b, d, t] + delta_bias[d])   (identity above 20)
+     h_n  = exp(dt_t * A[d, n]) * h_n + dt_t * B[b, n, t] * u[b, d, t]          (n < 16, h = 0 at t = 0)
+     out[b, d, t] = (sum_n C[b, n, t] * h_n + D[d] * u[b, d, t]) * silu(z[b, d, t])
+
+   `u, delta, z, out: [B = 8, D = 2048, L = 2048]` BF16, `B, C: [B, N = 16, L]` BF16,
+   `A: [D, N]`, `D, delta_bias: [D]` FP32.
+
+   Register-resident recurrent design (`537 M` state updates, `ex2.approx`-bound):
+     - One thread owns one `(b, d)` channel and keeps all `16` FP32 states `h_n` (plus `A * log2 e`) in
+       registers for the whole `L = 2048` scan: zero state traffic, no inter-thread scan.
+     - The sequence is processed in `64` blocks of `32` steps. While block `k` is computed, block
+       `k + 1` is already in flight: each lane loads its own `u`, `delta`, `z` rows (`3 x 64 B`) and
+       `2 + 2` of the `64` `16 B` vectors of the shared `B`, `C` tiles into registers, then transposes
+       them into a double-buffered SMEM stage (`[t / 2][lane]` BF16 pairs for the channel streams,
+       `[t][n]` FP32 for `B`, `C`) behind one CTA barrier per block.
+     - Per step every lane reads its own `u`, `delta`, `z` pair conflict-free and `B[t, 0..16]`,
+       `C[t, 0..16]` as eight broadcast `ld.shared.v4.f32`; outputs are packed to BF16 pairs in SMEM and
+       written back as `4 x 16 B` row stores per block.
+     - Grid `512` CTAs x `32` threads (one warp per CTA, `22.5 KiB` SMEM). */
+/// Verified `16 B`-vector index of `u[b, d, 32 * blk + 8 * q ..]` (`256` vectors per `L = 2048`
+/// row).
+@[gpu_device]
+fn gb78_row_idx(bd: u32, blk: u32, q: u32) -> u32
+  requires bd < 16384
+  requires blk < 64
+  requires q < 4
+  ensures bound: result < 4194304
+{ bd * 256 + blk * 4 + q }
+
+/// Verified `16 B`-vector index of `B[b, n, 32 * blk + 8 * q ..]`.
+@[gpu_device]
+fn gb78_bc_idx(b: u32, n: u32, blk: u32, q: u32) -> u32
+  requires b < 8
+  requires n < 16
+  requires blk < 64
+  requires q < 4
+  ensures bound: result < 32768
+{ (b * 16 + n) * 256 + blk * 4 + q }
+
+/// Verified SMEM word offset of stage `s` (`2560` words per stage: `U`, `DL`, `Z` `[16][32]`, `B`,
+/// `C` `[32][16]`).
+@[gpu_device]
+fn gb78_stage(s: u32) -> u32
+  requires s < 2
+  ensures bound: result + 2560 <= 5120
+{ s * 2560 }
+
+/// `exp(dt * a) * h + du * b` on 4 lanes (`a` pre-scaled by `log2 e`).
+@[gpu_device]
+fn gb78_upd(h: Vec4F32, a: Vec4F32, dt: f32, du: f32, b: Vec4F32) -> Vec4F32 ! DevMem {
+  {
+    x: DevMem.fma_rn_f32(DevMem.exp2_ftz_f32(dt * a.x), h.x, du * b.x),
+    y: DevMem.fma_rn_f32(DevMem.exp2_ftz_f32(dt * a.y), h.y, du * b.y),
+    z: DevMem.fma_rn_f32(DevMem.exp2_ftz_f32(dt * a.z), h.z, du * b.z),
+    w: DevMem.fma_rn_f32(DevMem.exp2_ftz_f32(dt * a.w), h.w, du * b.w),
+  }
+}
+
+@[gpu_device]
+fn gb78_dot(h: Vec4F32, c: Vec4F32) -> f32 ! DevMem {
+  DevMem.fma_rn_f32(h.w, c.w, DevMem.fma_rn_f32(h.z, c.z, DevMem.fma_rn_f32(h.y, c.y, h.x * c.x)))
+}
+
+/// `softplus(x)` with the upstream `x <= 20` guard.
+@[gpu_device]
+fn gb78_softplus(x: f32) -> f32 ! DevMem {
+  let sp = DevMem.log2_ftz_f32(1.0 + DevMem.exp2_ftz_f32(x * 1.442695)) * 0.6931472
+  if x <= 20.0 { sp } else { x }
+}
+
+/// `(y + D * u) * silu(z)`.
+@[gpu_device]
+fn gb78_gate(y: f32, dd: f32, u: f32, z: f32) -> f32 ! DevMem {
+  DevMem.fma_rn_f32(dd, u, y) * (z * DevMem.rcp_f32(1.0 + DevMem.exp2_ftz_f32(z * (-1.442695))))
+}
+
+/// Verified SMEM word index of `B`/`C` element `[8q][n]` inside a `[32][16]` FP32 tile at `base`.
+@[gpu_device]
+fn gb78_bc_word(base: u32, q: u32, n: u32) -> u32
+  requires base + 512 <= 5120
+  requires q < 4
+  requires n < 16
+  ensures bound: result + 112 < 5120
+{ base + q * 128 + n }
+
+/// Verified SMEM word index of step pair `4q` of lane `lane` inside a `[16][32]` BF16-pair tile at
+/// `base`.
+@[gpu_device]
+fn gb78_row_word(base: u32, q: u32, lane: u32) -> u32
+  requires base + 512 <= 5120
+  requires q < 4
+  requires lane < 32
+  ensures bound: result + 96 < 5120
+{ base + q * 128 + lane }
+
+@[gpu_kernel("sm_103a")]
+@[reqntid(32)]
+@[max_smem(22528)]
+fn gb78_mamba1_selective_scan_fwd(
+  u_ptr: u64,
+  dl_ptr: u64,
+  a_ptr: u64,
+  b_ptr: u64,
+  c_ptr: u64,
+  d_ptr: u64,
+  z_ptr: u64,
+  bias_ptr: u64,
+  out_ptr: u64,
+) -> Unit ! {Simt, Block, DevMem, TensorCore} {
+  @[shared]
+  var sm: [u32; 5632] = [0; 5632]
+  let lane = Gpu.thread_x() % 32
+  let bd = Gpu.block_x() % 512 * 32 + lane
+  let b = bd / 2048
+  let d = bd % 2048
+  let l2e: f32 = 1.442695
+  let av0 = DevMem.ld_nc_v4_f32(a_ptr, d * 4)
+  let av1 = DevMem.ld_nc_v4_f32(a_ptr, d * 4 + 1)
+  let av2 = DevMem.ld_nc_v4_f32(a_ptr, d * 4 + 2)
+  let av3 = DevMem.ld_nc_v4_f32(a_ptr, d * 4 + 3)
+  let a0: Vec4F32 = { x: av0.x * l2e, y: av0.y * l2e, z: av0.z * l2e, w: av0.w * l2e }
+  let a1: Vec4F32 = { x: av1.x * l2e, y: av1.y * l2e, z: av1.z * l2e, w: av1.w * l2e }
+  let a2: Vec4F32 = { x: av2.x * l2e, y: av2.y * l2e, z: av2.z * l2e, w: av2.w * l2e }
+  let a3: Vec4F32 = { x: av3.x * l2e, y: av3.y * l2e, z: av3.z * l2e, w: av3.w * l2e }
+  let dd = DevMem.ld_nc_f32(d_ptr, d)
+  let bias = DevMem.ld_nc_f32(bias_ptr, d)
+  let bn = lane / 2
+  let bq = lane % 2 * 2
+  var h0: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var h1: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var h2: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var h3: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var k: u32 = 0
+  while k < 65
+      invariant k <= 65
+      decreases 65 - k {
+    let nb = if k < 64 { k } else { 63 }
+    let pu0 = DevMem.ld_nc_v4_u32(u_ptr, gb78_row_idx(bd, nb, 0))
+    let pu1 = DevMem.ld_nc_v4_u32(u_ptr, gb78_row_idx(bd, nb, 1))
+    let pu2 = DevMem.ld_nc_v4_u32(u_ptr, gb78_row_idx(bd, nb, 2))
+    let pu3 = DevMem.ld_nc_v4_u32(u_ptr, gb78_row_idx(bd, nb, 3))
+    let pd0 = DevMem.ld_nc_v4_u32(dl_ptr, gb78_row_idx(bd, nb, 0))
+    let pd1 = DevMem.ld_nc_v4_u32(dl_ptr, gb78_row_idx(bd, nb, 1))
+    let pd2 = DevMem.ld_nc_v4_u32(dl_ptr, gb78_row_idx(bd, nb, 2))
+    let pd3 = DevMem.ld_nc_v4_u32(dl_ptr, gb78_row_idx(bd, nb, 3))
+    let pz0 = DevMem.ld_nc_v4_u32(z_ptr, gb78_row_idx(bd, nb, 0))
+    let pz1 = DevMem.ld_nc_v4_u32(z_ptr, gb78_row_idx(bd, nb, 1))
+    let pz2 = DevMem.ld_nc_v4_u32(z_ptr, gb78_row_idx(bd, nb, 2))
+    let pz3 = DevMem.ld_nc_v4_u32(z_ptr, gb78_row_idx(bd, nb, 3))
+    let pb0 = DevMem.ld_nc_v4_u32(b_ptr, gb78_bc_idx(b, bn, nb, bq))
+    let pb1 = DevMem.ld_nc_v4_u32(b_ptr, gb78_bc_idx(b, bn, nb, bq + 1))
+    let pc0 = DevMem.ld_nc_v4_u32(c_ptr, gb78_bc_idx(b, bn, nb, bq))
+    let pc1 = DevMem.ld_nc_v4_u32(c_ptr, gb78_bc_idx(b, bn, nb, bq + 1))
+    if k > 0 {
+      let blk = k - 1
+      let cur = gb78_stage(blk % 2)
+      var p: u32 = 0
+      while p < 16
+          invariant p <= 16
+          decreases 16 - p {
+        let uw = TensorCore.ld_shared_u32(cur + p * 32 + lane)
+        let dw = TensorCore.ld_shared_u32(cur + 512 + p * 32 + lane)
+        let zw = TensorCore.ld_shared_u32(cur + 1024 + p * 32 + lane)
+        let bt0 = (cur + 1536 + p * 32) / 4
+        let ct0 = (cur + 2048 + p * 32) / 4
+        let u_lo = TensorCore.cvt_bf16_lo_to_f32(uw)
+        let dt_lo = gb78_softplus(TensorCore.cvt_bf16_lo_to_f32(dw) + bias)
+        let du_lo = dt_lo * u_lo
+        h0 = gb78_upd(h0, a0, dt_lo, du_lo, DevMem.ld_shared_v4_f32(bt0))
+        h1 = gb78_upd(h1, a1, dt_lo, du_lo, DevMem.ld_shared_v4_f32(bt0 + 1))
+        h2 = gb78_upd(h2, a2, dt_lo, du_lo, DevMem.ld_shared_v4_f32(bt0 + 2))
+        h3 = gb78_upd(h3, a3, dt_lo, du_lo, DevMem.ld_shared_v4_f32(bt0 + 3))
+        let y_lo = gb78_dot(h0, DevMem.ld_shared_v4_f32(ct0)) +
+          gb78_dot(h1, DevMem.ld_shared_v4_f32(ct0 + 1)) +
+          (gb78_dot(h2, DevMem.ld_shared_v4_f32(ct0 + 2)) +
+            gb78_dot(h3, DevMem.ld_shared_v4_f32(ct0 + 3)))
+        let o_lo = gb78_gate(y_lo, dd, u_lo, TensorCore.cvt_bf16_lo_to_f32(zw))
+        let u_hi = TensorCore.cvt_bf16_hi_to_f32(uw)
+        let dt_hi = gb78_softplus(TensorCore.cvt_bf16_hi_to_f32(dw) + bias)
+        let du_hi = dt_hi * u_hi
+        h0 = gb78_upd(h0, a0, dt_hi, du_hi, DevMem.ld_shared_v4_f32(bt0 + 4))
+        h1 = gb78_upd(h1, a1, dt_hi, du_hi, DevMem.ld_shared_v4_f32(bt0 + 5))
+        h2 = gb78_upd(h2, a2, dt_hi, du_hi, DevMem.ld_shared_v4_f32(bt0 + 6))
+        h3 = gb78_upd(h3, a3, dt_hi, du_hi, DevMem.ld_shared_v4_f32(bt0 + 7))
+        let y_hi = gb78_dot(h0, DevMem.ld_shared_v4_f32(ct0 + 4)) +
+          gb78_dot(h1, DevMem.ld_shared_v4_f32(ct0 + 5)) +
+          (gb78_dot(h2, DevMem.ld_shared_v4_f32(ct0 + 6)) +
+            gb78_dot(h3, DevMem.ld_shared_v4_f32(ct0 + 7)))
+        let o_hi = gb78_gate(y_hi, dd, u_hi, TensorCore.cvt_bf16_hi_to_f32(zw))
+        TensorCore.st_shared_u32(5120 + p * 32 + lane, TensorCore.cvt_f32x2_to_bf16x2(o_lo, o_hi))
+        p = p + 1
+      }
+      let ob = gb78_row_idx(bd, blk, 0)
+      let o0: Vec4U32 = {
+        x: TensorCore.ld_shared_u32(5120 + lane),
+        y: TensorCore.ld_shared_u32(5152 + lane),
+        z: TensorCore.ld_shared_u32(5184 + lane),
+        w: TensorCore.ld_shared_u32(5216 + lane),
+      }
+      let o1: Vec4U32 = {
+        x: TensorCore.ld_shared_u32(5248 + lane),
+        y: TensorCore.ld_shared_u32(5280 + lane),
+        z: TensorCore.ld_shared_u32(5312 + lane),
+        w: TensorCore.ld_shared_u32(5344 + lane),
+      }
+      let o2: Vec4U32 = {
+        x: TensorCore.ld_shared_u32(5376 + lane),
+        y: TensorCore.ld_shared_u32(5408 + lane),
+        z: TensorCore.ld_shared_u32(5440 + lane),
+        w: TensorCore.ld_shared_u32(5472 + lane),
+      }
+      let o3: Vec4U32 = {
+        x: TensorCore.ld_shared_u32(5504 + lane),
+        y: TensorCore.ld_shared_u32(5536 + lane),
+        z: TensorCore.ld_shared_u32(5568 + lane),
+        w: TensorCore.ld_shared_u32(5600 + lane),
+      }
+      TensorCore.st_global_v4_u32(out_ptr, ob, o0)
+      TensorCore.st_global_v4_u32(out_ptr, ob + 1, o1)
+      TensorCore.st_global_v4_u32(out_ptr, ob + 2, o2)
+      TensorCore.st_global_v4_u32(out_ptr, ob + 3, o3)
+    }
+    let nxt = gb78_stage(k % 2)
+    let wu0 = gb78_row_word(nxt, 0, lane)
+    TensorCore.st_shared_u32(wu0, pu0.x)
+    TensorCore.st_shared_u32(wu0 + 32, pu0.y)
+    TensorCore.st_shared_u32(wu0 + 64, pu0.z)
+    TensorCore.st_shared_u32(wu0 + 96, pu0.w)
+    let wu1 = gb78_row_word(nxt, 1, lane)
+    TensorCore.st_shared_u32(wu1, pu1.x)
+    TensorCore.st_shared_u32(wu1 + 32, pu1.y)
+    TensorCore.st_shared_u32(wu1 + 64, pu1.z)
+    TensorCore.st_shared_u32(wu1 + 96, pu1.w)
+    let wu2 = gb78_row_word(nxt, 2, lane)
+    TensorCore.st_shared_u32(wu2, pu2.x)
+    TensorCore.st_shared_u32(wu2 + 32, pu2.y)
+    TensorCore.st_shared_u32(wu2 + 64, pu2.z)
+    TensorCore.st_shared_u32(wu2 + 96, pu2.w)
+    let wu3 = gb78_row_word(nxt, 3, lane)
+    TensorCore.st_shared_u32(wu3, pu3.x)
+    TensorCore.st_shared_u32(wu3 + 32, pu3.y)
+    TensorCore.st_shared_u32(wu3 + 64, pu3.z)
+    TensorCore.st_shared_u32(wu3 + 96, pu3.w)
+    let wd0 = gb78_row_word(nxt + 512, 0, lane)
+    TensorCore.st_shared_u32(wd0, pd0.x)
+    TensorCore.st_shared_u32(wd0 + 32, pd0.y)
+    TensorCore.st_shared_u32(wd0 + 64, pd0.z)
+    TensorCore.st_shared_u32(wd0 + 96, pd0.w)
+    let wd1 = gb78_row_word(nxt + 512, 1, lane)
+    TensorCore.st_shared_u32(wd1, pd1.x)
+    TensorCore.st_shared_u32(wd1 + 32, pd1.y)
+    TensorCore.st_shared_u32(wd1 + 64, pd1.z)
+    TensorCore.st_shared_u32(wd1 + 96, pd1.w)
+    let wd2 = gb78_row_word(nxt + 512, 2, lane)
+    TensorCore.st_shared_u32(wd2, pd2.x)
+    TensorCore.st_shared_u32(wd2 + 32, pd2.y)
+    TensorCore.st_shared_u32(wd2 + 64, pd2.z)
+    TensorCore.st_shared_u32(wd2 + 96, pd2.w)
+    let wd3 = gb78_row_word(nxt + 512, 3, lane)
+    TensorCore.st_shared_u32(wd3, pd3.x)
+    TensorCore.st_shared_u32(wd3 + 32, pd3.y)
+    TensorCore.st_shared_u32(wd3 + 64, pd3.z)
+    TensorCore.st_shared_u32(wd3 + 96, pd3.w)
+    let wz0 = gb78_row_word(nxt + 1024, 0, lane)
+    TensorCore.st_shared_u32(wz0, pz0.x)
+    TensorCore.st_shared_u32(wz0 + 32, pz0.y)
+    TensorCore.st_shared_u32(wz0 + 64, pz0.z)
+    TensorCore.st_shared_u32(wz0 + 96, pz0.w)
+    let wz1 = gb78_row_word(nxt + 1024, 1, lane)
+    TensorCore.st_shared_u32(wz1, pz1.x)
+    TensorCore.st_shared_u32(wz1 + 32, pz1.y)
+    TensorCore.st_shared_u32(wz1 + 64, pz1.z)
+    TensorCore.st_shared_u32(wz1 + 96, pz1.w)
+    let wz2 = gb78_row_word(nxt + 1024, 2, lane)
+    TensorCore.st_shared_u32(wz2, pz2.x)
+    TensorCore.st_shared_u32(wz2 + 32, pz2.y)
+    TensorCore.st_shared_u32(wz2 + 64, pz2.z)
+    TensorCore.st_shared_u32(wz2 + 96, pz2.w)
+    let wz3 = gb78_row_word(nxt + 1024, 3, lane)
+    TensorCore.st_shared_u32(wz3, pz3.x)
+    TensorCore.st_shared_u32(wz3 + 32, pz3.y)
+    TensorCore.st_shared_u32(wz3 + 64, pz3.z)
+    TensorCore.st_shared_u32(wz3 + 96, pz3.w)
+    let wb0 = gb78_bc_word(nxt + 1536, bq, bn)
+    DevMem.st_shared_f32(wb0, TensorCore.cvt_bf16_lo_to_f32(pb0.x))
+    DevMem.st_shared_f32(wb0 + 16, TensorCore.cvt_bf16_hi_to_f32(pb0.x))
+    DevMem.st_shared_f32(wb0 + 32, TensorCore.cvt_bf16_lo_to_f32(pb0.y))
+    DevMem.st_shared_f32(wb0 + 48, TensorCore.cvt_bf16_hi_to_f32(pb0.y))
+    DevMem.st_shared_f32(wb0 + 64, TensorCore.cvt_bf16_lo_to_f32(pb0.z))
+    DevMem.st_shared_f32(wb0 + 80, TensorCore.cvt_bf16_hi_to_f32(pb0.z))
+    DevMem.st_shared_f32(wb0 + 96, TensorCore.cvt_bf16_lo_to_f32(pb0.w))
+    DevMem.st_shared_f32(wb0 + 112, TensorCore.cvt_bf16_hi_to_f32(pb0.w))
+    let wb1 = gb78_bc_word(nxt + 1536, bq + 1, bn)
+    DevMem.st_shared_f32(wb1, TensorCore.cvt_bf16_lo_to_f32(pb1.x))
+    DevMem.st_shared_f32(wb1 + 16, TensorCore.cvt_bf16_hi_to_f32(pb1.x))
+    DevMem.st_shared_f32(wb1 + 32, TensorCore.cvt_bf16_lo_to_f32(pb1.y))
+    DevMem.st_shared_f32(wb1 + 48, TensorCore.cvt_bf16_hi_to_f32(pb1.y))
+    DevMem.st_shared_f32(wb1 + 64, TensorCore.cvt_bf16_lo_to_f32(pb1.z))
+    DevMem.st_shared_f32(wb1 + 80, TensorCore.cvt_bf16_hi_to_f32(pb1.z))
+    DevMem.st_shared_f32(wb1 + 96, TensorCore.cvt_bf16_lo_to_f32(pb1.w))
+    DevMem.st_shared_f32(wb1 + 112, TensorCore.cvt_bf16_hi_to_f32(pb1.w))
+    let wc0 = gb78_bc_word(nxt + 2048, bq, bn)
+    DevMem.st_shared_f32(wc0, TensorCore.cvt_bf16_lo_to_f32(pc0.x))
+    DevMem.st_shared_f32(wc0 + 16, TensorCore.cvt_bf16_hi_to_f32(pc0.x))
+    DevMem.st_shared_f32(wc0 + 32, TensorCore.cvt_bf16_lo_to_f32(pc0.y))
+    DevMem.st_shared_f32(wc0 + 48, TensorCore.cvt_bf16_hi_to_f32(pc0.y))
+    DevMem.st_shared_f32(wc0 + 64, TensorCore.cvt_bf16_lo_to_f32(pc0.z))
+    DevMem.st_shared_f32(wc0 + 80, TensorCore.cvt_bf16_hi_to_f32(pc0.z))
+    DevMem.st_shared_f32(wc0 + 96, TensorCore.cvt_bf16_lo_to_f32(pc0.w))
+    DevMem.st_shared_f32(wc0 + 112, TensorCore.cvt_bf16_hi_to_f32(pc0.w))
+    let wc1 = gb78_bc_word(nxt + 2048, bq + 1, bn)
+    DevMem.st_shared_f32(wc1, TensorCore.cvt_bf16_lo_to_f32(pc1.x))
+    DevMem.st_shared_f32(wc1 + 16, TensorCore.cvt_bf16_hi_to_f32(pc1.x))
+    DevMem.st_shared_f32(wc1 + 32, TensorCore.cvt_bf16_lo_to_f32(pc1.y))
+    DevMem.st_shared_f32(wc1 + 48, TensorCore.cvt_bf16_hi_to_f32(pc1.y))
+    DevMem.st_shared_f32(wc1 + 64, TensorCore.cvt_bf16_lo_to_f32(pc1.z))
+    DevMem.st_shared_f32(wc1 + 80, TensorCore.cvt_bf16_hi_to_f32(pc1.z))
+    DevMem.st_shared_f32(wc1 + 96, TensorCore.cvt_bf16_lo_to_f32(pc1.w))
+    DevMem.st_shared_f32(wc1 + 112, TensorCore.cvt_bf16_hi_to_f32(pc1.w))
+    Block.sync()
+    k = k + 1
+  }
+}

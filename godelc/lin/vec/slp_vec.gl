@@ -1,0 +1,4646 @@
+//! Bottom-up straight-line SLP vectorizer, parallel-accumulator loop SLP
+//! vectorizer, fused state-update + reduction / two-range butterfly vectorizer,
+//! and SIMD loop-nest Q-register outliner.
+//!
+//! Public entry point:
+//! - `slp_vec_pass(&prog, checked)` (invoked from `godelc.lin.scalar.opt`):
+//!   1. Runs parallel-accumulator loop SLP (`godelc.lin.vec.slp_vec_accum`) and
+//!      fused state-update/butterfly vectorization (`godelc.lin.vec.slp_vec_fused`).
+//!   2. Runs straight-line store-bundle SLP (`godelc.lin.vec.slp_vec_tree`).
+//!   3. Outlines SIMD loop nests inside scalar-FP-heavy functions into private
+//!      leaf helpers so AArch64 Q-register promotion keeps NEON state in registers.
+module godelc.lin.vec.slp_vec
+import std.format
+import std.idx.{Id, IndexVec}
+import std.seq
+import std.slice.*
+import std.vec.*
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.linir.{
+  ALit,
+  AVar,
+  LitFloat,
+  LitInt,
+  OAtom,
+  OMut,
+  PField,
+  PIndex,
+  PRange,
+  PatCtor,
+  RCall,
+  RExt,
+  RLit,
+  RMove,
+  RPrim,
+  RRead,
+  SDrop,
+  SFor,
+  SJoin,
+  SLet,
+  SStore,
+  SVar,
+  TCase,
+  TContinue,
+  TJump,
+  TLoop,
+  TRet,
+  TTrap,
+  TYield,
+  TkStruct,
+  TyBool,
+  TyFloat,
+  TyInt,
+  TyNamed,
+  TySlice,
+  TyVec,
+}
+import godelc.lin.ir.util as U
+import godelc.lin.vec.slp_vec_accum as A
+import godelc.lin.vec.slp_vec_core as C
+import godelc.lin.vec.slp_vec_fused as F
+import godelc.lin.vec.slp_vec_tree as T
+
+fn ty_is_outline_read_ok(ty: L.Ty) -> bool {
+  match ty {
+    TyInt(_) | TyFloat(_) | TyBool | TySlice(_) => true
+    _ => false
+  }
+}
+
+fn ty_is_slice(ty: L.Ty) -> bool {
+  match ty {
+    TySlice(_) => true
+    _ => false
+  }
+}
+
+fn ty_is_scalar_val(ty: L.Ty) -> bool {
+  match ty {
+    TyInt(_) | TyFloat(_) | TyBool => true
+    _ => false
+  }
+}
+
+fn blk_has_simd(blk: L.Block) -> bool
+  decreases blk.size
+{
+  for st in blk.stmts {
+    match st {
+      SLet(_, RPrim(op, _), _) | SVar(_, RPrim(op, _), _) => {
+        if op == .OpSimdLoad or op == .OpSimdStore {
+          return true
+        }
+      }
+      SJoin(_, _, jb) => {
+        if blk_has_simd(jb) {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TCase(_, arms, def_) => {
+      for arm in arms {
+        if blk_has_simd(arm.body) {
+          return true
+        }
+      }
+      if let Some(db) = def_ {
+        let r = blk_has_simd(db)
+        r
+      } else {
+        false
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let r = blk_has_simd(lb)
+      r
+    }
+    _ => false
+  }
+}
+
+fn blk_has_heavy_fp(blk: L.Block, vars: IndexVec<L.VarTag, L.VarDecl>) -> bool
+  decreases blk.size
+{
+  for st in blk.stmts {
+    match st {
+      SLet(Some(dv), RPrim(op, _), _) if op == .OpSqrt or op == .OpDiv => {
+        let di = U.lin_var_idx(dv)
+        if di < vars.elems.len and C.slp_ty_is_scalar_fp(vars.elems[di].ty) {
+          return true
+        }
+      }
+      SJoin(_, _, jb) => {
+        if blk_has_heavy_fp(jb, vars) {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TCase(_, arms, def_) => {
+      for arm in arms {
+        if blk_has_heavy_fp(arm.body, vars) {
+          return true
+        }
+      }
+      if let Some(db) = def_ {
+        let r = blk_has_heavy_fp(db, vars)
+        r
+      } else {
+        false
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let r = blk_has_heavy_fp(lb, vars)
+      r
+    }
+    _ => false
+  }
+}
+
+fn out_collect_lbls(blk: L.Block, mut loc_lbls: Vec<u8>)
+  ensures len_eq: loc_lbls.len == old(loc_lbls).len
+  decreases blk.size
+{
+  let nl = loc_lbls.len
+  for st in blk.stmts
+      invariant loc_lbls.len == nl {
+    if let SJoin(l, _, jb) = st {
+      U.lin_set_u8_checked(&loc_lbls, U.lin_lbl_idx(l), 1u8)
+      out_collect_lbls(jb, &loc_lbls)
+    }
+  }
+  match blk.term {
+    TCase(_, arms, def_) => {
+      for arm in arms
+          invariant loc_lbls.len == nl { out_collect_lbls(arm.body, &loc_lbls) }
+      if let Some(db) = def_ {
+        let _ = out_collect_lbls(db, &loc_lbls)
+      }
+    }
+    TLoop(l, _, _, lb) => {
+      U.lin_set_u8_checked(&loc_lbls, U.lin_lbl_idx(l), 1u8)
+      let _ = out_collect_lbls(lb, &loc_lbls)
+    }
+    _ => ()
+  }
+}
+
+fn out_check_ctrl(
+  blk: L.Block,
+  loc_lbls: Vec<u8>,
+  hdr_lbl: L.LabelId,
+  exit_lbl: L.LabelId,
+  exit_arity: usize,
+) -> bool
+  decreases blk.size
+{
+  for st in blk.stmts {
+    match st {
+      SDrop(_) | SLet(_, RExt(_, _), _) | SVar(_, RExt(_, _), _) => {
+        return false
+      }
+      SJoin(_, _, jb) => {
+        if not out_check_ctrl(jb, loc_lbls, hdr_lbl, exit_lbl, exit_arity) {
+          return false
+        }
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TRet(_) | TYield(_) => false
+    TTrap(_, _) => true
+    TJump(l, as_) => {
+      if l == exit_lbl {
+        as_.len == exit_arity
+      } else {
+        let li = U.lin_lbl_idx(l)
+        li < loc_lbls.len and loc_lbls[li] != 0u8
+      }
+    }
+    TContinue(l, as_) => {
+      if l == hdr_lbl {
+        as_.len == 0
+      } else {
+        let li = U.lin_lbl_idx(l)
+        li < loc_lbls.len and loc_lbls[li] != 0u8
+      }
+    }
+    TCase(_, arms, def_) => {
+      for arm in arms {
+        if not out_check_ctrl(arm.body, loc_lbls, hdr_lbl, exit_lbl, exit_arity) {
+          return false
+        }
+      }
+      if let Some(db) = def_ {
+        let r = out_check_ctrl(db, loc_lbls, hdr_lbl, exit_lbl, exit_arity)
+        r
+      } else {
+        true
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let r = out_check_ctrl(lb, loc_lbls, hdr_lbl, exit_lbl, exit_arity)
+      r
+    }
+  }
+}
+
+fn out_mark_defs(blk: L.Block, mut loc_def: Vec<u8>)
+  ensures len_eq: loc_def.len == old(loc_def).len
+  decreases blk.size
+{
+  let nv = loc_def.len
+  for st in blk.stmts
+      invariant loc_def.len == nv {
+    match st {
+      SLet(Some(v), _, _) | SVar(v, _, _) => U.lin_set_u8_checked(&loc_def, U.lin_var_idx(v), 1u8)
+      SJoin(_, ps, jb) => {
+        for p in ps
+            invariant loc_def.len == nv {
+          U.lin_set_u8_checked(&loc_def, U.lin_var_idx(p.v), 1u8)
+        }
+        out_mark_defs(jb, &loc_def)
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TCase(_, arms, def_) => {
+      for arm in arms
+          invariant loc_def.len == nv {
+        if let PatCtor(_, bs) = arm.pat {
+          for b in bs
+              invariant loc_def.len == nv {
+            U.lin_set_u8_checked(&loc_def, U.lin_var_idx(b), 1u8)
+          }
+        }
+        out_mark_defs(arm.body, &loc_def)
+      }
+      if let Some(db) = def_ {
+        let _ = out_mark_defs(db, &loc_def)
+      }
+    }
+    TLoop(_, ps, _, lb) => {
+      for p in ps
+          invariant loc_def.len == nv {
+        U.lin_set_u8_checked(&loc_def, U.lin_var_idx(p.v), 1u8)
+      }
+      let _ = out_mark_defs(lb, &loc_def)
+    }
+    _ => ()
+  }
+}
+
+fn remap_block_for_outline(
+  blk: L.Block,
+  vmap: Vec<L.VarId>,
+  lmap: Vec<L.LabelId>,
+  exit_lbl: L.LabelId,
+  ret_lbl: L.LabelId,
+) -> L.Block ! Alloc
+  decreases blk.size
+{
+  var nstmts: Vec<L.Stmt> = Vec.with_capacity(blk.stmts.len)
+  for st in blk.stmts {
+    match st {
+      SLet(d_opt, r, p) => {
+        let nd: L.VarId? = if let Some(d) = d_opt { Some(U.remap_v(vmap, d)) } else { None }
+        nstmts.push(L.Stmt.SLet(nd, U.remap_rhs(vmap, r), p))
+      }
+      SVar(v, r, p) => nstmts.push(L.Stmt.SVar(U.remap_v(vmap, v), U.remap_rhs(vmap, r), p))
+      SStore(pl, a, p) => {
+        nstmts.push(L.Stmt.SStore(U.remap_place(vmap, pl), U.remap_atom(vmap, a), p))
+      }
+      SDrop(pl) => nstmts.push(L.Stmt.SDrop(U.remap_place(vmap, pl)))
+      SJoin(l, ps, jb) => {
+        nstmts.push(
+          L.Stmt.SJoin(
+            U.remap_l(lmap, l),
+            U.remap_jparams(vmap, ps),
+            remap_block_for_outline(jb, vmap, lmap, exit_lbl, ret_lbl),
+          ),
+        )
+      }
+      SFor(iv, lo, hi, step, args, fb) => {
+        var nargs: Vec<L.ForArg> = Vec.with_capacity(args.len)
+        for arg in args {
+          nargs.push({
+            param: { v: U.remap_v(vmap, arg.param.v), read: arg.param.read },
+            init: U.remap_atom(vmap, arg.init),
+            out: U.remap_v(vmap, arg.out),
+          })
+        }
+        nstmts.push(
+          L.Stmt.SFor(
+            U.remap_v(vmap, iv),
+            U.remap_atom(vmap, lo),
+            U.remap_atom(vmap, hi),
+            U.remap_atom(vmap, step),
+            nargs,
+            remap_block_for_outline(fb, vmap, lmap, exit_lbl, ret_lbl),
+          ),
+        )
+      }
+    }
+  }
+  let nterm: L.Term = match blk.term {
+    TRet(a) => L.Term.TRet(U.remap_atom(vmap, a))
+    TJump(l, as_) => {
+      if l == exit_lbl {
+        L.Term.TJump(ret_lbl, Vec.new())
+      } else {
+        L.Term.TJump(U.remap_l(lmap, l), U.remap_atoms(vmap, as_))
+      }
+    }
+    TContinue(l, as_) => L.Term.TContinue(U.remap_l(lmap, l), U.remap_atoms(vmap, as_))
+    TCase(s, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for arm in arms {
+        nas.push({
+          pat: U.remap_pat(vmap, arm.pat),
+          body: remap_block_for_outline(arm.body, vmap, lmap, exit_lbl, ret_lbl),
+        })
+      }
+      let nd: L.Block? = if let Some(db) = def_ {
+        Some(remap_block_for_outline(db, vmap, lmap, exit_lbl, ret_lbl))
+      } else {
+        None
+      }
+      L.Term.TCase(U.remap_atom(vmap, s), nas, nd)
+    }
+    TLoop(l, ps, is, lb) => {
+      L.Term.TLoop(
+        U.remap_l(lmap, l),
+        U.remap_jparams(vmap, ps),
+        U.remap_atoms(vmap, is),
+        remap_block_for_outline(lb, vmap, lmap, exit_lbl, ret_lbl),
+      )
+    }
+    TTrap(m, p) => L.Term.TTrap(Vec.from_slice(m), p)
+    TYield(xs) => L.Term.TYield(U.remap_atoms(vmap, xs))
+  }
+  { stmts: nstmts, term: nterm }
+}
+
+fn find_outline_exit(
+  blk: L.Block,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  loc_lbls: Vec<u8>,
+  hdr_lbl: L.LabelId,
+  lb: L.Block,
+) -> (L.LabelId, usize)? {
+  let nv = vars.elems.len
+  var j_scan = blk.stmts.len
+  while j_scan > 0
+      invariant j_scan <= blk.stmts.len
+      decreases j_scan {
+    j_scan = j_scan - 1
+    if let SJoin(el, eps, _) = blk.stmts[j_scan] {
+      let ar_ok = if eps.len == 0 {
+        true
+      } else if eps.len == 1 {
+        let pi = U.lin_var_idx(eps[0].v)
+        pi < nv and vars.elems[pi].ty == L.Ty.TyUnit
+      } else {
+        false
+      }
+      if ar_ok and out_check_ctrl(lb, loc_lbls, hdr_lbl, el, eps.len) {
+        return Some((el, eps.len))
+      }
+    }
+  }
+  None
+}
+
+@[allow(loop_clone)]
+fn find_pullable_iv(
+  blk: L.Block,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+) -> (bool, usize, L.VarId, L.Rhs) ! Alloc {
+  let n_st = blk.stmts.len
+  let nv = vars.elems.len
+  var scan_p = n_st
+  while scan_p > 0
+      invariant scan_p <= n_st
+      decreases scan_p {
+    scan_p = scan_p - 1
+    match blk.stmts[scan_p] {
+      SJoin(_, _, _) | SLet(_, _, _) => ()
+      SVar(iv_v, rhs, _) => {
+        let ivi = U.lin_var_idx(iv_v)
+        let init_ok = match rhs {
+          RLit(_) => true
+          RRead(pl) => pl.projs.len == 0
+          _ => false
+        }
+        if init_ok and ivi < nv and ty_is_scalar_val(vars.elems[ivi].ty) {
+          var ex_uses: Vec<u32> = Vec.filled(nv, 0u32)
+          for j in 0..n_st
+              invariant ex_uses.len == nv {
+            if j != scan_p {
+              match blk.stmts[j] {
+                SJoin(_, _, jb) => U.count_uses_block(jb, &ex_uses)
+                SLet(_, r, _) | SVar(_, r, _) if j > scan_p => U.bump_rhs_use(r, &ex_uses)
+                SStore(pl, a, _) if j > scan_p => {
+                  U.bump_place_use(pl, &ex_uses)
+                  U.bump_atom_use(a, &ex_uses)
+                }
+                SDrop(pl) if j > scan_p => U.bump_place_use(pl, &ex_uses)
+                SFor(_, lo, hi, step, args, fb) if j > scan_p => {
+                  U.bump_atom_use(lo, &ex_uses)
+                  U.bump_atom_use(hi, &ex_uses)
+                  U.bump_atom_use(step, &ex_uses)
+                  for arg in args
+                      invariant ex_uses.len == nv { U.bump_atom_use(arg.init, &ex_uses) }
+                  U.count_uses_block(fb, &ex_uses)
+                }
+                _ => ()
+              }
+            }
+          }
+          if ivi < ex_uses.len and ex_uses[ivi] == 0u32 {
+            return (true, scan_p, iv_v, rhs.clone())
+          }
+        }
+      }
+      _ => {
+        return (false, 0usize, Id.of(0), L.Rhs.RLit(L.Lit.LitUnit))
+      }
+    }
+  }
+  (false, 0usize, Id.of(0), L.Rhs.RLit(L.Lit.LitUnit))
+}
+
+fn collect_outline_free_vars(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  loc_def: Vec<u8>,
+  lb_uses: Vec<u32>,
+  lb_muts: Vec<u8>,
+  fn_fp_cnt: usize,
+) -> (Vec<L.VarId>, Vec<u8>)? ! Alloc {
+  let nv = vars.elems.len
+  if loc_def.len != nv or lb_uses.len != nv or lb_muts.len != nv {
+    return None
+  }
+  var mutates_any_slice = false
+  for vi in 0..nv {
+    if lb_uses[vi] != 0u32 and
+      loc_def[vi] == 0u8 and lb_muts[vi] != 0u8 and ty_is_slice(vars.elems[vi].ty) {
+      mutates_any_slice = true
+    }
+  }
+  var fp_cnt: usize = 0
+  var free_vs: Vec<L.VarId> = Vec.new()
+  var free_is_mut: Vec<u8> = Vec.new()
+  for vi in 0..nv {
+    if (lb_uses[vi] != 0u32 or loc_def[vi] != 0u8) and C.slp_ty_is_scalar_fp(vars.elems[vi].ty) {
+      fp_cnt = fp_cnt +% 1
+    }
+    if lb_uses[vi] != 0u32 and loc_def[vi] == 0u8 {
+      let ty = vars.elems[vi].ty
+      if lb_muts[vi] != 0u8 {
+        if not ty_is_slice(ty) or vi >= param_mode.len or param_mode[vi] != 2u8 {
+          return None
+        }
+        free_vs.push(Id.of(vi))
+        free_is_mut.push(1u8)
+      } else {
+        if not ty_is_outline_read_ok(ty) {
+          return None
+        }
+        if ty_is_slice(ty) and
+          mutates_any_slice and (vi >= param_mode.len or param_mode[vi] == 0u8) {
+          return None
+        }
+        free_vs.push(Id.of(vi))
+        free_is_mut.push(0u8)
+      }
+    }
+  }
+  if fp_cnt > 80 or fp_cnt +% 16 > fn_fp_cnt or free_vs.len > 16 or free_vs.len != free_is_mut.len {
+    return None
+  }
+  Some((free_vs, free_is_mut))
+}
+
+fn build_outlined_fn(
+  fn_name: Vec<u8>,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  nl: usize,
+  loc_lbls: Vec<u8>,
+  loc_def: Vec<u8>,
+  free_vs: Vec<L.VarId>,
+  free_is_mut: Vec<u8>,
+  hdr_lbl: L.LabelId,
+  exit_lbl: L.LabelId,
+  pull_iv: bool,
+  pull_iv_var: L.VarId,
+  pull_rhs: L.Rhs,
+  lb: L.Block,
+  mut out_fns: Vec<L.Function>,
+  base_fn_id: usize,
+) -> (L.FnId, Vec<L.Arg>) ! Alloc
+  requires free_vs.len == free_is_mut.len and loc_def.len == vars.elems.len
+{
+  let nv = vars.elems.len
+  var cloned_vars: IndexVec<L.VarTag, L.VarDecl> = { elems: vars.elems.clone() }
+  var vmap: Vec<L.VarId> = Vec.filled(nv, Id.of(0))
+  var g_vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  var g_params: Vec<L.Param> = Vec.with_capacity(free_vs.len)
+  var call_args: Vec<L.Arg> = Vec.with_capacity(free_vs.len)
+  for k in 0..free_vs.len
+      invariant vmap.len == nv and cloned_vars.elems.len == nv {
+    let fv = free_vs[k]
+    let fvi = U.lin_var_idx(fv)
+    if fvi < nv {
+      let moved_ty = replace(&cloned_vars.elems[fvi].ty, L.Ty.TyUnit)
+      let nid = U.lin_fresh_var(&g_vars, moved_ty)
+      U.lin_set_var_at(&vmap, fvi, nid)
+      if free_is_mut[k] != 0u8 {
+        g_params.push({ v: nid, mode: L.Mode.MMut })
+        call_args.push(L.Arg.ArgMut({ root: fv, projs: Vec.new() }))
+      } else {
+        g_params.push({ v: nid, mode: L.Mode.MRead })
+        call_args.push(L.Arg.ArgRead(L.Atom.AVar(fv)))
+      }
+    }
+  }
+  for vi in 0..nv
+      invariant vmap.len == nv and cloned_vars.elems.len == nv {
+    if loc_def[vi] != 0u8 {
+      let moved_ty = replace(&cloned_vars.elems[vi].ty, L.Ty.TyUnit)
+      let nid = U.lin_fresh_var(&g_vars, moved_ty)
+      U.lin_set_var_at(&vmap, vi, nid)
+    }
+  }
+  var lmap: Vec<L.LabelId> = Vec.filled(nl, Id.of(0))
+  var g_labels: Vec<Vec<u8>> = Vec.new()
+  let ret_lbl = U.lin_fresh_label(&g_labels)
+  let eli = U.lin_lbl_idx(exit_lbl)
+  if eli < lmap.len {
+    lmap[eli] = ret_lbl
+  }
+  let hli = U.lin_lbl_idx(hdr_lbl)
+  let new_hdr_lbl = U.lin_fresh_label(&g_labels)
+  if hli < lmap.len {
+    lmap[hli] = new_hdr_lbl
+  }
+  for li in 0..nl
+      invariant lmap.len == nl {
+    if li < loc_lbls.len and loc_lbls[li] != 0u8 and li != hli and li != eli {
+      lmap[li] = U.lin_fresh_label(&g_labels)
+    }
+  }
+  var g_stmts: Vec<L.Stmt> = Vec.with_capacity(2usize)
+  if pull_iv {
+    g_stmts.push(L.Stmt.SVar(U.remap_v(vmap, pull_iv_var), U.remap_rhs(vmap, pull_rhs), None))
+  }
+  g_stmts.push(
+    L.Stmt.SJoin(
+      ret_lbl,
+      Vec.new(),
+      { stmts: Vec.new(), term: L.Term.TRet(L.Atom.ALit(L.Lit.LitUnit)) },
+    ),
+  )
+  let new_lb = remap_block_for_outline(lb, vmap, lmap, exit_lbl, ret_lbl)
+  let g_body: L.Block =
+    { stmts: g_stmts, term: L.Term.TLoop(new_hdr_lbl, Vec.new(), Vec.new(), new_lb) }
+  let g_fid: L.FnId = Id.of(base_fn_id +% out_fns.len)
+  var g_name: Vec<u8> = Vec.from_slice(fn_name)
+  g_name.write(f"__slp_k{out_fns.len}")
+  out_fns.push({
+    name: g_name,
+    params: g_params,
+    ret: L.Ty.TyUnit,
+    vars: g_vars,
+    labels: g_labels,
+    body: g_body,
+  })
+  (g_fid, call_args)
+}
+
+fn slp_count_live_fp_vars(vars: IndexVec<L.VarTag, L.VarDecl>, blk: L.Block) -> usize ! Alloc {
+  let nv = vars.elems.len
+  var uses: Vec<u32> = Vec.filled(nv, 0u32)
+  var defs: Vec<u8> = Vec.filled(nv, 0u8)
+  U.count_uses_block(blk, &uses)
+  out_mark_defs(blk, &defs)
+  var cnt: usize = 0
+  for vi in 0..nv {
+    if (uses[vi] != 0u32 or defs[vi] != 0u8) and C.slp_ty_is_scalar_fp(vars.elems[vi].ty) {
+      cnt = cnt +% 1
+    }
+  }
+  cnt
+}
+
+fn find_single_ext_exit_rec(
+  blk: L.Block,
+  loc_lbls: Vec<u8>,
+  hdr_lbl: L.LabelId,
+  mut found: L.LabelId?,
+  mut found_arity: usize,
+) -> bool
+  decreases blk.size
+{
+  for st in blk.stmts {
+    match st {
+      SJoin(_, _, jb) => {
+        if not find_single_ext_exit_rec(jb, loc_lbls, hdr_lbl, &found, &found_arity) {
+          return false
+        }
+      }
+      SFor(_, _, _, _, _, _) => {
+        return false
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TRet(_) | TYield(_) => false
+    TTrap(_, _) => true
+    TContinue(l, as_) => {
+      let li = U.lin_lbl_idx(l)
+      l == hdr_lbl and as_.len == 0 or li < loc_lbls.len and loc_lbls[li] != 0u8
+    }
+    TJump(l, as_) => {
+      let li = U.lin_lbl_idx(l)
+      if li < loc_lbls.len and loc_lbls[li] != 0u8 {
+        true
+      } else if as_.len == 0 or as_.len == 1 and as_[0] == L.Atom.ALit(L.Lit.LitUnit) {
+        match found {
+          None => {
+            found = Some(l)
+            found_arity = as_.len
+            true
+          }
+          Some(prev) => prev == l and found_arity == as_.len
+        }
+      } else {
+        false
+      }
+    }
+    TCase(_, arms, def_) => {
+      for arm in arms {
+        if not find_single_ext_exit_rec(arm.body, loc_lbls, hdr_lbl, &found, &found_arity) {
+          return false
+        }
+      }
+      if let Some(db) = def_ {
+        let r = find_single_ext_exit_rec(db, loc_lbls, hdr_lbl, &found, &found_arity)
+        r
+      } else {
+        true
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let r = find_single_ext_exit_rec(lb, loc_lbls, hdr_lbl, &found, &found_arity)
+      r
+    }
+  }
+}
+
+fn find_single_ext_exit(lb: L.Block, loc_lbls: Vec<u8>, hdr_lbl: L.LabelId) -> (L.LabelId, usize)? {
+  var found: L.LabelId? = None
+  var arity: usize = 0
+  if find_single_ext_exit_rec(lb, loc_lbls, hdr_lbl, &found, &arity) {
+    if let Some(el) = found {
+      return Some((el, arity))
+    }
+  }
+  None
+}
+
+fn out_bump_jparam_defs(ps: Vec<L.JoinParam>, mut defs: Vec<u32>)
+  ensures dl: defs.len == old(defs).len
+{
+  let n = defs.len
+  for jp in ps
+      invariant defs.len == n {
+    let ji = U.lin_var_idx(jp.v)
+    if ji < n and defs[ji] < 1000000u32 {
+      defs[ji] = defs[ji] + 1u32
+    }
+  }
+}
+
+fn out_count_defs_rec(blk: L.Block, mut defs: Vec<u32>)
+  ensures dl: defs.len == old(defs).len
+  decreases blk.size
+{
+  let n = defs.len
+  for st in blk.stmts
+      invariant defs.len == n {
+    match st {
+      SLet(Some(dv), _, _) | SVar(dv, _, _) => {
+        let di = U.lin_var_idx(dv)
+        if di < n and defs[di] < 1000000u32 {
+          defs[di] = defs[di] + 1u32
+        }
+      }
+      SJoin(_, ps, jb) => {
+        out_bump_jparam_defs(ps, &defs)
+        let _ = out_count_defs_rec(jb, &defs)
+      }
+      SFor(iv, _, _, _, _, fb) => {
+        let ivi = U.lin_var_idx(iv)
+        if ivi < n and defs[ivi] < 1000000u32 {
+          defs[ivi] = defs[ivi] + 1u32
+        }
+        let _ = out_count_defs_rec(fb, &defs)
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TCase(_, arms, def_) => {
+      if let Some(db) = def_ {
+        let _ = out_count_defs_rec(db, &defs)
+      }
+      for arm in arms
+          invariant defs.len == n {
+        let _ = out_count_defs_rec(arm.body, &defs)
+      }
+    }
+    TLoop(_, ps, _, lb) => {
+      out_bump_jparam_defs(ps, &defs)
+      let _ = out_count_defs_rec(lb, &defs)
+    }
+    _ => ()
+  }
+}
+
+struct ColdSlowVars {
+  read_vs: Vec<L.VarId>
+  mut_sls: Vec<L.VarId>
+  mut_f64s: Vec<L.VarId>
+  mut_us: Vec<L.VarId>
+  loc_def: Vec<u8>
+}
+
+fn cold_slow_collect_vars(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  param_mode: Vec<u8>,
+  fn_defs: Vec<u32>,
+  fn_uses: Vec<u32>,
+  slow_lb: L.Block,
+) -> ColdSlowVars? ! Alloc {
+  let nv = vars.elems.len
+  var loc_def: Vec<u8> = Vec.filled(nv, 0u8)
+  var lb_defs: Vec<u32> = Vec.filled(nv, 0u32)
+  var lb_uses: Vec<u32> = Vec.filled(nv, 0u32)
+  var lb_muts: Vec<u8> = Vec.filled(nv, 0u8)
+  out_mark_defs(slow_lb, &loc_def)
+  out_count_defs_rec(slow_lb, &lb_defs)
+  U.count_uses_block(slow_lb, &lb_uses)
+  C.slp_mark_muts(slow_lb, &lb_muts)
+  if loc_def.len != nv or lb_defs.len != nv or lb_uses.len != nv or lb_muts.len != nv {
+    return None
+  }
+  var mutates_any_slice = false
+  for vi in 0..nv {
+    if loc_def[vi] != 0u8 {
+      if vi >= fn_defs.len or
+        vi >= fn_uses.len or fn_defs[vi] != lb_defs[vi] or fn_uses[vi] != lb_uses[vi] {
+        return None
+      }
+    } else if lb_uses[vi] != 0u32 and lb_muts[vi] != 0u8 and ty_is_slice(vars.elems[vi].ty) {
+      mutates_any_slice = true
+    }
+  }
+  var read_vs: Vec<L.VarId> = Vec.new()
+  var mut_sls: Vec<L.VarId> = Vec.new()
+  var mut_f64s: Vec<L.VarId> = Vec.new()
+  var mut_us: Vec<L.VarId> = Vec.new()
+  var fp_cnt: usize = 0
+  for vi in 0..nv {
+    if (lb_uses[vi] != 0u32 or loc_def[vi] != 0u8) and C.slp_ty_is_scalar_fp(vars.elems[vi].ty) {
+      fp_cnt = fp_cnt +% 1
+    }
+    if lb_uses[vi] != 0u32 and loc_def[vi] == 0u8 {
+      let ty = vars.elems[vi].ty
+      if lb_muts[vi] != 0u8 {
+        if ty_is_slice(ty) and vi < param_mode.len and param_mode[vi] == 2u8 {
+          mut_sls.push(Id.of(vi))
+        } else if ty == L.Ty.TyFloat(.TF64) {
+          mut_f64s.push(Id.of(vi))
+        } else if ty == L.Ty.TyInt(.TUsize) {
+          mut_us.push(Id.of(vi))
+        } else {
+          return None
+        }
+      } else if ty_is_outline_read_ok(ty) {
+        if ty_is_slice(ty) and
+          mutates_any_slice and (vi >= param_mode.len or param_mode[vi] == 0u8) {
+          return None
+        }
+        read_vs.push(Id.of(vi))
+      } else {
+        return None
+      }
+    }
+  }
+  if fp_cnt < 12 or
+    mut_f64s.len < 4 or mut_f64s.len > 32 or mut_us.len > 8 or read_vs.len + mut_sls.len > 16 {
+    return None
+  }
+  Some({ read_vs, mut_sls, mut_f64s, mut_us, loc_def })
+}
+
+fn cold_slow_emit_buf_slots(
+  mut g_vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut vmap: Vec<L.VarId>,
+  buf_v: L.VarId,
+  src_vs: Vec<L.VarId>,
+  elem_ty: L.Ty,
+  mut g_stmts: Vec<L.Stmt>,
+  mut wb_stmts: Vec<L.Stmt>,
+) ! Alloc
+  ensures vlen: vmap.len == old(vmap).len
+{
+  let nv = vmap.len
+  for k in 0..src_vs.len
+      invariant vmap.len == nv {
+    let svi = U.lin_var_idx(src_vs[k])
+    let nid = U.lin_fresh_var(&g_vars, elem_ty.clone())
+    if svi < nv { U.lin_set_var_at(&vmap, svi, nid) }
+    let p_k = Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(k as u64), true))
+    g_stmts.push(L.Stmt.SVar(nid, L.Rhs.RRead({ root: buf_v, projs: p_k.clone() }), None))
+    let wtmp = U.lin_fresh_var(&g_vars, elem_ty.clone())
+    wb_stmts.push(L.Stmt.SLet(Some(wtmp), L.Rhs.RRead({ root: nid, projs: Vec.new() }), None))
+    wb_stmts.push(L.Stmt.SStore({ root: buf_v, projs: p_k }, L.Atom.AVar(wtmp), None))
+  }
+}
+
+fn cold_slow_build_callee(
+  fn_name: Vec<u8>,
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  nl: usize,
+  loc_lbls: Vec<u8>,
+  cv: ColdSlowVars,
+  hdr_lbl: L.LabelId,
+  exit_lbl: L.LabelId,
+  slow_lb: L.Block,
+  mut out_fns: Vec<L.Function>,
+  base_fn_id: usize,
+) -> (L.FnId, Vec<L.Arg>, L.VarId, L.VarId?) ! Alloc {
+  let nv = vars.elems.len
+  var cloned_vars: IndexVec<L.VarTag, L.VarDecl> = { elems: vars.elems.clone() }
+  var vmap: Vec<L.VarId> = Vec.filled(nv, Id.of(0))
+  var g_vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  var g_params: Vec<L.Param> = Vec.with_capacity(cv.read_vs.len + cv.mut_sls.len + 2)
+  var call_args: Vec<L.Arg> = Vec.with_capacity(cv.read_vs.len + cv.mut_sls.len + 2)
+  for fv in cv.read_vs
+      invariant vmap.len == nv and cloned_vars.elems.len == nv {
+    let fvi = U.lin_var_idx(fv)
+    if fvi < nv {
+      let nid = U.lin_fresh_var(&g_vars, replace(&cloned_vars.elems[fvi].ty, L.Ty.TyUnit))
+      U.lin_set_var_at(&vmap, fvi, nid)
+      g_params.push({ v: nid, mode: L.Mode.MRead })
+      call_args.push(L.Arg.ArgRead(L.Atom.AVar(fv)))
+    }
+  }
+  for sv in cv.mut_sls
+      invariant vmap.len == nv and cloned_vars.elems.len == nv {
+    let svi = U.lin_var_idx(sv)
+    if svi < nv {
+      let nid = U.lin_fresh_var(&g_vars, replace(&cloned_vars.elems[svi].ty, L.Ty.TyUnit))
+      U.lin_set_var_at(&vmap, svi, nid)
+      g_params.push({ v: nid, mode: L.Mode.MMut })
+      call_args.push(L.Arg.ArgMut({ root: sv, projs: Vec.new() }))
+    }
+  }
+  let (nf64, nu) = (cv.mut_f64s.len, cv.mut_us.len)
+  let fbuf_ty = L.Ty.TyArray(L.Ty.TyFloat(.TF64), nf64 as u64)
+  let g_fbuf = U.lin_fresh_var(&g_vars, fbuf_ty.clone())
+  g_params.push({ v: g_fbuf, mode: L.Mode.MMut })
+  let c_fbuf = U.lin_fresh_var(&vars, fbuf_ty)
+  call_args.push(L.Arg.ArgMut({ root: c_fbuf, projs: Vec.new() }))
+  var g_ubuf_opt: L.VarId? = None
+  var c_ubuf_opt: L.VarId? = None
+  if nu > 0 {
+    let ubuf_ty = L.Ty.TyArray(L.Ty.TyInt(.TUsize), nu as u64)
+    let g_ubuf = U.lin_fresh_var(&g_vars, ubuf_ty.clone())
+    g_params.push({ v: g_ubuf, mode: L.Mode.MMut })
+    let c_ubuf = U.lin_fresh_var(&vars, ubuf_ty)
+    call_args.push(L.Arg.ArgMut({ root: c_ubuf, projs: Vec.new() }))
+    g_ubuf_opt = Some(g_ubuf)
+    c_ubuf_opt = Some(c_ubuf)
+  }
+  var g_stmts: Vec<L.Stmt> = Vec.with_capacity(nf64 + nu + 2)
+  var wb_stmts: Vec<L.Stmt> = Vec.with_capacity((nf64 + nu) * 2)
+  cold_slow_emit_buf_slots(
+    &g_vars,
+    &vmap,
+    g_fbuf,
+    cv.mut_f64s,
+    L.Ty.TyFloat(.TF64),
+    &g_stmts,
+    &wb_stmts,
+  )
+  if let Some(g_ubuf) = g_ubuf_opt {
+    cold_slow_emit_buf_slots(
+      &g_vars,
+      &vmap,
+      g_ubuf,
+      cv.mut_us,
+      L.Ty.TyInt(.TUsize),
+      &g_stmts,
+      &wb_stmts,
+    )
+  }
+  for vi in 0..nv
+      invariant vmap.len == nv and cloned_vars.elems.len == nv {
+    if vi < cv.loc_def.len and cv.loc_def[vi] != 0u8 {
+      let nid = U.lin_fresh_var(&g_vars, replace(&cloned_vars.elems[vi].ty, L.Ty.TyUnit))
+      U.lin_set_var_at(&vmap, vi, nid)
+    }
+  }
+  var g_labels: Vec<Vec<u8>> = Vec.new()
+  let (lmap, ret_lbl, new_hdr_lbl) =
+    cold_slow_build_lmap(nl, loc_lbls, hdr_lbl, exit_lbl, &g_labels)
+  g_stmts.push(
+    L.Stmt.SJoin(
+      ret_lbl,
+      Vec.new(),
+      { stmts: wb_stmts, term: L.Term.TRet(L.Atom.ALit(L.Lit.LitUnit)) },
+    ),
+  )
+  let new_lb = remap_block_for_outline(slow_lb, vmap, lmap, exit_lbl, ret_lbl)
+  let g_fid: L.FnId = Id.of(base_fn_id +% out_fns.len)
+  var g_name: Vec<u8> = Vec.from_slice(fn_name)
+  g_name.write(f"__slp_slow{out_fns.len}")
+  out_fns.push({
+    name: g_name,
+    params: g_params,
+    ret: L.Ty.TyUnit,
+    vars: g_vars,
+    labels: g_labels,
+    body: { stmts: g_stmts, term: L.Term.TLoop(new_hdr_lbl, Vec.new(), Vec.new(), new_lb) },
+    no_inline: true,
+  })
+  (g_fid, call_args, c_fbuf, c_ubuf_opt)
+}
+
+fn cold_slow_build_caller_blk(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut_f64s: Vec<L.VarId>,
+  mut_us: Vec<L.VarId>,
+  c_fbuf: L.VarId,
+  c_ubuf_opt: L.VarId?,
+  g_fid: L.FnId,
+  own call_args: Vec<L.Arg>,
+  exit_lbl: L.LabelId,
+  exit_arity: usize,
+) -> L.Block ! Alloc {
+  let (nf64, nu) = (mut_f64s.len, mut_us.len)
+  var c_stmts: Vec<L.Stmt> = Vec.with_capacity(nf64 * 3 + nu * 3 + 4)
+  var f_inits: Vec<L.Atom> = Vec.with_capacity(nf64)
+  for fv in mut_f64s {
+    let rd = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+    c_stmts.push(L.Stmt.SLet(Some(rd), L.Rhs.RRead({ root: fv, projs: Vec.new() }), None))
+    f_inits.push(L.Atom.AVar(rd))
+  }
+  c_stmts.push(L.Stmt.SVar(c_fbuf, L.Rhs.RArray(f_inits), None))
+  if let Some(c_ubuf) = c_ubuf_opt {
+    var u_inits: Vec<L.Atom> = Vec.with_capacity(nu)
+    for uv in mut_us {
+      let rd = U.lin_fresh_var(&vars, L.Ty.TyInt(.TUsize))
+      c_stmts.push(L.Stmt.SLet(Some(rd), L.Rhs.RRead({ root: uv, projs: Vec.new() }), None))
+      u_inits.push(L.Atom.AVar(rd))
+    }
+    c_stmts.push(L.Stmt.SVar(c_ubuf, L.Rhs.RArray(u_inits), None))
+  }
+  c_stmts.push(L.Stmt.SLet(None, L.Rhs.RCall(g_fid, call_args), None))
+  for k in 0..nf64 {
+    let p_k = Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(k as u64), true))
+    let r_out = U.lin_fresh_var(&vars, L.Ty.TyFloat(.TF64))
+    c_stmts.push(L.Stmt.SLet(Some(r_out), L.Rhs.RRead({ root: c_fbuf, projs: p_k }), None))
+    c_stmts.push(L.Stmt.SStore({ root: mut_f64s[k], projs: Vec.new() }, L.Atom.AVar(r_out), None))
+  }
+  if let Some(c_ubuf) = c_ubuf_opt {
+    for k in 0..nu {
+      let p_k = Vec.new().push(L.Proj.PIndex(C.slp_usize_lit_atom(k as u64), true))
+      let r_out = U.lin_fresh_var(&vars, L.Ty.TyInt(.TUsize))
+      c_stmts.push(L.Stmt.SLet(Some(r_out), L.Rhs.RRead({ root: c_ubuf, projs: p_k }), None))
+      c_stmts.push(L.Stmt.SStore({ root: mut_us[k], projs: Vec.new() }, L.Atom.AVar(r_out), None))
+    }
+  }
+  var jargs: Vec<L.Atom> = Vec.with_capacity(exit_arity)
+  if exit_arity == 1 { jargs.push(L.Atom.ALit(L.Lit.LitUnit)) }
+  { stmts: c_stmts, term: L.Term.TJump(exit_lbl, jargs) }
+}
+
+fn blk_jumps_to_lbl(blk: L.Block, target: L.LabelId) -> bool
+  decreases blk.size
+{
+  for st in blk.stmts {
+    match st {
+      SJoin(_, _, jb) | SFor(_, _, _, _, _, jb) => {
+        if blk_jumps_to_lbl(jb, target) {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TJump(l, _) | TContinue(l, _) => l == target
+    TCase(_, arms, def_) => {
+      if let Some(db) = def_ {
+        if blk_jumps_to_lbl(db, target) {
+          return true
+        }
+      }
+      for arm in arms {
+        if blk_jumps_to_lbl(arm.body, target) {
+          return true
+        }
+      }
+      false
+    }
+    TLoop(_, _, _, lb) => {
+      let r = blk_jumps_to_lbl(lb, target)
+      r
+    }
+    _ => false
+  }
+}
+
+fn sub_u32_vec(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> ! Alloc {
+  var out: Vec<u32> = Vec.with_capacity(a.len)
+  for i in 0..a.len {
+    let bv = if i < b.len { b[i] } else { 0u32 }
+    out.push(if a[i] >= bv { a[i] - bv } else { 0u32 })
+  }
+  out
+}
+
+fn cold_slow_excl_simd_sibs(
+  blk0: L.Block,
+  jl: L.LabelId,
+  exit_lbl: L.LabelId,
+  fn_defs: Vec<u32>,
+  fn_uses: Vec<u32>,
+) -> (Vec<u32>, Vec<u32>) ! Alloc {
+  let nv = fn_defs.len
+  var sib_defs: Vec<u32> = Vec.filled(nv, 0u32)
+  var sib_uses: Vec<u32> = Vec.filled(nv, 0u32)
+  for st in blk0.stmts {
+    if let SJoin(sl, sps, sjb) = st {
+      if sl != jl and
+        sl != exit_lbl and sps.len == 0 and blk_has_simd(sjb) and not blk_jumps_to_lbl(sjb, jl) {
+        out_count_defs_rec(sjb, &sib_defs)
+        U.count_uses_block(sjb, &sib_uses)
+      }
+    }
+  }
+  (sub_u32_vec(fn_defs, sib_defs), sub_u32_vec(fn_uses, sib_uses))
+}
+
+fn try_outline_cold_slow_loop(
+  fn_name: Vec<u8>,
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  labels: Vec<Vec<u8>>,
+  param_mode: Vec<u8>,
+  fn_defs: Vec<u32>,
+  fn_uses: Vec<u32>,
+  blk0: L.Block,
+  jl: L.LabelId,
+  hdr_lbl: L.LabelId,
+  slow_lb: L.Block,
+  mut out_fns: Vec<L.Function>,
+  base_fn_id: usize,
+) -> L.Block? ! Alloc {
+  let nl = labels.len
+  var loc_lbls: Vec<u8> = Vec.filled(nl, 0u8)
+  out_collect_lbls(slow_lb, &loc_lbls)
+  let Some((exit_lbl, exit_arity)) = find_single_ext_exit(slow_lb, loc_lbls, hdr_lbl) else {
+    return None
+  }
+  let (eff_defs, eff_uses) = cold_slow_excl_simd_sibs(blk0, jl, exit_lbl, fn_defs, fn_uses)
+  let Some(cv) = cold_slow_collect_vars(vars, param_mode, eff_defs, eff_uses, slow_lb) else {
+    return None
+  }
+  let (g_fid, call_args, c_fbuf, c_ubuf_opt) = cold_slow_build_callee(
+    fn_name,
+    &vars,
+    nl,
+    loc_lbls,
+    cv,
+    hdr_lbl,
+    exit_lbl,
+    slow_lb,
+    &out_fns,
+    base_fn_id,
+  )
+  Some(
+    cold_slow_build_caller_blk(
+      &vars,
+      cv.mut_f64s,
+      cv.mut_us,
+      c_fbuf,
+      c_ubuf_opt,
+      g_fid,
+      call_args,
+      exit_lbl,
+      exit_arity,
+    ),
+  )
+}
+
+struct ColdSlowCtx {
+  fn_name: Vec<u8>
+  labels: Vec<Vec<u8>>
+  param_mode: Vec<u8>
+  fn_defs: Vec<u32>
+  fn_uses: Vec<u32>
+  base_fn_id: usize
+}
+
+fn cold_slow_build_lmap(
+  nl: usize,
+  loc_lbls: Vec<u8>,
+  hdr_lbl: L.LabelId,
+  exit_lbl: L.LabelId,
+  mut g_labels: Vec<Vec<u8>>,
+) -> (Vec<L.LabelId>, L.LabelId, L.LabelId) ! Alloc {
+  var lmap: Vec<L.LabelId> = Vec.filled(nl, Id.of(0))
+  let ret_lbl = U.lin_fresh_label(&g_labels)
+  let (eli, hli) = (U.lin_lbl_idx(exit_lbl), U.lin_lbl_idx(hdr_lbl))
+  if eli < lmap.len {
+    lmap[eli] = ret_lbl
+  }
+  let new_hdr_lbl = U.lin_fresh_label(&g_labels)
+  if hli < lmap.len {
+    lmap[hli] = new_hdr_lbl
+  }
+  for li in 0..nl
+      invariant lmap.len == nl {
+    if li < loc_lbls.len and loc_lbls[li] != 0u8 and li != hli and li != eli {
+      lmap[li] = U.lin_fresh_label(&g_labels)
+    }
+  }
+  (lmap, ret_lbl, new_hdr_lbl)
+}
+
+@[allow(loop_clone)]
+fn outline_cold_slow_rec(
+  ctx: ColdSlowCtx,
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  blk0: L.Block,
+  mut out_fns: Vec<L.Function>,
+) -> L.Block ! Alloc
+  decreases blk0.size
+{
+  let has_simd_join = blk0
+    .stmts
+    .any(st => if let SJoin(_, ps, jb) = st { ps.len == 0 and blk_has_simd(jb) } else { false })
+  var nstmts: Vec<L.Stmt> = Vec.with_capacity(blk0.stmts.len)
+  for st in blk0.stmts {
+    match st {
+      SJoin(jl, ps, jb) => {
+        var handled = false
+        if has_simd_join and ps.len == 0 and jb.stmts.len == 0 {
+          if let TLoop(hdr_lbl, lps, lis, slow_lb) = jb.term {
+            if lps.len == 0 and lis.len == 0 and not blk_has_simd(slow_lb) {
+              if let Some(repl_jb) = try_outline_cold_slow_loop(
+                ctx.fn_name,
+                &vars,
+                ctx.labels,
+                ctx.param_mode,
+                ctx.fn_defs,
+                ctx.fn_uses,
+                blk0,
+                jl,
+                hdr_lbl,
+                slow_lb,
+                &out_fns,
+                ctx.base_fn_id,
+              ) {
+                nstmts.push(L.Stmt.SJoin(jl, ps.clone(), repl_jb))
+                handled = true
+              }
+            }
+          }
+        }
+        if not handled {
+          nstmts.push(L.Stmt.SJoin(jl, ps.clone(), outline_cold_slow_rec(ctx, &vars, jb, &out_fns)))
+        }
+      }
+      other => nstmts.push(other.clone())
+    }
+  }
+  let nterm: L.Term = match blk0.term {
+    TCase(s, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for arm in arms {
+        nas.push({
+          pat: arm.pat.clone(),
+          body: outline_cold_slow_rec(ctx, &vars, arm.body, &out_fns),
+        })
+      }
+      let nd: L.Block? = if let Some(db) = def_ {
+        Some(outline_cold_slow_rec(ctx, &vars, db, &out_fns))
+      } else {
+        None
+      }
+      L.Term.TCase(s.clone(), nas, nd)
+    }
+    TLoop(l, ps, is, lb) => {
+      L.Term.TLoop(l, ps.clone(), is.clone(), outline_cold_slow_rec(ctx, &vars, lb, &out_fns))
+    }
+    other => other.clone()
+  }
+  { stmts: nstmts, term: nterm }
+}
+
+fn try_outline_loop_block(
+  fn_name: Vec<u8>,
+  fn_fp_cnt: usize,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  labels: Vec<Vec<u8>>,
+  param_mode: Vec<u8>,
+  blk: L.Block,
+  mut out_fns: Vec<L.Function>,
+  base_fn_id: usize,
+) -> (bool, usize, L.FnId, Vec<L.Arg>, L.LabelId, usize)? ! Alloc {
+  let n_st = blk.stmts.len
+  if n_st == 0 {
+    return None
+  }
+  let TLoop(hdr_lbl, lps, lis, loop_b) = blk.term else {
+    return None
+  }
+  if lps.len != 0 or lis.len != 0 or not blk_has_simd(loop_b) or blk_has_heavy_fp(loop_b, vars) {
+    return None
+  }
+  let nv = vars.elems.len
+  let nl = labels.len
+  var loc_lbls: Vec<u8> = Vec.filled(nl, 0u8)
+  out_collect_lbls(loop_b, &loc_lbls)
+  let Some((exit_lbl, exit_arity)) = find_outline_exit(blk, vars, loc_lbls, hdr_lbl, loop_b) else {
+    return None
+  }
+  let (pull_iv, pull_si, pull_iv_var, pull_rhs) = find_pullable_iv(blk, vars)
+  var loc_def: Vec<u8> = Vec.filled(nv, 0u8)
+  var lb_uses: Vec<u32> = Vec.filled(nv, 0u32)
+  var lb_muts: Vec<u8> = Vec.filled(nv, 0u8)
+  out_mark_defs(loop_b, &loc_def)
+  U.count_uses_block(loop_b, &lb_uses)
+  C.slp_mark_muts(loop_b, &lb_muts)
+  if pull_iv {
+    U.lin_set_u8_checked(&loc_def, U.lin_var_idx(pull_iv_var), 1u8)
+    U.bump_rhs_use(pull_rhs, &lb_uses)
+  }
+  let Some((free_vs, free_is_mut)) = collect_outline_free_vars(
+    vars,
+    param_mode,
+    loc_def,
+    lb_uses,
+    lb_muts,
+    fn_fp_cnt,
+  ) else {
+    return None
+  }
+  if free_vs.len != free_is_mut.len {
+    return None
+  }
+  let (g_fid, call_args) = build_outlined_fn(
+    fn_name,
+    vars,
+    nl,
+    loc_lbls,
+    loc_def,
+    free_vs,
+    free_is_mut,
+    hdr_lbl,
+    exit_lbl,
+    pull_iv,
+    pull_iv_var,
+    pull_rhs,
+    loop_b,
+    &out_fns,
+    base_fn_id,
+  )
+  Some((pull_iv, pull_si, g_fid, call_args, exit_lbl, exit_arity))
+}
+
+@[allow(loop_clone)]
+fn outline_block_rec(
+  fn_name: Vec<u8>,
+  fn_fp_cnt: usize,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  labels: Vec<Vec<u8>>,
+  param_mode: Vec<u8>,
+  blk0: L.Block,
+  mut out_fns: Vec<L.Function>,
+  base_fn_id: usize,
+) -> L.Block ! Alloc
+  decreases blk0.size
+{
+  let out_opt =
+    try_outline_loop_block(fn_name, fn_fp_cnt, vars, labels, param_mode, blk0, &out_fns, base_fn_id)
+  if let Some((pull_iv, pull_si, g_fid, call_args, exit_lbl, exit_arity)) = out_opt {
+    var nstmts: Vec<L.Stmt> = Vec.with_capacity(blk0.stmts.len + 1)
+    for si in 0..blk0.stmts.len {
+      if not (pull_iv and si == pull_si) {
+        match blk0.stmts[si] {
+          SJoin(l, ps, jb) => {
+            nstmts.push(
+              L.Stmt.SJoin(
+                l,
+                ps.clone(),
+                outline_block_rec(
+                  fn_name,
+                  fn_fp_cnt,
+                  vars,
+                  labels,
+                  param_mode,
+                  jb,
+                  &out_fns,
+                  base_fn_id,
+                ),
+              ),
+            )
+          }
+          other => nstmts.push(other.clone())
+        }
+      }
+    }
+    nstmts.push(L.Stmt.SLet(None, L.Rhs.RCall(g_fid, call_args), None))
+    var jargs: Vec<L.Atom> = Vec.with_capacity(exit_arity)
+    if exit_arity == 1 { jargs.push(L.Atom.ALit(L.Lit.LitUnit)) }
+    return { stmts: nstmts, term: L.Term.TJump(exit_lbl, jargs) }
+  }
+  var nstmts: Vec<L.Stmt> = Vec.with_capacity(blk0.stmts.len)
+  for st in blk0.stmts {
+    match st {
+      SJoin(l, ps, jb) => {
+        nstmts.push(
+          L.Stmt.SJoin(
+            l,
+            ps.clone(),
+            outline_block_rec(
+              fn_name,
+              fn_fp_cnt,
+              vars,
+              labels,
+              param_mode,
+              jb,
+              &out_fns,
+              base_fn_id,
+            ),
+          ),
+        )
+      }
+      other => nstmts.push(other.clone())
+    }
+  }
+  let nterm: L.Term = match blk0.term {
+    TCase(s, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for arm in arms {
+        nas.push({
+          pat: arm.pat.clone(),
+          body: outline_block_rec(
+            fn_name,
+            fn_fp_cnt,
+            vars,
+            labels,
+            param_mode,
+            arm.body,
+            &out_fns,
+            base_fn_id,
+          ),
+        })
+      }
+      let nd: L.Block? = if let Some(db) = def_ {
+        Some(
+          outline_block_rec(fn_name, fn_fp_cnt, vars, labels, param_mode, db, &out_fns, base_fn_id),
+        )
+      } else {
+        None
+      }
+      L.Term.TCase(s.clone(), nas, nd)
+    }
+    TLoop(l, ps, is, lb) => {
+      L.Term.TLoop(
+        l,
+        ps.clone(),
+        is.clone(),
+        outline_block_rec(fn_name, fn_fp_cnt, vars, labels, param_mode, lb, &out_fns, base_fn_id),
+      )
+    }
+    other => other.clone()
+  }
+  { stmts: nstmts, term: nterm }
+}
+
+fn var_is_lane_slice(vars: IndexVec<L.VarTag, L.VarDecl>, v: L.VarId) -> bool {
+  if C.slp_slice_elem_lane(vars, v) is Some(_) {
+    return true
+  }
+  let ri = U.lin_var_idx(v)
+  if ri >= vars.elems.len {
+    return false
+  }
+  match vars.elems[ri].ty {
+    TyVec(et) => C.SlpLaneTy.from_ty(et) is Some(_)
+    _ => false
+  }
+}
+
+fn var_is_lane_slice_or_i16(vars: IndexVec<L.VarTag, L.VarDecl>, v: L.VarId) -> bool {
+  if var_is_lane_slice(vars, v) {
+    return true
+  }
+  let ri = U.lin_var_idx(v)
+  ri < vars.elems.len and
+    (vars.elems[ri].ty is .TySlice(.TyInt(.TI16)) or
+      vars.elems[ri].ty is .TySlice(.TyInt(.TU16)) or vars.elems[ri].ty is .TySlice(.TyInt(.TU8)))
+}
+
+fn fn_has_lane_slice(f: L.Function) -> (bool, bool) {
+  let has_any = f
+    .vars
+    .elems
+    .any(vd => {
+      match vd.ty {
+        TySlice(et) => {
+          C.SlpLaneTy.from_ty(et) is Some(_) or
+            et == L.Ty.TyInt(.TI16) or et == L.Ty.TyInt(.TU16) or et == L.Ty.TyInt(.TU8)
+        }
+        TyVec(et) => {
+          C.SlpLaneTy.from_ty(et) is Some(_) or
+            et == L.Ty.TyInt(.TI16) or et == L.Ty.TyInt(.TU16) or et == L.Ty.TyInt(.TU8)
+        }
+        _ => false
+      }
+    })
+  if not has_any {
+    return (false, false)
+  }
+  let has_mut = f
+    .params
+    .any(p => p.mode == L.Mode.MMut and var_is_lane_slice_or_i16(f.vars, p.v)) or
+    f
+      .body
+      .any_stmt(st => if let SStore(pl, _, _) = st { place_is_lane_idx(f.vars, pl) } else { false })
+  (true, has_mut)
+}
+
+fn fn_has_tree_slp_vars(f: L.Function) -> bool {
+  var cnt: usize = 0
+  for vd in f.vars.elems {
+    if C.SlpLaneTy.from_ty(vd.ty) is Some(_) {
+      cnt = cnt +% 1
+      if cnt >= 6 {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn place_is_lane_idx(vars: IndexVec<L.VarTag, L.VarDecl>, pl: L.Place) -> bool {
+  pl.projs.len == 1 and pl.projs[0] is PIndex(_, _) and var_is_lane_slice_or_i16(vars, pl.root)
+}
+
+fn rhs_has_lane_idx(vars: IndexVec<L.VarTag, L.VarDecl>, r: L.Rhs) -> bool {
+  match r {
+    RRead(pl) | RMove(pl) => place_is_lane_idx(vars, pl)
+    _ => false
+  }
+}
+
+fn atom_lane_ty(a: L.Atom, vars: IndexVec<L.VarTag, L.VarDecl>) -> C.SlpLaneTy? {
+  match a {
+    AVar(v) => {
+      let vi = U.lin_var_idx(v)
+      if vi < vars.elems.len { C.SlpLaneTy.from_ty(vars.elems[vi].ty) } else { None }
+    }
+    ALit(LitFloat(ft, _)) => C.SlpLaneTy.from_ty(L.Ty.TyFloat(ft))
+    ALit(LitInt(it, _)) => C.SlpLaneTy.from_ty(L.Ty.TyInt(it))
+    _ => None
+  }
+}
+
+/// Return `true` iff `xs` contains a contiguous run of `lt.width()` homogeneous `SlpLaneTy`
+/// elements with at least one `AVar` (the minimum shape required by `SlpAggSeed`).
+fn agg_has_lane_run(xs: Vec<L.Atom>, vars: IndexVec<L.VarTag, L.VarDecl>) -> bool {
+  if xs.len < 2 or xs.len > 16 {
+    return false
+  }
+  var cur_lt: C.SlpLaneTy? = None
+  var run: usize = 0
+  var has_var = false
+  for a in xs {
+    if let Some(lt) = atom_lane_ty(a, vars) {
+      if cur_lt == Some(lt) {
+        if run < 4 {
+          run = run + 1
+        }
+      } else {
+        cur_lt = Some(lt)
+        run = 1
+        has_var = false
+      }
+      if a is AVar(_) {
+        has_var = true
+      }
+      if run >= lt.width() as usize and has_var {
+        return true
+      }
+    } else {
+      cur_lt = None
+      run = 0
+      has_var = false
+    }
+  }
+  false
+}
+
+fn scan_let_store_cand(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  stmts_len: usize,
+  dv_opt: L.VarId?,
+  r: L.Rhs,
+  mut red32_cnt: usize,
+  mut red64_cnt: usize,
+  mut lane_def_cnt: usize,
+  mut has_store_pair: bool,
+) {
+  match r {
+    .RStruct(_, xs) | .RArray(xs) | .RTuple(xs) => {
+      if stmts_len >= 6 and agg_has_lane_run(xs, vars) {
+        has_store_pair = true
+      }
+    }
+    RPrim(op, xs) => {
+      let Some(dv) = dv_opt else {
+        return ()
+      }
+      let di = U.lin_var_idx(dv)
+      if di >= vars.elems.len {
+        return ()
+      }
+      let Some(lt) = C.SlpLaneTy.from_ty(vars.elems[di].ty) else {
+        return ()
+      }
+      lane_def_cnt = lane_def_cnt +% 1
+      if xs.len != 2 or not (xs[0] is OAtom(AVar(_)) and xs[1] is OAtom(AVar(_))) {
+        return ()
+      }
+      let is_red_op = if lt.is_float() {
+        op == .OpAdd
+      } else {
+        op == .OpAddWrap or op == .OpXor or op == .OpOr or op == .OpAnd
+      }
+      if not is_red_op {
+        return ()
+      }
+      if lt.width() == 4u32 {
+        red32_cnt = red32_cnt +% 1
+        if red32_cnt >= 3 {
+          has_store_pair = true
+        }
+      } else {
+        red64_cnt = red64_cnt +% 1
+        if red64_cnt >= 1 and lane_def_cnt >= 3 {
+          has_store_pair = true
+        }
+      }
+    }
+    RRead(pl) | RMove(pl) => {
+      if place_is_lane_idx(vars, pl) {
+        lane_def_cnt = lane_def_cnt +% 1
+      }
+    }
+    _ => ()
+  }
+}
+
+fn scan_blk_cands(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  blk: L.Block,
+  flags: u8,
+  mut has_loop0: bool,
+  mut has_store_pair: bool,
+)
+  decreases blk.size
+{
+  let check_stores = (flags & 1) != 0
+  let in_loop0 = (flags & 2) != 0
+  if has_loop0 and (not check_stores or has_store_pair) {
+    return ()
+  }
+  var st_cnt: usize = 0
+  var red32_cnt: usize = 0
+  var red64_cnt: usize = 0
+  var lane_def_cnt: usize = 0
+  var sv_st_cnt: usize = 0
+  let want_st = check_stores and not has_store_pair and blk.stmts.len >= 4
+  for st in blk.stmts {
+    match st {
+      SLet(dv_opt, r, _) => {
+        if in_loop0 and
+          not has_loop0 and (rhs_has_lane_idx(vars, r) or r is RPrim(.OpVecReduceOrderedFp, _)) {
+          has_loop0 = true
+        }
+        if not has_store_pair and blk.stmts.len >= 4 {
+          scan_let_store_cand(
+            vars,
+            blk.stmts.len,
+            dv_opt,
+            r,
+            &red32_cnt,
+            &red64_cnt,
+            &lane_def_cnt,
+            &has_store_pair,
+          )
+        }
+      }
+      SVar(_, r, _) => {
+        if in_loop0 and not has_loop0 and rhs_has_lane_idx(vars, r) {
+          has_loop0 = true
+        }
+      }
+      SStore(pl, _, _) => {
+        if place_is_lane_idx(vars, pl) {
+          if in_loop0 {
+            has_loop0 = true
+          }
+          if want_st {
+            st_cnt = st_cnt +% 1
+            if st_cnt >= 2 {
+              has_store_pair = true
+            }
+          }
+        } else if in_loop0 and not has_loop0 and pl.projs.len == 0 {
+          let ri = U.lin_var_idx(pl.root)
+          if ri < vars.elems.len and
+            (vars.elems[ri].ty == L.Ty.TyInt(.TU32) or vars.elems[ri].ty == L.Ty.TyInt(.TI32)) {
+            sv_st_cnt = sv_st_cnt +% 1
+            if sv_st_cnt >= 4 {
+              has_loop0 = true
+            }
+          }
+        }
+      }
+      SJoin(_, _, jb) => scan_blk_cands(vars, jb, flags, &has_loop0, &has_store_pair)
+      SFor(_, _, _, _, _, fb) => scan_blk_cands(vars, fb, flags, &has_loop0, &has_store_pair)
+      _ => ()
+    }
+  }
+  match blk.term {
+    TLoop(_, ps, is, lb) => {
+      if not has_loop0 and ps.len == is.len and ps.len >= 5 {
+        var i32_cnt: usize = 0
+        for p in ps {
+          if not p.read {
+            let pi = U.lin_var_idx(p.v)
+            if pi < vars.elems.len and
+              (vars.elems[pi].ty == L.Ty.TyInt(.TU32) or vars.elems[pi].ty == L.Ty.TyInt(.TI32)) {
+              i32_cnt = i32_cnt +% 1
+            }
+          }
+        }
+        if i32_cnt >= 4 {
+          has_loop0 = true
+        }
+      }
+      let nflags: u8 = if ps.len == is.len { flags | 2u8 } else { flags }
+      let _ = scan_blk_cands(vars, lb, nflags, &has_loop0, &has_store_pair)
+    }
+    TCase(_, arms, def_) => {
+      for arm in arms {
+        scan_blk_cands(vars, arm.body, flags, &has_loop0, &has_store_pair)
+      }
+      if let Some(db) = def_ {
+        let _ = scan_blk_cands(vars, db, flags, &has_loop0, &has_store_pair)
+      }
+    }
+    _ => ()
+  }
+}
+
+fn dummy_block() -> L.Block ! Alloc = { stmts: Vec.new(), term: L.Term.TTrap(Vec.new(), None) }
+
+fn slp_vec_function_body(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  param_mode: Vec<u8>,
+  own body0: L.Block,
+  fn_checked: bool,
+  has_mut_slice: bool,
+  has_loop0: bool,
+  mut has_store_pair: bool,
+  widen_fns: A.SlpWidenFns,
+  fused_intr: F.SlpFusedIntrins,
+) -> L.Block ! Alloc {
+  var body = body0
+  let nv0 = vars.elems.len
+  if has_loop0 {
+    var fn_muts0: Vec<u8> = Vec.filled(nv0, 0u8)
+    C.slp_mark_muts(body, &fn_muts0)
+    slp_mark_multi_defs(body, &fn_muts0)
+    var seed_known: Vec<u8> = Vec.filled(nv0, 0u8)
+    var seed_tab: Vec<C.SlpIdx> = Vec.filled(nv0, C.SlpIdx.const_of(0i64))
+    C.slp_collect_fn_idx(body, fn_muts0, &seed_known, &seed_tab)
+    let fn_fp0 = C.slp_count_fn_fp_vars(vars)
+    let nb0 = A.slp_accum_loops_rec(
+      &vars,
+      &labels,
+      param_mode,
+      seed_known,
+      seed_tab,
+      fn_checked,
+      fn_fp0,
+      0usize,
+      widen_fns,
+      body,
+    )
+    body = F.slp_fused_loops_rec(&vars, &labels, param_mode, fn_checked, fused_intr, nb0)
+    if has_mut_slice and not has_store_pair and vars.elems.len != nv0 {
+      var dummy_l0 = true
+      scan_blk_cands(vars, body, 1u8, &dummy_l0, &has_store_pair)
+    }
+  }
+  if has_store_pair {
+    let nv1 = vars.elems.len
+    var fn_muts: Vec<u8> = Vec.filled(nv1, 0u8)
+    C.slp_mark_muts(body, &fn_muts)
+    slp_mark_multi_defs(body, &fn_muts)
+    var seed_k1: Vec<u8> = Vec.filled(nv1, 0u8)
+    var seed_t1: Vec<C.SlpIdx> = Vec.filled(nv1, C.SlpIdx.const_of(0i64))
+    C.slp_collect_fn_idx(body, fn_muts, &seed_k1, &seed_t1)
+    body = T.slp_vec_block_rec(
+      &vars,
+      &labels,
+      param_mode,
+      fn_muts,
+      seed_k1,
+      seed_t1,
+      fn_checked,
+      body,
+    )
+  }
+  body
+}
+
+fn slp_fn_body_matches(f: L.Function, f_new: L.Function, simd_fid: u32) -> bool {
+  let n = f.body.stmts.len
+  if n != f_new.body.stmts.len or n < 2 {
+    return false
+  }
+  let .SLet(None, .RLit(.LitUnit), Some(p0)) = f.body.stmts[0] else {
+    return false
+  }
+  if p0.file != simd_fid {
+    return false
+  }
+  let .SLet(Some(res_v), .RPrim(.OpSimdFromArray, _), _) = f.body.stmts[n - 1] else {
+    return false
+  }
+  match f.body.term {
+    .TRet(.AVar(rv)) => rv == res_v
+    _ => false
+  }
+}
+
+fn slp_ensure_fn_with_body(
+  mut prog: L.Program,
+  name: str,
+  simd_fid: u32,
+  ptys: Slice<L.Ty>,
+  rty: L.Ty,
+  own f_new: L.Function,
+) -> L.FnId ! Alloc
+  ensures prog.fns.elems.len >= old(prog).fns.elems.len
+{
+  let found = prog
+    .fns
+    .elems
+    .position_by(f => {
+      if not f.name.eq(name.as_bytes()) or f.params.len != ptys.len or f.ret != rty {
+        return false
+      }
+      for k in 0..ptys.len {
+        let vi = f.params[k].v.index()
+        if f.params[k].mode != .MRead or vi >= f.vars.elems.len or f.vars.elems[vi].ty != ptys[k] {
+          return false
+        }
+      }
+      slp_fn_body_matches(f, f_new, simd_fid)
+    })
+  if let Some(fi) = found {
+    return Id.of(fi)
+  }
+  let fid: L.FnId = Id.of(prog.fns.elems.len)
+  prog.fns.elems.push(f_new)
+  fid
+}
+
+fn slp_make_saddw2_i16x4_fn(spos: L.Pos?) -> L.Function ! Alloc {
+  let i16_ty = L.Ty.TyInt(.TI16)
+  let i32_ty = L.Ty.TyInt(.TI32)
+  let i32x4 = L.Ty.TySimd(4u32, i32_ty.clone())
+  let i16x8 = L.Ty.TySimd(8u32, i16_ty.clone())
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let p_acc = U.lin_fresh_var(&vars, i32x4.clone())
+  let p_v = U.lin_fresh_var(&vars, i16x8)
+  let params =
+    Vec.new().push(L.Param { v: p_acc, mode: .MRead }).push(L.Param { v: p_v, mode: .MRead })
+  var ss: Vec<L.Stmt> = Vec.with_capacity(20)
+  ss.push(.SLet(None, .RLit(.LitUnit), spos))
+  var lanes: Vec<L.Atom> = Vec.with_capacity(4)
+  for k in 0u64..4u64 {
+    let a_k = C.slp_emit_bin_let(
+      &vars,
+      &ss,
+      L.Ty.TyInt(.TI32),
+      .OpSimdExtract,
+      .AVar(p_acc),
+      C.slp_usize_lit_atom(k),
+      spos,
+    )
+    let b_k = C.slp_emit_bin_let(
+      &vars,
+      &ss,
+      L.Ty.TyInt(.TI16),
+      .OpSimdExtract,
+      .AVar(p_v),
+      C.slp_usize_lit_atom(k + 4u64),
+      spos,
+    )
+    let w_k = U.lin_fresh_var(&vars, L.Ty.TyInt(.TI32))
+    ss.push(.SLet(Some(w_k), U.mk_un(.OpConv, .AVar(b_k)), spos))
+    let s_k = C.slp_emit_bin_let(
+      &vars,
+      &ss,
+      L.Ty.TyInt(.TI32),
+      .OpAddWrap,
+      .AVar(a_k),
+      .AVar(w_k),
+      spos,
+    )
+    lanes.push(.AVar(s_k))
+  }
+  let arr_v = U.lin_fresh_var(&vars, L.Ty.TyArray(i32_ty, 4u64))
+  ss.push(.SLet(Some(arr_v), .RArray(lanes), spos))
+  let res_v = U.lin_fresh_var(&vars, i32x4.clone())
+  ss.push(.SLet(Some(res_v), U.mk_un(.OpSimdFromArray, .AVar(arr_v)), spos))
+  {
+    name: b"Simd_saddw2_i16x4".to_vec(),
+    params,
+    ret: i32x4,
+    vars,
+    labels: Vec.new(),
+    body: { stmts: ss, term: .TRet(.AVar(res_v)) },
+  }
+}
+
+fn slp_make_zip_u64x2_fn(name: str, lane: u64, spos: L.Pos?) -> L.Function ! Alloc {
+  let u64_ty = L.Ty.TyInt(.TU64)
+  let u64x2 = L.Ty.TySimd(2u32, u64_ty.clone())
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let p_a = U.lin_fresh_var(&vars, u64x2.clone())
+  let p_b = U.lin_fresh_var(&vars, u64x2.clone())
+  let params =
+    Vec.new().push(L.Param { v: p_a, mode: .MRead }).push(L.Param { v: p_b, mode: .MRead })
+  var ss: Vec<L.Stmt> = Vec.with_capacity(6)
+  ss.push(.SLet(None, .RLit(.LitUnit), spos))
+  let e0 = C.slp_emit_bin_let(
+    &vars,
+    &ss,
+    u64_ty.clone(),
+    .OpSimdExtract,
+    .AVar(p_a),
+    C.slp_usize_lit_atom(lane),
+    spos,
+  )
+  let e1 = C.slp_emit_bin_let(
+    &vars,
+    &ss,
+    u64_ty.clone(),
+    .OpSimdExtract,
+    .AVar(p_b),
+    C.slp_usize_lit_atom(lane),
+    spos,
+  )
+  let lanes = Vec.new().push(L.Atom.AVar(e0)).push(L.Atom.AVar(e1))
+  let arr_v = U.lin_fresh_var(&vars, L.Ty.TyArray(u64_ty, 2u64))
+  ss.push(.SLet(Some(arr_v), .RArray(lanes), spos))
+  let res_v = U.lin_fresh_var(&vars, u64x2.clone())
+  ss.push(.SLet(Some(res_v), U.mk_un(.OpSimdFromArray, .AVar(arr_v)), spos))
+  {
+    name: name.as_bytes().to_vec(),
+    params,
+    ret: u64x2,
+    vars,
+    labels: Vec.new(),
+    body: { stmts: ss, term: .TRet(.AVar(res_v)) },
+  }
+}
+
+fn slp_make_smin_i32x4_fn(spos: L.Pos?) -> L.Function ! Alloc {
+  let i32_ty = L.Ty.TyInt(.TI32)
+  let i64_ty = L.Ty.TyInt(.TI64)
+  let i32x4 = L.Ty.TySimd(4u32, i32_ty.clone())
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let p_a = U.lin_fresh_var(&vars, i32x4.clone())
+  let p_b = U.lin_fresh_var(&vars, i32x4.clone())
+  let params =
+    Vec.new().push(L.Param { v: p_a, mode: .MRead }).push(L.Param { v: p_b, mode: .MRead })
+  var ss: Vec<L.Stmt> = Vec.with_capacity(36)
+  ss.push(.SLet(None, .RLit(.LitUnit), spos))
+  var lanes: Vec<L.Atom> = Vec.with_capacity(4)
+  for k in 0u64..4u64 {
+    let a_k = C.slp_emit_bin_let(
+      &vars,
+      &ss,
+      i32_ty.clone(),
+      .OpSimdExtract,
+      .AVar(p_a),
+      C.slp_usize_lit_atom(k),
+      spos,
+    )
+    let b_k = C.slp_emit_bin_let(
+      &vars,
+      &ss,
+      i32_ty.clone(),
+      .OpSimdExtract,
+      .AVar(p_b),
+      C.slp_usize_lit_atom(k),
+      spos,
+    )
+    let a64 = C.slp_emit_un_let(&vars, &ss, i64_ty.clone(), .OpConv, .AVar(a_k), spos)
+    let b64 = C.slp_emit_un_let(&vars, &ss, i64_ty.clone(), .OpConv, .AVar(b_k), spos)
+    let diff = C.slp_emit_bin_let(
+      &vars,
+      &ss,
+      i64_ty.clone(),
+      .OpSubWrap,
+      .AVar(a64),
+      .AVar(b64),
+      spos,
+    )
+    let mask = C.slp_emit_bin_let(
+      &vars,
+      &ss,
+      i64_ty.clone(),
+      .OpShr,
+      .AVar(diff),
+      .ALit(.LitInt(.TU32, L.Z.of(63u64))),
+      spos,
+    )
+    let sel = C.slp_emit_bin_let(&vars, &ss, i64_ty.clone(), .OpAnd, .AVar(diff), .AVar(mask), spos)
+    let m64 = C.slp_emit_bin_let(
+      &vars,
+      &ss,
+      i64_ty.clone(),
+      .OpAddWrap,
+      .AVar(b64),
+      .AVar(sel),
+      spos,
+    )
+    let m32 = C.slp_emit_un_let(&vars, &ss, i32_ty.clone(), .OpTrunc, .AVar(m64), spos)
+    lanes.push(.AVar(m32))
+  }
+  let arr_v = U.lin_fresh_var(&vars, L.Ty.TyArray(i32_ty, 4u64))
+  ss.push(.SLet(Some(arr_v), .RArray(lanes), spos))
+  let res_v = U.lin_fresh_var(&vars, i32x4.clone())
+  ss.push(.SLet(Some(res_v), U.mk_un(.OpSimdFromArray, .AVar(arr_v)), spos))
+  {
+    name: b"Simd_smin_i32x4".to_vec(),
+    params,
+    ret: i32x4,
+    vars,
+    labels: Vec.new(),
+    body: { stmts: ss, term: .TRet(.AVar(res_v)) },
+  }
+}
+
+fn slp_make_trn_u32x4_fn(name: str, off: u64, spos: L.Pos?) -> L.Function ! Alloc {
+  let u32_ty = L.Ty.TyInt(.TU32)
+  let u32x4 = L.Ty.TySimd(4u32, u32_ty.clone())
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let p_a = U.lin_fresh_var(&vars, u32x4.clone())
+  let p_b = U.lin_fresh_var(&vars, u32x4.clone())
+  let params =
+    Vec.new().push(L.Param { v: p_a, mode: .MRead }).push(L.Param { v: p_b, mode: .MRead })
+  var ss: Vec<L.Stmt> = Vec.with_capacity(8)
+  ss.push(.SLet(None, .RLit(.LitUnit), spos))
+  let a0 = C.slp_emit_bin_let(
+    &vars,
+    &ss,
+    u32_ty.clone(),
+    .OpSimdExtract,
+    .AVar(p_a),
+    C.slp_usize_lit_atom(off),
+    spos,
+  )
+  let b0 = C.slp_emit_bin_let(
+    &vars,
+    &ss,
+    u32_ty.clone(),
+    .OpSimdExtract,
+    .AVar(p_b),
+    C.slp_usize_lit_atom(off),
+    spos,
+  )
+  let a2 = C.slp_emit_bin_let(
+    &vars,
+    &ss,
+    u32_ty.clone(),
+    .OpSimdExtract,
+    .AVar(p_a),
+    C.slp_usize_lit_atom(off +% 2u64),
+    spos,
+  )
+  let b2 = C.slp_emit_bin_let(
+    &vars,
+    &ss,
+    u32_ty.clone(),
+    .OpSimdExtract,
+    .AVar(p_b),
+    C.slp_usize_lit_atom(off +% 2u64),
+    spos,
+  )
+  let arr_v = U.lin_fresh_var(&vars, L.Ty.TyArray(u32_ty, 4u64))
+  ss.push(.SLet(Some(arr_v), .RArray([.AVar(a0), .AVar(b0), .AVar(a2), .AVar(b2)]), spos))
+  let res_v = U.lin_fresh_var(&vars, u32x4.clone())
+  ss.push(.SLet(Some(res_v), U.mk_un(.OpSimdFromArray, .AVar(arr_v)), spos))
+  {
+    name: name.as_bytes().to_vec(),
+    params,
+    ret: u32x4,
+    vars,
+    labels: Vec.new(),
+    body: { stmts: ss, term: .TRet(.AVar(res_v)) },
+  }
+}
+
+fn slp_make_dup_lane_u32x4_fn(name: str, lane: u64, spos: L.Pos?) -> L.Function ! Alloc {
+  let u32_ty = L.Ty.TyInt(.TU32)
+  let u32x4 = L.Ty.TySimd(4u32, u32_ty.clone())
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let p_a = U.lin_fresh_var(&vars, u32x4.clone())
+  let params = Vec.new().push(L.Param { v: p_a, mode: .MRead })
+  var ss: Vec<L.Stmt> = Vec.with_capacity(5)
+  ss.push(.SLet(None, .RLit(.LitUnit), spos))
+  let e = C.slp_emit_bin_let(
+    &vars,
+    &ss,
+    u32_ty.clone(),
+    .OpSimdExtract,
+    .AVar(p_a),
+    C.slp_usize_lit_atom(lane),
+    spos,
+  )
+  let arr_v = U.lin_fresh_var(&vars, L.Ty.TyArray(u32_ty, 4u64))
+  ss.push(.SLet(Some(arr_v), .RArray([.AVar(e), .AVar(e), .AVar(e), .AVar(e)]), spos))
+  let res_v = U.lin_fresh_var(&vars, u32x4.clone())
+  ss.push(.SLet(Some(res_v), U.mk_un(.OpSimdFromArray, .AVar(arr_v)), spos))
+  {
+    name: name.as_bytes().to_vec(),
+    params,
+    ret: u32x4,
+    vars,
+    labels: Vec.new(),
+    body: { stmts: ss, term: .TRet(.AVar(res_v)) },
+  }
+}
+
+fn slp_ensure_trn4x4_fns(mut prog: L.Program, mut intr: F.SlpFusedIntrins) ! Alloc
+  ensures prog.fns.elems.len >= old(prog).fns.elems.len
+{
+  if intr.has_trn4x4 {
+    return ()
+  }
+  let u32x4 = L.Ty.TySimd(4u32, L.Ty.TyInt(.TU32))
+  let u64x2 = L.Ty.TySimd(2u32, L.Ty.TyInt(.TU64))
+  let simd_fid = U.ensure_std_simd_fid(&prog)
+  let spos: L.Pos? = Some({ file: simd_fid, line: 1, col: 1 })
+  let p2_32 = [u32x4.clone(), u32x4.clone()]
+  let p2_64 = [u64x2.clone(), u64x2.clone()]
+  let p1_32 = [u32x4.clone()]
+  intr.trn1_fid = slp_ensure_fn_with_body(
+    &prog,
+    "Simd_trn1_u32x4",
+    simd_fid,
+    p2_32[..],
+    u32x4.clone(),
+    slp_make_trn_u32x4_fn("Simd_trn1_u32x4", 0u64, spos),
+  )
+  intr.trn2_fid = slp_ensure_fn_with_body(
+    &prog,
+    "Simd_trn2_u32x4",
+    simd_fid,
+    p2_32[..],
+    u32x4.clone(),
+    slp_make_trn_u32x4_fn("Simd_trn2_u32x4", 1u64, spos),
+  )
+  intr.zip1_fid = slp_ensure_fn_with_body(
+    &prog,
+    "Simd_zip1_u64x2",
+    simd_fid,
+    p2_64[..],
+    u64x2.clone(),
+    slp_make_zip_u64x2_fn("Simd_zip1_u64x2", 0u64, spos),
+  )
+  intr.zip2_fid = slp_ensure_fn_with_body(
+    &prog,
+    "Simd_zip2_u64x2",
+    simd_fid,
+    p2_64[..],
+    u64x2,
+    slp_make_zip_u64x2_fn("Simd_zip2_u64x2", 1u64, spos),
+  )
+  intr.dup0_fid = slp_ensure_fn_with_body(
+    &prog,
+    "Simd_dup_lane0_u32x4",
+    simd_fid,
+    p1_32[..],
+    u32x4.clone(),
+    slp_make_dup_lane_u32x4_fn("Simd_dup_lane0_u32x4", 0u64, spos),
+  )
+  intr.dup1_fid = slp_ensure_fn_with_body(
+    &prog,
+    "Simd_dup_lane1_u32x4",
+    simd_fid,
+    p1_32[..],
+    u32x4.clone(),
+    slp_make_dup_lane_u32x4_fn("Simd_dup_lane1_u32x4", 1u64, spos),
+  )
+  intr.dup2_fid = slp_ensure_fn_with_body(
+    &prog,
+    "Simd_dup_lane2_u32x4",
+    simd_fid,
+    p1_32[..],
+    u32x4.clone(),
+    slp_make_dup_lane_u32x4_fn("Simd_dup_lane2_u32x4", 2u64, spos),
+  )
+  intr.dup3_fid = slp_ensure_fn_with_body(
+    &prog,
+    "Simd_dup_lane3_u32x4",
+    simd_fid,
+    p1_32[..],
+    u32x4,
+    slp_make_dup_lane_u32x4_fn("Simd_dup_lane3_u32x4", 3u64, spos),
+  )
+  intr.has_trn4x4 = true
+}
+
+fn slp_ensure_smin_i32x4_fn(mut prog: L.Program) -> L.FnId ! Alloc
+  ensures prog.fns.elems.len >= old(prog).fns.elems.len
+{
+  let i32x4 = L.Ty.TySimd(4u32, L.Ty.TyInt(.TI32))
+  let simd_fid = U.ensure_std_simd_fid(&prog)
+  let spos: L.Pos? = Some({ file: simd_fid, line: 1, col: 1 })
+  let ptys = Vec.new().push(i32x4.clone()).push(i32x4.clone())
+  slp_ensure_fn_with_body(
+    &prog,
+    "Simd_smin_i32x4",
+    simd_fid,
+    ptys,
+    i32x4,
+    slp_make_smin_i32x4_fn(spos),
+  )
+}
+
+fn slp_ensure_widen_fns(mut prog: L.Program) -> A.SlpWidenFns ! Alloc {
+  let i32x4 = L.Ty.TySimd(4u32, L.Ty.TyInt(.TI32))
+  let i16x8 = L.Ty.TySimd(8u32, L.Ty.TyInt(.TI16))
+  let u64x2 = L.Ty.TySimd(2u32, L.Ty.TyInt(.TU64))
+  let simd_fid = U.ensure_std_simd_fid(&prog)
+  let spos: L.Pos? = Some({ file: simd_fid, line: 1, col: 1 })
+  let s_ptys = Vec.new().push(i32x4.clone()).push(i16x8)
+  let s_fid = slp_ensure_fn_with_body(
+    &prog,
+    "Simd_saddw2_i16x4",
+    simd_fid,
+    s_ptys,
+    i32x4,
+    slp_make_saddw2_i16x4_fn(spos),
+  )
+  let z_ptys = Vec.new().push(u64x2.clone()).push(u64x2.clone())
+  let z_fid = slp_ensure_fn_with_body(
+    &prog,
+    "Simd_zip1_u64x2",
+    simd_fid,
+    z_ptys,
+    u64x2,
+    slp_make_zip_u64x2_fn("Simd_zip1_u64x2", 0u64, spos),
+  )
+  { has_fns: true, saddw2_fid: s_fid, zip1_fid: z_fid }
+}
+
+fn slp_is_lossless_i16_to_i64_trunc(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  dv: L.VarId,
+  xs: Vec<L.Operand>,
+) -> bool {
+  if xs.len != 1 {
+    return false
+  }
+  let dvi = U.lin_var_idx(dv)
+  if dvi >= vars.elems.len or vars.elems[dvi].ty != L.Ty.TyInt(.TI64) {
+    return false
+  }
+  match xs[0] {
+    .OAtom(.AVar(sv)) => {
+      let svi = U.lin_var_idx(sv)
+      svi < vars.elems.len and vars.elems[svi].ty == L.Ty.TyInt(.TI16)
+    }
+    _ => false
+  }
+}
+
+@[allow(loop_clone)]
+fn slp_canon_i16_widen_trunc(vars: IndexVec<L.VarTag, L.VarDecl>, blk: L.Block) -> L.Block ! Alloc
+  decreases blk.size
+{
+  var ss: Vec<L.Stmt> = Vec.with_capacity(blk.stmts.len)
+  for st in blk.stmts {
+    match st {
+      SLet(Some(dv), RPrim(.OpTrunc, xs), pos) => {
+        if slp_is_lossless_i16_to_i64_trunc(vars, dv, xs) {
+          ss.push(.SLet(Some(dv), .RPrim(.OpConv, xs.clone()), pos))
+        } else {
+          ss.push(st.clone())
+        }
+      }
+      SJoin(l, ps, jb) => ss.push(.SJoin(l, ps.clone(), slp_canon_i16_widen_trunc(vars, jb)))
+      SFor(iv, lo, hi, step, args, fb) => {
+        ss.push(
+          .SFor(
+            iv,
+            lo.clone(),
+            hi.clone(),
+            step.clone(),
+            args.clone(),
+            slp_canon_i16_widen_trunc(vars, fb),
+          ),
+        )
+      }
+      other => ss.push(other.clone())
+    }
+  }
+  let nterm: L.Term = match blk.term {
+    TCase(sc, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for arm in arms {
+        nas.push({ pat: arm.pat.clone(), body: slp_canon_i16_widen_trunc(vars, arm.body) })
+      }
+      let nd: L.Block? = if let Some(db) = def_ {
+        Some(slp_canon_i16_widen_trunc(vars, db))
+      } else {
+        None
+      }
+      .TCase(sc.clone(), nas, nd)
+    }
+    TLoop(l, ps, is, lb) => .TLoop(l, ps.clone(), is.clone(), slp_canon_i16_widen_trunc(vars, lb))
+    other => other.clone()
+  }
+  { stmts: ss, term: nterm }
+}
+
+fn slp_outline_fn_loops(
+  own f0: L.Function,
+  base_fn_id: usize,
+  mut new_fns: Vec<L.Function>,
+) -> (L.Function, bool) ! Alloc {
+  var f = f0
+  let fn_fp_cnt = C.slp_count_fn_fp_vars(f.vars)
+  if fn_fp_cnt < 16 {
+    return (f, false)
+  }
+  let param_mode = C.slp_build_param_modes(f)
+  let nv_f = f.vars.elems.len
+  var fn_defs: Vec<u32> = Vec.filled(nv_f, 0u32)
+  var fn_uses: Vec<u32> = Vec.filled(nv_f, 0u32)
+  for p in f.params {
+    let pi = U.lin_var_idx(p.v)
+    if pi < fn_defs.len and fn_defs[pi] < 1000000u32 {
+      fn_defs[pi] = fn_defs[pi] + 1u32
+    }
+  }
+  out_count_defs_rec(f.body, &fn_defs)
+  U.count_uses_block(f.body, &fn_uses)
+  let before_n = new_fns.len
+  let ctx: ColdSlowCtx = {
+    fn_name: f.name.clone(),
+    labels: f.labels.clone(),
+    param_mode: param_mode.clone(),
+    fn_defs,
+    fn_uses,
+    base_fn_id,
+  }
+  let mut_body = replace(&f.body, dummy_block())
+  let nb0 = outline_cold_slow_rec(ctx, &f.vars, mut_body, &new_fns)
+  let live_fp_cnt = if new_fns.len > before_n {
+    slp_count_live_fp_vars(f.vars, nb0)
+  } else {
+    fn_fp_cnt
+  }
+  f.body = if live_fp_cnt >= 24 {
+    outline_block_rec(f.name, live_fp_cnt, f.vars, f.labels, param_mode, nb0, &new_fns, base_fn_id)
+  } else {
+    nb0
+  }
+  (f, new_fns.len > before_n)
+}
+
+fn slp_resolve_vec_field_elem(types: Slice<L.TypeDef>, rty: L.Ty, fi: u32) -> L.Ty? ! Alloc {
+  let TyNamed(tid) = rty else {
+    return None
+  }
+  let ti = tid.raw as usize
+  if ti >= types.len {
+    return None
+  }
+  let TkStruct(flds) = types[ti].kind else {
+    return None
+  }
+  let fiu = fi as usize
+  if fiu >= flds.len {
+    return None
+  }
+  let TyVec(et) = flds[fiu].ty else {
+    return None
+  }
+  if C.SlpLaneTy.from_ty(et) is Some(_) or
+    et == L.Ty.TyInt(.TU8) or et == L.Ty.TyInt(.TI16) or et == L.Ty.TyInt(.TU16) {
+    Some(et.clone())
+  } else {
+    None
+  }
+}
+
+/// Mark unique `33_sroa`-projected slices from owned `TyVec` fields of `MMut` struct parameters
+/// as disjoint (`param_mode = 2`) so multi-slice SLP can prove field slices non-aliasing.
+fn slp_mark_unique_field_slices(
+  f: L.Function,
+  types: Slice<L.TypeDef>,
+  mut param_mode: Vec<u8>,
+) ! Alloc {
+  let nv = f.vars.elems.len
+  var seen_pairs: Vec<(u32, u32)> = Vec.new()
+  var dup_pairs: Vec<(u32, u32)> = Vec.new()
+  var cands: Vec<(L.VarId, u32, u32)> = Vec.new()
+  f
+    .body
+    .walk_stmts(st => {
+      if let SLet(Some(dv), RRead(pl), _) = st {
+        let di = U.lin_var_idx(dv)
+        let ri = U.lin_var_idx(pl.root)
+        if di < nv and
+          ri < nv and
+            ri < param_mode.len and
+              param_mode[ri] == 2u8 and
+                f.vars.elems[di].ty is TySlice(_) and
+                  pl.projs.len == 2 and pl.projs[1] is PRange(_, _, _) {
+          if let PField(fi) = pl.projs[0] {
+            if slp_resolve_vec_field_elem(types, f.vars.elems[ri].ty, fi) is Some(_) {
+              let pair = (pl.root.raw, fi)
+              if seen_pairs.contains(pair) {
+                if not dup_pairs.contains(pair) { dup_pairs.push(pair) }
+              } else {
+                seen_pairs.push(pair)
+                cands.push((dv, pl.root.raw, fi))
+              }
+            }
+          }
+        } else if di < nv and
+          ri < nv and
+            ri < param_mode.len and
+              param_mode[ri] == 1u8 and
+                f.vars.elems[di].ty is TySlice(_) and
+                  (pl.projs.len == 1 or pl.projs.len == 2 and pl.projs[1] is PRange(_, _, _)) {
+          if let PField(fi) = pl.projs[0] {
+            if slp_resolve_slice_or_vec_field_elem(types, f.vars.elems[ri].ty, fi) is Some(_) and
+              di < param_mode.len {
+              param_mode[di] = 1u8
+            }
+          }
+        }
+      }
+    })
+  for (dv, rr, fi) in cands {
+    if not dup_pairs.contains((rr, fi)) {
+      let di = U.lin_var_idx(dv)
+      if di < param_mode.len and param_mode[di] == 0u8 { U.lin_set_u8_at(&param_mode, di, 2u8) }
+    }
+  }
+}
+
+fn slp_add_alias(mut aliases: Vec<L.VarId>, v: L.VarId, mut grew: bool) ! Alloc {
+  if not aliases.contains(v) {
+    aliases.push(v)
+    grew = true
+  }
+}
+
+fn slp_rhs_aliases_any(rhs: L.Rhs, aliases: Slice<L.VarId>) -> bool {
+  match rhs {
+    .RRead(pl) | .RMove(pl) => {
+      aliases.contains(pl.root) and not pl.projs.any(p => p is .PIndex(_, _))
+    }
+    .RTuple(xs) | .RArray(xs) | .RStruct(_, xs) | .RCtor(_, _, xs) => {
+      xs.any(a => if let .AVar(v) = a { aliases.contains(v) } else { false })
+    }
+    .RRepeat(.AVar(v), _) => aliases.contains(v)
+    _ => false
+  }
+}
+
+fn slp_collect_derived_aliases(blk: L.Block, mut aliases: Vec<L.VarId>) ! Alloc {
+  var join_ps: Vec<(L.LabelId, Vec<L.VarId>)> = Vec.new()
+  blk.walk_stmts(st => {
+    if let .SJoin(jl, ps, _) = st {
+      if not ps.is_empty {
+        join_ps.push((jl, ps.map(p => p.v).to_vec()))
+      }
+    }
+  })
+  var grew = true
+  for _ in 0..32 {
+    if not grew {
+      break
+    }
+    grew = false
+    blk.walk_blocks(b => {
+      b
+        .stmts
+        .for_each(st => {
+          match st {
+            SLet(Some(dv), rhs, _) | SVar(dv, rhs, _) => {
+              if slp_rhs_aliases_any(rhs, aliases[..]) { slp_add_alias(&aliases, dv, &grew) }
+            }
+            SStore(pl, .AVar(v), _) if pl.projs.is_empty => {
+              if aliases.contains(v) { slp_add_alias(&aliases, pl.root, &grew) }
+            }
+            SFor(_, _, _, _, args, _) => {
+              for a in args {
+                if let .AVar(v) = a.init {
+                  if aliases.contains(v) {
+                    slp_add_alias(&aliases, a.param.v, &grew)
+                    slp_add_alias(&aliases, a.out, &grew)
+                  }
+                }
+              }
+            }
+            _ => ()
+          }
+        })
+      match b.term {
+        TCase(.AVar(v), arms, _) if aliases.contains(v) => {
+          for arm in arms {
+            if let .PatCtor(_, binders) = arm.pat {
+              for bv in binders { slp_add_alias(&aliases, bv, &grew) }
+            }
+          }
+        }
+        TLoop(_, ps, inits, _) => {
+          for k in 0..inits.len {
+            if k < ps.len {
+              if let .AVar(v) = inits[k] {
+                if aliases.contains(v) { slp_add_alias(&aliases, ps[k].v, &grew) }
+              }
+            }
+          }
+        }
+        TJump(tl, args) | TContinue(tl, args) if not args.is_empty => {
+          for jp in join_ps {
+            if jp.0 == tl {
+              for k in 0..args.len {
+                if k < jp.1.len {
+                  if let .AVar(v) = args[k] {
+                    if aliases.contains(v) { slp_add_alias(&aliases, jp.1[k], &grew) }
+                  }
+                }
+              }
+            }
+          }
+        }
+        _ => ()
+      }
+    })
+  }
+}
+
+fn slp_blk_mutates_or_calls_any(blk: L.Block, aliases: Slice<L.VarId>) -> bool {
+  var bad = false
+  blk.walk_stmts(st => {
+    match st {
+      SLet(_, RCall(_, _), _) | SLet(_, RExt(_, _), _) | SVar(_, RCall(_, _), _) |
+      SVar(_, RExt(_, _), _) | SDrop(_) => {
+        bad = true
+      }
+      SLet(_, RPrim(op, xs), _) | SVar(_, RPrim(op, xs), _) => {
+        if C.slp_prim_writes_mem(op, xs) or
+          xs.any(o => if let OMut(pl) = o { aliases.contains(pl.root) } else { false }) {
+          bad = true
+        }
+      }
+      SStore(pl, _, _) => {
+        if aliases.contains(pl.root) {
+          bad = true
+        }
+      }
+      _ => ()
+    }
+  })
+  bad
+}
+
+fn slp_blk_mutates_or_calls_root(blk: L.Block, root: L.VarId) -> bool ! Alloc {
+  var aliases: Vec<L.VarId> = [root]
+  slp_collect_derived_aliases(blk, &aliases)
+  slp_blk_mutates_or_calls_any(blk, aliases[..])
+}
+
+struct HoistedFieldView {
+  root: L.VarId
+  fi: u32
+  sl_v: L.VarId
+} deriving(Copy, Eq, Clone)
+
+struct FieldVecAlias {
+  vec_v: L.VarId
+  root: L.VarId
+  fi: u32
+} deriving(Copy, Eq, Clone)
+
+fn slp_lookup_hoisted_view(views: Slice<HoistedFieldView>, root: L.VarId, fi: u32) -> L.VarId? {
+  for v in views {
+    if v.root == root and v.fi == fi {
+      return Some(v.sl_v)
+    }
+  }
+  None
+}
+
+fn slp_lookup_field_vec_alias(aliases: Slice<FieldVecAlias>, vec_v: L.VarId) -> (L.VarId, u32)? {
+  for a in aliases {
+    if a.vec_v == vec_v {
+      return Some((a.root, a.fi))
+    }
+  }
+  None
+}
+
+fn slp_rewrite_field_reads_blk(
+  blk: L.Block,
+  views: Slice<HoistedFieldView>,
+  vec_aliases: Slice<FieldVecAlias>,
+) -> L.Block ! Alloc
+  decreases blk.size
+{
+  var nstmts: Vec<L.Stmt> = Vec.with_capacity(blk.stmts.len)
+  for st in blk.stmts {
+    match st {
+      SLet(dv, RRead(pl), pos) if pl.projs.len == 2 => {
+        if let (PField(fi), PIndex(ia, chk)) = (pl.projs[0], pl.projs[1]) {
+          if let Some(sl_v) = slp_lookup_hoisted_view(views, pl.root, fi) {
+            nstmts.push(.SLet(dv, .RRead({ root: sl_v, projs: [.PIndex(ia.clone(), chk)] }), pos))
+            continue
+          }
+        }
+        nstmts.push(st.clone())
+      }
+      SLet(dv, RRead(pl), pos) if pl.projs.len == 1 => {
+        if let PIndex(ia, chk) = pl.projs[0] {
+          if let Some((root, fi)) = slp_lookup_field_vec_alias(vec_aliases, pl.root) {
+            if let Some(sl_v) = slp_lookup_hoisted_view(views, root, fi) {
+              nstmts.push(.SLet(dv, .RRead({ root: sl_v, projs: [.PIndex(ia.clone(), chk)] }), pos))
+              continue
+            }
+          }
+        }
+        nstmts.push(st.clone())
+      }
+      SJoin(l, ps, jb) => {
+        nstmts.push(.SJoin(l, ps.clone(), slp_rewrite_field_reads_blk(jb, views, vec_aliases)))
+      }
+      other => nstmts.push(other.clone())
+    }
+  }
+  let nterm: L.Term = match blk.term {
+    TCase(sc, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for arm in arms {
+        nas.push({
+          pat: arm.pat.clone(),
+          body: slp_rewrite_field_reads_blk(arm.body, views, vec_aliases),
+        })
+      }
+      let nd = if let Some(db) = def_ {
+        Some(slp_rewrite_field_reads_blk(db, views, vec_aliases))
+      } else {
+        None
+      }
+      .TCase(sc.clone(), nas, nd)
+    }
+    TLoop(l, ps, is, lb) => {
+      .TLoop(l, ps.clone(), is.clone(), slp_rewrite_field_reads_blk(lb, views, vec_aliases))
+    }
+    other => other.clone()
+  }
+  { stmts: nstmts, term: nterm }
+}
+
+/// Hoist read-only `TyVec` struct-field accesses (`s.f[idx]` and `let v = s.f; v[idx]`) out of
+/// parallel-accumulator `TLoop`s as borrowed `Slice` views so `slp_vec_accum` and `slp_vec_fused`
+/// can vectorize struct-method kernels.
+fn slp_hoist_struct_vec_loops_rec(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  types: Slice<L.TypeDef>,
+  fn_body: L.Block,
+  blk: L.Block,
+  mut changed: bool,
+) -> L.Block ! Alloc
+  decreases blk.size
+{
+  var nstmts: Vec<L.Stmt> = Vec.with_capacity(blk.stmts.len)
+  for st in blk.stmts {
+    match st {
+      SJoin(l, ps, jb) => {
+        nstmts.push(
+          .SJoin(
+            l,
+            ps.clone(),
+            slp_hoist_struct_vec_loops_rec(&vars, types, fn_body, jb, &changed),
+          ),
+        )
+      }
+      other => nstmts.push(other.clone())
+    }
+  }
+  let nterm: L.Term = match blk.term {
+    TLoop(l, ps, is, lb) => {
+      if ps.is_empty and is.is_empty {
+        var acc_stores: usize = 0
+        var cands: Vec<(L.VarId, u32, L.Ty)> = Vec.new()
+        var vec_aliases: Vec<FieldVecAlias> = Vec.new()
+        lb.walk_stmts(st => {
+          if let SLet(Some(dv), RRead(pl), _) = st {
+            if pl.projs.len == 1 {
+              if let PField(fi) = pl.projs[0] {
+                let ri = U.lin_var_idx(pl.root)
+                if ri < vars.elems.len and
+                  slp_resolve_vec_field_elem(types, vars.elems[ri].ty, fi) is Some(_) {
+                  vec_aliases.push({ vec_v: dv, root: pl.root, fi })
+                }
+              }
+            }
+          }
+        })
+        lb.walk_stmts(st => {
+          match st {
+            SStore(pl, _, _) if pl.projs.is_empty => {
+              let ri = U.lin_var_idx(pl.root)
+              if ri < vars.elems.len and C.SlpLaneTy.from_ty(vars.elems[ri].ty) is Some(_) {
+                acc_stores = acc_stores +% 1
+              }
+            }
+            SLet(_, RRead(pl), _) if pl.projs.len == 2 => {
+              if let (PField(fi), PIndex(_, _)) = (pl.projs[0], pl.projs[1]) {
+                let ri = U.lin_var_idx(pl.root)
+                if ri < vars.elems.len {
+                  if let Some(et) = slp_resolve_vec_field_elem(types, vars.elems[ri].ty, fi) {
+                    if not cands.any(c => c.0 == pl.root and c.1 == fi) {
+                      cands.push((pl.root, fi, et))
+                    }
+                  }
+                }
+              }
+            }
+            SLet(_, RRead(pl), _) if pl.projs.len == 1 => {
+              if pl.projs[0] is PIndex(_, _) {
+                if let Some((root, fi)) = slp_lookup_field_vec_alias(vec_aliases[..], pl.root) {
+                  let ri = U.lin_var_idx(root)
+                  if ri < vars.elems.len {
+                    if let Some(et) = slp_resolve_vec_field_elem(types, vars.elems[ri].ty, fi) {
+                      if not cands.any(c => c.0 == root and c.1 == fi) {
+                        cands.push((root, fi, et))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            _ => ()
+          }
+        })
+        if acc_stores >= 4 and not cands.is_empty {
+          var views: Vec<HoistedFieldView> = Vec.new()
+          for ci in 0..cands.len {
+            let root = cands[ci].0
+            let fi = cands[ci].1
+            let et = cands[ci].2.clone()
+            var aliases: Vec<L.VarId> = [root]
+            slp_collect_derived_aliases(fn_body, &aliases)
+            slp_collect_derived_aliases(lb, &aliases)
+            if not slp_blk_mutates_or_calls_any(lb, aliases[..]) {
+              let fv_tmp = U.lin_fresh_var(&vars, .TyVec(et.clone()))
+              let fv_len = U.lin_fresh_var(&vars, C.slp_usize_ty())
+              let sl_v = U.lin_fresh_var(&vars, .TySlice(et))
+              nstmts.push(.SLet(Some(fv_tmp), .RRead({ root, projs: [.PField(fi)] }), None))
+              nstmts.push(.SLet(Some(fv_len), U.mk_un(.OpLen, .AVar(fv_tmp)), None))
+              nstmts.push(
+                .SLet(
+                  Some(sl_v),
+                  .RRead({
+                    root,
+                    projs: [
+                      .PField(fi),
+                      .PRange(C.slp_usize_lit_atom(0u64), .AVar(fv_len), true),
+                    ],
+                  }),
+                  None,
+                ),
+              )
+              views.push({ root, fi, sl_v })
+            }
+          }
+          if not views.is_empty {
+            changed = true
+            let rw_lb = slp_rewrite_field_reads_blk(lb, views[..], vec_aliases[..])
+            let nlb = slp_hoist_struct_vec_loops_rec(&vars, types, fn_body, rw_lb, &changed)
+            return { stmts: nstmts, term: .TLoop(l, ps.clone(), is.clone(), nlb) }
+          }
+        }
+      }
+      .TLoop(
+        l,
+        ps.clone(),
+        is.clone(),
+        slp_hoist_struct_vec_loops_rec(&vars, types, fn_body, lb, &changed),
+      )
+    }
+    TCase(sc, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for arm in arms {
+        nas.push({
+          pat: arm.pat.clone(),
+          body: slp_hoist_struct_vec_loops_rec(&vars, types, fn_body, arm.body, &changed),
+        })
+      }
+      let nd = if let Some(db) = def_ {
+        Some(slp_hoist_struct_vec_loops_rec(&vars, types, fn_body, db, &changed))
+      } else {
+        None
+      }
+      .TCase(sc.clone(), nas, nd)
+    }
+    other => other.clone()
+  }
+  { stmts: nstmts, term: nterm }
+}
+
+fn slp_resolve_slice_or_vec_field_elem(
+  types: Slice<L.TypeDef>,
+  rty: L.Ty,
+  fi: u32,
+) -> (L.Ty, bool)? ! Alloc {
+  let TyNamed(tid) = rty else {
+    return None
+  }
+  let ti = tid.raw as usize
+  if ti >= types.len {
+    return None
+  }
+  let TkStruct(flds) = types[ti].kind else {
+    return None
+  }
+  let fiu = fi as usize
+  if fiu >= flds.len {
+    return None
+  }
+  let (et, is_slice) = match flds[fiu].ty {
+    TySlice(e) => (e.clone(), true)
+    TyVec(e) => (e.clone(), false)
+    _ => {
+      return None
+    }
+  }
+  if C.SlpLaneTy.from_ty(et) is Some(_) or
+    et == L.Ty.TyInt(.TI16) or et == L.Ty.TyInt(.TU16) or et == L.Ty.TyInt(.TU8) {
+    Some((et, is_slice))
+  } else {
+    None
+  }
+}
+
+fn slp_bump_def_cnt(mut cnt: Vec<u32>, v: L.VarId)
+  ensures len_eq: cnt.len == old(cnt).len
+{
+  let vi = U.lin_var_idx(v)
+  if vi < cnt.len and cnt[vi] < 2u32 {
+    cnt[vi] = cnt[vi] + 1u32
+  }
+}
+
+fn slp_mark_multi_defs(blk: L.Block, mut muts: Vec<u8>) ! Alloc
+  ensures len_eq: muts.len == old(muts).len
+{
+  let nv = muts.len
+  var cnt: Vec<u32> = Vec.filled(nv, 0u32)
+  blk.walk_blocks(b => {
+    b
+      .stmts
+      .for_each(st => {
+        match st {
+          SLet(Some(d), _, _) | SVar(d, _, _) => slp_bump_def_cnt(&cnt, d)
+          SJoin(_, ps, _) => ps.for_each(p => slp_bump_def_cnt(&cnt, p.v))
+          SFor(iv, _, _, _, args, _) => {
+            slp_bump_def_cnt(&cnt, iv)
+            args.for_each(a => {
+              slp_bump_def_cnt(&cnt, a.param.v)
+              slp_bump_def_cnt(&cnt, a.out)
+            })
+          }
+          _ => ()
+        }
+      })
+    match b.term {
+      TLoop(_, ps, _, _) => ps.for_each(p => slp_bump_def_cnt(&cnt, p.v))
+      TCase(_, arms, _) => {
+        arms.for_each(arm => {
+          if let .PatCtor(_, binders) = arm.pat {
+            binders.for_each(bv => slp_bump_def_cnt(&cnt, bv))
+          }
+        })
+      }
+      _ => ()
+    }
+  })
+  for vi in 0..nv
+      invariant muts.len == nv {
+    if vi < cnt.len and cnt[vi] > 1u32 {
+      muts[vi] = 1u8
+    }
+  }
+}
+
+fn slp_blk_defines_any(blk: L.Block, vs: Slice<L.VarId>) -> bool {
+  var found = false
+  blk.walk_blocks(b => {
+    b
+      .stmts
+      .for_each(st => {
+        match st {
+          SLet(Some(d), _, _) | SVar(d, _, _) => {
+            if vs.contains(d) {
+              found = true
+            }
+          }
+          SJoin(_, ps, _) => {
+            if ps.any(p => vs.contains(p.v)) {
+              found = true
+            }
+          }
+          SFor(iv, _, _, _, args, _) => {
+            if vs.contains(iv) or args.any(a => vs.contains(a.param.v) or vs.contains(a.out)) {
+              found = true
+            }
+          }
+          _ => ()
+        }
+      })
+    match b.term {
+      TLoop(_, ps, _, _) => {
+        if ps.any(p => vs.contains(p.v)) {
+          found = true
+        }
+      }
+      TCase(_, arms, _) => {
+        arms.for_each(arm => {
+          if let .PatCtor(_, binders) = arm.pat {
+            if binders.any(bv => vs.contains(bv)) {
+              found = true
+            }
+          }
+        })
+      }
+      _ => ()
+    }
+  })
+  found
+}
+
+fn slp_blk_def_count(blk: L.Block, v: L.VarId) -> usize {
+  var cnt: usize = 0
+  blk.walk_blocks(b => {
+    b
+      .stmts
+      .for_each(st => {
+        match st {
+          SLet(Some(d), _, _) | SVar(d, _, _) => {
+            if d == v {
+              cnt = cnt +% 1usize
+            }
+          }
+          SJoin(_, ps, _) => {
+            ps.for_each(p => {
+              if p.v == v {
+                cnt = cnt +% 1usize
+              }
+            })
+          }
+          SFor(iv, _, _, _, args, _) => {
+            if iv == v {
+              cnt = cnt +% 1usize
+            }
+            args.for_each(a => {
+              if a.param.v == v {
+                cnt = cnt +% 1usize
+              }
+              if a.out == v {
+                cnt = cnt +% 1usize
+              }
+            })
+          }
+          _ => ()
+        }
+      })
+    match b.term {
+      TLoop(_, ps, _, _) => {
+        ps.for_each(p => {
+          if p.v == v {
+            cnt = cnt +% 1usize
+          }
+        })
+      }
+      TCase(_, arms, _) => {
+        arms.for_each(arm => {
+          if let .PatCtor(_, binders) = arm.pat {
+            binders.for_each(bv => {
+              if bv == v {
+                cnt = cnt +% 1usize
+              }
+            })
+          }
+        })
+      }
+      _ => ()
+    }
+  })
+  cnt
+}
+
+fn slp_blk_mutates_hdr_or_calls_any(blk: L.Block, aliases: Slice<L.VarId>) -> bool {
+  var bad = false
+  blk.walk_stmts(st => {
+    match st {
+      SLet(_, RCall(_, _), _) | SLet(_, RExt(_, _), _) | SVar(_, RCall(_, _), _) |
+      SVar(_, RExt(_, _), _) | SDrop(_) => {
+        bad = true
+      }
+      SLet(_, RPrim(op, xs), _) | SVar(_, RPrim(op, xs), _) => {
+        if C.slp_prim_writes_mem(op, xs) or
+          xs.any(o => if let OMut(pl) = o { aliases.contains(pl.root) } else { false }) {
+          bad = true
+        }
+      }
+      SStore(pl, _, _) => {
+        if aliases.contains(pl.root) and not pl.projs.any(p => p is .PIndex(_, _)) {
+          bad = true
+        }
+      }
+      _ => ()
+    }
+  })
+  bad
+}
+
+fn slp_hoist_struct_slice_fields_blk(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  types: Slice<L.TypeDef>,
+  fn_body: L.Block,
+  stmts: Vec<L.Stmt>,
+) -> Vec<L.Stmt> ! Alloc {
+  var cands: Vec<(L.VarId, u32, L.Ty, bool)> = Vec.new()
+  var counts: Vec<usize> = Vec.new()
+  for st in stmts
+      invariant cands.len == counts.len {
+    let pl_opt: L.Place? = match st {
+      SLet(_, RRead(pl), _) | SVar(_, RRead(pl), _) => Some(pl.clone())
+      _ => None
+    }
+    if let Some(pl) = pl_opt {
+      if pl.projs.len == 2 and pl.projs[1] is PIndex(_, _) {
+        if let PField(fi) = pl.projs[0] {
+          let ri = U.lin_var_idx(pl.root)
+          if ri < vars.elems.len {
+            if let Some((et, is_sl)) = slp_resolve_slice_or_vec_field_elem(
+              types,
+              vars.elems[ri].ty,
+              fi,
+            ) {
+              var found = false
+              for ci in 0..cands.len
+                  invariant cands.len == counts.len {
+                if cands[ci].0 == pl.root and cands[ci].1 == fi {
+                  counts[ci] = counts[ci] +% 1
+                  found = true
+                }
+              }
+              if not found {
+                cands.push((pl.root, fi, et, is_sl))
+                counts.push(1usize)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  let stmts_blk: L.Block = { stmts: stmts.clone(), term: .TRet(.ALit(.LitUnit)) }
+  var active: Vec<(L.VarId, u32, L.Ty, bool)> = Vec.new()
+  for ci in 0..cands.len {
+    if ci < counts.len and counts[ci] >= 2usize {
+      let root = cands[ci].0
+      var aliases: Vec<L.VarId> = [root]
+      slp_collect_derived_aliases(fn_body, &aliases)
+      slp_collect_derived_aliases(stmts_blk, &aliases)
+      let mut_in_blk = slp_blk_mutates_or_calls_any(stmts_blk, aliases[..])
+      let def_in_blk = slp_blk_defines_any(stmts_blk, [root][..])
+      if not mut_in_blk and not def_in_blk {
+        active.push((cands[ci].0, cands[ci].1, cands[ci].2.clone(), cands[ci].3))
+      }
+    }
+  }
+  if active.is_empty {
+    return stmts.clone()
+  }
+  var pre: Vec<L.Stmt> = Vec.with_capacity(active.len * 2 + stmts.len)
+  var sl_vars: Vec<L.VarId> = Vec.with_capacity(active.len)
+  for item in active {
+    let root = item.0
+    let fi = item.1
+    let et = item.2.clone()
+    let is_sl = item.3
+    let sl_v = U.lin_fresh_var(&vars, L.Ty.TySlice(et.clone()))
+    if is_sl {
+      pre.push(L.Stmt.SLet(Some(sl_v), L.Rhs.RRead({ root, projs: [.PField(fi)] }), None))
+    } else {
+      let fv_tmp = U.lin_fresh_var(&vars, L.Ty.TyVec(et.clone()))
+      let len_v = U.lin_fresh_var(&vars, C.slp_usize_ty())
+      pre.push(L.Stmt.SLet(Some(fv_tmp), L.Rhs.RRead({ root, projs: [.PField(fi)] }), None))
+      pre.push(L.Stmt.SLet(Some(len_v), U.mk_un(.OpLen, .AVar(fv_tmp)), None))
+      pre.push(
+        L.Stmt.SLet(
+          Some(sl_v),
+          L.Rhs.RRead({
+            root,
+            projs: [.PField(fi), .PRange(C.slp_usize_lit_atom(0u64), .AVar(len_v), true)],
+          }),
+          None,
+        ),
+      )
+    }
+    sl_vars.push(sl_v)
+  }
+  let rw_place = (pl: L.Place) => {
+    if pl.projs.len == 2 and pl.projs[1] is PIndex(_, _) {
+      if let PField(fi) = pl.projs[0] {
+        for ci in 0..active.len {
+          if ci < sl_vars.len and active[ci].0 == pl.root and active[ci].1 == fi {
+            return L.Place { root: sl_vars[ci], projs: [pl.projs[1].clone()] }
+          }
+        }
+      }
+    }
+    pl.clone()
+  }
+  for st in stmts {
+    match st {
+      SLet(dst, RRead(pl), p) => pre.push(.SLet(dst, .RRead(rw_place(pl)), p))
+      SVar(dst, RRead(pl), p) => pre.push(.SVar(dst, .RRead(rw_place(pl)), p))
+      other => pre.push(other.clone())
+    }
+  }
+  pre
+}
+
+fn slp_prune_dead_cse_slice_reads(
+  nv: usize,
+  remap_from: Slice<L.VarId>,
+  rewritten: Vec<L.Stmt>,
+  blk_term: L.Term,
+) -> Vec<L.Stmt> ! Alloc {
+  var uses: Vec<u32> = Vec.filled(nv, 0u32)
+  U.count_uses_block({ stmts: rewritten.clone(), term: blk_term.clone() }, &uses)
+  var pruned: Vec<L.Stmt> = Vec.with_capacity(rewritten.len)
+  for st in rewritten {
+    let drop_it = match st {
+      SLet(Some(dv), RRead(pl), _) if pl.projs.len == 1 and pl.projs[0] is PField(_) => {
+        let di = U.lin_var_idx(dv)
+        remap_from.contains(dv) and di < uses.len and uses[di] == 0u32
+      }
+      _ => false
+    }
+    if not drop_it { pruned.push(st.clone()) }
+  }
+  pruned
+}
+
+fn slp_cse_struct_slice_reads_blk(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  fn_body: L.Block,
+  stmts: Vec<L.Stmt>,
+  blk_term: L.Term,
+) -> Vec<L.Stmt> ! Alloc {
+  let stmts_blk: L.Block = { stmts: stmts.clone(), term: .TRet(.ALit(.LitUnit)) }
+  var keys_root: Vec<L.VarId> = Vec.new()
+  var keys_fi: Vec<u32> = Vec.new()
+  var keys_sl: Vec<L.VarId> = Vec.new()
+  var remap_from: Vec<L.VarId> = Vec.new()
+  var remap_to: Vec<L.VarId> = Vec.new()
+  for st in stmts
+      invariant keys_root.len == keys_fi.len and
+        keys_root.len == keys_sl.len and remap_from.len == remap_to.len {
+    if let SLet(Some(dv), RRead(pl), _) = st {
+      if pl.projs.len == 1 {
+        if let PField(fi) = pl.projs[0] {
+          let di = U.lin_var_idx(dv)
+          if di < vars.elems.len and
+            vars.elems[di].ty is TySlice(_) and
+              not slp_blk_defines_any(stmts_blk, [pl.root][..]) and
+                slp_blk_def_count(stmts_blk, dv) == 1usize {
+            var aliases: Vec<L.VarId> = [pl.root, dv]
+            slp_collect_derived_aliases(fn_body, &aliases)
+            slp_collect_derived_aliases(stmts_blk, &aliases)
+            if not slp_blk_mutates_hdr_or_calls_any(stmts_blk, aliases[..]) {
+              var canon_opt: L.VarId? = None
+              for ki in 0..keys_root.len {
+                if keys_root[ki] == pl.root and keys_fi[ki] == fi {
+                  canon_opt = Some(keys_sl[ki])
+                }
+              }
+              if let Some(canon) = canon_opt {
+                remap_from.push(dv)
+                remap_to.push(canon)
+              } else {
+                keys_root.push(pl.root)
+                keys_fi.push(fi)
+                keys_sl.push(dv)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if remap_from.is_empty {
+    return stmts.clone()
+  }
+  let map_v = (v: L.VarId) => {
+    var out_v = v
+    for ri in 0..remap_from.len {
+      if ri < remap_to.len and remap_from[ri] == v {
+        out_v = remap_to[ri]
+      }
+    }
+    out_v
+  }
+  var out: Vec<L.Stmt> = Vec.with_capacity(stmts.len)
+  for st in stmts {
+    match st {
+      SLet(dst, RRead(pl), p) => {
+        let nr = map_v(pl.root)
+        if nr != pl.root {
+          out.push(.SLet(dst, .RRead({ root: nr, projs: pl.projs.clone() }), p))
+        } else {
+          out.push(st.clone())
+        }
+      }
+      SLet(dst, RMove(pl), p) => {
+        let nr = map_v(pl.root)
+        if nr != pl.root {
+          out.push(.SLet(dst, .RMove({ root: nr, projs: pl.projs.clone() }), p))
+        } else {
+          out.push(st.clone())
+        }
+      }
+      SVar(dst, RRead(pl), p) => {
+        let nr = map_v(pl.root)
+        if nr != pl.root {
+          out.push(.SVar(dst, .RRead({ root: nr, projs: pl.projs.clone() }), p))
+        } else {
+          out.push(st.clone())
+        }
+      }
+      SStore(pl, a, p) => {
+        let nr = map_v(pl.root)
+        if nr != pl.root {
+          out.push(.SStore({ root: nr, projs: pl.projs.clone() }, a.clone(), p))
+        } else {
+          out.push(st.clone())
+        }
+      }
+      other => out.push(other.clone())
+    }
+  }
+  slp_prune_dead_cse_slice_reads(vars.elems.len, remap_from[..], out, blk_term)
+}
+
+fn slp_hoist_struct_slice_fields_rec(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  types: Slice<L.TypeDef>,
+  fn_body: L.Block,
+  blk: L.Block,
+) -> L.Block ! Alloc
+  decreases blk.size
+{
+  let cse_stmts = slp_cse_struct_slice_reads_blk(vars, fn_body, blk.stmts, blk.term)
+  let hoisted = slp_hoist_struct_slice_fields_blk(&vars, types, fn_body, cse_stmts)
+  var nstmts: Vec<L.Stmt> = Vec.with_capacity(hoisted.len)
+  for st in hoisted {
+    match st {
+      SJoin(l, ps, jb) => {
+        nstmts.push(
+          .SJoin(l, ps.clone(), slp_hoist_struct_slice_fields_rec(&vars, types, fn_body, jb)),
+        )
+      }
+      other => nstmts.push(other.clone())
+    }
+  }
+  let nterm = match blk.term {
+    TLoop(l, ps, inits, lb) => {
+      L.Term.TLoop(
+        l,
+        ps.clone(),
+        inits.clone(),
+        slp_hoist_struct_slice_fields_rec(&vars, types, fn_body, lb),
+      )
+    }
+    TCase(sc, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for arm in arms {
+        nas.push({
+          pat: arm.pat.clone(),
+          body: slp_hoist_struct_slice_fields_rec(&vars, types, fn_body, arm.body),
+        })
+      }
+      let nd = if let Some(db) = def_ {
+        Some(slp_hoist_struct_slice_fields_rec(&vars, types, fn_body, db))
+      } else {
+        None
+      }
+      L.Term.TCase(sc.clone(), nas, nd)
+    }
+    other => other.clone()
+  }
+  { stmts: nstmts, term: nterm }
+}
+
+fn slp_blk_jumps_to_lbl(blk: L.Block, target: L.LabelId) -> bool
+  decreases blk.size
+{
+  for st in blk.stmts {
+    if let SJoin(_, _, jb) = st {
+      if slp_blk_jumps_to_lbl(jb, target) {
+        return true
+      }
+    }
+  }
+  match blk.term {
+    TJump(l, _) | TContinue(l, _) => l == target
+    TCase(_, arms, def_) => {
+      for arm in arms {
+        if slp_blk_jumps_to_lbl(arm.body, target) {
+          return true
+        }
+      }
+      if let Some(db) = def_ {
+        let r = slp_blk_jumps_to_lbl(db, target)
+        r
+      } else {
+        false
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let r = slp_blk_jumps_to_lbl(lb, target)
+      r
+    }
+    _ => false
+  }
+}
+
+/// Inline single-predecessor 0-arg `SJoin(jl, [], jb)` blocks directly reached by `TJump(jl, [])`
+/// so unrolled small-trip loops become flat straight-line blocks for SLP analysis.
+@[allow(loop_clone)]
+fn slp_flatten_linear_joins(blk: L.Block) -> L.Block ! Alloc
+  decreases blk.size
+{
+  var ss: Vec<L.Stmt> = Vec.with_capacity(blk.stmts.len)
+  for st in blk.stmts {
+    match st {
+      SJoin(jl, ps, jb) => ss.push(.SJoin(jl, ps.clone(), slp_flatten_linear_joins(jb)))
+      other => ss.push(other.clone())
+    }
+  }
+  var term: L.Term = match blk.term {
+    TLoop(l, ps, is, lb) => .TLoop(l, ps.clone(), is.clone(), slp_flatten_linear_joins(lb))
+    TCase(sc, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for arm in arms {
+        nas.push({ pat: arm.pat.clone(), body: slp_flatten_linear_joins(arm.body) })
+      }
+      let nd = if let Some(db) = def_ { Some(slp_flatten_linear_joins(db)) } else { None }
+      .TCase(sc.clone(), nas, nd)
+    }
+    other => other.clone()
+  }
+  var budget = ss.len
+  while budget > 0
+      decreases budget {
+    budget = budget - 1
+    let TJump(jl, args) = term else {
+      break
+    }
+    if not args.is_empty {
+      break
+    }
+    var found_idx: usize? = None
+    for si in 0..ss.len {
+      if let SJoin(l, ps, _) = ss[si] {
+        if l == jl and ps.is_empty {
+          found_idx = Some(si)
+        }
+      }
+    }
+    let Some(ji) = found_idx else {
+      break
+    }
+    var other_ref = false
+    for si in 0..ss.len {
+      if let SJoin(_, _, jb) = ss[si] {
+        if slp_blk_jumps_to_lbl(jb, jl) {
+          other_ref = true
+        }
+      }
+    }
+    if other_ref or ji >= ss.len {
+      break
+    }
+    let SJoin(_, _, jb) = ss[ji] else {
+      break
+    }
+    let jb_has_slice_store = jb
+      .stmts
+      .any(st => {
+        match st {
+          SStore(pl, _, _) => not pl.projs.is_empty
+          _ => false
+        }
+      })
+    let jb_has_div = jb
+      .stmts
+      .any(st => {
+        match st {
+          SLet(_, RPrim(.OpDiv, _), _) | SVar(_, RPrim(.OpDiv, _), _) => true
+          _ => false
+        }
+      })
+    if jb_has_div or jb_has_slice_store and not jb.term is .TContinue(_, _) {
+      break
+    }
+    let nterm = jb.term.clone()
+    var nss: Vec<L.Stmt> = Vec.with_capacity(ss.len +% jb.stmts.len)
+    for si in 0..ss.len {
+      if si != ji { nss.push(ss[si].clone()) }
+    }
+    for jst in jb.stmts { nss.push(jst.clone()) }
+    ss = nss
+    term = nterm
+  }
+  { stmts: ss, term }
+}
+
+fn slp_atom_mentions_var(a: L.Atom, v: L.VarId) -> bool {
+  match a {
+    AVar(av) => av == v
+    _ => false
+  }
+}
+
+fn slp_place_mentions_var(pl: L.Place, v: L.VarId) -> bool {
+  pl.root == v or
+    pl
+      .projs
+      .any(p => {
+        match p {
+          PIndex(a, _) => slp_atom_mentions_var(a, v)
+          PRange(a, b, _) => slp_atom_mentions_var(a, v) or slp_atom_mentions_var(b, v)
+          _ => false
+        }
+      })
+}
+
+fn slp_rhs_mentions_var(r: L.Rhs, v: L.VarId) -> bool {
+  match r {
+    RRead(pl) | RMove(pl) => slp_place_mentions_var(pl, v)
+    RPrim(_, xs) => {
+      xs.any(o => {
+        match o {
+          OAtom(a) => slp_atom_mentions_var(a, v)
+          OMut(pl) => slp_place_mentions_var(pl, v)
+        }
+      })
+    }
+    RCall(_, xs) | RExt(_, xs) => {
+      xs.any(a => {
+        match a {
+          .ArgRead(at) | .ArgOwn(at) => slp_atom_mentions_var(at, v)
+          .ArgMut(pl) => slp_place_mentions_var(pl, v)
+        }
+      })
+    }
+    .RTuple(xs) | .RArray(xs) | .RStruct(_, xs) | .RCtor(_, _, xs) => {
+      xs.any(a => slp_atom_mentions_var(a, v))
+    }
+    .RRepeat(a, _) => slp_atom_mentions_var(a, v)
+    _ => false
+  }
+}
+
+fn slp_blk_mentions_var(blk: L.Block, v: L.VarId) -> bool
+  decreases blk.size
+{
+  for st in blk.stmts {
+    match st {
+      SLet(_, r, _) | SVar(_, r, _) => {
+        if slp_rhs_mentions_var(r, v) {
+          return true
+        }
+      }
+      SStore(pl, a, _) => {
+        if slp_place_mentions_var(pl, v) or slp_atom_mentions_var(a, v) {
+          return true
+        }
+      }
+      SDrop(pl) => {
+        if slp_place_mentions_var(pl, v) {
+          return true
+        }
+      }
+      SJoin(_, _, jb) => {
+        if slp_blk_mentions_var(jb, v) {
+          return true
+        }
+      }
+      SFor(_, lo, hi, _, args, fb) => {
+        if slp_atom_mentions_var(lo, v) or
+          slp_atom_mentions_var(hi, v) or
+            args.any(a => slp_atom_mentions_var(a.init, v)) or slp_blk_mentions_var(fb, v) {
+          return true
+        }
+      }
+    }
+  }
+  match blk.term {
+    TRet(a) => slp_atom_mentions_var(a, v)
+    TJump(_, xs) | TContinue(_, xs) | TYield(xs) => xs.any(a => slp_atom_mentions_var(a, v))
+    TCase(sc, arms, def_) => {
+      if slp_atom_mentions_var(sc, v) {
+        return true
+      }
+      for arm in arms {
+        if slp_blk_mentions_var(arm.body, v) {
+          return true
+        }
+      }
+      if let Some(db) = def_ {
+        let r = slp_blk_mentions_var(db, v)
+        r
+      } else {
+        false
+      }
+    }
+    TLoop(_, _, inits, lb) => {
+      inits.any(a => slp_atom_mentions_var(a, v)) or slp_blk_mentions_var(lb, v)
+    }
+    TTrap(_, _) => false
+  }
+}
+
+fn slp_term_mentions_var(term: L.Term, v: L.VarId) -> bool {
+  match term {
+    TRet(a) => slp_atom_mentions_var(a, v)
+    TJump(_, xs) | TContinue(_, xs) | TYield(xs) => xs.any(a => slp_atom_mentions_var(a, v))
+    TCase(sc, arms, def_) => {
+      if slp_atom_mentions_var(sc, v) {
+        return true
+      }
+      for arm in arms {
+        if slp_blk_mentions_var(arm.body, v) {
+          return true
+        }
+      }
+      if let Some(db) = def_ { slp_blk_mentions_var(db, v) } else { false }
+    }
+    TLoop(_, _, inits, lb) => {
+      inits.any(a => slp_atom_mentions_var(a, v)) or slp_blk_mentions_var(lb, v)
+    }
+    TTrap(_, _) => false
+  }
+}
+
+fn slp_flat_svar_promotable(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  stmts: Slice<L.Stmt>,
+  term: L.Term,
+  decl_si: usize,
+  sv: L.VarId,
+) -> bool {
+  let svi = U.lin_var_idx(sv)
+  if svi >= vars.elems.len or C.SlpLaneTy.from_ty(vars.elems[svi].ty) is None {
+    return false
+  }
+  if slp_term_mentions_var(term, sv) {
+    return false
+  }
+  for si in 0..stmts.len {
+    if si == decl_si {
+      continue
+    }
+    match stmts[si] {
+      SLet(_, RRead(pl), _) if pl.projs.is_empty and pl.root == sv => {
+        if si < decl_si {
+          return false
+        }
+      }
+      SStore(pl, AVar(_), _) if pl.projs.is_empty and pl.root == sv => {
+        if si < decl_si {
+          return false
+        }
+      }
+      SJoin(_, _, jb) => {
+        if slp_blk_mentions_var(jb, sv) {
+          return false
+        }
+      }
+      SLet(_, r, _) | SVar(_, r, _) => {
+        if slp_rhs_mentions_var(r, sv) {
+          return false
+        }
+      }
+      SStore(pl, a, _) => {
+        if slp_place_mentions_var(pl, sv) or slp_atom_mentions_var(a, sv) {
+          return false
+        }
+      }
+      SDrop(pl) => {
+        if slp_place_mentions_var(pl, sv) {
+          return false
+        }
+      }
+      SFor(_, _, _, _, _, _) => {
+        return false
+      }
+    }
+  }
+  true
+}
+
+/// Promote block-local scalar `SVar`s whose reads and stores lie solely in one flat statement list
+/// into SSA `SLet` copies so `slp_vec_fused` can vectorize unrolled inner reductions.
+@[allow(loop_clone)]
+fn slp_promote_flat_svars(mut vars: IndexVec<L.VarTag, L.VarDecl>, blk: L.Block) -> L.Block ! Alloc
+  decreases blk.size
+{
+  var ss: Vec<L.Stmt> = Vec.with_capacity(blk.stmts.len)
+  for st in blk.stmts {
+    match st {
+      SJoin(jl, ps, jb) => ss.push(.SJoin(jl, ps.clone(), slp_promote_flat_svars(&vars, jb)))
+      other => ss.push(other.clone())
+    }
+  }
+  let term: L.Term = match blk.term {
+    TLoop(l, ps, is, lb) => .TLoop(l, ps.clone(), is.clone(), slp_promote_flat_svars(&vars, lb))
+    TCase(sc, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for arm in arms {
+        nas.push({ pat: arm.pat.clone(), body: slp_promote_flat_svars(&vars, arm.body) })
+      }
+      let nd = if let Some(db) = def_ { Some(slp_promote_flat_svars(&vars, db)) } else { None }
+      .TCase(sc.clone(), nas, nd)
+    }
+    other => other.clone()
+  }
+  var prom_sv: Vec<L.VarId> = Vec.new()
+  var prom_cur: Vec<L.VarId> = Vec.new()
+  for si in 0..ss.len
+      invariant prom_sv.len == prom_cur.len {
+    if let SVar(sv, _, _) = ss[si] {
+      if not prom_sv.contains(sv) and slp_flat_svar_promotable(vars, ss[..], term, si, sv) {
+        let svi = U.lin_var_idx(sv)
+        if svi < vars.elems.len {
+          let fv = U.lin_fresh_var(&vars, vars.elems[svi].ty.clone())
+          prom_sv.push(sv)
+          prom_cur.push(fv)
+        }
+      }
+    }
+  }
+  if prom_sv.is_empty {
+    return { stmts: ss, term }
+  }
+  var out: Vec<L.Stmt> = Vec.with_capacity(ss.len)
+  for st in ss
+      invariant prom_sv.len == prom_cur.len {
+    match st {
+      SVar(sv, rhs, pos) => {
+        var idx_opt: usize? = None
+        for k in 0..prom_sv.len {
+          if prom_sv[k] == sv {
+            idx_opt = Some(k)
+          }
+        }
+        if let Some(k) = idx_opt {
+          out.push(.SLet(Some(prom_cur[k]), rhs.clone(), pos))
+        } else {
+          out.push(st.clone())
+        }
+      }
+      SLet(dst, RRead(pl), pos) if pl.projs.is_empty => {
+        var idx_opt: usize? = None
+        for k in 0..prom_sv.len {
+          if prom_sv[k] == pl.root {
+            idx_opt = Some(k)
+          }
+        }
+        if let Some(k) = idx_opt {
+          out.push(.SLet(dst, .RRead({ root: prom_cur[k], projs: Vec.new() }), pos))
+        } else {
+          out.push(st.clone())
+        }
+      }
+      SStore(pl, AVar(av), _) if pl.projs.is_empty => {
+        var idx_opt: usize? = None
+        for k in 0..prom_sv.len {
+          if prom_sv[k] == pl.root {
+            idx_opt = Some(k)
+          }
+        }
+        if let Some(k) = idx_opt {
+          prom_cur[k] = av
+        } else {
+          out.push(st.clone())
+        }
+      }
+      other => out.push(other.clone())
+    }
+  }
+  { stmts: out, term }
+}
+
+/// Mark unique borrowed slices derived from distinct owned local `TyVec` / `TyArray` variables as
+/// disjoint (`param_mode = 2`) so inlined kernels over local allocations can SLP-vectorize without
+/// conservative alias rejection.
+fn slp_mark_unique_local_vec_slices(f: L.Function, mut param_mode: Vec<u8>) ! Alloc {
+  let nv = f.vars.elems.len
+  var is_param: Vec<u8> = Vec.filled(nv, 0u8)
+  for p in f.params {
+    U.lin_set_u8_checked(&is_param, U.lin_var_idx(p.v), 1u8)
+  }
+  var vec_def_cnt: Vec<u32> = Vec.filled(nv, 0u32)
+  var vec_bad: Vec<u8> = Vec.filled(nv, 0u8)
+  var sl_cnt: Vec<u32> = Vec.filled(nv, 0u32)
+  var cands: Vec<(L.VarId, L.VarId)> = Vec.new()
+  let is_owned_buf = (ty: L.Ty) => ty is .TyVec(_) or ty is .TyArray(_, _)
+  f
+    .body
+    .walk_stmts(st => {
+      match st {
+        SLet(Some(dv), rhs, _) | SVar(dv, rhs, _) => {
+          let di = U.lin_var_idx(dv)
+          if di < nv {
+            if is_owned_buf(f.vars.elems[di].ty) {
+              U.lin_inc_u32_checked(&vec_def_cnt, di)
+              let owned_rhs = match rhs {
+                RCall(_, _) | RMove(_) | RPrim(_, _) | .RRepeat(_, _) | .RArray(_) => true
+                _ => false
+              }
+              if not owned_rhs { U.lin_set_u8_checked(&vec_bad, di, 1u8) }
+            } else if f.vars.elems[di].ty is TySlice(_) {
+              if let RRead(pl) = rhs {
+                if pl.projs.len == 1 and pl.projs[0] is PRange(_, _, _) {
+                  let ri = U.lin_var_idx(pl.root)
+                  if ri < nv and is_param[ri] == 0u8 and is_owned_buf(f.vars.elems[ri].ty) {
+                    U.lin_inc_u32_checked(&sl_cnt, ri)
+                    cands.push((dv, pl.root))
+                  }
+                }
+              }
+            }
+          }
+        }
+        SStore(pl, _, _) if pl.projs.is_empty => {
+          let ri = U.lin_var_idx(pl.root)
+          if ri < nv and is_owned_buf(f.vars.elems[ri].ty) {
+            U.lin_set_u8_checked(&vec_bad, ri, 1u8)
+          }
+        }
+        _ => ()
+      }
+    })
+  for (sl_v, vec_v) in cands {
+    let ri = U.lin_var_idx(vec_v)
+    let si = U.lin_var_idx(sl_v)
+    if ri < nv and
+      si < param_mode.len and
+        is_param[ri] == 0u8 and
+          vec_def_cnt[ri] == 1u32 and
+            vec_bad[ri] == 0u8 and sl_cnt[ri] == 1u32 and param_mode[si] == 0u8 {
+      U.lin_set_u8_at(&param_mode, si, 2u8)
+    }
+  }
+}
+
+/// Top-level SLP & superword vectorizer pass for `Lin` IR programs.
+@[allow(loop_clone)]
+pub fn slp_vec_pass(mut prog: L.Program, checked: bool) ! Alloc {
+  let nf = prog.fns.elems.len
+  var widen_fns: A.SlpWidenFns = { .. }
+  var fused_intr: F.SlpFusedIntrins = { .. }
+  for fi in 0..nf {
+    if fi < prog.fns.elems.len and not U.lin_is_special_fn_basic(prog.fns.elems[fi]) {
+      if U.lin_block_has_loop(prog.fns.elems[fi].body) {
+        let b_fl = replace(&prog.fns.elems[fi].body, dummy_block())
+        let b_fl1 = slp_flatten_linear_joins(b_fl)
+        prog.fns.elems[fi].body = slp_promote_flat_svars(&prog.fns.elems[fi].vars, b_fl1)
+      }
+      if not prog.types.elems.is_empty and U.lin_block_has_loop(prog.fns.elems[fi].body) {
+        let b_h = replace(&prog.fns.elems[fi].body, dummy_block())
+        var did_hoist = false
+        prog.fns.elems[fi].body = slp_hoist_struct_vec_loops_rec(
+          &prog.fns.elems[fi].vars,
+          prog.types.elems[..],
+          b_h,
+          b_h,
+          &did_hoist,
+        )
+      }
+      if not prog.types.elems.is_empty and
+        prog.fns.elems[fi].vars.elems.any(vd => vd.ty is .TyNamed(_)) {
+        let b_sf = replace(&prog.fns.elems[fi].body, dummy_block())
+        prog.fns.elems[fi].body = slp_hoist_struct_slice_fields_rec(
+          &prog.fns.elems[fi].vars,
+          prog.types.elems[..],
+          b_sf,
+          b_sf,
+        )
+      }
+      let (has_slice, has_mut_slice) = fn_has_lane_slice(prog.fns.elems[fi])
+      let has_tree_vars = has_slice or fn_has_tree_slp_vars(prog.fns.elems[fi])
+      if has_tree_vars {
+        var has_loop0 = false
+        var has_store_pair = false
+        let scan_flags: u8 = if has_mut_slice { 1u8 } else { 0u8 }
+        scan_blk_cands(
+          prog.fns.elems[fi].vars,
+          prog.fns.elems[fi].body,
+          scan_flags,
+          &has_loop0,
+          &has_store_pair,
+        )
+        if has_loop0 or has_store_pair {
+          if not checked and
+            has_loop0 and
+              prog.fns.elems[fi].vars.elems.any(vd => vd.ty is .TySlice(.TyInt(.TI16))) {
+            let b_raw = replace(&prog.fns.elems[fi].body, dummy_block())
+            prog.fns.elems[fi].body = slp_canon_i16_widen_trunc(prog.fns.elems[fi].vars, b_raw)
+          }
+          if has_loop0 and
+            not widen_fns.has_fns and A.slp_fn_has_widen_i16_cand(prog.fns.elems[fi]) {
+            widen_fns = slp_ensure_widen_fns(&prog)
+          }
+          if has_loop0 and
+            fi < prog.fns.elems.len and
+              fused_intr.smin_i32_fid is None and
+                F.slp_fn_has_sankoff_min4x4_cand(prog.fns.elems[fi]) {
+            fused_intr.smin_i32_fid = Some(slp_ensure_smin_i32x4_fn(&prog))
+            slp_ensure_trn4x4_fns(&prog, &fused_intr)
+          }
+          if has_loop0 and
+            fi < prog.fns.elems.len and
+              not fused_intr.has_trn4x4 and F.slp_fn_has_bf16_dot4_cand(prog.fns.elems[fi]) {
+            slp_ensure_trn4x4_fns(&prog, &fused_intr)
+          }
+          if fi < prog.fns.elems.len {
+            let fn_checked = checked and not U.fn_is_proved_no_trap(prog, prog.fns.elems[fi].name)
+            var param_mode = C.slp_build_param_modes(prog.fns.elems[fi])
+            if not prog.types.elems.is_empty {
+              slp_mark_unique_field_slices(prog.fns.elems[fi], prog.types.elems[..], &param_mode)
+            }
+            slp_mark_unique_local_vec_slices(prog.fns.elems[fi], &param_mode)
+            let b_in = replace(&prog.fns.elems[fi].body, dummy_block())
+            prog.fns.elems[fi].body = slp_vec_function_body(
+              &prog.fns.elems[fi].vars,
+              &prog.fns.elems[fi].labels,
+              param_mode,
+              b_in,
+              fn_checked,
+              has_mut_slice,
+              has_loop0,
+              &has_store_pair,
+              widen_fns,
+              fused_intr,
+            )
+          }
+        }
+      }
+    }
+  }
+  let nf2 = prog.fns.elems.len
+  var new_fns: Vec<L.Function> = Vec.new()
+  var new_proved_names: Vec<Vec<u8>> = Vec.new()
+  let dummy_fn: L.Function = {
+    name: Vec.new(),
+    params: Vec.new(),
+    ret: .TyUnit,
+    vars: IndexVec.new(),
+    labels: Vec.new(),
+    body: dummy_block(),
+  }
+  for fi in 0..nf2
+      invariant prog.fns.elems.len == nf2 {
+    if not U.lin_is_special_fn_basic(prog.fns.elems[fi]) and
+      not prog.fns.elems[fi].name.eq("main".as_bytes()) {
+      let before_n = new_fns.len
+      let f_in = replace(&prog.fns.elems[fi], dummy_fn.clone())
+      let (f_out, changed) = slp_outline_fn_loops(f_in, nf2, &new_fns)
+      prog.fns.elems[fi] = f_out
+      if changed and U.fn_is_proved_no_trap(prog, prog.fns.elems[fi].name) {
+        for k in before_n..new_fns.len {
+          new_proved_names.push(new_fns[k].name.clone())
+        }
+      }
+    }
+  }
+  new_fns.reverse()
+  while new_fns.len > 0
+      decreases new_fns.len {
+    if let Some(nf_fn) = new_fns.pop() { prog.fns.elems.push(nf_fn) }
+  }
+  if not new_proved_names.is_empty {
+    let old_proved = replace(&prog.proved, None)
+    if let Some(pr) = old_proved {
+      var fns2 = pr.fns
+      new_proved_names.reverse()
+      while new_proved_names.len > 0
+          decreases new_proved_names.len {
+        if let Some(nm) = new_proved_names.pop() { fns2.push({ name: nm, traps: false }) }
+      }
+      prog.proved =
+        Some({ record: pr.record, net: pr.net, fns: fns2, verified_files: pr.verified_files })
+    }
+  }
+}
+
+test "lin_slp_vec_pass vectorizes store-bundle function and leaves non-candidate intact" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let dst = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(L.FloatTy.TF64)))
+  let src = U.lin_fresh_var(&vars, L.Ty.TySlice(L.Ty.TyFloat(L.FloatTy.TF64)))
+  let v0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(L.FloatTy.TF64))
+  let v1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(L.FloatTy.TF64))
+  let a0 = U.lin_fresh_var(&vars, L.Ty.TyFloat(L.FloatTy.TF64))
+  let a1 = U.lin_fresh_var(&vars, L.Ty.TyFloat(L.FloatTy.TF64))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  var p0: Vec<L.Proj> = Vec.new()
+  p0.push(.PIndex(C.slp_usize_lit_atom(0u64), false))
+  var p1: Vec<L.Proj> = Vec.new()
+  p1.push(.PIndex(C.slp_usize_lit_atom(1u64), false))
+  stmts.push(.SLet(Some(v0), .RRead({ root: src, projs: p0 }), None))
+  stmts.push(.SLet(Some(v1), .RRead({ root: src, projs: p1 }), None))
+  stmts.push(.SLet(Some(a0), U.lin_mk_bin(.OpMul, .AVar(v0), .AVar(v0)), None))
+  stmts.push(.SLet(Some(a1), U.lin_mk_bin(.OpMul, .AVar(v1), .AVar(v1)), None))
+  var d0: Vec<L.Proj> = Vec.new()
+  d0.push(.PIndex(C.slp_usize_lit_atom(0u64), false))
+  var d1: Vec<L.Proj> = Vec.new()
+  d1.push(.PIndex(C.slp_usize_lit_atom(1u64), false))
+  stmts.push(.SStore({ root: dst, projs: d0 }, .AVar(a0), None))
+  stmts.push(.SStore({ root: dst, projs: d1 }, .AVar(a1), None))
+  var params: Vec<L.Param> = Vec.new()
+  params.push({ v: dst, mode: .MMut })
+  params.push({ v: src, mode: .MMut })
+  let f: L.Function = {
+    name: b"vec_sq".to_vec(),
+    params,
+    ret: .TyUnit,
+    vars,
+    labels: Vec.new(),
+    body: { stmts, term: .TRet(.ALit(.LitUnit)) },
+  }
+  var fns: IndexVec<L.FnTag, L.Function> = IndexVec.new()
+  let _ = fns.push(f)
+  var prog: L.Program =
+    { files: Vec.new(), types: IndexVec.new(), statics: IndexVec.new(), fns, proved: None }
+  slp_vec_pass(&prog, false)
+  assert_eq(blk_has_simd(prog.fns.elems[0].body), true)
+}
+
+test "slp_ensure_widen_fns emits real fallback bodies and is idempotent" {
+  var prog: L.Program = {
+    files: Vec.new(),
+    types: IndexVec.new(),
+    statics: IndexVec.new(),
+    fns: IndexVec.new(),
+    proved: None,
+  }
+  let w1 = slp_ensure_widen_fns(&prog)
+  let w2 = slp_ensure_widen_fns(&prog)
+  assert_eq(w1.has_fns, true)
+  assert_eq(w1.saddw2_fid, w2.saddw2_fid)
+  assert_eq(w1.zip1_fid, w2.zip1_fid)
+  assert_eq(prog.fns.elems.len, 2usize)
+  let s_fn = prog.fns.elems[U.lin_fn_idx(w1.saddw2_fid)]
+  let z_fn = prog.fns.elems[U.lin_fn_idx(w1.zip1_fid)]
+  let s_has_from_arr = s_fn.body.stmts.any(st => st is .SLet(_, .RPrim(.OpSimdFromArray, _), _))
+  let z_has_from_arr = z_fn.body.stmts.any(st => st is .SLet(_, .RPrim(.OpSimdFromArray, _), _))
+  assert_eq(s_has_from_arr, true)
+  assert_eq(z_has_from_arr, true)
+}
+
+test "slp_canon_i16_widen_trunc rewrites lossless i16->i64 OpTrunc to OpConv only" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let v_i16 = U.lin_fresh_var(&vars, .TyInt(.TI16))
+  let v_i64 = U.lin_fresh_var(&vars, .TyInt(.TI64))
+  let v_u32 = U.lin_fresh_var(&vars, .TyInt(.TU32))
+  let v_u8 = U.lin_fresh_var(&vars, .TyInt(.TU8))
+  let v_f64_live = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let _v_f64_dead = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(.SLet(Some(v_i64), U.mk_un(.OpTrunc, .AVar(v_i16)), None))
+  stmts.push(.SLet(Some(v_u8), U.mk_un(.OpTrunc, .AVar(v_u32)), None))
+  stmts.push(.SLet(Some(v_f64_live), .RLit(.LitFloat(.TF64, 0u64)), None))
+  let blk: L.Block = { stmts, term: .TRet(.ALit(.LitUnit)) }
+  assert_eq(slp_count_live_fp_vars(vars, blk), 1usize)
+  let out = slp_canon_i16_widen_trunc(vars, blk)
+  assert_eq(out.stmts.len, 3usize)
+  assert_eq(out.stmts[0] is .SLet(_, .RPrim(.OpConv, _), _), true)
+  assert_eq(out.stmts[1] is .SLet(_, .RPrim(.OpTrunc, _), _), true)
+}
+
+test "scan_blk_cands skips scalar counter adds and non-lane tuples while keeping real reductions" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let iv = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let t0 = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let t1 = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let t2 = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let tup = U.lin_fresh_var(&vars, .TyTuple(Vec.new().push(L.Ty.TyBool).push(L.Ty.TyInt(.TUsize))))
+  let flag = U.lin_fresh_var(&vars, .TyBool)
+  var ss_scalar: Vec<L.Stmt> = Vec.new()
+  ss_scalar.push(
+    .SLet(Some(t0), U.lin_mk_bin(.OpAddWrap, .AVar(iv), C.slp_usize_lit_atom(1u64)), None),
+  )
+  ss_scalar.push(
+    .SLet(Some(t1), U.lin_mk_bin(.OpAddWrap, .AVar(t0), C.slp_usize_lit_atom(1u64)), None),
+  )
+  ss_scalar.push(
+    .SLet(Some(t2), U.lin_mk_bin(.OpAddWrap, .AVar(t1), C.slp_usize_lit_atom(1u64)), None),
+  )
+  ss_scalar.push(
+    .SLet(Some(tup), .RTuple(Vec.new().push(L.Atom.AVar(flag)).push(L.Atom.AVar(t2))), None),
+  )
+  let blk_scalar: L.Block = { stmts: ss_scalar, term: .TRet(.AVar(tup)) }
+  var has_l0 = false
+  var has_sp = false
+  scan_blk_cands(vars, blk_scalar, 0u8, &has_l0, &has_sp)
+  assert_eq(has_l0, false)
+  assert_eq(has_sp, false)
+  let u0 = U.lin_fresh_var(&vars, .TyInt(.TU32))
+  let u1 = U.lin_fresh_var(&vars, .TyInt(.TU32))
+  let u2 = U.lin_fresh_var(&vars, .TyInt(.TU32))
+  let u3 = U.lin_fresh_var(&vars, .TyInt(.TU32))
+  let s01 = U.lin_fresh_var(&vars, .TyInt(.TU32))
+  let s012 = U.lin_fresh_var(&vars, .TyInt(.TU32))
+  let s0123 = U.lin_fresh_var(&vars, .TyInt(.TU32))
+  var ss_red: Vec<L.Stmt> = Vec.new()
+  ss_red.push(.SLet(Some(u0), .RLit(.LitInt(.TU32, L.Z.of(1u64))), None))
+  ss_red.push(.SLet(Some(s01), U.lin_mk_bin(.OpAddWrap, .AVar(u0), .AVar(u1)), None))
+  ss_red.push(.SLet(Some(s012), U.lin_mk_bin(.OpAddWrap, .AVar(s01), .AVar(u2)), None))
+  ss_red.push(.SLet(Some(s0123), U.lin_mk_bin(.OpAddWrap, .AVar(s012), .AVar(u3)), None))
+  let blk_red: L.Block = { stmts: ss_red, term: .TRet(.AVar(s0123)) }
+  var has_l0_r = false
+  var has_sp_r = false
+  scan_blk_cands(vars, blk_red, 0u8, &has_l0_r, &has_sp_r)
+  assert_eq(has_sp_r, true)
+}
+
+test "agg_has_lane_run detects homogeneous runs with at least one AVar" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let vf64 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let vf32 = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+  let lit64 = L.Atom.ALit(.LitFloat(.TF64, 0u64))
+  let lit32 = L.Atom.ALit(.LitFloat(.TF32, 0u64))
+  assert_eq(agg_has_lane_run(Vec.new().push(lit64.clone()).push(lit64.clone()), vars), false)
+  assert_eq(agg_has_lane_run(Vec.new().push(lit64.clone()).push(L.Atom.AVar(vf64)), vars), true)
+  let run5 = Vec.new()
+    .push(lit32.clone())
+    .push(lit32.clone())
+    .push(lit32.clone())
+    .push(lit32.clone())
+    .push(L.Atom.AVar(vf32))
+  assert_eq(agg_has_lane_run(run5, vars), true)
+  let split = Vec.new()
+    .push(L.Atom.AVar(vf32))
+    .push(lit32.clone())
+    .push(lit64.clone())
+    .push(lit32.clone())
+    .push(lit32)
+  assert_eq(agg_has_lane_run(split, vars), false)
+}
+
+test "slp_ensure_widen_fns does not reuse a non-matching user function with same name" {
+  let u64x2 = L.Ty.TySimd(2u32, L.Ty.TyInt(.TU64))
+  var uvars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let p0 = U.lin_fresh_var(&uvars, u64x2.clone())
+  let p1 = U.lin_fresh_var(&uvars, u64x2.clone())
+  let user_fn: L.Function = {
+    name: b"Simd_zip1_u64x2".to_vec(),
+    params: Vec.new().push(L.Param { v: p0, mode: .MRead }).push(L.Param { v: p1, mode: .MRead }),
+    ret: u64x2,
+    vars: uvars,
+    labels: Vec.new(),
+    body: { stmts: Vec.new(), term: .TRet(.AVar(p0)) },
+  }
+  var fns: IndexVec<L.FnTag, L.Function> = IndexVec.new()
+  let user_fid = fns.push(user_fn)
+  var prog: L.Program =
+    { files: Vec.new(), types: IndexVec.new(), statics: IndexVec.new(), fns, proved: None }
+  let w = slp_ensure_widen_fns(&prog)
+  assert_ne(w.zip1_fid, user_fid)
+  assert_eq(prog.fns.elems.len, 3usize)
+}
+
+test "scan_blk_cands detects TLoop with four u32 loop-carried state params" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let iv = U.lin_fresh_var(&vars, C.slp_usize_ty())
+  let s0 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+  let s1 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+  let s2 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+  let s3 = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU32))
+  let ps: Vec<L.JoinParam> = [
+    { v: iv, read: false },
+    { v: s0, read: false },
+    { v: s1, read: false },
+    { v: s2, read: false },
+    { v: s3, read: false },
+  ]
+  let is: Vec<L.Atom> = [
+    C.slp_usize_lit_atom(0u64),
+    .ALit(.LitInt(.TU32, L.Z.zero())),
+    .ALit(.LitInt(.TU32, L.Z.zero())),
+    .ALit(.LitInt(.TU32, L.Z.zero())),
+    .ALit(.LitInt(.TU32, L.Z.zero())),
+  ]
+  let blk: L.Block = {
+    stmts: Vec.new(),
+    term: .TLoop(Id.of(0usize), ps, is.clone(), { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) }),
+  }
+  var has_loop0 = false
+  var has_store_pair = false
+  scan_blk_cands(vars, blk, 1u8, &has_loop0, &has_store_pair)
+  assert_eq(has_loop0, true)
+  let ps_ro: Vec<L.JoinParam> = [
+    { v: iv, read: false },
+    { v: s0, read: true },
+    { v: s1, read: true },
+    { v: s2, read: true },
+    { v: s3, read: true },
+  ]
+  let blk_ro: L.Block = {
+    stmts: Vec.new(),
+    term: .TLoop(Id.of(0usize), ps_ro, is, { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) }),
+  }
+  var has_loop0_ro = false
+  var has_sp_ro = false
+  scan_blk_cands(vars, blk_ro, 1u8, &has_loop0_ro, &has_sp_ro)
+  assert_eq(has_loop0_ro, false)
+  var svars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let sl = U.lin_fresh_var(&svars, L.Ty.TySlice(.TyInt(.TI16)))
+  let fn_ro: L.Function = {
+    name: b"ro_i16".to_vec(),
+    params: [{ v: sl, mode: .MRead }],
+    ret: .TyUnit,
+    vars: { elems: svars.elems.clone() },
+    labels: Vec.new(),
+    body: { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) },
+  }
+  assert_eq(fn_has_lane_slice(fn_ro), (true, false))
+  let fn_loc_st: L.Function = {
+    name: b"loc_st_i16".to_vec(),
+    params: Vec.new(),
+    ret: .TyUnit,
+    vars: svars,
+    labels: Vec.new(),
+    body: {
+      stmts: [
+        .SStore(
+          { root: sl, projs: [.PIndex(C.slp_usize_lit_atom(0u64), false)] },
+          .ALit(.LitInt(.TI16, L.Z.zero())),
+          None,
+        ),
+      ],
+      term: .TRet(.ALit(.LitUnit)),
+    },
+  }
+  assert_eq(fn_has_lane_slice(fn_loc_st), (true, true))
+}
+
+test "slp_resolve_vec_field_elem resolves numeric TyVec struct fields only" {
+  let tid: L.TypeId = Id.of(0usize)
+  let tdef: L.TypeDef = {
+    name: b"Mat".to_vec(),
+    repr_c: false,
+    kind: TkStruct([
+      { name: b"data".to_vec(), ty: .TyVec(.TyFloat(.TF64)) },
+      { name: b"flag".to_vec(), ty: .TyBool },
+    ]),
+  }
+  let types: Vec<L.TypeDef> = [tdef]
+  assert_eq(slp_resolve_vec_field_elem(types[..], .TyNamed(tid), 0u32), Some(.TyFloat(.TF64)))
+  assert slp_resolve_vec_field_elem(types[..], .TyNamed(tid), 1u32) is None
+  assert slp_resolve_vec_field_elem(types[..], .TyNamed(tid), 2u32) is None
+}
+
+test "slp_blk_mutates_or_calls_root detects stores and calls on target root" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let s = U.lin_fresh_var(&vars, .TyNamed(Id.of(0usize)))
+  let x = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let clean: L.Block = {
+    stmts: [.SLet(Some(x), .RRead({ root: s, projs: [.PField(0u32)] }), None)],
+    term: .TRet(.ALit(.LitUnit)),
+  }
+  assert not slp_blk_mutates_or_calls_root(clean, s)
+  let mut_blk: L.Block = {
+    stmts: [.SStore({ root: s, projs: [.PField(0u32)] }, .AVar(x), None)],
+    term: .TRet(.ALit(.LitUnit)),
+  }
+  assert slp_blk_mutates_or_calls_root(mut_blk, s)
+}
+
+test "field-view hoisting rejects stores and OMut through aliased derived slices" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let tid: L.TypeId = Id.of(0usize)
+  let s = U.lin_fresh_var(&vars, .TyNamed(tid))
+  let hdr = U.lin_fresh_var(&vars, .TyVec(.TyFloat(.TF64)))
+  let sl = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF64)))
+  let x = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let acc0 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let acc1 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let acc2 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let acc3 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let in_loop_alias_store: L.Block = {
+    stmts: [
+      .SLet(Some(hdr), .RRead({ root: s, projs: [.PField(0u32)] }), None),
+      .SLet(
+        Some(sl),
+        .RRead({
+          root: hdr,
+          projs: [.PRange(C.slp_usize_lit_atom(0u64), C.slp_usize_lit_atom(4u64), false)],
+        }),
+        None,
+      ),
+      .SStore({ root: sl, projs: [.PIndex(C.slp_usize_lit_atom(0u64), false)] }, .AVar(x), None),
+    ],
+    term: .TRet(.ALit(.LitUnit)),
+  }
+  assert slp_blk_mutates_or_calls_root(in_loop_alias_store, s)
+  let in_loop_alias_omut: L.Block = {
+    stmts: [
+      .SLet(Some(hdr), .RRead({ root: s, projs: [.PField(0u32)] }), None),
+      .SLet(
+        Some(sl),
+        .RRead({
+          root: hdr,
+          projs: [.PRange(C.slp_usize_lit_atom(0u64), C.slp_usize_lit_atom(4u64), false)],
+        }),
+        None,
+      ),
+      .SLet(None, .RPrim(.OpLen, [.OMut({ root: sl, projs: Vec.new() })]), None),
+    ],
+    term: .TRet(.ALit(.LitUnit)),
+  }
+  assert slp_blk_mutates_or_calls_root(in_loop_alias_omut, s)
+  let tdef: L.TypeDef = {
+    name: b"State".to_vec(),
+    repr_c: false,
+    kind: TkStruct([{ name: b"a".to_vec(), ty: .TyVec(.TyFloat(.TF64)) }]),
+  }
+  let types: Vec<L.TypeDef> = [tdef]
+  let lp_lbl: L.LabelId = Id.of(0usize)
+  let lb: L.Block = {
+    stmts: [
+      .SLet(
+        Some(x),
+        .RRead({ root: s, projs: [.PField(0u32), .PIndex(C.slp_usize_lit_atom(0u64), false)] }),
+        None,
+      ),
+      .SStore({ root: sl, projs: [.PIndex(C.slp_usize_lit_atom(1u64), false)] }, .AVar(x), None),
+      .SStore({ root: acc0, projs: Vec.new() }, .AVar(x), None),
+      .SStore({ root: acc1, projs: Vec.new() }, .AVar(x), None),
+      .SStore({ root: acc2, projs: Vec.new() }, .AVar(x), None),
+      .SStore({ root: acc3, projs: Vec.new() }, .AVar(x), None),
+    ],
+    term: .TRet(.ALit(.LitUnit)),
+  }
+  let fn_body: L.Block = {
+    stmts: [
+      .SLet(Some(hdr), .RRead({ root: s, projs: [.PField(0u32)] }), None),
+      .SLet(
+        Some(sl),
+        .RRead({
+          root: hdr,
+          projs: [.PRange(C.slp_usize_lit_atom(0u64), C.slp_usize_lit_atom(4u64), false)],
+        }),
+        None,
+      ),
+    ],
+    term: .TLoop(lp_lbl, Vec.new(), Vec.new(), lb),
+  }
+  var changed = false
+  let _ = slp_hoist_struct_vec_loops_rec(&vars, types[..], fn_body, fn_body, &changed)
+  assert not changed
+}
+
+test "slp_cse_struct_slice_reads_blk unifies repeated buf.xs field slice reads for SLP load bundling" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let buf = U.lin_fresh_var(&vars, .TyNamed(Id.of(0usize)))
+  let sl0 = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF64)))
+  let sl1 = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF64)))
+  let v0 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let v1 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let stmts: Vec<L.Stmt> = [
+    .SLet(Some(sl0), .RRead({ root: buf, projs: [.PField(0u32)] }), None),
+    .SLet(
+      Some(v0),
+      .RRead({ root: sl0, projs: [.PIndex(C.slp_usize_lit_atom(0u64), true)] }),
+      None,
+    ),
+    .SLet(Some(sl1), .RRead({ root: buf, projs: [.PField(0u32)] }), None),
+    .SLet(
+      Some(v1),
+      .RRead({ root: sl1, projs: [.PIndex(C.slp_usize_lit_atom(1u64), true)] }),
+      None,
+    ),
+  ]
+  let fn_body: L.Block = { stmts: stmts.clone(), term: .TRet(.ALit(.LitUnit)) }
+  let out = slp_cse_struct_slice_reads_blk(vars, fn_body, stmts, fn_body.term)
+  assert_eq(out.len, 3usize)
+  let unified = match out[2] {
+    .SLet(Some(d), .RRead(pl), _) => d == v1 and pl.root == sl0
+    _ => false
+  }
+  assert unified
+}
+
+test "slp_hoist_struct_slice_fields_rec rejects nested SFor or SJoin mutation and aliased mutation" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let tid: L.TypeId = Id.of(0usize)
+  let s = U.lin_fresh_var(&vars, .TyNamed(tid))
+  let alias_sl = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF64)))
+  let iv = U.lin_fresh_var(&vars, C.slp_usize_ty())
+  let v0 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let v1 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let tdef: L.TypeDef = {
+    name: b"Buf".to_vec(),
+    repr_c: false,
+    kind: .TkStruct([{ name: b"xs".to_vec(), ty: .TyVec(.TyFloat(.TF64)) }]),
+  }
+  let types: Vec<L.TypeDef> = [tdef]
+  let rd0 = L.Stmt.SLet(
+    Some(v0),
+    .RRead({ root: s, projs: [.PField(0u32), .PIndex(C.slp_usize_lit_atom(0u64), true)] }),
+    None,
+  )
+  let rd1 = L.Stmt.SLet(
+    Some(v1),
+    .RRead({ root: s, projs: [.PField(0u32), .PIndex(C.slp_usize_lit_atom(1u64), true)] }),
+    None,
+  )
+  let nested_for_mut: L.Block = {
+    stmts: [
+      rd0.clone(),
+      .SFor(
+        iv,
+        C.slp_usize_lit_atom(0u64),
+        C.slp_usize_lit_atom(2u64),
+        C.slp_usize_lit_atom(1u64),
+        Vec.new(),
+        {
+          stmts: [
+            .SStore(
+              { root: s, projs: [.PField(0u32), .PIndex(.AVar(iv), true)] },
+              .AVar(v0),
+              None,
+            ),
+          ],
+          term: .TYield(Vec.new()),
+        },
+      ),
+      rd1.clone(),
+    ],
+    term: .TRet(.ALit(.LitUnit)),
+  }
+  let n0 = vars.elems.len
+  let out_for = slp_hoist_struct_slice_fields_rec(&vars, types[..], nested_for_mut, nested_for_mut)
+  assert_eq(out_for.stmts.len, 3usize)
+  assert_eq(vars.elems.len, n0)
+  let nested_join_mut: L.Block = {
+    stmts: [
+      rd0.clone(),
+      .SJoin(
+        Id.of(0usize),
+        Vec.new(),
+        {
+          stmts: [
+            .SStore(
+              { root: s, projs: [.PField(0u32), .PIndex(C.slp_usize_lit_atom(1u64), true)] },
+              .AVar(v0),
+              None,
+            ),
+          ],
+          term: .TRet(.ALit(.LitUnit)),
+        },
+      ),
+      rd1.clone(),
+    ],
+    term: .TRet(.ALit(.LitUnit)),
+  }
+  let out_join =
+    slp_hoist_struct_slice_fields_rec(&vars, types[..], nested_join_mut, nested_join_mut)
+  assert_eq(out_join.stmts.len, 3usize)
+  assert_eq(vars.elems.len, n0)
+  let aliased_inner: L.Block = {
+    stmts: [
+      rd0.clone(),
+      .SStore(
+        { root: alias_sl, projs: [.PIndex(C.slp_usize_lit_atom(1u64), true)] },
+        .AVar(v0),
+        None,
+      ),
+      rd1.clone(),
+    ],
+    term: .TRet(.ALit(.LitUnit)),
+  }
+  let fn_with_alias: L.Block = {
+    stmts: [
+      .SLet(Some(alias_sl), .RRead({ root: s, projs: [.PField(0u32)] }), None),
+      .SJoin(Id.of(1usize), Vec.new(), aliased_inner),
+    ],
+    term: .TRet(.ALit(.LitUnit)),
+  }
+  let out_alias = slp_hoist_struct_slice_fields_rec(&vars, types[..], fn_with_alias, fn_with_alias)
+  assert_eq(vars.elems.len, n0)
+  let clean_blk: L.Block = { stmts: [rd0, rd1], term: .TRet(.ALit(.LitUnit)) }
+  let out_clean = slp_hoist_struct_slice_fields_rec(&vars, types[..], clean_blk, clean_blk)
+  assert out_clean.stmts.len > 2usize
+  let _ = out_alias
+}
+
+test "slp_cse_struct_slice_reads_blk rejects rebinding of root via SLet, SVar, SJoin, or SFor" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let buf = U.lin_fresh_var(&vars, .TyNamed(Id.of(0usize)))
+  let other_buf = U.lin_fresh_var(&vars, .TyNamed(Id.of(0usize)))
+  let sl0 = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF64)))
+  let sl1 = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF64)))
+  let v0 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let v1 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let iv = U.lin_fresh_var(&vars, C.slp_usize_ty())
+  let p_var = U.lin_fresh_var(&vars, .TyNamed(Id.of(0usize)))
+  let check_not_unified = (mid: L.Stmt) => {
+    let stmts: Vec<L.Stmt> = [
+      .SLet(Some(sl0), .RRead({ root: buf, projs: [.PField(0u32)] }), None),
+      .SLet(
+        Some(v0),
+        .RRead({ root: sl0, projs: [.PIndex(C.slp_usize_lit_atom(0u64), true)] }),
+        None,
+      ),
+      mid,
+      .SLet(Some(sl1), .RRead({ root: buf, projs: [.PField(0u32)] }), None),
+      .SLet(
+        Some(v1),
+        .RRead({ root: sl1, projs: [.PIndex(C.slp_usize_lit_atom(1u64), true)] }),
+        None,
+      ),
+    ]
+    let fb: L.Block = { stmts: stmts.clone(), term: .TRet(.ALit(.LitUnit)) }
+    let out = slp_cse_struct_slice_reads_blk(vars, fb, stmts, fb.term)
+    match out[4] {
+      .SLet(Some(d), .RRead(pl), _) => d == v1 and pl.root == sl1
+      _ => false
+    }
+  }
+  assert check_not_unified(.SLet(Some(buf), .RRead({ root: other_buf, projs: Vec.new() }), None))
+  assert check_not_unified(.SVar(buf, .RRead({ root: other_buf, projs: Vec.new() }), None))
+  assert check_not_unified(
+    .SJoin(
+      Id.of(0usize),
+      [L.JoinParam { v: buf, read: false }],
+      { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) },
+    ),
+  )
+  assert check_not_unified(
+    .SFor(
+      iv,
+      C.slp_usize_lit_atom(0u64),
+      C.slp_usize_lit_atom(1u64),
+      C.slp_usize_lit_atom(1u64),
+      [
+        L.ForArg {
+          param: L.JoinParam { v: p_var, read: false },
+          init: .AVar(other_buf),
+          out: buf,
+        },
+      ],
+      { stmts: Vec.new(), term: .TYield([.AVar(p_var)]) },
+    ),
+  )
+}
+
+test "W38B-1: slp_cse_struct_slice_reads_blk drops dead CSE PField reads but keeps live term uses" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let buf = U.lin_fresh_var(&vars, .TyNamed(Id.of(0usize)))
+  let sl0 = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF32)))
+  let sl1 = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF32)))
+  let v0 = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+  let v1 = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+  let stmts: Vec<L.Stmt> = [
+    .SLet(Some(sl0), .RRead({ root: buf, projs: [.PField(0u32)] }), None),
+    .SLet(
+      Some(v0),
+      .RRead({ root: sl0, projs: [.PIndex(C.slp_usize_lit_atom(0u64), false)] }),
+      None,
+    ),
+    .SLet(Some(sl1), .RRead({ root: buf, projs: [.PField(0u32)] }), None),
+    .SLet(
+      Some(v1),
+      .RRead({ root: sl1, projs: [.PIndex(C.slp_usize_lit_atom(1u64), false)] }),
+      None,
+    ),
+  ]
+  let fb_dead: L.Block = { stmts: stmts.clone(), term: .TRet(.ALit(.LitUnit)) }
+  let out_dead = slp_cse_struct_slice_reads_blk(vars, fb_dead, stmts.clone(), fb_dead.term)
+  assert_eq(out_dead.len, 3usize)
+  let fb_live: L.Block = { stmts: stmts.clone(), term: .TRet(.AVar(sl1)) }
+  let out_live = slp_cse_struct_slice_reads_blk(vars, fb_live, stmts, fb_live.term)
+  assert_eq(out_live.len, 4usize)
+}
+
+test "W38B-2: fn_has_lane_slice recognizes mut Vec<f32> and rejects non-lane Vec<bool>" {
+  var vars_ok: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let out_v = U.lin_fresh_var(&vars_ok, .TyVec(.TyFloat(.TF32)))
+  let f_ok: L.Function = {
+    name: b"vec_f32_fn".to_vec(),
+    params: [L.Param { v: out_v, mode: .MMut }],
+    ret: .TyUnit,
+    vars: vars_ok,
+    labels: Vec.new(),
+    body: { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) },
+  }
+  let (has_any_ok, has_mut_ok) = fn_has_lane_slice(f_ok)
+  assert_eq(has_any_ok, true)
+  assert_eq(has_mut_ok, true)
+  var vars_bad: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let bv = U.lin_fresh_var(&vars_bad, .TyVec(.TyBool))
+  let f_bad: L.Function = {
+    name: b"vec_bool_fn".to_vec(),
+    params: [L.Param { v: bv, mode: .MMut }],
+    ret: .TyUnit,
+    vars: vars_bad,
+    labels: Vec.new(),
+    body: { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) },
+  }
+  let (has_any_bad, has_mut_bad) = fn_has_lane_slice(f_bad)
+  assert_eq(has_any_bad, false)
+  assert_eq(has_mut_bad, false)
+}
+
+test "W38B-3: slp_vec_pass fuses PairF32 struct-field 4-lane add into mut Vec<f32> OpSimdStore" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let pair_tid: L.TypeId = Id.of(0usize)
+  let p = U.lin_fresh_var(&vars, .TyNamed(pair_tid))
+  let out = U.lin_fresh_var(&vars, .TyVec(.TyFloat(.TF32)))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  for k in 0u64..4u64 {
+    let sa = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF32)))
+    let va = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+    let sb = U.lin_fresh_var(&vars, .TySlice(.TyFloat(.TF32)))
+    let vb = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+    let sm = U.lin_fresh_var(&vars, .TyFloat(.TF32))
+    stmts.push(.SLet(Some(sa), .RRead({ root: p, projs: [.PField(0u32)] }), None))
+    stmts.push(
+      .SLet(Some(va), .RRead({ root: sa, projs: [.PIndex(C.slp_usize_lit_atom(k), false)] }), None),
+    )
+    stmts.push(.SLet(Some(sb), .RRead({ root: p, projs: [.PField(1u32)] }), None))
+    stmts.push(
+      .SLet(Some(vb), .RRead({ root: sb, projs: [.PIndex(C.slp_usize_lit_atom(k), false)] }), None),
+    )
+    stmts.push(.SLet(Some(sm), U.lin_mk_bin(.OpAdd, .AVar(va), .AVar(vb)), None))
+    stmts.push(
+      .SStore({ root: out, projs: [.PIndex(C.slp_usize_lit_atom(k), false)] }, .AVar(sm), None),
+    )
+  }
+  let td: L.TypeDef = {
+    name: b"PairF32".to_vec(),
+    repr_c: false,
+    kind: .TkStruct([
+      { name: b"a".to_vec(), ty: .TySlice(.TyFloat(.TF32)) },
+      { name: b"b".to_vec(), ty: .TySlice(.TyFloat(.TF32)) },
+    ]),
+  }
+  let f: L.Function = {
+    name: b"slp_f32_4lane_struct_field".to_vec(),
+    params: [L.Param { v: p, mode: .MRead }, L.Param { v: out, mode: .MMut }],
+    ret: .TyUnit,
+    vars,
+    labels: Vec.new(),
+    body: { stmts, term: .TRet(.ALit(.LitUnit)) },
+  }
+  var types: IndexVec<L.TypeTag, L.TypeDef> = IndexVec.new()
+  let _ = types.push(td)
+  var fns: IndexVec<L.FnTag, L.Function> = IndexVec.new()
+  let _ = fns.push(f)
+  var prog: L.Program = { files: Vec.new(), types, statics: IndexVec.new(), fns, proved: None }
+  slp_vec_pass(&prog, false)
+  let saw_simd_store =
+    prog.fns.elems[0].body.any_stmt(st => st is .SLet(_, .RPrim(.OpSimdStore, _), _))
+  let saw_simd_load =
+    prog.fns.elems[0].body.any_stmt(st => st is .SLet(_, .RPrim(.OpSimdLoad, _), _))
+  assert_eq(saw_simd_store, true)
+  assert_eq(saw_simd_load, true)
+}
+
+test "W38B-4: var_is_lane_slice accepts TyVec(f64) and rejects TyNamed structs" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let vf = U.lin_fresh_var(&vars, .TyVec(.TyFloat(.TF64)))
+  let st = U.lin_fresh_var(&vars, .TyNamed(Id.of(0usize)))
+  assert_eq(var_is_lane_slice(vars, vf), true)
+  assert_eq(var_is_lane_slice(vars, st), false)
+}
+
+test "W40F: slp_flatten_linear_joins and slp_promote_flat_svars collapse linear joins and flat SVar" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let s = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let r0 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let s1 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let r1 = U.lin_fresh_var(&vars, .TyFloat(.TF64))
+  let jl: L.LabelId = Id.of(0usize)
+  let jb: L.Block = { stmts: [.SLet(Some(r1), U.mk_read(s), None)], term: .TRet(.AVar(r1)) }
+  let blk: L.Block = {
+    stmts: [
+      .SVar(s, .RLit(.LitFloat(.TF64, 0u64)), None),
+      .SJoin(jl, Vec.new(), jb),
+      .SLet(Some(r0), U.mk_read(s), None),
+      .SLet(
+        Some(s1),
+        U.lin_mk_bin(.OpAdd, .AVar(r0), .ALit(.LitFloat(.TF64, 0x3ff0000000000000u64))),
+        None,
+      ),
+      .SStore({ root: s, projs: Vec.new() }, .AVar(s1), None),
+    ],
+    term: .TJump(jl, Vec.new()),
+  }
+  let flat = slp_flatten_linear_joins(blk)
+  assert_eq(flat.stmts.any(st => st is .SJoin(_, _, _)), false)
+  let prom = slp_promote_flat_svars(&vars, flat)
+  assert_eq(prom.stmts.any(st => st is .SVar(_, _, _)), false)
+}
+
+test "W40F: slp_ensure_trn4x4_fns and slp_ensure_smin_i32x4_fn are idempotent" {
+  var prog: L.Program = {
+    files: Vec.new(),
+    types: IndexVec.new(),
+    statics: IndexVec.new(),
+    fns: IndexVec.new(),
+    proved: None,
+  }
+  let s1 = slp_ensure_smin_i32x4_fn(&prog)
+  let s2 = slp_ensure_smin_i32x4_fn(&prog)
+  assert_eq(s1, s2)
+  var intr: F.SlpFusedIntrins = { .. }
+  slp_ensure_trn4x4_fns(&prog, &intr)
+  assert_eq(intr.has_trn4x4, true)
+  let n_after = prog.fns.elems.len
+  var intr2: F.SlpFusedIntrins = { .. }
+  slp_ensure_trn4x4_fns(&prog, &intr2)
+  assert_eq(prog.fns.elems.len, n_after)
+  assert_eq(intr.trn1_fid, intr2.trn1_fid)
+  assert_eq(intr.dup3_fid, intr2.dup3_fid)
+}

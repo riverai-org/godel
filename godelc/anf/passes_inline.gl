@@ -1,0 +1,2949 @@
+//! Core ANF leaf helper inliner (`godelc.anf.passes_inline`).
+//!
+//! Identifies call-free, non-recursive leaf functions and splices them at hot
+//! loop-enclosed callsites under strict size, branch, alias, and local-count
+//! budgets, using two-round promotion for wrappers over tiny straight-line leaves.
+module godelc.anf.passes_inline
+import std.classes
+import std.graph.{BitColumn, Ref}
+import std.seq
+import std.slice.*
+import godelc.anf.anf.{
+  AConst,
+  ALocal,
+  AeAssign,
+  AeCall,
+  AeDrop,
+  AeFixup,
+  AeIf,
+  AeJoin,
+  AeJump,
+  AeLet,
+  AeMatch,
+  AeRec,
+  AeSet,
+  AeTook,
+  AeTrap,
+  AeUnreach,
+  AeVal,
+  AjBlock,
+  AjRest,
+  AkCell,
+  AkVal,
+  AnfArm,
+  AnfBind,
+  AnfExpr,
+  AnfFn,
+  AnfJoin,
+  Arg,
+  Atom,
+  GMut,
+  GOwn,
+  GVal,
+  KAgg,
+  KCtor,
+  KInt,
+  LocalDecl,
+  LocalId,
+  Param,
+  PjDeref,
+  PjField,
+  PjIndex,
+  PjNamed,
+  PjRange,
+  Place,
+  Pos,
+  Proj,
+  RArray,
+  RCall,
+  RCtor,
+  RExt,
+  RMove,
+  RPrim,
+  RRead,
+  RRepeat,
+  RStatic,
+  RStruct,
+  RTuple,
+  RUse,
+  Rvalue,
+  lid,
+}
+import godelc.anf.passes_codec.{PInlBundle, PLeafInfo, p_max_label_anf}
+import godelc.front.ty.{
+  TAdt,
+  TArray,
+  TBool,
+  TChar,
+  TF32,
+  TF64,
+  TInt,
+  TNatlit,
+  TSimd,
+  TSlice,
+  TStr,
+  TTuple,
+  TUnit,
+  TVec,
+  Ty,
+}
+
+/// Maximum program function count eligible for ANF leaf inlining.
+pub const PASS_INL_MAX_FNS: usize = 4096
+const PASS_INL_HOT_LARGE_NF: usize = 256
+const PASS_INL_MAX_SCAN_NODES: usize = 2048
+const PASS_INL_MAX_LEAF_NODES: usize = 700
+const PASS_INL_SINGLE_CALLER_NODES: usize = 40
+const PASS_INL_MAX_LEAF_LOCALS: usize = 1024
+const PASS_INL_MAX_CALLER_LOCALS: usize = 8192
+const PASS_INL_MAX_PER_CALLER: usize = 24
+const PASS_INL_MAX_SINGLE_GROWTH: usize = 960
+const PASS_INL_MAX_MULTI_GROWTH: usize = 640
+const PASS_INL_MAX_STRAIGHT_GROWTH: usize = 1920
+const PASS_INL_MAX_TINY_GROWTH: usize = 384
+
+struct PScanLeafSt {
+  ok: u8 = 1
+  nodes: usize = 0
+  raw_nodes: usize = 0
+  has_loop: u8 = 0
+  nested_loop: u8 = 0
+  has_cfg: u8 = 0
+  has_div: u8 = 0
+  max_lb: u32 = 0
+  loop_cnt: usize = 0
+  branches: usize = 0
+  raw_branches: usize = 0
+} deriving(Copy)
+
+const INL_HAS_LEN: u8 = 1u8
+const INL_VIEW_ONE: u8 = 2u8
+const INL_VIEW_ANY: u8 = 4u8
+const INL_VIEW_MASK: u8 = 6u8
+const INL_DEF_LOOP: u8 = 8u8
+const INL_IS_CONST: u8 = 16u8
+
+struct InlSlot {
+  len_of: u32 = 0u32
+  view_of: u32 = 0u32
+  flags: u8 = 0u8
+} deriving(Copy, Eq, Clone)
+
+struct InlEnv {
+  slots: Vec<InlSlot>
+} deriving(Clone)
+
+fn copy_same_len<T>[Copy<T>](mut dst: Vec<T>, src: Slice<T>) {
+  if dst.len == src.len { Slice.copy_from(&dst[..], src) }
+}
+
+impl InlEnv {
+  fn with_locals(nl: usize) -> InlEnv ! Alloc = { slots: Vec.filled(nl, InlSlot { .. }) }
+
+  fn reset_from(mut self, src: InlEnv) = copy_same_len(&self.slots, src.slots)
+
+  fn for_join(self, reset_def: bool) -> InlEnv ! Alloc {
+    let keep: u8 = if reset_def {
+      INL_VIEW_MASK | INL_IS_CONST
+    } else {
+      INL_VIEW_MASK | INL_DEF_LOOP | INL_IS_CONST
+    }
+    let n = self.slots.len
+    var out: Vec<InlSlot> = Vec.with_capacity(n)
+    for i in 0..n {
+      let s = self.slots[i]
+      out.push(InlSlot { len_of: 0u32, view_of: s.view_of, flags: s.flags & keep })
+    }
+    { slots: out }
+  }
+
+  fn kill_local(mut self, caller: AnfFn, l: LocalId, def_in_loop: bool) {
+    kill_len_of(&self.slots, l)
+    kill_view_of(caller, &self.slots, l)
+    let li = lid_ix(l)
+    if li < self.slots.len {
+      let f = self.slots[li].flags & ((INL_DEF_LOOP | INL_IS_CONST) ^ 255u8)
+      self.slots[li].flags = if def_in_loop { f | INL_DEF_LOOP } else { f }
+    }
+  }
+}
+
+struct InlCtx {
+  caller_fi: usize
+  caller_is_rec: bool
+  tiny_only: bool
+  use_cnt: Vec<u8>
+  next_lb: u32
+  budget: usize
+  added_nodes: usize
+}
+
+inline fn lid_ix(l: LocalId) -> usize
+  ensures nn: 0 <= result
+{ l.ix() }
+
+/// Zero-allocation check for whether a mangled/qualified symbol name `nm`
+/// matches bare identifier `lb` (exact, `_`-suffixed, or `.`/`_`-prefixed).
+fn name_matches_lit(nm: Slice<u8>, lb: Slice<u8>) -> bool {
+  let nl = nm.len
+  let ll = lb.len
+  if nl < ll or ll == 0 {
+    return false
+  }
+  if nm[0..ll].eq(lb) and (nl == ll or nm[ll] == b'_') {
+    return true
+  }
+  let off = nl - ll
+  if off > 0 and (nm[off - 1] == b'_' or nm[off - 1] == b'.') and nm[off..nl].eq(lb) {
+    return true
+  }
+  let b0 = lb[0]
+  var pos: usize = 1
+  while pos + ll < nl
+      invariant pos >= 1 and pos <= nl
+      decreases nl - pos {
+    let prev = nm[pos - 1]
+    if (prev == b'_' or prev == b'.') and
+      nm[pos] == b0 and nm[pos + ll] == b'_' and nm[pos..pos + ll].eq(lb) {
+      return true
+    }
+    pos = pos + 1
+  }
+  false
+}
+
+fn is_special_trap(msg: Slice<u8>) -> bool {
+  msg.starts_with("__extern_c__:".as_bytes()) or
+    msg.starts_with("extern_c:".as_bytes()) or msg.eq("verified_stub".as_bytes())
+}
+
+fn is_root_wrapper_name(nm: Slice<u8>) -> bool {
+  if nm.starts_with("__glin_root_".as_bytes()) {
+    return true
+  }
+  let Some(rest) = nm.strip_prefix("root_".as_bytes()) else {
+    return false
+  }
+  rest.len > 0 and rest.all(c => c >= b'0' and c <= b'9')
+}
+
+fn is_special_prefix(nm: Slice<u8>) -> bool {
+  is_root_wrapper_name(nm) or
+    nm.starts_with("rt.".as_bytes()) or
+      nm.starts_with("__godel_rt_".as_bytes()) or
+        nm.starts_with("__godel_dyn_call".as_bytes()) or
+          nm.starts_with("__ad_synth_".as_bytes()) or
+            nm.starts_with("__goln_".as_bytes()) or
+              nm.starts_with("Simd_".as_bytes()) or
+                nm.starts_with("prof.".as_bytes()) or
+                  nm.starts_with("std.sync.".as_bytes()) or
+                    nm.starts_with("drop.".as_bytes()) or nm.starts_with("extern_".as_bytes())
+}
+
+fn is_sync_intrinsic_name(nm: Slice<u8>) -> bool {
+  name_matches_lit(nm, b"fiber_switch") or
+    name_matches_lit(nm, b"fiber_init") or
+      name_matches_lit(nm, b"fiber_init_raw") or
+        name_matches_lit(nm, b"thread_spawn") or
+          name_matches_lit(nm, b"thread_spawn_raw") or
+            name_matches_lit(nm, b"thread_join") or
+              name_matches_lit(nm, b"sync_entry_wrap") or
+                name_matches_lit(nm, b"fn_addr_u64") or
+                  name_matches_lit(nm, b"clock_ns") or
+                    name_matches_lit(nm, b"task_fn_stack_hint") or
+                      name_matches_lit(nm, b"black_box") or
+                        name_matches_lit(nm, b"crc32c_u64") or name_matches_lit(nm, b"crc32c_u8")
+}
+
+fn is_atomic_intrinsic_name(nm: Slice<u8>) -> bool {
+  name_matches_lit(nm, b"atomic_load_u64") or
+    name_matches_lit(nm, b"atomic_store_u64") or
+      name_matches_lit(nm, b"atomic_fetch_add_u64") or
+        name_matches_lit(nm, b"atomic_swap_u64") or
+          name_matches_lit(nm, b"atomic_cas_u64") or
+            name_matches_lit(nm, b"atomic_load_u32") or
+              name_matches_lit(nm, b"atomic_store_u32") or
+                name_matches_lit(nm, b"atomic_fetch_add_u32") or
+                  name_matches_lit(nm, b"atomic_swap_u32") or
+                    name_matches_lit(nm, b"atomic_cas_u32")
+}
+
+fn is_lowlevel_intrinsic_name(nm: Slice<u8>) -> bool {
+  name_matches_lit(nm, b"dmb_ish") or
+    name_matches_lit(nm, b"cpu_relax") or
+      name_matches_lit(nm, b"tcb_self") or
+        name_matches_lit(nm, b"futex_wait") or
+          name_matches_lit(nm, b"futex_wake") or
+            name_matches_lit(nm, b"linux_syscall6") or
+              name_matches_lit(nm, b"jit_alloc_rx") or
+                name_matches_lit(nm, b"jit_free_rx") or
+                  name_matches_lit(nm, b"jit_call2") or
+                    name_matches_lit(nm, b"slice_ptr") or
+                      name_matches_lit(nm, b"slice_mut_ptr") or
+                        name_matches_lit(nm, b"vec_into_raw") or
+                          name_matches_lit(nm, b"vec_from_raw") or
+                            name_matches_lit(nm, b"raw_alloc") or
+                              name_matches_lit(nm, b"raw_free") or
+                                name_matches_lit(nm, b"raw_load_u64") or
+                                  name_matches_lit(nm, b"raw_store_u64") or
+                                    name_matches_lit(nm, b"raw_load_u8") or
+                                      name_matches_lit(nm, b"raw_store_u8")
+}
+
+fn is_neon_intrinsic_name(nm: Slice<u8>) -> bool {
+  name_matches_lit(nm, b"dot_f32_neon") or
+    name_matches_lit(nm, b"l2_norm_sq_f32") or
+      name_matches_lit(nm, b"sum_f64_neon") or name_matches_lit(nm, b"axpy_f32_neon")
+}
+
+// Keep standalone bit-idiom helpers intact for LinIR `popcnt_exp_varint` (`rbit+clz` / NEON `cnt`).
+fn is_bit_idiom_name(nm: Slice<u8>) -> bool {
+  name_matches_lit(nm, b"ctz64") or
+    name_matches_lit(nm, b"ctz32") or
+      name_matches_lit(nm, b"clz64") or
+        name_matches_lit(nm, b"clz32") or
+          name_matches_lit(nm, b"popcnt64") or
+            name_matches_lit(nm, b"popcnt32") or
+              name_matches_lit(nm, b"popcount64") or name_matches_lit(nm, b"popcount32")
+}
+
+/// True iff `nm` names a synthetic root wrapper or compiler runtime, sync, atomic, low-level,
+/// NEON, or bit-idiom intrinsic that must not be inlined into or out of.
+pub fn is_special_fn(nm: Slice<u8>) -> bool {
+  is_special_prefix(nm) or
+    is_sync_intrinsic_name(nm) or
+      is_atomic_intrinsic_name(nm) or
+        is_lowlevel_intrinsic_name(nm) or is_neon_intrinsic_name(nm) or is_bit_idiom_name(nm)
+}
+
+fn ty_is_scalar(t: Ty) -> bool {
+  t is TBool or t is TUnit or t is TChar or t is TInt(_) or t is TF32 or t is TF64
+}
+
+fn ty_is_slice(t: Ty) -> bool = t is TSlice(_) or t is TStr
+
+fn ty_is_mut_slice(t: Ty) -> bool = t is TSlice(_)
+
+fn ty_is_seq_root(t: Ty) -> bool = t is TSlice(_) or t is TVec(_) or t is TArray(_, _)
+
+fn ty_is_pure_scalar_ret(t: Ty) -> bool {
+  match t {
+    TBool | TUnit | TChar | TInt(_) | TF32 | TF64 => true
+    TSimd(_, e) => ty_is_scalar(e)
+    TTuple(ts) => ts.len <= 4 and ts.all(x => ty_is_scalar(x))
+    _ => false
+  }
+}
+
+fn ty_is_copy_leaf_ret(t: Ty) -> bool = t is TSlice(_) or t is TStr or ty_is_pure_scalar_ret(t)
+
+fn ty_is_copy_leaf(t: Ty) -> bool {
+  match t {
+    TArray(e, TNatlit(k)) => k <= 64u64 and ty_is_scalar(e)
+    _ => ty_is_copy_leaf_ret(t)
+  }
+}
+
+fn ty_is_ro_borrow_leaf(t: Ty) -> bool = t is TAdt(_, _) or t is TVec(_)
+
+fn atom_is_const(a: Atom, slots: Slice<InlSlot>) -> bool {
+  match a {
+    AConst(_, _) => true
+    ALocal(l) => {
+      let li = lid_ix(l)
+      li < slots.len and (slots[li].flags & INL_IS_CONST) != 0u8
+    }
+  }
+}
+
+fn count_const_args(args: Slice<Arg>, slots: Slice<InlSlot>) -> usize
+  ensures bound: result <= args.len
+{
+  var n: usize = 0
+  for i in 0..args.len
+      invariant n <= i {
+    let is_c = match args[i] {
+      GVal(a) | GOwn(a) => atom_is_const(a, slots)
+      GMut(_) => false
+    }
+    if is_c {
+      n = n + 1
+    }
+  }
+  n
+}
+
+fn const_node_bonus(const_args: usize) -> usize
+  ensures cap: result <= 96
+{
+  if const_args >= 3 { 96 } else { const_args * 32 }
+}
+
+fn cost_allows(
+  info: PLeafInfo,
+  ncalls: u32,
+  loop_depth: usize,
+  const_args: usize,
+  large_prog: bool,
+  small_caller: bool,
+) -> bool
+  ensures strict_cap: result ==>
+    info.eligible != 0 and
+      info.nested_loop <= 1 and
+        info.nodes <= PASS_INL_MAX_LEAF_NODES and
+          info.slice_params <= 6 and info.loop_cnt <= 6 and info.branches <= 18
+  ensures cold_single_caller: result and loop_depth == 0 ==>
+    ncalls == 1 and info.nested_loop == 0 and info.nodes <= PASS_INL_SINGLE_CALLER_NODES
+  ensures never_ext_tag: info.nested_loop >= 2 ==> not result
+  ensures never_bloats: info.eligible == 0 or
+    info.nested_loop >= 2 or
+      info.nodes > PASS_INL_MAX_LEAF_NODES or
+        loop_depth == 0 and
+          (ncalls != 1 or info.nested_loop != 0 or info.nodes > PASS_INL_SINGLE_CALLER_NODES) or
+          info.slice_params > 6 or info.loop_cnt > 6 or info.branches > 18 ==> not result
+{
+  if info.eligible == 0 or
+    info.nested_loop >= 2 or
+      info.nodes > PASS_INL_MAX_LEAF_NODES or
+        info.slice_params > 6 or info.loop_cnt > 6 or info.branches > 18 {
+    return false
+  }
+  if loop_depth == 0 {
+    return ncalls == 1 and
+      info.nested_loop == 0 and
+        info.slice_params <= 4 and
+          info.loop_cnt <= 2 and info.branches <= 8 and info.nodes <= PASS_INL_SINGLE_CALLER_NODES
+  }
+  let cbonus = const_node_bonus(const_args)
+  let bbonus: usize = if const_args > 0 { 2 } else { 0 }
+  if info.nested_loop == 1 {
+    return ncalls == 1 and
+      not large_prog and
+        small_caller and
+          info.slice_params <= 2 and
+            info.loop_cnt <= 5 and info.branches <= 2 and info.nodes <= 300 + cbonus
+  }
+  if ncalls == 1 and
+    info.loop_cnt <= 2 and info.branches <= 16 + bbonus and info.nodes <= 320 + cbonus {
+    return true
+  }
+  if info.has_loop == 0 {
+    if info.slice_params > 4 {
+      return false
+    }
+    if info.branches == 0 {
+      if ncalls <= 2 {
+        info.nodes <= PASS_INL_MAX_LEAF_NODES
+      } else if ncalls <= 8 {
+        info.nodes <= 640 + cbonus
+      } else if ncalls <= 16 {
+        info.nodes <= 96 + cbonus
+      } else {
+        false
+      }
+    } else if info.branches > 8 + bbonus {
+      false
+    } else if ncalls <= 2 {
+      info.nodes <= 180 + cbonus
+    } else if ncalls <= 4 {
+      info.nodes <= 80 + cbonus
+    } else {
+      false
+    }
+  } else {
+    if info.slice_params > 4 or info.loop_cnt > 2 or info.branches > 8 + bbonus {
+      return false
+    }
+    if ncalls <= 2 and not large_prog and info.nodes <= 240 + cbonus {
+      return true
+    }
+    if ncalls <= 2 {
+      info.nodes <= 140 + cbonus
+    } else if ncalls <= 4 {
+      info.nodes <= (if large_prog { 120 } else { 180 }) + cbonus
+    } else if ncalls <= 8 and not large_prog {
+      info.loop_cnt <= 1 and info.branches <= 3 + bbonus and info.nodes <= 80 + cbonus
+    } else {
+      false
+    }
+  }
+}
+
+/// True iff `e` unconditionally reaches a trap or unreachable marker (optionally ignoring `AeTook`
+/// wrappers).
+fn expr_is_cold_trap(e: AnfExpr, ignore_took: bool) -> bool
+  decreases e.size
+{
+  match e {
+    AeTrap(_, _) | AeUnreach => true
+    AeTook(_, _, b) => {
+      if not ignore_took {
+        return false
+      }
+      let r = expr_is_cold_trap(b, true)
+      r
+    }
+    _ => false
+  }
+}
+
+fn if_traps_on(e: AnfExpr, target_raw: u32, ignore_took: bool) -> bool
+  decreases e.size
+{
+  match e {
+    AeTook(_, _, b) => {
+      if not ignore_took {
+        return false
+      }
+      let r = if_traps_on(b, target_raw, true)
+      r
+    }
+    AeIf(ALocal(v), _, thn, els) => {
+      v.raw == target_raw and
+        (expr_is_cold_trap(thn, ignore_took) or expr_is_cold_trap(els, ignore_took))
+    }
+    _ => false
+  }
+}
+
+fn join_feeds_trap_expr(jb: AnfExpr, target_raw: u32, ignore_took: bool) -> bool
+  decreases jb.size
+{
+  match jb {
+    AeTook(_, _, b) => {
+      if not ignore_took {
+        return false
+      }
+      let r = join_feeds_trap_expr(b, target_raw, true)
+      r
+    }
+    AeJoin(_, _, _, _, b_inner) => if_traps_on(b_inner, target_raw, ignore_took)
+    _ => if_traps_on(jb, target_raw, ignore_took)
+  }
+}
+
+fn join_feeds_trap(ps: Slice<AnfBind>, jb: AnfExpr, ignore_took: bool) -> bool {
+  if ps.len != 1 {
+    return false
+  }
+  join_feeds_trap_expr(jb, ps[0].local_id, ignore_took)
+}
+
+fn atom_is_restricted(a: Atom, param_kind: Slice<u8>) -> bool
+  decreases a.size
+{
+  match a {
+    ALocal(l) => {
+      let li = lid_ix(l)
+      li < param_kind.len and param_kind[li] >= 3
+    }
+    AConst(KAgg(xs), _) | AConst(KCtor(_, xs), _) => {
+      for i in 0..xs.len {
+        if atom_is_restricted(xs[i], param_kind) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn atoms_have_restricted(xs: Slice<Atom>, param_kind: Slice<u8>) -> bool {
+  xs.any(a => atom_is_restricted(a, param_kind))
+}
+
+fn place_projs_restricted(pl: Place, param_kind: Slice<u8>) -> bool {
+  pl
+    .projs
+    .any(pj => {
+      match pj {
+        PjIndex(a) => atom_is_restricted(a, param_kind)
+        PjRange(a, b) => atom_is_restricted(a, param_kind) or atom_is_restricted(b, param_kind)
+        _ => false
+      }
+    })
+}
+
+fn binds_have_restricted(ps: Slice<AnfBind>, param_kind: Slice<u8>) -> bool {
+  ps.any(b => {
+    let bi = b.local_id as usize
+    bi < param_kind.len and param_kind[bi] >= 3
+  })
+}
+
+fn place_is_single_index(pl: Place) -> bool {
+  if pl.projs.len == 1 { pl.projs[0] is PjIndex(_) } else { false }
+}
+
+fn bytes_is_pow2_u64(bs: Slice<u8>) -> bool {
+  if bs.is_empty or bs.len > 20 {
+    return false
+  }
+  var acc: u64 = 0u64
+  for i in 0..bs.len {
+    let c = bs[i]
+    if c < b'0' or c > b'9' {
+      return false
+    }
+    let d = (c - b'0') as u64
+    if acc > (u64.max - d) / 10u64 {
+      return false
+    }
+    acc = acc * 10u64 + d
+  }
+  acc > 0u64 and (acc & (acc - 1u64)) == 0u64
+}
+
+fn arg_is_pow2_const_int(xs: Slice<Arg>, idx: usize) -> bool {
+  if idx < xs.len {
+    if let GVal(AConst(KInt(bs), _)) = xs[idx] { bytes_is_pow2_u64(bs) } else { false }
+  } else {
+    false
+  }
+}
+
+fn scan_ro_borrow_rvalue(rv: Rvalue, param_kind: Slice<u8>) -> bool {
+  match rv {
+    RRead(pl) => {
+      let ri = lid_ix(pl.root)
+      not (ri < param_kind.len and param_kind[ri] == 3) and
+        not place_projs_restricted(pl, param_kind)
+    }
+    RUse(ALocal(src)) => {
+      let si = lid_ix(src)
+      not (si < param_kind.len and param_kind[si] == 3)
+    }
+    _ => false
+  }
+}
+
+fn scan_leaf_rvalue(rv: Rvalue, param_kind: Slice<u8>, mut st: PScanLeafSt) -> bool {
+  match rv {
+    RCall(_, _) | RExt(_, _) | RStatic(_) => false
+    RUse(a) | RRepeat(a, _) => not atom_is_restricted(a, param_kind)
+    RRead(pl) => {
+      let ri = lid_ix(pl.root)
+      not (ri < param_kind.len and param_kind[ri] == 3 and not place_is_single_index(pl)) and
+        not place_projs_restricted(pl, param_kind)
+    }
+    RMove(pl) => {
+      let ri = lid_ix(pl.root)
+      let bad_root = ri < param_kind.len and
+        (param_kind[ri] == 3 and not place_is_single_index(pl) or param_kind[ri] >= 4)
+      not bad_root and not place_projs_restricted(pl, param_kind)
+    }
+    RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => {
+      not atoms_have_restricted(xs, param_kind)
+    }
+    RPrim(nm, xs) => {
+      match nm[..] {
+        "div" | "mod" | "sdiv" | "smod" | "udiv" | "umod" => {
+          if not arg_is_pow2_const_int(xs, 1) {
+            st.has_div = 1
+          }
+        }
+        _ => ()
+      }
+      let is_len = if nm.eq("len".as_bytes()) and xs.len == 1 { xs[0] is GVal(_) } else { false }
+      if is_len {
+        return true
+      }
+      for k in 0..xs.len {
+        match xs[k] {
+          GVal(a) | GOwn(a) => {
+            if atom_is_restricted(a, param_kind) {
+              return false
+            }
+          }
+          GMut(pl) => {
+            let ri = lid_ix(pl.root)
+            if ri < param_kind.len and (param_kind[ri] == 1 or param_kind[ri] >= 3) or
+              place_projs_restricted(pl, param_kind) {
+              return false
+            }
+          }
+        }
+      }
+      true
+    }
+  }
+}
+
+fn bump_scan_node(mut st: PScanLeafSt, in_guard: bool) {
+  st.raw_nodes = st.raw_nodes +% 1
+  if not in_guard {
+    st.nodes = st.nodes +% 1
+  }
+}
+
+fn scan_assign_ok(r: LocalId, a: Atom, param_kind: Slice<u8>) -> bool {
+  let ri = lid_ix(r)
+  not (ri < param_kind.len and (param_kind[ri] == 1 or param_kind[ri] >= 3) or
+    atom_is_restricted(a, param_kind))
+}
+
+fn scan_set_ok(pl: Place, a: Atom, param_kind: Slice<u8>) -> bool {
+  let ri = lid_ix(pl.root)
+  let bad_pk = ri < param_kind.len and
+    (param_kind[ri] == 1 or
+      param_kind[ri] == 2 and pl.projs.len > 0 or
+        param_kind[ri] == 3 and not place_is_single_index(pl) or param_kind[ri] >= 4)
+  not (bad_pk or place_projs_restricted(pl, param_kind) or atom_is_restricted(a, param_kind))
+}
+
+/// `param_kind[ix]`: 0 = copy local, 1 = copy read/own param, 2 = mut scalar param,
+/// 3 = mut slice param, 4 = read-only non-copy param, 5 = read-only non-copy local.
+fn scan_leaf(
+  e: AnfExpr,
+  param_kind: Slice<u8>,
+  ignore_took: bool,
+  in_loop: bool,
+  in_guard: bool,
+  mut st: PScanLeafSt,
+) {
+  if st.ok == 0 or st.raw_nodes > PASS_INL_MAX_SCAN_NODES {
+    st.ok = 0
+    return
+  }
+  match e {
+    AeVal(a, _) => {
+      if atom_is_restricted(a, param_kind) {
+        st.ok = 0
+      }
+    }
+    AeUnreach => ()
+    AeTrap(msg, _) => {
+      if is_special_trap(msg) {
+        st.ok = 0
+      } else {
+        st.raw_nodes = st.raw_nodes +% 1
+      }
+    }
+    AeTook(_, _, b) => {
+      if ignore_took {
+        scan_leaf(b, param_kind, ignore_took, in_loop, in_guard, &st)
+      } else {
+        st.ok = 0
+      }
+    }
+    AeCall(_, _, _, _, _) | AeDrop(_, _) | AeFixup(_, _) | AeMatch(_, _, _, _) => {
+      st.ok = 0
+    }
+    AeLet(l, k, rv, _, b) => {
+      let li = lid_ix(l)
+      let ok = if li < param_kind.len and param_kind[li] >= 4 {
+        param_kind[li] == 5 and k is AkVal and scan_ro_borrow_rvalue(rv, param_kind)
+      } else {
+        scan_leaf_rvalue(rv, param_kind, &st)
+      }
+      if not ok {
+        st.ok = 0
+        return
+      }
+      bump_scan_node(&st, in_guard)
+      scan_leaf(b, param_kind, ignore_took, in_loop, in_guard, &st)
+    }
+    AeAssign(r, a, _, b) => {
+      if not scan_assign_ok(r, a, param_kind) {
+        st.ok = 0
+        return
+      }
+      bump_scan_node(&st, in_guard)
+      scan_leaf(b, param_kind, ignore_took, in_loop, in_guard, &st)
+    }
+    AeSet(pl, a, _, b) => {
+      if not scan_set_ok(pl, a, param_kind) {
+        st.ok = 0
+        return
+      }
+      bump_scan_node(&st, in_guard)
+      scan_leaf(b, param_kind, ignore_took, in_loop, in_guard, &st)
+    }
+    AeIf(_, _, thn, els) => {
+      st.has_cfg = 1
+      st.raw_nodes = st.raw_nodes +% 1
+      st.raw_branches = st.raw_branches +% 1
+      if not in_guard and
+        not (expr_is_cold_trap(thn, ignore_took) or expr_is_cold_trap(els, ignore_took)) {
+        st.branches = st.branches +% 1
+        st.nodes = st.nodes +% 1
+      }
+      scan_leaf(thn, param_kind, ignore_took, in_loop, in_guard, &st)
+      scan_leaf(els, param_kind, ignore_took, in_loop, in_guard, &st)
+    }
+    AeJoin(kind, ps, _, jb, b) => {
+      if binds_have_restricted(ps, param_kind) {
+        st.ok = 0
+        return
+      }
+      st.has_cfg = 1
+      if let AjBlock(lb, _) = kind {
+        if lb > st.max_lb {
+          st.max_lb = lb
+        }
+      }
+      let b_is_guard = in_guard or join_feeds_trap(ps, jb, ignore_took)
+      bump_scan_node(&st, b_is_guard)
+      scan_leaf(jb, param_kind, ignore_took, in_loop, in_guard, &st)
+      scan_leaf(b, param_kind, ignore_took, in_loop, b_is_guard, &st)
+    }
+    AeRec(lb, ps, inits, _, b) => {
+      if binds_have_restricted(ps, param_kind) or atoms_have_restricted(inits, param_kind) {
+        st.ok = 0
+        return
+      }
+      st.has_cfg = 1
+      if in_loop {
+        st.nested_loop = 1
+      }
+      st.has_loop = 1
+      st.loop_cnt = st.loop_cnt +% 1
+      if lb > st.max_lb {
+        st.max_lb = lb
+      }
+      bump_scan_node(&st, false)
+      scan_leaf(b, param_kind, ignore_took, true, false, &st)
+    }
+    AeJump(_, args, fall, _) => {
+      if not fall and atoms_have_restricted(args, param_kind) {
+        st.ok = 0
+      }
+    }
+  }
+}
+
+/// True iff `f`'s name, signature, and locals satisfy leaf-inlining type constraints.
+pub fn p_anf_fn_types_ok(f: AnfFn, ignore_took: bool) -> bool
+  ensures no_stub: expr_is_cold_trap(f.body, ignore_took) ==> not result
+  ensures no_special: is_special_fn(f.name) ==> not result
+{
+  if f.consts.len != 0 or
+    f.locals.len == 0 or
+      f.locals.len > PASS_INL_MAX_LEAF_LOCALS or
+        is_special_fn(f.name) or
+          f.name.eq("main".as_bytes()) or
+            f.name.eq("main_2".as_bytes()) or
+              expr_is_cold_trap(f.body, ignore_took) or not ty_is_copy_leaf_ret(f.ret) {
+    return false
+  }
+  var has_ro_borrow = false
+  for ld in f.locals {
+    if not ty_is_copy_leaf(ld.ty) {
+      if not ty_is_ro_borrow_leaf(ld.ty) {
+        return false
+      }
+      has_ro_borrow = true
+    }
+  }
+  if has_ro_borrow and not ty_is_pure_scalar_ret(f.ret) {
+    return false
+  }
+  for i in 0..f.params.len {
+    let pi = lid_ix(f.params[i].l)
+    if pi >= f.locals.len {
+      return false
+    }
+    let pt = f.locals[pi].ty
+    let md = f.params[i].mode
+    if not ty_is_copy_leaf(pt) {
+      if md != 0 {
+        return false
+      }
+    } else if md == 1 {
+      if not ty_is_scalar(pt) and not ty_is_mut_slice(pt) {
+        return false
+      }
+    }
+  }
+  true
+}
+
+/// Classify a candidate function `f` as a call-free inlinable leaf.
+/// Returns an ineligible descriptor whenever `no_inline` is `true` (`@[noinline]` /
+/// `@[no_inline]`).
+pub fn p_anf_classify_leaf(f: AnfFn, ignore_took: bool, no_inline: bool) -> PLeafInfo ! Alloc
+  ensures respect_no_inline: no_inline ==> result.eligible == 0
+{
+  if no_inline {
+    return PLeafInfo { eligible: 0, .. }
+  }
+  if not p_anf_fn_types_ok(f, ignore_took) {
+    return PLeafInfo.empty()
+  }
+  let nl = f.locals.len
+  var pk: Vec<u8> = Vec.filled(nl, 0)
+  for li in 0..nl
+      invariant pk.len == nl {
+    if not ty_is_copy_leaf(f.locals[li].ty) {
+      pk[li] = 5
+    }
+  }
+  var slice_params: usize = 0
+  var has_ro_param = false
+  for i in 0..f.params.len
+      invariant pk.len == nl {
+    let pi = lid_ix(f.params[i].l)
+    if pi < nl {
+      let pt = f.locals[pi].ty
+      if ty_is_slice(pt) {
+        slice_params = slice_params +% 1
+      }
+      pk[pi] = if not ty_is_copy_leaf(pt) {
+        has_ro_param = true
+        4
+      } else if f.params[i].mode == 1 {
+        if ty_is_mut_slice(pt) { 3 } else { 2 }
+      } else {
+        1
+      }
+    }
+  }
+  var st = PScanLeafSt { .. }
+  scan_leaf(f.body, pk, ignore_took, false, false, &st)
+  if has_ro_param and st.has_loop != 0 {
+    return PLeafInfo.empty()
+  }
+  let straight_line = st.has_loop == 0 and st.branches == 0 and st.has_div == 0
+  let use_nodes = if straight_line { st.nodes } else { st.raw_nodes }
+  let use_branches = if st.has_div == 0 { st.branches } else { st.raw_branches }
+  if st.ok == 0 or st.raw_nodes > PASS_INL_MAX_SCAN_NODES or use_nodes > PASS_INL_MAX_LEAF_NODES {
+    return PLeafInfo.empty()
+  }
+  {
+    eligible: 1,
+    nodes: use_nodes,
+    n_locals: nl,
+    has_loop: st.has_loop,
+    nested_loop: st.nested_loop,
+    has_cfg: st.has_cfg,
+    max_lb: st.max_lb,
+    slice_params,
+    loop_cnt: st.loop_cnt,
+    branches: use_branches,
+  }
+}
+
+fn map_lid(lmap: Slice<LocalId>, l: LocalId) -> LocalId {
+  let ix = l.raw as usize
+  if ix < lmap.len { lmap[ix] } else { l }
+}
+
+fn remap_atoms_own(own xs: Vec<Atom>, lmap: Slice<LocalId>) -> Vec<Atom> ! Alloc
+  decreases xs.size
+{
+  var src = xs
+  var out: Vec<Atom> = Vec.with_capacity(src.len)
+  var k: usize = 0
+  while k < src.len
+      invariant k <= src.len
+      invariant src.len == xs.len
+      invariant forall (j: usize) => k <= j and j < src.len ==> src[j] == xs[j]
+      decreases src.len - k {
+    let a = replace(&src[k], ALocal(lid(0)))
+    out.push(remap_atom_own(a, lmap))
+    k = k + 1
+  }
+  out
+}
+
+fn remap_atom_own(own a: Atom, lmap: Slice<LocalId>) -> Atom ! Alloc
+  decreases a.size
+{
+  match a {
+    ALocal(l) => ALocal(map_lid(lmap, l))
+    AConst(c, t) => {
+      let nc = match c {
+        KAgg(xs) => KAgg(remap_atoms_own(xs, lmap))
+        KCtor(k, xs) => KCtor(k, remap_atoms_own(xs, lmap))
+        other => other
+      }
+      AConst(nc, t)
+    }
+  }
+}
+
+fn remap_place_own(own pl: Place, lmap: Slice<LocalId>) -> Place ! Alloc {
+  var rev = pl.projs
+  Slice.reverse(&rev[..])
+  var ps: Vec<Proj> = Vec.with_capacity(rev.len)
+  while rev.len > 0
+      decreases rev.len {
+    if let Some(pj) = rev.pop() {
+      match pj {
+        PjField(k) => ps.push(PjField(k))
+        PjNamed(n) => ps.push(PjNamed(n))
+        PjIndex(a) => ps.push(PjIndex(remap_atom_own(a, lmap)))
+        PjRange(a, b) => ps.push(PjRange(remap_atom_own(a, lmap), remap_atom_own(b, lmap)))
+        PjDeref => ps.push(PjDeref)
+      }
+    }
+  }
+  { root: map_lid(lmap, pl.root), projs: ps }
+}
+
+fn remap_args_own(own xs: Vec<Arg>, lmap: Slice<LocalId>) -> Vec<Arg> ! Alloc {
+  var rev = xs
+  Slice.reverse(&rev[..])
+  var out: Vec<Arg> = Vec.with_capacity(rev.len)
+  while rev.len > 0
+      decreases rev.len {
+    if let Some(arg) = rev.pop() {
+      match arg {
+        GVal(a) => out.push(GVal(remap_atom_own(a, lmap)))
+        GOwn(a) => out.push(GOwn(remap_atom_own(a, lmap)))
+        GMut(pl) => out.push(GMut(remap_place_own(pl, lmap)))
+      }
+    }
+  }
+  out
+}
+
+fn remap_rv_own(own rv: Rvalue, lmap: Slice<LocalId>) -> Rvalue ! Alloc {
+  match rv {
+    RUse(a) => RUse(remap_atom_own(a, lmap))
+    RRead(pl) => RRead(remap_place_own(pl, lmap))
+    RMove(pl) => RMove(remap_place_own(pl, lmap))
+    RPrim(nm, xs) => RPrim(nm, remap_args_own(xs, lmap))
+    RTuple(xs) => RTuple(remap_atoms_own(xs, lmap))
+    RArray(xs) => RArray(remap_atoms_own(xs, lmap))
+    RRepeat(a, n) => RRepeat(remap_atom_own(a, lmap), n)
+    RStruct(t, xs) => RStruct(t, remap_atoms_own(xs, lmap))
+    RCtor(t, ci, xs) => RCtor(t, ci, remap_atoms_own(xs, lmap))
+    RCall(g, xs) => RCall(g, remap_args_own(xs, lmap))
+    RExt(nm, xs) => RExt(nm, remap_args_own(xs, lmap))
+    RStatic(c) => RStatic(c)
+  }
+}
+
+fn remap_binds(ps: Slice<AnfBind>, lmap: Slice<LocalId>) -> Vec<AnfBind> ! Alloc {
+  var out: Vec<AnfBind> = Vec.with_capacity(ps.len)
+  for elem in ps {
+    out.push({ local_id: map_lid(lmap, lid(elem.local_id)).raw, kind: elem.kind })
+  }
+  out
+}
+
+fn remap_leaf_body_own(
+  own e: AnfExpr,
+  lmap: Slice<LocalId>,
+  lb_shift: u32,
+  ret_depth: usize,
+  use_join: bool,
+  dst_l: LocalId,
+  cont: AnfExpr,
+) -> AnfExpr ! Alloc {
+  match e {
+    AeVal(a, vpos) => {
+      let ra = remap_atom_own(a, lmap)
+      if use_join {
+        var jargs: Vec<Atom> = Vec.with_capacity(1)
+        jargs.push(ra)
+        AeJump(ret_depth, jargs, false, vpos)
+      } else {
+        AeLet(dst_l, AkVal, RUse(ra), vpos, cont.clone())
+      }
+    }
+    AeLet(l, k, rv, pos, b) => {
+      AeLet(
+        map_lid(lmap, l),
+        k,
+        remap_rv_own(rv, lmap),
+        pos,
+        remap_leaf_body_own(b, lmap, lb_shift, ret_depth, use_join, dst_l, cont),
+      )
+    }
+    AeAssign(r, a, pos, b) => {
+      AeAssign(
+        map_lid(lmap, r),
+        remap_atom_own(a, lmap),
+        pos,
+        remap_leaf_body_own(b, lmap, lb_shift, ret_depth, use_join, dst_l, cont),
+      )
+    }
+    AeSet(pl, a, pos, b) => {
+      AeSet(
+        remap_place_own(pl, lmap),
+        remap_atom_own(a, lmap),
+        pos,
+        remap_leaf_body_own(b, lmap, lb_shift, ret_depth, use_join, dst_l, cont),
+      )
+    }
+    AeIf(c, pos, thn, els) => {
+      AeIf(
+        remap_atom_own(c, lmap),
+        pos,
+        remap_leaf_body_own(thn, lmap, lb_shift, ret_depth, use_join, dst_l, cont),
+        remap_leaf_body_own(els, lmap, lb_shift, ret_depth, use_join, dst_l, cont),
+      )
+    }
+    AeJoin(kind, ps, pos, jb, b) => {
+      let nkind: AnfJoin = match kind {
+        AjBlock(lb, hr) => AjBlock(lb +% lb_shift, hr)
+        AjRest => AjRest
+      }
+      AeJoin(
+        nkind,
+        remap_binds(ps, lmap),
+        pos,
+        remap_leaf_body_own(jb, lmap, lb_shift, ret_depth, use_join, dst_l, cont),
+        remap_leaf_body_own(b, lmap, lb_shift, ret_depth +% 1, use_join, dst_l, cont),
+      )
+    }
+    AeRec(lb, ps, inits, pos, b) => {
+      AeRec(
+        lb +% lb_shift,
+        remap_binds(ps, lmap),
+        remap_atoms_own(inits, lmap),
+        pos,
+        remap_leaf_body_own(b, lmap, lb_shift, ret_depth +% 1, use_join, dst_l, cont),
+      )
+    }
+    AeJump(j, args, fall, pos) => AeJump(j, remap_atoms_own(args, lmap), fall, pos)
+    other => other
+  }
+}
+
+fn local_aliases_root(caller: AnfFn, v: LocalId, target: LocalId, slots: Slice<InlSlot>) -> bool {
+  if v == target {
+    return true
+  }
+  let vi = lid_ix(v)
+  let ti = lid_ix(target)
+  if vi < caller.locals.len and ty_is_scalar(caller.locals[vi].ty) or
+    ti < caller.locals.len and ty_is_scalar(caller.locals[ti].ty) {
+    return false
+  }
+  let hv: u8 = if vi < slots.len { slots[vi].flags & INL_VIEW_MASK } else { 0u8 }
+  let ht: u8 = if ti < slots.len { slots[ti].flags & INL_VIEW_MASK } else { 0u8 }
+  hv == INL_VIEW_ANY or
+    ht == INL_VIEW_ANY or
+      hv == INL_VIEW_ONE and vi < slots.len and slots[vi].view_of == target.raw or
+        ht == INL_VIEW_ONE and ti < slots.len and slots[ti].view_of == v.raw or
+          hv == INL_VIEW_ONE and
+            ht == INL_VIEW_ONE and
+              vi < slots.len and ti < slots.len and slots[vi].view_of == slots[ti].view_of
+}
+
+fn atom_aliases_root(caller: AnfFn, a: Atom, target: LocalId, slots: Slice<InlSlot>) -> bool
+  decreases a.size
+{
+  match a {
+    ALocal(v) => local_aliases_root(caller, v, target, slots)
+    AConst(KAgg(xs), _) | AConst(KCtor(_, xs), _) => {
+      for i in 0..xs.len {
+        if atom_aliases_root(caller, xs[i], target, slots) {
+          return true
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn place_aliases_root(caller: AnfFn, pl: Place, target: LocalId, slots: Slice<InlSlot>) -> bool {
+  local_aliases_root(caller, pl.root, target, slots) or
+    pl
+      .projs
+      .any(pj => {
+        match pj {
+          PjIndex(a) => atom_aliases_root(caller, a, target, slots)
+          PjRange(a, b) => {
+            atom_aliases_root(caller, a, target, slots) or
+              atom_aliases_root(caller, b, target, slots)
+          }
+          _ => false
+        }
+      })
+}
+
+fn is_caller_mut_slice_param(caller: AnfFn, l: LocalId) -> bool {
+  let li = lid_ix(l)
+  li < caller.locals.len and
+    ty_is_mut_slice(caller.locals[li].ty) and caller.params.any(p => p.mode == 1 and p.l == l)
+}
+
+fn has_local_view_of(target: LocalId, slots: Slice<InlSlot>) -> bool {
+  let ti = lid_ix(target)
+  (0..slots.len).any(i => {
+    let vk = slots[i].flags & INL_VIEW_MASK
+    i != ti and (vk == INL_VIEW_ANY or vk == INL_VIEW_ONE and slots[i].view_of == target.raw)
+  })
+}
+
+fn bytes_eq_u64(bs: Slice<u8>, target: u64) -> bool {
+  if bs.is_empty or bs.len > 20 {
+    return false
+  }
+  var acc: u64 = 0u64
+  for i in 0..bs.len {
+    let c = bs[i]
+    if c < b'0' or c > b'9' {
+      return false
+    }
+    let d = (c - b'0') as u64
+    if acc > (u64.max - d) / 10u64 {
+      return false
+    }
+    acc = acc * 10u64 + d
+  }
+  acc == target
+}
+
+fn place_is_full_range(caller: AnfFn, pl: Place, slots: Slice<InlSlot>) -> bool {
+  if pl.projs.len != 1 {
+    return false
+  }
+  match pl.projs[0] {
+    PjRange(AConst(KInt(z), _), ALocal(nl)) => {
+      let ni = lid_ix(nl)
+      z.eq("0".as_bytes()) and
+        ni < slots.len and
+          (slots[ni].flags & INL_HAS_LEN) != 0u8 and slots[ni].len_of == pl.root.raw
+    }
+    PjRange(AConst(KInt(z), _), AConst(KInt(hi), _)) => {
+      let ri = lid_ix(pl.root)
+      if not z.eq("0".as_bytes()) or ri >= caller.locals.len {
+        return false
+      }
+      if let TArray(_, TNatlit(k)) = caller.locals[ri].ty { bytes_eq_u64(hi, k) } else { false }
+    }
+    _ => false
+  }
+}
+
+fn args_ok(caller: AnfFn, callee: AnfFn, args: Slice<Arg>, env: InlEnv) -> bool {
+  if args.len != callee.params.len {
+    return false
+  }
+  for k in 0..args.len {
+    let pi = lid_ix(callee.params[k].l)
+    if pi >= callee.locals.len {
+      return false
+    }
+    let md = callee.params[k].mode
+    match args[k] {
+      GMut(pl) => {
+        let is_sl = ty_is_mut_slice(callee.locals[pi].ty)
+        let ri = lid_ix(pl.root)
+        if md != 1 or ri >= caller.locals.len {
+          return false
+        }
+        let proj_ok = pl.projs.len == 0 or
+          is_sl and
+            ty_is_seq_root(caller.locals[ri].ty) and place_is_full_range(caller, pl, env.slots)
+        if not proj_ok or
+          is_sl and
+            is_caller_mut_slice_param(caller, pl.root) and has_local_view_of(pl.root, env.slots) {
+          return false
+        }
+        for j in 0..args.len {
+          if j != k {
+            match args[j] {
+              GMut(pl2) => {
+                if place_aliases_root(caller, pl2, pl.root, env.slots) or
+                  local_aliases_root(caller, pl.root, pl2.root, env.slots) {
+                  return false
+                }
+              }
+              GVal(a) | GOwn(a) => {
+                if atom_aliases_root(caller, a, pl.root, env.slots) {
+                  return false
+                }
+              }
+            }
+          }
+        }
+      }
+      GVal(a) => {
+        if md == 1 {
+          return false
+        }
+        if not ty_is_copy_leaf(callee.locals[pi].ty) {
+          if md != 0 {
+            return false
+          }
+          let ALocal(src) = a else {
+            return false
+          }
+          let si = lid_ix(src)
+          if si >= caller.locals.len or ty_is_copy_leaf(caller.locals[si].ty) {
+            return false
+          }
+        }
+      }
+      GOwn(_) => {
+        if md == 1 or not ty_is_copy_leaf(callee.locals[pi].ty) {
+          return false
+        }
+      }
+    }
+  }
+  true
+}
+
+fn build_splice_lmap(
+  mut caller_locals: Vec<LocalDecl>,
+  callee: AnfFn,
+  args: Slice<Arg>,
+) -> Vec<LocalId> ! Alloc {
+  let ncl = callee.locals.len
+  var is_aliased_param: BitColumn<LocalId> = BitColumn.new()
+  var alias_root: Vec<LocalId> = Vec.filled(ncl, lid(0))
+  for k in 0..callee.params.len
+      invariant alias_root.len == ncl {
+    let pi = lid_ix(callee.params[k].l)
+    if pi < ncl and k < args.len {
+      let pt = callee.locals[pi].ty
+      if callee.params[k].mode == 1 and ty_is_mut_slice(pt) {
+        if let GMut(pl) = args[k] {
+          let _ = is_aliased_param.insert(Ref.of_raw(pi as% u32))
+          alias_root[pi] = pl.root
+        }
+      } else if callee.params[k].mode == 0 and not ty_is_copy_leaf(pt) {
+        if let GVal(ALocal(src)) = args[k] {
+          let _ = is_aliased_param.insert(Ref.of_raw(pi as% u32))
+          alias_root[pi] = src
+        }
+      }
+    }
+  }
+  var rev_locals = callee.locals.clone()
+  Slice.reverse(&rev_locals[..])
+  var lmap: Vec<LocalId> = Vec.with_capacity(ncl)
+  var i: usize = 0
+  while rev_locals.len > 0
+      decreases rev_locals.len {
+    if let Some(ld) = rev_locals.pop() {
+      if is_aliased_param.contains(Ref.of_raw(i as% u32)) and i < alias_root.len {
+        lmap.push(alias_root[i])
+      } else {
+        let nid = lid(caller_locals.len as% u32)
+        caller_locals.push(ld)
+        lmap.push(nid)
+      }
+      i = i +% 1
+    }
+  }
+  lmap
+}
+
+fn clamp_ret_cnt(a: usize, b: usize) -> usize
+  ensures bound: result <= 2
+{
+  if a >= 2 or b >= 2 or a + b >= 2 { 2 } else { a + b }
+}
+
+/// Count `AeVal` return sites reachable at join-nesting depth 0 (clamped at 2;
+/// any `AeVal` at `depth > 0` returns 2 so callers require a return join block).
+fn count_depth0_rets(e: AnfExpr, depth: usize) -> usize
+  ensures bound: result <= 2
+{
+  match e {
+    AeVal(_, _) => if depth == 0 { 1 } else { 2 }
+    AeUnreach | AeTrap(_, _) | AeJump(_, _, _, _) => 0
+    AeLet(_, _, _, _, b) | AeCall(_, _, _, _, b) | AeAssign(_, _, _, b) | AeSet(_, _, _, b) |
+    AeDrop(_, b) | AeTook(_, _, b) | AeFixup(_, b) => count_depth0_rets(b, depth)
+    AeIf(_, _, thn, els) => {
+      clamp_ret_cnt(count_depth0_rets(thn, depth), count_depth0_rets(els, depth))
+    }
+    AeJoin(_, _, _, jb, b) => {
+      clamp_ret_cnt(count_depth0_rets(jb, depth), count_depth0_rets(b, depth +% 1))
+    }
+    AeRec(_, _, _, _, b) => count_depth0_rets(b, depth +% 1)
+    AeMatch(_, _, arms, dflt) => {
+      var acc: usize = 0
+      for k in 0..arms.len
+          invariant acc <= 2 {
+        acc = clamp_ret_cnt(acc, count_depth0_rets(arms[k].anf_body, depth))
+        if acc >= 2 {
+          return 2
+        }
+      }
+      if let Some(ds) = dflt {
+        clamp_ret_cnt(acc, count_depth0_rets(ds, depth))
+      } else {
+        acc
+      }
+    }
+  }
+}
+
+fn splice_call(
+  mut caller_locals: Vec<LocalDecl>,
+  mut next_lb: u32,
+  callee: AnfFn,
+  cinfo: PLeafInfo,
+  dst_l: LocalId,
+  own args: Vec<Arg>,
+  call_pos: Pos?,
+  own rest: AnfExpr,
+) -> AnfExpr ! Alloc {
+  let ncl = callee.locals.len
+  let lmap = build_splice_lmap(&caller_locals, callee, args)
+  var cont = rest
+  var wi = callee.params.len
+  while wi > 0
+      invariant wi <= callee.params.len
+      decreases wi {
+    wi = wi - 1
+    let pi = lid_ix(callee.params[wi].l)
+    if callee.params[wi].mode == 1 and
+      pi < ncl and wi < args.len and ty_is_scalar(callee.locals[pi].ty) {
+      if let GMut(pl) = args[wi] {
+        cont = AeAssign(pl.root, ALocal(map_lid(lmap, callee.params[wi].l)), call_pos, cont)
+      }
+    }
+  }
+  let lb_shift = next_lb
+  let ret_lb = lb_shift +% cinfo.max_lb +% 1
+  next_lb = ret_lb +% 1
+  let direct_cont = cinfo.has_loop == 0 and count_depth0_rets(callee.body, 0) == 1
+  let owned_body = callee.body.clone()
+  let inner: AnfExpr = if not direct_cont and (cinfo.has_cfg != 0 or cinfo.has_loop != 0) {
+    let body_m = remap_leaf_body_own(owned_body, lmap, lb_shift, 0, true, dst_l, AeUnreach)
+    var jps: Vec<AnfBind> = Vec.with_capacity(1)
+    jps.push({ local_id: dst_l.raw, kind: AkVal })
+    AeJoin(AjBlock(ret_lb, true), jps, call_pos, cont, body_m)
+  } else {
+    remap_leaf_body_own(owned_body, lmap, lb_shift, 0, false, dst_l, cont)
+  }
+  var own_args = args
+  while own_args.len > callee.params.len
+      decreases own_args.len {
+    let _ = own_args.pop()
+  }
+  var res = inner
+  while own_args.len > 0
+      decreases own_args.len {
+    if let Some(arg) = own_args.pop() {
+      let bi = own_args.len
+      if bi < callee.params.len {
+        let pi = lid_ix(callee.params[bi].l)
+        if pi < ncl {
+          let mapped = map_lid(lmap, callee.params[bi].l)
+          match arg {
+            GVal(a) | GOwn(a) => {
+              if callee.params[bi].mode != 0 or ty_is_copy_leaf(callee.locals[pi].ty) {
+                res = AeLet(mapped, AkVal, RUse(a), call_pos, res)
+              }
+            }
+            GMut(pl) => {
+              if ty_is_scalar(callee.locals[pi].ty) {
+                res = AeLet(mapped, AkCell, RUse(ALocal(pl.root)), call_pos, res)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  res
+}
+
+fn kill_len_of(mut slots: Vec<InlSlot>, v: LocalId)
+  ensures len_eq: slots.len == old(slots).len
+{
+  let n = slots.len
+  let vi = lid_ix(v)
+  if vi < n {
+    slots[vi].flags = slots[vi].flags & (INL_HAS_LEN ^ 255u8)
+  }
+  let vr = v.raw
+  for i in 0..n
+      invariant slots.len == n {
+    if (slots[i].flags & INL_HAS_LEN) != 0u8 and slots[i].len_of == vr {
+      slots[i].flags = slots[i].flags & (INL_HAS_LEN ^ 255u8)
+    }
+  }
+}
+
+fn kill_args_len_of(mut slots: Vec<InlSlot>, xs: Slice<Arg>)
+  ensures len_eq: slots.len == old(slots).len
+{
+  let n = slots.len
+  for i in 0..xs.len
+      invariant slots.len == n {
+    if let GMut(pl) = xs[i] { kill_len_of(&slots, pl.root) }
+  }
+}
+
+fn kill_view_of(caller: AnfFn, mut slots: Vec<InlSlot>, v: LocalId)
+  ensures len_eq: slots.len == old(slots).len
+{
+  let n = slots.len
+  let vi = lid_ix(v)
+  if vi < n {
+    let base = slots[vi].flags & ((INL_VIEW_MASK | INL_IS_CONST) ^ 255u8)
+    slots[vi].flags = if vi < caller.locals.len and ty_is_slice(caller.locals[vi].ty) {
+      base | INL_VIEW_ANY
+    } else {
+      base
+    }
+  }
+  let vr = v.raw
+  for i in 0..n
+      invariant slots.len == n {
+    if (slots[i].flags & INL_VIEW_MASK) == INL_VIEW_ONE and slots[i].view_of == vr {
+      slots[i].flags = (slots[i].flags & (INL_VIEW_MASK ^ 255u8)) | INL_VIEW_ANY
+    }
+  }
+}
+
+fn kill_bind_views(caller: AnfFn, ps: Slice<AnfBind>, mut slots: Vec<InlSlot>)
+  ensures len_eq: slots.len == old(slots).len
+{
+  let n = slots.len
+  for k in 0..ps.len
+      invariant slots.len == n {
+    kill_view_of(caller, &slots, lid(ps[k].local_id))
+  }
+}
+
+fn invalidate_mut_slices(caller: AnfFn, e: AnfExpr, mut slots: Vec<InlSlot>)
+  ensures len_eq: slots.len == old(slots).len
+{
+  let n = slots.len
+  match e {
+    AeAssign(r, _, _, b) => {
+      kill_view_of(caller, &slots, r)
+      invalidate_mut_slices(caller, b, &slots)
+    }
+    AeLet(_, _, _, _, b) | AeCall(_, _, _, _, b) => invalidate_mut_slices(caller, b, &slots)
+    AeSet(pl, _, _, b) | AeDrop(pl, b) => {
+      if pl.projs.len == 0 { kill_view_of(caller, &slots, pl.root) }
+      invalidate_mut_slices(caller, b, &slots)
+    }
+    AeTook(_, _, b) | AeFixup(_, b) => invalidate_mut_slices(caller, b, &slots)
+    AeIf(_, _, thn, els) => {
+      invalidate_mut_slices(caller, thn, &slots)
+      invalidate_mut_slices(caller, els, &slots)
+    }
+    AeMatch(_, _, arms, dflt) => {
+      for k in 0..arms.len
+          invariant slots.len == n {
+        invalidate_mut_slices(caller, arms[k].anf_body, &slots)
+      }
+      if let Some(d) = dflt { invalidate_mut_slices(caller, d, &slots) }
+    }
+    AeJoin(_, ps, _, jb, b) => {
+      kill_bind_views(caller, ps, &slots)
+      invalidate_mut_slices(caller, jb, &slots)
+      invalidate_mut_slices(caller, b, &slots)
+    }
+    AeRec(_, ps, _, _, b) => {
+      kill_bind_views(caller, ps, &slots)
+      invalidate_mut_slices(caller, b, &slots)
+    }
+    _ => ()
+  }
+}
+
+fn bump_use(mut use_cnt: Vec<u8>, l: LocalId)
+  ensures len_eq: use_cnt.len == old(use_cnt).len
+{
+  let li = lid_ix(l)
+  if li < use_cnt.len and use_cnt[li] < 2 {
+    use_cnt[li] = use_cnt[li] + 1
+  }
+}
+
+fn count_uses_atom(a: Atom, mut use_cnt: Vec<u8>)
+  ensures len_eq: use_cnt.len == old(use_cnt).len
+  decreases a.size
+{
+  let nu = use_cnt.len
+  match a {
+    ALocal(l) => bump_use(&use_cnt, l)
+    AConst(KAgg(xs), _) | AConst(KCtor(_, xs), _) => {
+      for i in 0..xs.len
+          invariant use_cnt.len == nu {
+        let _ = count_uses_atom(xs[i], &use_cnt)
+      }
+    }
+    _ => ()
+  }
+}
+
+fn count_uses_atoms(xs: Slice<Atom>, mut use_cnt: Vec<u8>)
+  ensures len_eq: use_cnt.len == old(use_cnt).len
+{
+  let nu = use_cnt.len
+  for i in 0..xs.len
+      invariant use_cnt.len == nu { count_uses_atom(xs[i], &use_cnt) }
+}
+
+fn count_uses_place(pl: Place, mut use_cnt: Vec<u8>)
+  ensures len_eq: use_cnt.len == old(use_cnt).len
+{
+  let nu = use_cnt.len
+  bump_use(&use_cnt, pl.root)
+  for i in 0..pl.projs.len
+      invariant use_cnt.len == nu {
+    match pl.projs[i] {
+      PjIndex(a) => count_uses_atom(a, &use_cnt)
+      PjRange(a, b) => {
+        count_uses_atom(a, &use_cnt)
+        count_uses_atom(b, &use_cnt)
+      }
+      _ => ()
+    }
+  }
+}
+
+fn count_uses_args(xs: Slice<Arg>, mut use_cnt: Vec<u8>)
+  ensures len_eq: use_cnt.len == old(use_cnt).len
+{
+  let nu = use_cnt.len
+  for i in 0..xs.len
+      invariant use_cnt.len == nu {
+    match xs[i] {
+      GVal(a) | GOwn(a) => count_uses_atom(a, &use_cnt)
+      GMut(pl) => count_uses_place(pl, &use_cnt)
+    }
+  }
+}
+
+fn count_uses_expr(e: AnfExpr, mut use_cnt: Vec<u8>)
+  ensures len_eq: use_cnt.len == old(use_cnt).len
+{
+  let nu = use_cnt.len
+  match e {
+    AeVal(a, _) => count_uses_atom(a, &use_cnt)
+    AeUnreach | AeTrap(_, _) => ()
+    AeJump(_, xs, _, _) => count_uses_atoms(xs, &use_cnt)
+    AeCall(_, _, xs, _, b) => {
+      count_uses_args(xs, &use_cnt)
+      count_uses_expr(b, &use_cnt)
+    }
+    AeLet(_, _, rv, _, b) => {
+      match rv {
+        RUse(a) | RRepeat(a, _) => count_uses_atom(a, &use_cnt)
+        RRead(pl) | RMove(pl) => count_uses_place(pl, &use_cnt)
+        RPrim(_, xs) | RCall(_, xs) | RExt(_, xs) => count_uses_args(xs, &use_cnt)
+        RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => count_uses_atoms(xs, &use_cnt)
+        RStatic(_) => ()
+      }
+      count_uses_expr(b, &use_cnt)
+    }
+    AeAssign(r, a, _, b) => {
+      bump_use(&use_cnt, r)
+      count_uses_atom(a, &use_cnt)
+      count_uses_expr(b, &use_cnt)
+    }
+    AeSet(pl, a, _, b) => {
+      count_uses_place(pl, &use_cnt)
+      count_uses_atom(a, &use_cnt)
+      count_uses_expr(b, &use_cnt)
+    }
+    AeDrop(pl, b) => {
+      count_uses_place(pl, &use_cnt)
+      count_uses_expr(b, &use_cnt)
+    }
+    AeTook(r, _, b) => {
+      bump_use(&use_cnt, r)
+      count_uses_expr(b, &use_cnt)
+    }
+    AeFixup(_, b) => count_uses_expr(b, &use_cnt)
+    AeIf(c, _, thn, els) => {
+      count_uses_atom(c, &use_cnt)
+      count_uses_expr(thn, &use_cnt)
+      count_uses_expr(els, &use_cnt)
+    }
+    AeMatch(c, _, arms, dflt) => {
+      count_uses_atom(c, &use_cnt)
+      for k in 0..arms.len
+          invariant use_cnt.len == nu { count_uses_expr(arms[k].anf_body, &use_cnt) }
+      if let Some(ds) = dflt { count_uses_expr(ds, &use_cnt) }
+    }
+    AeJoin(_, _, _, jb, b) => {
+      count_uses_expr(jb, &use_cnt)
+      count_uses_expr(b, &use_cnt)
+    }
+    AeRec(_, _, inits, _, b) => {
+      count_uses_atoms(inits, &use_cnt)
+      count_uses_expr(b, &use_cnt)
+    }
+  }
+}
+
+fn release_dead_arg_views(args: Slice<Arg>, use_cnt: Slice<u8>, mut slots: Vec<InlSlot>)
+  ensures len_eq: slots.len == old(slots).len
+{
+  let n = slots.len
+  for i in 0..args.len
+      invariant slots.len == n {
+    match args[i] {
+      GVal(ALocal(v)) | GOwn(ALocal(v)) => {
+        let vi = lid_ix(v)
+        if vi < n and
+          vi < use_cnt.len and
+            use_cnt[vi] == 1 and
+              (slots[vi].flags & (INL_VIEW_MASK | INL_DEF_LOOP)) == (INL_VIEW_ONE | INL_DEF_LOOP) {
+          slots[vi].flags = slots[vi].flags & (INL_VIEW_MASK ^ 255u8)
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+fn record_view_from_src(caller: AnfFn, mut slots: Vec<InlSlot>, dst: LocalId, src: LocalId) {
+  let di = lid_ix(dst)
+  let si = lid_ix(src)
+  if di < slots.len and di < caller.locals.len and ty_is_slice(caller.locals[di].ty) {
+    let base = slots[di].flags & (INL_VIEW_MASK ^ 255u8)
+    let svk: u8 = if si < slots.len { slots[si].flags & INL_VIEW_MASK } else { 0u8 }
+    if svk == INL_VIEW_ANY {
+      slots[di].flags = base | INL_VIEW_ANY
+    } else if svk == INL_VIEW_ONE and si < slots.len {
+      slots[di].view_of = slots[si].view_of
+      slots[di].flags = base | INL_VIEW_ONE
+    } else {
+      slots[di].view_of = src.raw
+      slots[di].flags = base | INL_VIEW_ONE
+    }
+  }
+}
+
+fn caller_locals_cap(ci: PLeafInfo, init_locals: usize, in_loop: bool, large_prog: bool) -> usize
+  ensures bound: result <= PASS_INL_MAX_CALLER_LOCALS
+{
+  if ci.has_loop == 0 and ci.branches == 0 and init_locals <= 256 {
+    PASS_INL_MAX_CALLER_LOCALS
+  } else if in_loop and not large_prog and init_locals <= 256 {
+    1024
+  } else {
+    512
+  }
+}
+
+fn atom_is_rodata_slice(caller: AnfFn, a: Atom, slots: Slice<InlSlot>) -> bool {
+  match a {
+    AConst(_, t) => ty_is_slice(t)
+    ALocal(l) => {
+      let li = lid_ix(l)
+      li < caller.locals.len and
+        li < slots.len and
+          ty_is_slice(caller.locals[li].ty) and
+            (slots[li].flags & INL_IS_CONST) != 0u8 and (slots[li].flags & INL_VIEW_MASK) == 0u8
+    }
+  }
+}
+
+fn has_rodata_slice_arg(caller: AnfFn, args: Slice<Arg>, slots: Slice<InlSlot>) -> bool {
+  args.any(arg => {
+    match arg {
+      GVal(a) | GOwn(a) => atom_is_rodata_slice(caller, a, slots)
+      GMut(_) => false
+    }
+  })
+}
+
+// Promote `has_loop == 1` leaves at `loop_depth == 0` only when a `.rodata` slice argument
+// enables constant-copy folding; dynamic looping kernels stay out-of-line for LinIR
+// `07d_bounds_ipa_pre`, VPlan SIMD, `14_inline`, and X-Ray attribution.
+fn effective_loop_depth(
+  caller_fi: usize,
+  bundle: PInlBundle,
+  ci: PLeafInfo,
+  loop_depth: usize,
+  rodata_slice_arg: bool,
+) -> usize {
+  let caller_in_loop =
+    caller_fi < bundle.called_in_loop.len and bundle.called_in_loop[caller_fi] != 0
+  if loop_depth > 0 {
+    loop_depth
+  } else if caller_in_loop and
+    ci.nested_loop == 0 and
+      (ci.has_loop == 0 and (ci.branches == 0 or ci.branches <= 4 and ci.nodes <= 64) or
+        rodata_slice_arg and
+          ci.has_loop == 1 and ci.loop_cnt <= 1 and ci.branches <= 2 and ci.nodes <= 128) {
+    1
+  } else {
+    0
+  }
+}
+
+fn caller_growth_ok(ci: PLeafInfo, ncalls: u32, added_nodes: usize, tiny_only: bool) -> bool {
+  if tiny_only {
+    return added_nodes <= PASS_INL_MAX_TINY_GROWTH
+  }
+  if ci.nodes <= 32 and ci.has_loop == 0 {
+    return true
+  }
+  if ncalls == 1 {
+    return added_nodes <= PASS_INL_MAX_SINGLE_GROWTH
+  }
+  if ci.has_loop == 0 and ci.branches == 0 {
+    return added_nodes <= PASS_INL_MAX_STRAIGHT_GROWTH
+  }
+  added_nodes <= PASS_INL_MAX_MULTI_GROWTH and ci.nodes <= PASS_INL_MAX_MULTI_GROWTH - added_nodes
+}
+
+fn should_inline_call(
+  caller: AnfFn,
+  ctx: InlCtx,
+  bundle: PInlBundle,
+  env: InlEnv,
+  g: usize,
+  args: Slice<Arg>,
+  loop_depth: usize,
+  rodata_slice_arg: bool,
+) -> bool {
+  if ctx.budget == 0 or
+    g == ctx.caller_fi or
+      g >= bundle.info.len or g >= bundle.leaves.len or bundle.info[g].eligible == 0 {
+    return false
+  }
+  let ci = bundle.info[g]
+  let ncalls: u32 = if g < bundle.call_cnt.len { bundle.call_cnt[g] } else { 99 }
+  if not caller_growth_ok(ci, ncalls, ctx.added_nodes, ctx.tiny_only) {
+    return false
+  }
+  let caller_calls: u32 = if ctx.caller_fi < bundle.call_cnt.len {
+    bundle.call_cnt[ctx.caller_fi]
+  } else {
+    0
+  }
+  let caller_in_loop =
+    ctx.caller_fi < bundle.called_in_loop.len and bundle.called_in_loop[ctx.caller_fi] != 0
+  let large_prog = bundle.nf > PASS_INL_HOT_LARGE_NF
+  let eff_depth = effective_loop_depth(ctx.caller_fi, bundle, ci, loop_depth, rodata_slice_arg)
+  let rec_loop_ok = not ctx.caller_is_rec or ci.has_loop == 0
+  let loop_dup_ok = rec_loop_ok and
+    (ci.has_loop == 0 or
+      eff_depth > 0 and (ncalls == 1 or not large_prog and caller_calls <= 4) or
+        caller_calls <= 1 and not caller_in_loop)
+  let small_caller = not ctx.caller_is_rec and env.slots.len <= 128
+  let caller_cap = caller_locals_cap(ci, env.slots.len, eff_depth > 0, large_prog)
+  let size_ok = if ctx.tiny_only {
+    ci.nested_loop == 0 and
+      ci.has_loop == 0 and
+        ci.branches <= 4 and
+          ci.nodes <= 96 and
+            ci.n_locals <= PASS_INL_MAX_LEAF_LOCALS and
+              caller.locals.len <= PASS_INL_MAX_LEAF_LOCALS - ci.n_locals
+  } else {
+    loop_dup_ok and
+      cost_allows(
+        ci,
+        ncalls,
+        eff_depth,
+        count_const_args(args, env.slots),
+        large_prog,
+        small_caller,
+      ) and ci.n_locals <= caller_cap and caller.locals.len <= caller_cap - ci.n_locals
+  }
+  size_ok and args_ok(caller, bundle.leaves[g], args, env)
+}
+
+fn rvalue_is_const(rv: Rvalue, slots: Slice<InlSlot>) -> bool {
+  match rv {
+    RUse(a) => atom_is_const(a, slots)
+    RCtor(_, _, _) => true
+    RTuple(xs) | RStruct(_, xs) => xs.all(a => atom_is_const(a, slots))
+    RPrim(nm, xs) => {
+      nm.eq("lit_bytes".as_bytes()) and
+        xs.all(arg => if let GVal(a) = arg { atom_is_const(a, slots) } else { false })
+    }
+    _ => false
+  }
+}
+
+fn rvalue_is_rodata_slice(rv: Rvalue, slots: Slice<InlSlot>) -> bool {
+  match rv {
+    RUse(AConst(_, _)) | RStatic(_) => true
+    RUse(ALocal(src)) => {
+      let si = lid_ix(src)
+      si < slots.len and
+        (slots[si].flags & INL_IS_CONST) != 0u8 and (slots[si].flags & INL_VIEW_MASK) == 0u8
+    }
+    RPrim(nm, xs) => {
+      nm.eq("lit_bytes".as_bytes()) and
+        xs.all(arg => if let GVal(a) = arg { atom_is_const(a, slots) } else { false })
+    }
+    _ => false
+  }
+}
+
+fn update_env_for_let(caller: AnfFn, l: LocalId, is_val: bool, rv: Rvalue, mut env: InlEnv) {
+  let li = lid_ix(l)
+  let is_c = is_val and rvalue_is_const(rv, env.slots)
+  let is_ro_sl = is_val and rvalue_is_rodata_slice(rv, env.slots)
+  match rv {
+    RPrim(_, xs) | RCall(_, xs) | RExt(_, xs) => kill_args_len_of(&env.slots, xs)
+    _ => ()
+  }
+  env.kill_local(caller, l, is_val)
+  if is_c and li < env.slots.len {
+    env.slots[li].flags = env.slots[li].flags | INL_IS_CONST
+  }
+  if is_ro_sl and li < env.slots.len {
+    env.slots[li].flags = env.slots[li].flags & (INL_VIEW_MASK ^ 255u8)
+    return
+  }
+  match rv {
+    RPrim(nm, xs) => {
+      if nm.eq("len".as_bytes()) and xs.len == 1 and li < env.slots.len {
+        if let GVal(ALocal(v)) = xs[0] {
+          if v != l {
+            env.slots[li].len_of = v.raw
+            env.slots[li].flags = env.slots[li].flags | INL_HAS_LEN
+          }
+        }
+      }
+    }
+    RRead(pl) | RMove(pl) => {
+      let is_view = pl.projs.len == 0 or pl.projs.len == 1 and pl.projs[0] is PjRange(_, _)
+      if pl.root != l and is_view {
+        record_view_from_src(caller, &env.slots, l, pl.root)
+      }
+    }
+    RUse(ALocal(src)) => {
+      if src != l {
+        record_view_from_src(caller, &env.slots, l, src)
+      }
+    }
+    _ => ()
+  }
+}
+
+fn kill_arm_binds(caller: AnfFn, binds: Slice<LocalId>, mut env: InlEnv) {
+  for bind in binds { env.kill_local(caller, bind, false) }
+}
+
+fn kill_whole_place(caller: AnfFn, pl: Place, mut env: InlEnv) {
+  if pl.projs.len == 0 {
+    kill_len_of(&env.slots, pl.root)
+    kill_view_of(caller, &env.slots, pl.root)
+  }
+}
+
+fn can_splice_cap(
+  caller: AnfFn,
+  ci: PLeafInfo,
+  init_locals: usize,
+  tiny_only: bool,
+  in_loop: bool,
+  large_prog: bool,
+) -> bool {
+  let cap = if tiny_only {
+    PASS_INL_MAX_LEAF_LOCALS
+  } else {
+    caller_locals_cap(ci, init_locals, in_loop, large_prog)
+  }
+  ci.n_locals <= cap and caller.locals.len <= cap - ci.n_locals
+}
+
+fn can_finalize_splice(
+  caller: AnfFn,
+  bundle: PInlBundle,
+  init_locals: usize,
+  ctx: InlCtx,
+  loop_depth: usize,
+  rodata_slice_arg: bool,
+  do_inl: bool,
+  g: usize,
+) -> bool
+  ensures ok: result ==> ctx.budget > 0 and g < bundle.info.len and g < bundle.leaves.len
+{
+  if not do_inl or ctx.budget == 0 or g >= bundle.info.len or g >= bundle.leaves.len {
+    return false
+  }
+  let ci = bundle.info[g]
+  let ncalls: u32 = if g < bundle.call_cnt.len { bundle.call_cnt[g] } else { 99 }
+  caller_growth_ok(ci, ncalls, ctx.added_nodes, ctx.tiny_only) and
+    can_splice_cap(
+      caller,
+      ci,
+      init_locals,
+      ctx.tiny_only,
+      effective_loop_depth(ctx.caller_fi, bundle, ci, loop_depth, rodata_slice_arg) > 0,
+      bundle.nf > PASS_INL_HOT_LARGE_NF,
+    )
+}
+
+fn finalize_call_expr(
+  mut caller: AnfFn,
+  bundle: PInlBundle,
+  init_locals: usize,
+  mut ctx: InlCtx,
+  loop_depth: usize,
+  rodata_slice_arg: bool,
+  do_inl: bool,
+  dst_l: LocalId,
+  g: usize,
+  own args: Vec<Arg>,
+  pos: Pos?,
+  own b2: AnfExpr,
+) -> AnfExpr ! Alloc {
+  if can_finalize_splice(
+    caller,
+    bundle,
+    init_locals,
+    ctx,
+    loop_depth,
+    rodata_slice_arg,
+    do_inl,
+    g,
+  ) {
+    ctx.budget = ctx.budget - 1
+    ctx.added_nodes = ctx.added_nodes +% bundle.info[g].nodes
+    return splice_call(
+      &caller.locals,
+      &ctx.next_lb,
+      bundle.leaves[g],
+      bundle.info[g],
+      dst_l,
+      args,
+      pos,
+      b2,
+    )
+  }
+  AeCall(dst_l, g, args, pos, b2)
+}
+
+fn finalize_let_rcall(
+  mut caller: AnfFn,
+  bundle: PInlBundle,
+  init_locals: usize,
+  mut ctx: InlCtx,
+  loop_depth: usize,
+  rodata_slice_arg: bool,
+  do_inl: bool,
+  l: LocalId,
+  is_val: bool,
+  g: usize,
+  own args: Vec<Arg>,
+  pos: Pos?,
+  own b2: AnfExpr,
+) -> AnfExpr ! Alloc {
+  if can_finalize_splice(
+    caller,
+    bundle,
+    init_locals,
+    ctx,
+    loop_depth,
+    rodata_slice_arg,
+    do_inl,
+    g,
+  ) {
+    ctx.budget = ctx.budget - 1
+    ctx.added_nodes = ctx.added_nodes +% bundle.info[g].nodes
+    if is_val {
+      return splice_call(
+        &caller.locals,
+        &ctx.next_lb,
+        bundle.leaves[g],
+        bundle.info[g],
+        l,
+        args,
+        pos,
+        b2,
+      )
+    }
+    let dst_t = lid(caller.locals.len as% u32)
+    let li = lid_ix(l)
+    let lty = if li < caller.locals.len { caller.locals[li].ty.clone() } else { TUnit }
+    caller.locals.push({ name: b"inl_r".to_vec(), ty: lty, borrowed: false, lent: None })
+    let cont = AeLet(l, AkCell, RUse(ALocal(dst_t)), pos, b2)
+    return splice_call(
+      &caller.locals,
+      &ctx.next_lb,
+      bundle.leaves[g],
+      bundle.info[g],
+      dst_t,
+      args,
+      pos,
+      cont,
+    )
+  }
+  AeLet(l, if is_val { AkVal } else { AkCell }, RCall(g, args), pos, b2)
+}
+
+fn prepare_call_site(
+  caller: AnfFn,
+  ctx: InlCtx,
+  bundle: PInlBundle,
+  mut env: InlEnv,
+  dst_l: LocalId,
+  g: usize,
+  args: Slice<Arg>,
+  loop_depth: usize,
+) -> (bool, bool) {
+  let ro_sl = has_rodata_slice_arg(caller, args, env.slots)
+  let do_inl = should_inline_call(caller, ctx, bundle, env, g, args, loop_depth, ro_sl)
+  kill_args_len_of(&env.slots, args)
+  env.kill_local(caller, dst_l, false)
+  release_dead_arg_views(args, ctx.use_cnt, &env.slots)
+  (do_inl, ro_sl)
+}
+
+fn prepare_join_env(caller: AnfFn, env: InlEnv, ps: Slice<AnfBind>, b: AnfExpr) -> InlEnv ! Alloc {
+  var j_env = env.for_join(false)
+  for elem in ps {
+    let pl = lid(elem.local_id)
+    kill_view_of(caller, &j_env.slots, pl)
+    let pix = lid_ix(pl)
+    if pix < j_env.slots.len {
+      j_env.slots[pix].flags = j_env.slots[pix].flags & (INL_DEF_LOOP ^ 255u8)
+    }
+  }
+  invalidate_mut_slices(caller, b, &j_env.slots)
+  j_env
+}
+
+fn inline_expr_own(
+  mut caller: AnfFn,
+  bundle: PInlBundle,
+  mut env: InlEnv,
+  mut ctx: InlCtx,
+  loop_depth: usize,
+  own e: AnfExpr,
+) -> AnfExpr ! Alloc
+  decreases e.size
+{
+  match e {
+    AeCall(dst_l, g, args, pos, b) => {
+      let (do_inl, ro_sl) = prepare_call_site(caller, ctx, bundle, &env, dst_l, g, args, loop_depth)
+      let b2 = inline_expr_own(&caller, bundle, &env, &ctx, loop_depth, b)
+      finalize_call_expr(
+        &caller,
+        bundle,
+        env.slots.len,
+        &ctx,
+        loop_depth,
+        ro_sl,
+        do_inl,
+        dst_l,
+        g,
+        args,
+        pos,
+        b2,
+      )
+    }
+    AeLet(l, k, rv, pos, b) => {
+      if let RCall(g, args) = rv {
+        let (do_inl, ro_sl) = prepare_call_site(caller, ctx, bundle, &env, l, g, args, loop_depth)
+        let b2 = inline_expr_own(&caller, bundle, &env, &ctx, loop_depth, b)
+        return finalize_let_rcall(
+          &caller,
+          bundle,
+          env.slots.len,
+          &ctx,
+          loop_depth,
+          ro_sl,
+          do_inl,
+          l,
+          k is AkVal,
+          g,
+          args,
+          pos,
+          b2,
+        )
+      }
+      update_env_for_let(caller, l, k is AkVal, rv, &env)
+      AeLet(l, k, rv, pos, inline_expr_own(&caller, bundle, &env, &ctx, loop_depth, b))
+    }
+    AeAssign(r, a, pos, b) => {
+      env.kill_local(caller, r, false)
+      if let ALocal(src) = a {
+        if src != r {
+          record_view_from_src(caller, &env.slots, r, src)
+        }
+      }
+      AeAssign(r, a, pos, inline_expr_own(&caller, bundle, &env, &ctx, loop_depth, b))
+    }
+    AeSet(pl, a, pos, b) => {
+      kill_whole_place(caller, pl, &env)
+      AeSet(pl, a, pos, inline_expr_own(&caller, bundle, &env, &ctx, loop_depth, b))
+    }
+    AeDrop(pl, b) => {
+      kill_whole_place(caller, pl, &env)
+      AeDrop(pl, inline_expr_own(&caller, bundle, &env, &ctx, loop_depth, b))
+    }
+    AeTook(r, pos, b) => AeTook(r, pos, inline_expr_own(&caller, bundle, &env, &ctx, loop_depth, b))
+    AeFixup(id, b) => AeFixup(id, inline_expr_own(&caller, bundle, &env, &ctx, loop_depth, b))
+    AeIf(c, pos, thn, els) => {
+      var t_env = env.clone()
+      let t2 = inline_expr_own(&caller, bundle, &t_env, &ctx, loop_depth, thn)
+      let e2 = inline_expr_own(&caller, bundle, &env, &ctx, loop_depth, els)
+      AeIf(c, pos, t2, e2)
+    }
+    AeMatch(c, pos, arms, dflt) => {
+      var arm_env = env.clone()
+      var src = arms
+      var a2: Vec<AnfArm> = Vec.with_capacity(src.len)
+      var k: usize = 0
+      while k < src.len
+          invariant k <= src.len
+          invariant src.len == arms.len
+          invariant forall (j: usize) => k <= j and j < src.len ==> src[j] == arms[j]
+          decreases src.len - k {
+        let arm = replace(&src[k], { anf_ctor: 0, anf_binds: Vec.new(), anf_body: AeUnreach })
+        arm_env.reset_from(env)
+        kill_arm_binds(caller, arm.anf_binds, &arm_env)
+        let nb = inline_expr_own(&caller, bundle, &arm_env, &ctx, loop_depth, arm.anf_body)
+        a2.push({ anf_ctor: arm.anf_ctor, anf_binds: arm.anf_binds, anf_body: nb })
+        k = k + 1
+      }
+      let d2 = if let Some(ds) = dflt {
+        arm_env.reset_from(env)
+        Some(inline_expr_own(&caller, bundle, &arm_env, &ctx, loop_depth, ds))
+      } else {
+        None
+      }
+      AeMatch(c, pos, a2, d2)
+    }
+    AeJoin(kind, ps, pos, jb, b) => {
+      var j_env = prepare_join_env(caller, env, ps, b)
+      let jb2 = inline_expr_own(&caller, bundle, &j_env, &ctx, loop_depth, jb)
+      let b2 = inline_expr_own(&caller, bundle, &env, &ctx, loop_depth, b)
+      AeJoin(kind, ps, pos, jb2, b2)
+    }
+    AeRec(lb, ps, inits, pos, b) => {
+      var r_env = env.for_join(true)
+      kill_bind_views(caller, ps, &r_env.slots)
+      invalidate_mut_slices(caller, b, &r_env.slots)
+      AeRec(lb, ps, inits, pos, inline_expr_own(&caller, bundle, &r_env, &ctx, loop_depth +% 1, b))
+    }
+    other => other
+  }
+}
+
+fn expr_has_candidate_call(e: AnfExpr, bundle: PInlBundle, caller_fi: usize) -> bool {
+  match e {
+    AeCall(_, g, _, _, b) => {
+      g != caller_fi and
+        g < bundle.info.len and g < bundle.leaves.len and bundle.info[g].eligible != 0 or
+        expr_has_candidate_call(b, bundle, caller_fi)
+    }
+    AeLet(_, _, RCall(g, _), _, b) => {
+      g != caller_fi and
+        g < bundle.info.len and g < bundle.leaves.len and bundle.info[g].eligible != 0 or
+        expr_has_candidate_call(b, bundle, caller_fi)
+    }
+    AeLet(_, _, _, _, b) => expr_has_candidate_call(b, bundle, caller_fi)
+    AeAssign(_, _, _, b) => expr_has_candidate_call(b, bundle, caller_fi)
+    AeSet(_, _, _, b) => expr_has_candidate_call(b, bundle, caller_fi)
+    AeDrop(_, b) => expr_has_candidate_call(b, bundle, caller_fi)
+    AeTook(_, _, b) => expr_has_candidate_call(b, bundle, caller_fi)
+    AeFixup(_, b) => expr_has_candidate_call(b, bundle, caller_fi)
+    AeRec(_, _, _, _, b) => expr_has_candidate_call(b, bundle, caller_fi)
+    AeIf(_, _, thn, els) => {
+      expr_has_candidate_call(thn, bundle, caller_fi) or
+        expr_has_candidate_call(els, bundle, caller_fi)
+    }
+    AeJoin(_, _, _, thn, els) => {
+      expr_has_candidate_call(thn, bundle, caller_fi) or
+        expr_has_candidate_call(els, bundle, caller_fi)
+    }
+    AeMatch(_, _, arms, dflt) => {
+      for k in 0..arms.len {
+        if expr_has_candidate_call(arms[k].anf_body, bundle, caller_fi) {
+          return true
+        }
+      }
+      match dflt {
+        Some(ds) => expr_has_candidate_call(ds, bundle, caller_fi)
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+// GPU kernels with `simt_*` ops rely on unoptimized LinIR dumps and SIMT-aware backend inlining.
+fn expr_has_simt_ext(e: AnfExpr) -> bool {
+  match e {
+    AeLet(_, _, RExt(nm, _), _, b) => nm.starts_with("simt_".as_bytes()) or expr_has_simt_ext(b)
+    AeLet(_, _, _, _, b) | AeCall(_, _, _, _, b) | AeAssign(_, _, _, b) | AeSet(_, _, _, b) |
+    AeDrop(_, b) | AeTook(_, _, b) | AeFixup(_, b) | AeRec(_, _, _, _, b) => expr_has_simt_ext(b)
+    AeIf(_, _, thn, els) | AeJoin(_, _, _, thn, els) => {
+      expr_has_simt_ext(thn) or expr_has_simt_ext(els)
+    }
+    AeMatch(_, _, arms, dflt) => {
+      for k in 0..arms.len {
+        if expr_has_simt_ext(arms[k].anf_body) {
+          return true
+        }
+      }
+      match dflt {
+        Some(ds) => expr_has_simt_ext(ds)
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+/// Inline tiny leaves into a round-2 leaf candidate; returns `true` if any call was inlined.
+pub fn p_anf_inline_cand(mut f: AnfFn, fi: usize, bundle: PInlBundle) -> bool ! Alloc {
+  run_inline_on_fn(&f, fi, bundle, true, 16)
+}
+
+fn expr_calls_fn(e: AnfExpr, target: usize) -> bool {
+  match e {
+    AeCall(_, g, _, _, b) => g == target or expr_calls_fn(b, target)
+    AeLet(_, _, RCall(g, _), _, b) => g == target or expr_calls_fn(b, target)
+    AeLet(_, _, _, _, b) | AeAssign(_, _, _, b) | AeSet(_, _, _, b) | AeDrop(_, b) |
+    AeTook(_, _, b) | AeFixup(_, b) | AeRec(_, _, _, _, b) => expr_calls_fn(b, target)
+    AeIf(_, _, thn, els) | AeJoin(_, _, _, thn, els) => {
+      expr_calls_fn(thn, target) or expr_calls_fn(els, target)
+    }
+    AeMatch(_, _, arms, dflt) => {
+      for k in 0..arms.len {
+        if expr_calls_fn(arms[k].anf_body, target) {
+          return true
+        }
+      }
+      match dflt {
+        Some(ds) => expr_calls_fn(ds, target)
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+fn run_inline_on_fn(
+  mut f: AnfFn,
+  fi: usize,
+  bundle: PInlBundle,
+  tiny_only: bool,
+  init_budget: usize,
+) -> bool ! Alloc {
+  if not expr_has_candidate_call(f.body, bundle, fi) or expr_has_simt_ext(f.body) {
+    return false
+  }
+  let nl = f.locals.len
+  var env = InlEnv.with_locals(nl)
+  var use_cnt: Vec<u8> = Vec.filled(nl, 0)
+  count_uses_expr(f.body, &use_cnt)
+  let next_lb: u32 = p_max_label_anf(f.body) +% 1
+  let caller_is_rec = expr_calls_fn(f.body, fi)
+  var ctx: InlCtx = {
+    caller_fi: fi,
+    caller_is_rec,
+    tiny_only,
+    use_cnt,
+    next_lb,
+    budget: init_budget,
+    added_nodes: 0,
+  }
+  var b0: AnfExpr = AeUnreach
+  swap(&f.body, &b0)
+  f.body = inline_expr_own(&f, bundle, &env, &ctx, 0, b0)
+  ctx.budget < init_budget
+}
+
+/// Inline eligible leaf helpers from `bundle` into function `f` (index `fi`).
+pub fn p_anf_inline_fn(mut f: AnfFn, fi: usize, bundle: PInlBundle) ! Alloc {
+  if bundle.active == 0 or is_special_fn(f.name) or f.locals.len >= PASS_INL_MAX_CALLER_LOCALS {
+    return
+  }
+  let init_budget: usize = if f.locals.len <= 256 { PASS_INL_MAX_PER_CALLER } else { 12 }
+  let _ = run_inline_on_fn(&f, fi, bundle, false, init_budget)
+}
+
+test "name matching and special function filters" {
+  assert_eq(name_matches_lit("foo_clock_ns".as_bytes(), b"clock_ns"), true)
+  assert_eq(name_matches_lit("std.sync.thread_spawn_2".as_bytes(), b"thread_spawn"), true)
+  assert_eq(name_matches_lit("myclock_ns".as_bytes(), b"clock_ns"), false)
+  assert_eq(is_special_trap("__extern_c__:puts".as_bytes()), true)
+  assert_eq(is_special_trap("verified_stub".as_bytes()), true)
+  assert_eq(is_special_trap("bounds".as_bytes()), false)
+  assert_eq(is_special_fn("rt.alloc".as_bytes()), true)
+  assert_eq(is_special_fn("__glin_root_0".as_bytes()), true)
+  assert_eq(is_special_fn("root_1".as_bytes()), true)
+  assert_eq(is_special_fn("root_helper".as_bytes()), false)
+  assert_eq(is_special_fn("helper_add".as_bytes()), false)
+}
+
+test "cost model and caller local cap boundaries" {
+  let tiny = PLeafInfo { eligible: 1, nodes: 12, n_locals: 4, .. }
+  assert_eq(cost_allows(tiny, 1, 1, 0, false, true), true)
+  assert_eq(cost_allows(tiny, 1, 0, 0, false, true), true)
+  assert_eq(cost_allows(tiny, 2, 0, 0, false, true), false)
+  let med = PLeafInfo { eligible: 1, nodes: 60, n_locals: 4, .. }
+  assert_eq(cost_allows(med, 1, 0, 0, false, true), false)
+  assert_eq(cost_allows(med, 1, 1, 0, false, true), true)
+  let blocked = PLeafInfo { eligible: 0, nodes: 12, n_locals: 4, .. }
+  assert_eq(cost_allows(blocked, 1, 0, 0, false, true), false)
+  let ext_tagged = PLeafInfo { eligible: 1, nodes: 12, n_locals: 4, nested_loop: 2, .. }
+  assert_eq(cost_allows(ext_tagged, 1, 1, 2, false, true), false)
+  let compact_multi = PLeafInfo {
+    eligible: 1,
+    nodes: 32,
+    n_locals: 8,
+    has_loop: 1,
+    slice_params: 3,
+    loop_cnt: 2,
+    branches: 6,
+    ..
+  }
+  assert_eq(cost_allows(compact_multi, 1, 0, 0, false, true), true)
+  assert_eq(cost_allows(compact_multi, 2, 1, 0, false, true), true)
+  assert_eq(cost_allows(tiny, 20, 1, 0, false, true), false)
+  assert_eq(caller_locals_cap(tiny, 64, false, false), PASS_INL_MAX_CALLER_LOCALS)
+  assert_eq(caller_locals_cap(tiny, 300, false, false), 512)
+  assert_eq(caller_locals_cap(tiny, 300, true, false), 512)
+  assert_eq(caller_locals_cap(tiny, 200, true, false), PASS_INL_MAX_CALLER_LOCALS)
+  assert_eq(caller_locals_cap(tiny, 300, true, true), 512)
+  let looping = PLeafInfo { eligible: 1, nodes: 40, n_locals: 8, has_loop: 1, loop_cnt: 1, .. }
+  assert_eq(cost_allows(looping, 2, 1, 0, false, true), true)
+  assert_eq(caller_locals_cap(looping, 64, false, false), 512)
+  assert_eq(caller_locals_cap(looping, 64, true, false), 1024)
+  assert_eq(caller_locals_cap(looping, 300, true, false), 512)
+  let spec_branchy = PLeafInfo { eligible: 1, nodes: 100, n_locals: 16, branches: 9, .. }
+  assert_eq(cost_allows(spec_branchy, 4, 1, 0, false, true), false)
+  assert_eq(cost_allows(spec_branchy, 4, 1, 1, false, true), true)
+  assert_eq(cost_allows(spec_branchy, 4, 0, 3, false, true), false)
+  let nested = PLeafInfo {
+    eligible: 1,
+    nodes: 180,
+    n_locals: 32,
+    has_loop: 1,
+    nested_loop: 1,
+    slice_params: 2,
+    loop_cnt: 3,
+    branches: 2,
+    ..
+  }
+  assert_eq(cost_allows(nested, 1, 1, 0, false, true), true)
+  assert_eq(cost_allows(nested, 1, 1, 0, false, false), false)
+  assert_eq(cost_allows(nested, 1, 1, 0, true, true), false)
+  assert_eq(cost_allows(nested, 2, 1, 0, false, true), false)
+  assert_eq(cost_allows(nested, 1, 0, 0, false, true), false)
+}
+
+test "single-caller compact leaf inlines outside loops while noinline stays out-of-line" {
+  let leaf_ok = mk_u64_fn(0, "single_ok", AeVal(ALocal(lid(0)), None))
+  let leaf_no = mk_u64_fn(1, "single_noinline", AeVal(ALocal(lid(0)), None))
+  let ci_ok = p_anf_classify_leaf(leaf_ok, false, false)
+  let ci_no = p_anf_classify_leaf(leaf_no, false, true)
+  var info: Vec<PLeafInfo> = Vec.new()
+  info.push(ci_ok)
+  info.push(ci_no)
+  var leaves: Vec<AnfFn> = Vec.new()
+  leaves.push(leaf_ok)
+  leaves.push(leaf_no)
+  let bundle: PInlBundle =
+    { active: 1, nf: 3, call_cnt: Vec.filled(3, 1), called_in_loop: Vec.filled(3, 0), info, leaves }
+  var args0: Vec<Arg> = Vec.new()
+  args0.push(GVal(ALocal(lid(0))))
+  var args1: Vec<Arg> = Vec.new()
+  args1.push(GVal(ALocal(lid(1))))
+  let body = AeCall(
+    lid(1),
+    0,
+    args0,
+    None,
+    AeCall(lid(2), 1, args1, None, AeVal(ALocal(lid(2)), None)),
+  )
+  var caller = mk_u64_fn(2, "top_caller", body)
+  caller.locals.push({ name: b"r0".to_vec(), ty: TInt(3), borrowed: false, lent: None })
+  caller.locals.push({ name: b"r1".to_vec(), ty: TInt(3), borrowed: false, lent: None })
+  p_anf_inline_fn(&caller, 2, bundle)
+  assert_eq(caller.body is AeLet(_, _, _, _, AeLet(_, _, _, _, AeCall(_, 1, _, _, _))), true)
+}
+
+test "synthetic root wrappers and simt kernels preserve single-caller leaf calls" {
+  let leaf = mk_u64_fn(0, "exported_leaf", AeVal(ALocal(lid(0)), None))
+  let ci = p_anf_classify_leaf(leaf, false, false)
+  var info: Vec<PLeafInfo> = Vec.new()
+  info.push(ci)
+  var leaves: Vec<AnfFn> = Vec.new()
+  leaves.push(leaf)
+  let bundle: PInlBundle =
+    { active: 1, nf: 2, call_cnt: Vec.filled(2, 1), called_in_loop: Vec.filled(2, 0), info, leaves }
+  var args0: Vec<Arg> = Vec.new()
+  args0.push(GVal(ALocal(lid(0))))
+  var root_caller = mk_u64_fn(
+    1,
+    "__glin_root_0",
+    AeCall(lid(1), 0, args0.clone(), None, AeVal(ALocal(lid(1)), None)),
+  )
+  root_caller.locals.push({ name: b"r".to_vec(), ty: TInt(3), borrowed: false, lent: None })
+  p_anf_inline_fn(&root_caller, 1, bundle)
+  assert_eq(root_caller.body is AeCall(_, 0, _, _, _), true)
+  let simt_body = AeLet(
+    lid(2),
+    AkVal,
+    RExt(b"simt_syncthreads".to_vec(), Vec.new()),
+    None,
+    AeCall(lid(1), 0, args0, None, AeVal(ALocal(lid(1)), None)),
+  )
+  var gpu_caller = mk_u64_fn(1, "block_sumsq", simt_body)
+  gpu_caller.locals.push({ name: b"r".to_vec(), ty: TInt(3), borrowed: false, lent: None })
+  gpu_caller.locals.push({ name: b"s".to_vec(), ty: TUnit, borrowed: false, lent: None })
+  p_anf_inline_fn(&gpu_caller, 1, bundle)
+  assert_eq(gpu_caller.body is AeLet(_, _, RExt(_, _), _, AeCall(_, 0, _, _, _)), true)
+}
+
+fn mk_u64_fn(g: usize, nm: str, own body: AnfExpr) -> AnfFn ! Alloc {
+  var locals: Vec<LocalDecl> = Vec.new()
+  locals.push({ name: b"x".to_vec(), ty: TInt(3), borrowed: false, lent: None })
+  var params: Vec<Param> = Vec.new()
+  params.push({ l: lid(0), mode: 0 })
+  {
+    g,
+    name: Vec.from_slice(nm.as_bytes()),
+    display: Vec.from_slice(nm.as_bytes()),
+    params,
+    ret: TInt(3),
+    locals,
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body,
+  }
+}
+
+test "leaf classification and loop-enclosed call inlining" {
+  let leaf = mk_u64_fn(0, "id_u64", AeVal(ALocal(lid(0)), None))
+  let ci = p_anf_classify_leaf(leaf, false, false)
+  assert_eq(ci.eligible, 1)
+  assert_eq(ci.has_loop, 0)
+  var info: Vec<PLeafInfo> = Vec.new()
+  info.push(ci)
+  var leaves: Vec<AnfFn> = Vec.new()
+  leaves.push(leaf)
+  let bundle: PInlBundle =
+    { active: 1, nf: 2, call_cnt: Vec.filled(2, 1), called_in_loop: Vec.filled(2, 1), info, leaves }
+  var call_args: Vec<Arg> = Vec.new()
+  call_args.push(GVal(ALocal(lid(0))))
+  var caller = mk_u64_fn(
+    1,
+    "caller",
+    AeRec(
+      1,
+      Vec.new(),
+      Vec.new(),
+      None,
+      AeCall(lid(1), 0, call_args, None, AeVal(ALocal(lid(1)), None)),
+    ),
+  )
+  caller.locals.push({ name: b"r".to_vec(), ty: TInt(3), borrowed: false, lent: None })
+  p_anf_inline_fn(&caller, 1, bundle)
+  assert_eq(caller.body is AeRec(_, _, _, _, AeLet(_, _, _, _, _)), true)
+}
+
+test "noinline blocks intra-SCC leaf inlining while unmarked leaves inline" {
+  let leaf_ok = mk_u64_fn(0, "small_ok", AeVal(ALocal(lid(0)), None))
+  let leaf_no = mk_u64_fn(1, "small_noinline", AeVal(ALocal(lid(0)), None))
+  let ci_ok = p_anf_classify_leaf(leaf_ok, false, false)
+  let ci_no = p_anf_classify_leaf(leaf_no, false, true)
+  assert_eq(ci_ok.eligible, 1)
+  assert_eq(ci_no.eligible, 0)
+  var info: Vec<PLeafInfo> = Vec.new()
+  info.push(ci_ok)
+  info.push(ci_no)
+  var leaves: Vec<AnfFn> = Vec.new()
+  leaves.push(leaf_ok)
+  leaves.push(leaf_no)
+  let bundle: PInlBundle =
+    { active: 1, nf: 3, call_cnt: Vec.filled(3, 1), called_in_loop: Vec.filled(3, 1), info, leaves }
+  var args0: Vec<Arg> = Vec.new()
+  args0.push(GVal(ALocal(lid(0))))
+  var args1: Vec<Arg> = Vec.new()
+  args1.push(GVal(ALocal(lid(1))))
+  let loop_body =
+    AeCall(lid(1), 0, args0, None, AeCall(lid(2), 1, args1, None, AeVal(ALocal(lid(2)), None)))
+  var caller = mk_u64_fn(2, "caller", AeRec(1, Vec.new(), Vec.new(), None, loop_body))
+  caller.locals.push({ name: b"r0".to_vec(), ty: TInt(3), borrowed: false, lent: None })
+  caller.locals.push({ name: b"r1".to_vec(), ty: TInt(3), borrowed: false, lent: None })
+  p_anf_inline_fn(&caller, 2, bundle)
+  assert_eq(
+    caller.body is AeRec(_, _, _, _, AeLet(_, _, _, _, AeLet(_, _, _, _, AeCall(_, 1, _, _, _)))),
+    true,
+  )
+}
+
+test "Took-aware cold trap classification and deep Took stub rejection" {
+  let trap_if = AeIf(
+    ALocal(lid(0)),
+    None,
+    AeVal(ALocal(lid(0)), None),
+    AeTook(lid(0), None, AeTrap(b"bounds".to_vec(), None)),
+  )
+  let f_if = mk_u64_fn(0, "checked", trap_if)
+  let ci_if = p_anf_classify_leaf(f_if, true, false)
+  assert_eq(ci_if.eligible, 1)
+  assert_eq(ci_if.branches, 0)
+  var jps: Vec<AnfBind> = Vec.new()
+  jps.push({ local_id: 0, kind: AkVal })
+  assert_eq(join_feeds_trap(jps, AeTook(lid(0), None, f_if.body), true), true)
+  var deep: AnfExpr = AeUnreach
+  for _ in 0..70 {
+    deep = AeTook(lid(0), None, deep)
+  }
+  assert_eq(p_anf_classify_leaf(mk_u64_fn(1, "stub", deep), true, false).eligible, 0)
+}
+
+test "power-of-two constant div/mod preserves straight-line leaf while non-pow2 sets has_div" {
+  var pow2_args: Vec<Arg> = Vec.new()
+  pow2_args.push(GVal(ALocal(lid(0))))
+  pow2_args.push(GVal(AConst(KInt(b"64".to_vec()), TInt(3))))
+  let pow2_body = AeLet(
+    lid(1),
+    AkVal,
+    RPrim(b"div".to_vec(), pow2_args),
+    None,
+    AeIf(ALocal(lid(0)), None, AeVal(ALocal(lid(1)), None), AeTrap(b"div0".to_vec(), None)),
+  )
+  var f_pow2 = mk_u64_fn(0, "div64", pow2_body)
+  f_pow2.locals.push({ name: b"q".to_vec(), ty: TInt(3), borrowed: false, lent: None })
+  let ci_pow2 = p_anf_classify_leaf(f_pow2, false, false)
+  assert_eq(ci_pow2.eligible, 1)
+  assert_eq(ci_pow2.branches, 0)
+  var npow2_args: Vec<Arg> = Vec.new()
+  npow2_args.push(GVal(ALocal(lid(0))))
+  npow2_args.push(GVal(AConst(KInt(b"1000".to_vec()), TInt(3))))
+  let npow2_body = AeLet(
+    lid(1),
+    AkVal,
+    RPrim(b"div".to_vec(), npow2_args),
+    None,
+    AeIf(ALocal(lid(0)), None, AeVal(ALocal(lid(1)), None), AeTrap(b"div0".to_vec(), None)),
+  )
+  var f_npow2 = mk_u64_fn(1, "div1000", npow2_body)
+  f_npow2.locals.push({ name: b"q".to_vec(), ty: TInt(3), borrowed: false, lent: None })
+  let ci_npow2 = p_anf_classify_leaf(f_npow2, false, false)
+  assert_eq(ci_npow2.eligible, 1)
+  assert_eq(ci_npow2.branches, 1)
+}
+
+test "small scalar TArray and TSimd locals are copy-leaf eligible while large arrays are rejected" {
+  var f_small = mk_u64_fn(0, "arr16", AeVal(ALocal(lid(0)), None))
+  f_small
+    .locals
+    .push({
+      name: b"buf".to_vec(),
+      ty: TArray(TInt(3), TNatlit(16u64)),
+      borrowed: false,
+      lent: None,
+    })
+  assert_eq(p_anf_fn_types_ok(f_small, false), true)
+  var f_simd = mk_u64_fn(1, "simd4", AeVal(ALocal(lid(0)), None))
+  f_simd
+    .locals
+    .push({ name: b"v".to_vec(), ty: TSimd(TNatlit(4u64), TF64), borrowed: false, lent: None })
+  assert_eq(p_anf_fn_types_ok(f_simd, false), true)
+  var f_big = mk_u64_fn(2, "arr256", AeVal(ALocal(lid(0)), None))
+  f_big
+    .locals
+    .push({
+      name: b"big".to_vec(),
+      ty: TArray(TInt(3), TNatlit(256u64)),
+      borrowed: false,
+      lent: None,
+    })
+  assert_eq(p_anf_fn_types_ok(f_big, false), false)
+}
+
+test "const-arg tracking via let bindings and fixed-array full-range slice matching" {
+  var caller = mk_u64_fn(0, "arr_caller", AeVal(ALocal(lid(0)), None))
+  caller
+    .locals
+    .push({
+      name: b"arr".to_vec(),
+      ty: TArray(TInt(3), TNatlit(8u64)),
+      borrowed: false,
+      lent: None,
+    })
+  caller.locals.push({ name: b"c".to_vec(), ty: TInt(3), borrowed: false, lent: None })
+  var env = InlEnv.with_locals(caller.locals.len)
+  update_env_for_let(caller, lid(2), true, RUse(AConst(KInt(b"7".to_vec()), TInt(3))), &env)
+  var cargs: Vec<Arg> = Vec.new()
+  cargs.push(GVal(ALocal(lid(2))))
+  cargs.push(GVal(ALocal(lid(0))))
+  assert_eq(count_const_args(cargs, env.slots), 1)
+  var projs_ok: Vec<Proj> = Vec.new()
+  projs_ok.push(PjRange(AConst(KInt(b"0".to_vec()), TInt(3)), AConst(KInt(b"8".to_vec()), TInt(3))))
+  assert_eq(place_is_full_range(caller, { root: lid(1), projs: projs_ok }, env.slots), true)
+  var projs_bad: Vec<Proj> = Vec.new()
+  projs_bad.push(
+    PjRange(AConst(KInt(b"0".to_vec()), TInt(3)), AConst(KInt(b"4".to_vec()), TInt(3))),
+  )
+  assert_eq(place_is_full_range(caller, { root: lid(1), projs: projs_bad }, env.slots), false)
+}
+
+test "inner-loop AeLet slice view does not poison mut-slice param inlining" {
+  var leaf_locals: Vec<LocalDecl> = Vec.new()
+  leaf_locals.push({ name: b"s".to_vec(), ty: TSlice(TInt(3)), borrowed: false, lent: None })
+  var leaf_params: Vec<Param> = Vec.new()
+  leaf_params.push({ l: lid(0), mode: 1 })
+  let leaf: AnfFn = {
+    g: 0,
+    name: b"clear_one".to_vec(),
+    display: b"clear_one".to_vec(),
+    params: leaf_params,
+    ret: TUnit,
+    locals: leaf_locals,
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body: AeVal(AConst(KInt(b"0".to_vec()), TUnit), None),
+  }
+  let ci = p_anf_classify_leaf(leaf, false, false)
+  assert_eq(ci.eligible, 1)
+  var info: Vec<PLeafInfo> = Vec.new()
+  info.push(ci)
+  var leaves: Vec<AnfFn> = Vec.new()
+  leaves.push(leaf)
+  let bundle: PInlBundle =
+    { active: 1, nf: 2, call_cnt: Vec.filled(2, 2), called_in_loop: Vec.filled(2, 1), info, leaves }
+  var c_locals: Vec<LocalDecl> = Vec.new()
+  c_locals.push({ name: b"bm".to_vec(), ty: TSlice(TInt(3)), borrowed: false, lent: None })
+  c_locals.push({ name: b"r".to_vec(), ty: TUnit, borrowed: false, lent: None })
+  c_locals.push({ name: b"v".to_vec(), ty: TSlice(TInt(3)), borrowed: false, lent: None })
+  var c_params: Vec<Param> = Vec.new()
+  c_params.push({ l: lid(0), mode: 1 })
+  var call_args: Vec<Arg> = Vec.new()
+  call_args.push(GMut({ root: lid(0), projs: Vec.new() }))
+  let loop_body = AeCall(
+    lid(1),
+    0,
+    call_args,
+    None,
+    AeLet(lid(2), AkVal, RUse(ALocal(lid(0))), None, AeVal(ALocal(lid(1)), None)),
+  )
+  var caller: AnfFn = {
+    g: 1,
+    name: b"driver".to_vec(),
+    display: b"driver".to_vec(),
+    params: c_params,
+    ret: TUnit,
+    locals: c_locals,
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body: AeRec(1, Vec.new(), Vec.new(), None, loop_body),
+  }
+  p_anf_inline_fn(&caller, 1, bundle)
+  assert_eq(caller.body is AeRec(_, _, _, _, AeLet(_, _, _, _, _)), true)
+}
+
+test "read-only container straight-line leaf inlines while mut, slice-ret, and looping container params reject" {
+  let vec_f64 = TVec(TF64)
+  let tup2 = TTuple(Vec.new().push(TF64).push(TF64))
+  var leaf_locals: Vec<LocalDecl> = Vec.new()
+  leaf_locals.push({ name: b"xs".to_vec(), ty: vec_f64.clone(), borrowed: true, lent: None })
+  leaf_locals.push({ name: b"v".to_vec(), ty: TF64, borrowed: false, lent: None })
+  leaf_locals.push({ name: b"out".to_vec(), ty: tup2.clone(), borrowed: false, lent: None })
+  let read_body = AeLet(
+    lid(1),
+    AkVal,
+    RRead({ root: lid(0), projs: Vec.new().push(PjIndex(AConst(KInt(b"0".to_vec()), TInt(4)))) }),
+    None,
+    AeLet(
+      lid(2),
+      AkVal,
+      RTuple(Vec.new().push(ALocal(lid(1))).push(ALocal(lid(1)))),
+      None,
+      AeVal(ALocal(lid(2)), None),
+    ),
+  )
+  let ro_leaf: AnfFn = {
+    g: 0,
+    name: b"sample_pair".to_vec(),
+    display: b"sample_pair".to_vec(),
+    params: Vec.new().push({ l: lid(0), mode: 0 }),
+    ret: tup2.clone(),
+    locals: leaf_locals.clone(),
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body: read_body.clone(),
+  }
+  let ci_ok = p_anf_classify_leaf(ro_leaf, false, false)
+  assert_eq(ci_ok.eligible, 1)
+  var mut_leaf = ro_leaf.clone()
+  mut_leaf.params[0] = { l: lid(0), mode: 1 }
+  assert_eq(p_anf_classify_leaf(mut_leaf, false, false).eligible, 0)
+  var slice_ret_leaf = ro_leaf.clone()
+  slice_ret_leaf.ret = TSlice(TF64)
+  assert_eq(p_anf_classify_leaf(slice_ret_leaf, false, false).eligible, 0)
+  var loop_leaf = ro_leaf.clone()
+  loop_leaf.body = AeRec(1, Vec.new(), Vec.new(), None, read_body)
+  assert_eq(p_anf_classify_leaf(loop_leaf, false, false).eligible, 0)
+  var info: Vec<PLeafInfo> = Vec.new()
+  info.push(ci_ok)
+  var leaves: Vec<AnfFn> = Vec.new()
+  leaves.push(ro_leaf)
+  let bundle: PInlBundle =
+    { active: 1, nf: 2, call_cnt: Vec.filled(2, 1), called_in_loop: Vec.filled(2, 1), info, leaves }
+  var c_locals: Vec<LocalDecl> = Vec.new()
+  c_locals.push({ name: b"arr".to_vec(), ty: vec_f64, borrowed: false, lent: None })
+  c_locals.push({ name: b"res".to_vec(), ty: tup2, borrowed: false, lent: None })
+  var c_args: Vec<Arg> = Vec.new()
+  c_args.push(GVal(ALocal(lid(0))))
+  var caller: AnfFn = {
+    g: 1,
+    name: b"driver".to_vec(),
+    display: b"driver".to_vec(),
+    params: Vec.new().push({ l: lid(0), mode: 0 }),
+    ret: TTuple(Vec.new().push(TF64).push(TF64)),
+    locals: c_locals,
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body: AeRec(
+      1,
+      Vec.new(),
+      Vec.new(),
+      None,
+      AeLet(lid(1), AkVal, RCall(0, c_args), None, AeVal(ALocal(lid(1)), None)),
+    ),
+  }
+  p_anf_inline_fn(&caller, 1, bundle)
+  assert_eq(caller.body is AeRec(_, _, _, _, AeLet(_, _, RRead(_), _, _)), true)
+}
+
+test "lit_bytes rodata slice does not poison mut-slice param inlining" {
+  var c_locals: Vec<LocalDecl> = Vec.new()
+  c_locals.push({ name: b"dst".to_vec(), ty: TSlice(TInt(0)), borrowed: false, lent: None })
+  c_locals.push({ name: b"lit".to_vec(), ty: TSlice(TInt(0)), borrowed: false, lent: None })
+  var caller: AnfFn = {
+    g: 1,
+    name: b"writer".to_vec(),
+    display: b"writer".to_vec(),
+    params: Vec.new().push({ l: lid(0), mode: 1 }),
+    ret: TUnit,
+    locals: c_locals,
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body: AeVal(AConst(KInt(b"0".to_vec()), TUnit), None),
+  }
+  var env = InlEnv.with_locals(caller.locals.len)
+  let lit_rv = RPrim(b"lit_bytes".to_vec(), Vec.new().push(GVal(AConst(KInt(b"0".to_vec()), TStr))))
+  update_env_for_let(caller, lid(1), true, lit_rv, &env)
+  assert_ne(env.slots[1].flags & INL_IS_CONST, 0u8)
+  assert_eq(env.slots[1].flags & INL_VIEW_MASK, 0u8)
+  assert_eq(has_local_view_of(lid(0), env.slots), false)
+  assert_eq(local_aliases_root(caller, lid(1), lid(0), env.slots), false)
+}
+
+test "caller growth budget and hot-caller leaf promotion bounds" {
+  let tiny = PLeafInfo { eligible: 1, nodes: 20, n_locals: 4, .. }
+  let mid_branchy = PLeafInfo { eligible: 1, nodes: 150, n_locals: 16, branches: 3, .. }
+  let big_straight = PLeafInfo { eligible: 1, nodes: 400, n_locals: 32, .. }
+  assert_eq(caller_growth_ok(tiny, 8, 2000, false), true)
+  assert_eq(caller_growth_ok(mid_branchy, 1, 800, false), true)
+  assert_eq(caller_growth_ok(mid_branchy, 4, 500, false), false)
+  assert_eq(caller_growth_ok(mid_branchy, 4, 490, false), true)
+  assert_eq(caller_growth_ok(big_straight, 4, 1500, false), true)
+  assert_eq(caller_growth_ok(big_straight, 4, 2000, false), false)
+  assert_eq(caller_growth_ok(tiny, 2, 400, true), false)
+  let compact_loop =
+    PLeafInfo { eligible: 1, nodes: 96, n_locals: 12, has_loop: 1, loop_cnt: 1, branches: 1, .. }
+  let bundle: PInlBundle = {
+    active: 1,
+    nf: 2,
+    call_cnt: Vec.filled(2, 4),
+    called_in_loop: Vec.filled(2, 1),
+    info: Vec.new(),
+    leaves: Vec.new(),
+  }
+  assert_eq(effective_loop_depth(0, bundle, compact_loop, 0, false), 0)
+  assert_eq(effective_loop_depth(0, bundle, compact_loop, 0, true), 1)
+  let nested_loop = PLeafInfo { eligible: 1, nodes: 96, has_loop: 1, nested_loop: 1, .. }
+  assert_eq(effective_loop_depth(0, bundle, nested_loop, 0, true), 0)
+  let depth0_join = AeJoin(
+    AjBlock(1, false),
+    Vec.new(),
+    None,
+    AeVal(ALocal(lid(0)), None),
+    AeJump(0, Vec.new(), false, None),
+  )
+  assert_eq(count_depth0_rets(depth0_join, 0), 1)
+  let nested_ret = AeRec(1, Vec.new(), Vec.new(), None, AeVal(ALocal(lid(0)), None))
+  assert_eq(count_depth0_rets(nested_ret, 0), 2)
+}
+
+test "hot-caller looping slice leaf defers non-rodata calls but inlines lit_bytes rodata calls" {
+  let u8_sl = TSlice(TInt(0))
+  let u64_sl = TSlice(TInt(3))
+  let sum_body = AeIf(
+    AConst(KInt(b"1".to_vec()), TBool),
+    None,
+    AeRec(1, Vec.new(), Vec.new(), None, AeVal(AConst(KInt(b"0".to_vec()), TInt(3)), None)),
+    AeTrap(b"__req__".to_vec(), None),
+  )
+  let sum_leaf: AnfFn = {
+    g: 0,
+    name: b"sum_proved_slice".to_vec(),
+    display: b"sum_proved_slice".to_vec(),
+    params: Vec.new().push({ l: lid(0), mode: 0 }).push({ l: lid(1), mode: 0 }),
+    ret: TInt(3),
+    locals: Vec.new()
+      .push({ name: b"xs".to_vec(), ty: u64_sl.clone(), borrowed: false, lent: None })
+      .push({ name: b"n".to_vec(), ty: TInt(4), borrowed: false, lent: None }),
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body: sum_body,
+  }
+  let copy_leaf: AnfFn = {
+    g: 1,
+    name: b"copy_slice_bounded".to_vec(),
+    display: b"copy_slice_bounded".to_vec(),
+    params: Vec.new().push({ l: lid(0), mode: 0 }).push({ l: lid(1), mode: 1 }),
+    ret: TInt(4),
+    locals: Vec.new()
+      .push({ name: b"src".to_vec(), ty: u8_sl.clone(), borrowed: false, lent: None })
+      .push({ name: b"dst".to_vec(), ty: u8_sl.clone(), borrowed: false, lent: None }),
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body: AeRec(1, Vec.new(), Vec.new(), None, AeVal(AConst(KInt(b"4".to_vec()), TInt(4)), None)),
+  }
+  let ci_sum = p_anf_classify_leaf(sum_leaf, false, false)
+  let ci_copy = p_anf_classify_leaf(copy_leaf, false, false)
+  assert_eq(ci_sum.eligible, 1)
+  assert_eq(ci_sum.has_loop, 1)
+  assert_eq(ci_copy.eligible, 1)
+  assert_eq(ci_copy.has_loop, 1)
+  let info: Vec<PLeafInfo> = [ci_sum, ci_copy]
+  let leaves: Vec<AnfFn> = [sum_leaf, copy_leaf]
+  let bundle: PInlBundle =
+    { active: 1, nf: 4, call_cnt: [1, 4, 1, 1], called_in_loop: [0, 0, 1, 1], info, leaves }
+  let sum_args: Vec<Arg> = [GVal(ALocal(lid(0))), GVal(AConst(KInt(b"64".to_vec()), TInt(4)))]
+  var bench_caller: AnfFn = {
+    g: 2,
+    name: b"bench_proved_sum".to_vec(),
+    display: b"bench_proved_sum".to_vec(),
+    params: [{ l: lid(0), mode: 0 }],
+    ret: TInt(3),
+    locals: [
+      { name: b"xs".to_vec(), ty: u64_sl, borrowed: false, lent: None },
+      { name: b"res".to_vec(), ty: TInt(3), borrowed: false, lent: None },
+    ],
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body: AeCall(lid(1), 0, sum_args, None, AeVal(ALocal(lid(1)), None)),
+  }
+  p_anf_inline_fn(&bench_caller, 2, bundle)
+  assert_eq(bench_caller.body is AeCall(_, 0, _, _, _), true)
+  let lit_rv = RPrim(b"lit_bytes".to_vec(), [GVal(AConst(KInt(b"0".to_vec()), TStr))])
+  let copy_args: Vec<Arg> = [GVal(ALocal(lid(1))), GMut({ root: lid(0), projs: Vec.new() })]
+  var ro_caller: AnfFn = {
+    g: 3,
+    name: b"write_http".to_vec(),
+    display: b"write_http".to_vec(),
+    params: [{ l: lid(0), mode: 1 }],
+    ret: TInt(4),
+    locals: [
+      { name: b"dst".to_vec(), ty: u8_sl.clone(), borrowed: false, lent: None },
+      { name: b"lit".to_vec(), ty: u8_sl, borrowed: false, lent: None },
+      { name: b"out".to_vec(), ty: TInt(4), borrowed: false, lent: None },
+    ],
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body: AeLet(
+      lid(1),
+      AkVal,
+      lit_rv,
+      None,
+      AeCall(lid(2), 1, copy_args, None, AeVal(ALocal(lid(2)), None)),
+    ),
+  }
+  p_anf_inline_fn(&ro_caller, 3, bundle)
+  assert_eq(ro_caller.body is AeLet(_, _, _, _, AeLet(_, _, _, _, AeJoin(_, _, _, _, _))), true)
+}

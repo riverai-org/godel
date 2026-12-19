@@ -1,0 +1,1043 @@
+//! Fixed-capacity, zero-allocation-after-init caches for `u64 -> u64` keys and handles
+//! (`svc.cache`).
+//!
+//! - `WTinyLfuCache`: scan-resistant Window-TinyLFU cache (5% Window LRU +
+//!   95% Main SLRU split 20% Probation / 80% Protected). Admission from Window
+//!   to Main compares candidate vs victim frequency via a 4-bit Count-Min sketch
+//!   (16 counters per `u64`, halved via SWAR on aging) and a 2-hash Bloom
+//!   doorkeeper that filters one-hit scans.
+//! - `LruCache`: classic recency-only O(1) LRU cache backed by an intrusive
+//!   doubly-linked slot pool and a tombstone-free backward-shift hash table.
+//! - `TinyLfuSketch`: standalone 4-bit frequency sketch with Bloom doorkeeper.
+//!
+//! Pick `WTinyLfuCache` for skewed or scan-heavy workloads; pick `LruCache` for
+//! pure recency workloads or minimal memory overhead. All lookups, inserts, and
+//! removals run in O(1) expected time with zero heap allocations after `new`.
+//! Memory is bounded by `O(cap)` (~8x `cap` words for the pool + 2x-sized open
+//! hash index, plus the power-of-two frequency sketch for `WTinyLfuCache`).
+//!
+//! ```godel
+//! import svc.cache.{LruCache}
+//!
+//! var c = LruCache.new(2)
+//! LruCache.put(&c, 1, 10)
+//! LruCache.put(&c, 2, 20)
+//! assert_eq(LruCache.get(&c, 1), Some(10))
+//! LruCache.put(&c, 3, 30)
+//! assert_eq(LruCache.get(&c, 2), None)
+//! ```
+module svc.cache
+import std.hash_fast.{WyHash}
+import std.math.{Math}
+import std.slice.*
+
+const CACHE_SEG_FREE: u8 = 0
+const CACHE_SEG_WIN: u8 = 1
+const CACHE_SEG_PROB: u8 = 2
+const CACHE_SEG_PROT: u8 = 3
+
+/// Next power of two `>= max(n, 8)`, capped at `4194304`.
+fn next_pow2(n: usize) -> usize
+  requires n <= 2097152
+  ensures ge8: result >= 8
+  ensures ge_n: result >= n
+  ensures bound: result <= 4194304
+{
+  var p: usize = 8
+  var steps: usize = 20
+  while p < n and steps > 0
+      invariant hp: p >= 8 and p <= 4194304
+      invariant hpow: p >= 8
+      decreases steps {
+    if p <= 2097152 {
+      p = p * 2
+    }
+    steps -= 1
+  }
+  if p < n { 4194304 } else { p }
+}
+
+/// Proved W-TinyLFU segment capacity split `(win_cap, main_cap, prot_cap)` for `cap >= 4`.
+fn wtinylfu_split_caps(cap: usize) -> (usize, usize, usize)
+  requires cap >= 4 and cap <= 1000000
+  ensures win_pos: result.0 >= 1
+  ensures sum_eq: result.0 + result.1 == cap
+  ensures prot_le_main: result.2 <= result.1
+{
+  let w0: usize = cap / 20
+  let win_cap: usize = if w0 < 1 { 1 } else if w0 > cap - 2 { cap - 2 } else { w0 }
+  let main_cap: usize = cap - win_cap
+  let prot_cap: usize = main_cap * 4 / 5
+  (win_cap, main_cap, prot_cap)
+}
+
+/// Mix a 64-bit cache key with a domain seed using WyHash 128-bit multiply-fold.
+inline fn hash_u64(key: u64, seed: u64) -> u64 = WyHash.wymix(key ^ seed, seed ^ WyHash.SECRET0)
+
+/// Compute `hits / (hits + misses)` as `f64` (`0.0` if no lookups recorded).
+fn compute_hit_rate(hits: u64, misses: u64) -> f64 {
+  let total = hits +% misses
+  if total == 0 {
+    0.0
+  } else {
+    let hf = Math.f64_of_i64(hits & 0x0007ffffffffffff as% i64)
+    let tf = Math.f64_of_i64(total & 0x0007ffffffffffff as% i64)
+    if tf == 0.0 { 0.0 } else { hf * 1.0 / tf }
+  }
+}
+
+/// Safe modular slot index in `[0, n)` for `n >= 1`.
+inline fn mod_idx(h: u64, n: usize) -> usize
+  requires n >= 1
+  ensures lt_n: result < n
+{
+  let m: u64 = h % (n as u64)
+  let idx: usize = m as usize
+  if idx < n { idx } else { 0 }
+}
+
+/// Read the 4-bit counter at `(word_idx, nibble)` in `[0, 15]`.
+inline fn sketch_get_nibble(table: Slice<u64>, widx: usize, nib: u64) -> u8
+  requires widx < table.len and nib < 16
+  ensures le15: result <= 15
+{
+  let sh: u64 = nib * 4
+  (table[widx] >> sh) & 15 as% u8
+}
+
+/// Saturating increment of one 4-bit counter at `(word_idx, nibble)` (capped at 15).
+inline fn sketch_inc_nibble(mut table: Slice<u64>, widx: usize, nib: u64)
+  requires widx < table.len and nib < 16
+  ensures same_len: table.len == old(table).len
+{
+  let sh: u64 = nib * 4
+  let w = table[widx]
+  let cur: u64 = (w >> sh) & 15
+  if cur < 15 {
+    let next_v: u64 = cur + 1
+    let clear_mask: u64 = (15 << sh) ^ 0xffffffffffffffff
+    table[widx] = (w & clear_mask) | (next_v << sh)
+  }
+}
+
+/// Check (and optionally insert into) the 2-hash Bloom Doorkeeper.
+/// Returns `true` if `key` was ALREADY present in the doorkeeper.
+fn sketch_doorkeeper_test_and_set(mut dk: Slice<u64>, key: u64) -> bool
+  requires dk.len >= 1
+  ensures same_len: dk.len == old(dk).len
+{
+  let n = dk.len
+  let h1 = hash_u64(key, 0x9e3779b97f4a7c15)
+  let h2 = hash_u64(key, 0xbf58476d1ce4e5b9)
+  let w1 = mod_idx(h1 >> 6, n)
+  let b1: u64 = 1 << (h1 & 63)
+  let w2 = mod_idx(h2 >> 6, n)
+  let b2: u64 = 1 << (h2 & 63)
+  let hit = (dk[w1] & b1) != 0 and (dk[w2] & b2) != 0
+  if not hit {
+    dk[w1] = dk[w1] | b1
+    dk[w2] = dk[w2] | b2
+  }
+  hit
+}
+
+/// Check whether `key` is currently present in the 2-hash Bloom Doorkeeper.
+fn sketch_doorkeeper_contains(dk: Slice<u64>, key: u64) -> bool
+  requires dk.len >= 1
+{
+  let n = dk.len
+  let h1 = hash_u64(key, 0x9e3779b97f4a7c15)
+  let h2 = hash_u64(key, 0xbf58476d1ce4e5b9)
+  let w1 = mod_idx(h1 >> 6, n)
+  let b1: u64 = 1 << (h1 & 63)
+  let w2 = mod_idx(h2 >> 6, n)
+  let b2: u64 = 1 << (h2 & 63)
+  (dk[w1] & b1) != 0 and (dk[w2] & b2) != 0
+}
+
+/// Minimum of four 4-bit counters (`<= 15`).
+fn sketch_min4(c0: u8, c1: u8, c2: u8, c3: u8) -> u8
+  requires c0 <= 15 and c1 <= 15 and c2 <= 15 and c3 <= 15
+  ensures le15: result <= 15
+{
+  let m01 = if c0 <= c1 { c0 } else { c1 }
+  let m23 = if c2 <= c3 { c2 } else { c3 }
+  if m01 <= m23 { m01 } else { m23 }
+}
+
+/// Saturating add of doorkeeper bonus (`0` or `1`) onto a 4-bit counter (`<= 15`).
+fn sketch_add_dk(cm: u8, in_dk: bool) -> u8
+  requires cm <= 15
+  ensures le15: result <= 15
+{
+  if in_dk {
+    if cm < 15 { cm + 1 } else { 15 }
+  } else {
+    cm
+  }
+}
+
+/// 4-bit Count-Min frequency sketch (16 counters per `u64` word) paired with a
+/// 2-hash Bloom doorkeeper and SWAR periodic halving every `10 * cap` accesses.
+pub struct TinyLfuSketch {
+  table: Vec<u64>
+  table_len: usize
+  dk: Vec<u64>
+  dk_len: usize
+  sample_count: usize
+  reset_threshold: usize
+}
+
+impl TinyLfuSketch {
+  /// Create a `TinyLfuSketch` sized for a cache of capacity `cap`.
+  pub fn new(cap: usize) -> TinyLfuSketch ! Alloc
+    requires cap >= 4 and cap <= 1000000
+    ensures tbl_pos: result.table_len >= 8 and result.table.len == result.table_len
+    ensures dk_pos: result.dk_len >= 8 and result.dk.len == result.dk_len
+  {
+    let tlen = next_pow2(cap)
+    let dlen = next_pow2(cap / 4 + 8)
+    let table: Vec<u64> = Vec.filled(tlen, 0)
+    let dk: Vec<u64> = Vec.filled(dlen, 0)
+    let thresh: usize = cap * 10
+    { table, table_len: tlen, dk, dk_len: dlen, sample_count: 0, reset_threshold: thresh }
+  }
+
+  /// SWAR periodic aging: halves all 16 four-bit counters per `u64` word in 2 instructions
+  /// and resets the Bloom doorkeeper.
+  pub fn halve(mut self)
+    ensures same_tbl: self.table.len == old(self).table.len
+    ensures same_dk: self.dk.len == old(self).dk.len
+  {
+    let tn = self.table.len
+    for i in 0..tn
+        invariant hi: self.table.len == tn {
+      self.table[i] = (self.table[i] >> 1) & 0x7777777777777777
+    }
+    let dn = self.dk.len
+    for j in 0..dn
+        invariant hj: self.dk.len == dn {
+      self.dk[j] = 0
+    }
+    self.sample_count = self.sample_count / 2
+  }
+
+  /// Record one access to `key` in the Bloom doorkeeper + 4-row Count-Min sketch.
+  pub fn increment(mut self, key: u64) {
+    if self.dk.is_empty or self.table.is_empty {
+      return ()
+    }
+    let in_dk = sketch_doorkeeper_test_and_set(&self.dk[..], key)
+    if in_dk {
+      let tn = self.table.len
+      let h0 = hash_u64(key, 0x243f6a8885a308d3)
+      let h1 = hash_u64(key, 0x13198a2e03707344)
+      let h2 = hash_u64(key, 0xa4093822299f31d0)
+      let h3 = hash_u64(key, 0x082efa98ec4e6c89)
+      sketch_inc_nibble(&self.table[..], mod_idx(h0 >> 4, tn), h0 & 15)
+      sketch_inc_nibble(&self.table[..], mod_idx(h1 >> 4, tn), h1 & 15)
+      sketch_inc_nibble(&self.table[..], mod_idx(h2 >> 4, tn), h2 & 15)
+      sketch_inc_nibble(&self.table[..], mod_idx(h3 >> 4, tn), h3 & 15)
+    }
+    if self.sample_count < 1073741824 {
+      self.sample_count = self.sample_count + 1
+    }
+    if self.sample_count >= self.reset_threshold { self.halve() }
+  }
+
+  /// Estimate recent access frequency of `key` in `[0, 15]`. O(1).
+  pub fn estimate(self, key: u64) -> u8
+    ensures le15: result <= 15
+  {
+    if self.dk.len == 0 or self.table.len == 0 {
+      return 0
+    }
+    let tn = self.table.len
+    let h0 = hash_u64(key, 0x243f6a8885a308d3)
+    let h1 = hash_u64(key, 0x13198a2e03707344)
+    let h2 = hash_u64(key, 0xa4093822299f31d0)
+    let h3 = hash_u64(key, 0x082efa98ec4e6c89)
+    let c0 = sketch_get_nibble(self.table, mod_idx(h0 >> 4, tn), h0 & 15)
+    let c1 = sketch_get_nibble(self.table, mod_idx(h1 >> 4, tn), h1 & 15)
+    let c2 = sketch_get_nibble(self.table, mod_idx(h2 >> 4, tn), h2 & 15)
+    let c3 = sketch_get_nibble(self.table, mod_idx(h3 >> 4, tn), h3 & 15)
+    let cm = sketch_min4(c0, c1, c2, c3)
+    let in_dk = sketch_doorkeeper_contains(self.dk, key)
+    sketch_add_dk(cm, in_dk)
+  }
+}
+
+/// Cyclic forward distance from `home` to `cur` modulo `n`.
+inline fn cyclic_dist(home: usize, cur: usize, n: usize) -> usize
+  requires n >= 1 and home < n and cur < n
+  ensures lt_n: result < n
+{
+  if cur >= home { cur - home } else { n - home + cur }
+}
+
+/// Fixed-capacity open-addressed linear-probing index mapping `key -> pool_slot`.
+/// Sized to `next_pow2(2 * cap + 8)` (`<= 50%` load) and uses backward-shift
+/// deletion so probe chains never accumulate tombstones.
+struct CacheIndex {
+  ht_cap: usize
+  keys: Vec<u64>
+  slots: Vec<usize>
+  used: Vec<u8>
+}
+
+impl CacheIndex {
+  /// Allocate an empty `CacheIndex` sized at `next_pow2(2 * cap + 8)`.
+  fn new(cap: usize) -> CacheIndex ! Alloc
+    requires cap <= 1000000
+    ensures cap_ge8: result.ht_cap >= 8
+    ensures lens_eq: result.keys.len == result.ht_cap and
+      result.slots.len == result.ht_cap and result.used.len == result.ht_cap
+  {
+    let hc = next_pow2(cap * 2 + 8)
+    let keys: Vec<u64> = Vec.filled(hc, 0)
+    let slots: Vec<usize> = Vec.filled(hc, 0)
+    let used: Vec<u8> = Vec.filled(hc, 0)
+    { ht_cap: hc, keys, slots, used }
+  }
+
+  /// Find the pool slot for `key`, or `None` if absent.
+  fn get(self, key: u64) -> usize? {
+    let n = self.ht_cap
+    if n == 0 or self.keys.len != n or self.slots.len != n or self.used.len != n {
+      return None
+    }
+    var pos = mod_idx(hash_u64(key, 0x517cc1b727220a95), n)
+    for _probes in 0..n
+        invariant hp: pos < n {
+      if self.used[pos] == 0 {
+        return None
+      }
+      if self.keys[pos] == key {
+        return Some(self.slots[pos])
+      }
+      pos = if pos + 1 < n { pos + 1 } else { 0 }
+    }
+    None
+  }
+
+  /// Insert or update `(key -> slot)` in `self`.
+  fn put(mut self, key: u64, slot: usize) {
+    let n = self.ht_cap
+    if n == 0 or self.keys.len != n or self.slots.len != n or self.used.len != n {
+      return ()
+    }
+    var pos = mod_idx(hash_u64(key, 0x517cc1b727220a95), n)
+    for _probes in 0..n
+        invariant hp: pos < n and self.keys.len == n and self.slots.len == n and self.used.len == n {
+      if self.used[pos] == 0 or self.keys[pos] == key {
+        self.used[pos] = 1
+        self.keys[pos] = key
+        self.slots[pos] = slot
+        return ()
+      }
+      pos = if pos + 1 < n { pos + 1 } else { 0 }
+    }
+  }
+
+  /// Find the table position of `key` in `self`, or `self.ht_cap` if absent.
+  fn find_pos(self, key: u64) -> usize
+    ensures bound: result <= self.ht_cap
+  {
+    let n = self.ht_cap
+    if n == 0 or self.keys.len != n or self.used.len != n {
+      return n
+    }
+    var pos = mod_idx(hash_u64(key, 0x517cc1b727220a95), n)
+    for _probes in 0..n
+        invariant hp: pos < n {
+      if self.used[pos] == 0 {
+        return n
+      }
+      if self.keys[pos] == key {
+        return pos
+      }
+      pos = if pos + 1 < n { pos + 1 } else { 0 }
+    }
+    n
+  }
+
+  /// Delete `key` from `self` using backward-shift deletion (zero tombstones).
+  fn remove(mut self, key: u64) {
+    let n = self.ht_cap
+    if n == 0 or self.keys.len != n or self.slots.len != n or self.used.len != n {
+      return ()
+    }
+    let pos = self.find_pos(key)
+    if pos >= n {
+      return ()
+    }
+    var hole: usize = pos
+    var cur: usize = if hole + 1 < n { hole + 1 } else { 0 }
+    for _steps in 0..n
+        invariant hs: 0 <= hole and
+          hole < n and
+            0 <= cur and
+              cur < n and self.keys.len == n and self.slots.len == n and self.used.len == n {
+      if self.used[cur] == 0 {
+        self.used[hole] = 0
+        self.keys[hole] = 0
+        self.slots[hole] = 0
+        return ()
+      }
+      let home = mod_idx(hash_u64(self.keys[cur], 0x517cc1b727220a95), n)
+      let d_cur = cyclic_dist(home, cur, n)
+      let d_hole = cyclic_dist(home, hole, n)
+      if d_hole < d_cur {
+        self.keys[hole] = self.keys[cur]
+        self.slots[hole] = self.slots[cur]
+        self.used[hole] = 1
+        hole = cur
+      }
+      cur = if cur + 1 < n { cur + 1 } else { 0 }
+    }
+    self.used[hole] = 0
+  }
+}
+
+/// Scan-resistant W-TinyLFU cache (`u64 -> u64`) with a 5% Window-LRU,
+/// 20%/80% Probation/Protected SLRU main space, 4-bit Count-Min frequency sketch,
+/// and Bloom doorkeeper. All operations are O(1) expected with zero allocation
+/// after `new`. Sentinel `cap` denotes a null link in `prev`/`next`/heads/tails.
+pub struct WTinyLfuCache {
+  cap: usize
+  win_cap: usize
+  main_cap: usize
+  prot_cap: usize
+  win_head: usize
+  win_tail: usize
+  win_len: usize
+  prob_head: usize
+  prob_tail: usize
+  prob_len: usize
+  prot_head: usize
+  prot_tail: usize
+  prot_len: usize
+  free_head: usize
+  keys: Vec<u64>
+  vals: Vec<u64>
+  prev: Vec<usize>
+  next: Vec<usize>
+  seg: Vec<u8>
+  index: CacheIndex
+  sketch: TinyLfuSketch
+  hits: u64
+  misses: u64
+  admits: u64
+  rejects: u64
+}
+
+// Update segment head/tail/length after removing `slot` from segment `s`.
+fn wtlfu_unlink_seg_meta(mut c: WTinyLfuCache, s: u8, slot: usize, p: usize, n: usize)
+  ensures keep: c.cap == old(c).cap and
+    c.prev.len == old(c).prev.len and c.next.len == old(c).next.len and c.seg.len == old(c).seg.len
+{
+  if s == CACHE_SEG_WIN {
+    if c.win_head == slot {
+      c.win_head = n
+    }
+    if c.win_tail == slot {
+      c.win_tail = p
+    }
+    if c.win_len > 0 {
+      c.win_len = c.win_len - 1
+    }
+  } else if s == CACHE_SEG_PROB {
+    if c.prob_head == slot {
+      c.prob_head = n
+    }
+    if c.prob_tail == slot {
+      c.prob_tail = p
+    }
+    if c.prob_len > 0 {
+      c.prob_len = c.prob_len - 1
+    }
+  } else if s == CACHE_SEG_PROT {
+    if c.prot_head == slot {
+      c.prot_head = n
+    }
+    if c.prot_tail == slot {
+      c.prot_tail = p
+    }
+    if c.prot_len > 0 {
+      c.prot_len = c.prot_len - 1
+    }
+  }
+}
+
+// Unlink `slot` from its current segment (`win`, `prob`, or `prot`).
+fn wtlfu_unlink(mut c: WTinyLfuCache, slot: usize) {
+  let cap = c.cap
+  if slot >= cap or c.prev.len != cap or c.next.len != cap or c.seg.len != cap {
+    return ()
+  }
+  let s = c.seg[slot]
+  let p = c.prev[slot]
+  let n = c.next[slot]
+  if p < cap {
+    c.next[p] = n
+  }
+  if n < cap {
+    c.prev[n] = p
+  }
+  wtlfu_unlink_seg_meta(&c, s, slot, p, n)
+  c.prev[slot] = cap
+  c.next[slot] = cap
+  c.seg[slot] = CACHE_SEG_FREE
+}
+
+/// Internal helper: push `slot` to the MRU front of segment `target_seg` (`1=win, 2=prob, 3=prot`).
+fn wtlfu_push_front(mut c: WTinyLfuCache, slot: usize, target_seg: u8) {
+  let cap = c.cap
+  if slot >= cap or c.prev.len != cap or c.next.len != cap or c.seg.len != cap {
+    return ()
+  }
+  c.prev[slot] = cap
+  c.seg[slot] = target_seg
+  if target_seg == CACHE_SEG_WIN {
+    let old_h = c.win_head
+    c.next[slot] = old_h
+    if old_h < cap {
+      c.prev[old_h] = slot
+    } else {
+      c.win_tail = slot
+    }
+    c.win_head = slot
+    if c.win_len < cap {
+      c.win_len = c.win_len + 1
+    }
+  } else if target_seg == CACHE_SEG_PROB {
+    let old_h = c.prob_head
+    c.next[slot] = old_h
+    if old_h < cap {
+      c.prev[old_h] = slot
+    } else {
+      c.prob_tail = slot
+    }
+    c.prob_head = slot
+    if c.prob_len < cap {
+      c.prob_len = c.prob_len + 1
+    }
+  } else if target_seg == CACHE_SEG_PROT {
+    let old_h = c.prot_head
+    c.next[slot] = old_h
+    if old_h < cap {
+      c.prev[old_h] = slot
+    } else {
+      c.prot_tail = slot
+    }
+    c.prot_head = slot
+    if c.prot_len < cap {
+      c.prot_len = c.prot_len + 1
+    }
+  }
+}
+
+/// Internal helper: touch/promote an existing resident `slot` on access.
+fn wtlfu_on_hit_slot(mut c: WTinyLfuCache, slot: usize) {
+  let cap = c.cap
+  if slot >= cap or c.seg.len != cap {
+    return ()
+  }
+  let s = c.seg[slot]
+  if s == CACHE_SEG_WIN {
+    wtlfu_unlink(&c, slot)
+    wtlfu_push_front(&c, slot, CACHE_SEG_WIN)
+  } else if s == CACHE_SEG_PROT {
+    wtlfu_unlink(&c, slot)
+    wtlfu_push_front(&c, slot, CACHE_SEG_PROT)
+  } else if s == CACHE_SEG_PROB {
+    wtlfu_unlink(&c, slot)
+    if c.prot_cap > 0 {
+      wtlfu_push_front(&c, slot, CACHE_SEG_PROT)
+      if c.prot_len > c.prot_cap and c.prot_tail < cap {
+        let demoted = c.prot_tail
+        wtlfu_unlink(&c, demoted)
+        wtlfu_push_front(&c, demoted, CACHE_SEG_PROB)
+      }
+    } else {
+      wtlfu_push_front(&c, slot, CACHE_SEG_PROB)
+    }
+  }
+}
+
+/// Internal helper: pop one free pool slot, or return `c.cap` if none available.
+fn wtlfu_alloc_slot(mut c: WTinyLfuCache) -> usize {
+  let cap = c.cap
+  let s = c.free_head
+  if s < cap and c.next.len == cap {
+    c.free_head = c.next[s]
+    c.next[s] = cap
+    s
+  } else {
+    cap
+  }
+}
+
+/// Internal helper: return `slot` to the free list.
+fn wtlfu_free_slot(mut c: WTinyLfuCache, slot: usize) {
+  let cap = c.cap
+  if slot < cap and c.next.len == cap and c.prev.len == cap and c.seg.len == cap {
+    c.prev[slot] = cap
+    c.next[slot] = c.free_head
+    c.seg[slot] = CACHE_SEG_FREE
+    c.free_head = slot
+  }
+}
+
+impl WTinyLfuCache {
+  /// Construct a `WTinyLfuCache` with total capacity `cap` (`4 <= cap <= 1000000`).
+  pub fn new(cap: usize) -> WTinyLfuCache ! Alloc
+    requires cap >= 4 and cap <= 1000000
+    ensures cap_eq: result.cap == cap
+    ensures split_ok: result.win_cap >= 1 and
+      result.win_cap + result.main_cap == cap and result.prot_cap <= result.main_cap
+    ensures empty: result.win_len == 0 and result.prob_len == 0 and result.prot_len == 0
+    ensures pool_lens: result.keys.len == cap and
+      result.vals.len == cap and
+        result.prev.len == cap and result.next.len == cap and result.seg.len == cap
+  {
+    let (win_cap, main_cap, prot_cap) = wtinylfu_split_caps(cap)
+    let keys: Vec<u64> = Vec.filled(cap, 0)
+    let vals: Vec<u64> = Vec.filled(cap, 0)
+    let prev: Vec<usize> = Vec.filled(cap, cap)
+    var next: Vec<usize> = Vec.filled(cap, cap)
+    let seg: Vec<u8> = Vec.filled(cap, CACHE_SEG_FREE)
+    for i in 0..cap
+        invariant hi: next.len == cap {
+      next[i] = if i + 1 < cap { i + 1 } else { cap }
+    }
+    let index = CacheIndex.new(cap)
+    let sketch = TinyLfuSketch.new(cap)
+    {
+      cap,
+      win_cap,
+      main_cap,
+      prot_cap,
+      win_head: cap,
+      win_tail: cap,
+      win_len: 0,
+      prob_head: cap,
+      prob_tail: cap,
+      prob_len: 0,
+      prot_head: cap,
+      prot_tail: cap,
+      prot_len: 0,
+      free_head: 0,
+      keys,
+      vals,
+      prev,
+      next,
+      seg,
+      index,
+      sketch,
+      hits: 0,
+      misses: 0,
+      admits: 0,
+      rejects: 0,
+    }
+  }
+
+  /// Total number of cached entries across Window, Probation, and Protected segments.
+  pub fn len(self) -> usize
+    ensures value: result == self.win_len +% self.prob_len +% self.prot_len
+  {
+    self.win_len +% self.prob_len +% self.prot_len
+  }
+
+  /// Configured maximum capacity of `self`.
+  pub fn capacity(self) -> usize
+    ensures value: result == self.cap
+  { self.cap }
+
+  /// Cumulative cache hit ratio in `[0.0, 1.0]`.
+  pub fn hit_rate(self) -> f64 = compute_hit_rate(self.hits, self.misses)
+
+  /// True iff `key` is currently resident in `self` (does not alter LRU order or stats).
+  pub fn contains(self, key: u64) -> bool = self.index.get(key) is Some(_)
+
+  /// Lookup `key` in `self`, updating the TinyLFU frequency sketch and SLRU promotion state.
+  pub fn get(mut self, key: u64) -> u64? {
+    self.sketch.increment(key)
+    match self.index.get(key) {
+      Some(slot) => {
+        if slot < self.cap and self.vals.len == self.cap {
+          let v = self.vals[slot]
+          wtlfu_on_hit_slot(&self, slot)
+          self.hits = self.hits +% 1
+          Some(v)
+        } else {
+          self.misses = self.misses +% 1
+          None
+        }
+      }
+      None => {
+        self.misses = self.misses +% 1
+        None
+      }
+    }
+  }
+
+  /// Insert or update `(key, val)` in `self` using W-TinyLFU Window + Count-Min admission control.
+  pub fn put(mut self, key: u64, val: u64) {
+    let cap = self.cap
+    if cap == 0 or self.keys.len != cap or self.vals.len != cap or self.seg.len != cap {
+      return ()
+    }
+    self.sketch.increment(key)
+    if let Some(slot) = self.index.get(key) {
+      if slot < cap {
+        self.vals[slot] = val
+        wtlfu_on_hit_slot(&self, slot)
+      }
+      return ()
+    }
+    if self.win_len < self.win_cap {
+      let slot = wtlfu_alloc_slot(&self)
+      if slot < cap {
+        self.keys[slot] = key
+        self.vals[slot] = val
+        self.index.put(key, slot)
+        wtlfu_push_front(&self, slot, CACHE_SEG_WIN)
+      }
+      return ()
+    }
+    let cand = self.win_tail
+    if cand >= cap {
+      return ()
+    }
+    wtlfu_unlink(&self, cand)
+    if self.prob_len < self.main_cap and self.prot_len < self.main_cap - self.prob_len {
+      wtlfu_push_front(&self, cand, CACHE_SEG_PROB)
+      let slot = wtlfu_alloc_slot(&self)
+      if slot < cap {
+        self.keys[slot] = key
+        self.vals[slot] = val
+        self.index.put(key, slot)
+        wtlfu_push_front(&self, slot, CACHE_SEG_WIN)
+      }
+      return ()
+    }
+    let victim = if self.prob_len > 0 and self.prob_tail < cap {
+      self.prob_tail
+    } else {
+      self.prot_tail
+    }
+    if victim >= cap {
+      let old_k = self.keys[cand]
+      self.index.remove(old_k)
+      self.keys[cand] = key
+      self.vals[cand] = val
+      self.index.put(key, cand)
+      wtlfu_push_front(&self, cand, CACHE_SEG_WIN)
+      return ()
+    }
+    let cand_key = self.keys[cand]
+    let vic_key = self.keys[victim]
+    let est_cand = self.sketch.estimate(cand_key)
+    let est_vic = self.sketch.estimate(vic_key)
+    if est_cand > est_vic {
+      self.admits = self.admits +% 1
+      wtlfu_unlink(&self, victim)
+      self.index.remove(vic_key)
+      wtlfu_push_front(&self, cand, CACHE_SEG_PROB)
+      self.keys[victim] = key
+      self.vals[victim] = val
+      self.index.put(key, victim)
+      wtlfu_push_front(&self, victim, CACHE_SEG_WIN)
+    } else {
+      self.rejects = self.rejects +% 1
+      self.index.remove(cand_key)
+      self.keys[cand] = key
+      self.vals[cand] = val
+      self.index.put(key, cand)
+      wtlfu_push_front(&self, cand, CACHE_SEG_WIN)
+    }
+  }
+
+  /// Remove `key` from `self`, returning its previous value if resident. O(1) expected.
+  pub fn remove(mut self, key: u64) -> u64? {
+    let cap = self.cap
+    let Some(slot) = self.index.get(key) else {
+      return None
+    }
+    if slot < cap and self.vals.len == cap {
+      let v = self.vals[slot]
+      wtlfu_unlink(&self, slot)
+      self.index.remove(key)
+      wtlfu_free_slot(&self, slot)
+      Some(v)
+    } else {
+      None
+    }
+  }
+}
+
+/// Fixed-capacity O(1) LRU cache (`u64 -> u64`) backed by an intrusive slot pool
+/// and open-addressed index. Evicts the least-recently-used entry when full;
+/// zero heap allocation after `new`.
+pub struct LruCache {
+  cap: usize
+  head: usize
+  tail: usize
+  len: usize
+  free_head: usize
+  keys: Vec<u64>
+  vals: Vec<u64>
+  prev: Vec<usize>
+  next: Vec<usize>
+  index: CacheIndex
+  hits: u64
+  misses: u64
+}
+
+fn lru_unlink(mut c: LruCache, slot: usize) {
+  let cap = c.cap
+  if slot >= cap or c.prev.len != cap or c.next.len != cap {
+    return ()
+  }
+  let p = c.prev[slot]
+  let n = c.next[slot]
+  if p < cap {
+    c.next[p] = n
+  }
+  if n < cap {
+    c.prev[n] = p
+  }
+  if c.head == slot {
+    c.head = n
+  }
+  if c.tail == slot {
+    c.tail = p
+  }
+  if c.len > 0 {
+    c.len = c.len - 1
+  }
+  c.prev[slot] = cap
+  c.next[slot] = cap
+}
+
+fn lru_push_front(mut c: LruCache, slot: usize) {
+  let cap = c.cap
+  if slot >= cap or c.prev.len != cap or c.next.len != cap {
+    return ()
+  }
+  let old_h = c.head
+  c.prev[slot] = cap
+  c.next[slot] = old_h
+  if old_h < cap {
+    c.prev[old_h] = slot
+  } else {
+    c.tail = slot
+  }
+  c.head = slot
+  if c.len < cap {
+    c.len = c.len + 1
+  }
+}
+
+impl LruCache {
+  /// Construct an empty `LruCache` with capacity `cap` (`2 <= cap <= 1000000`).
+  pub fn new(cap: usize) -> LruCache ! Alloc
+    requires cap >= 2 and cap <= 1000000
+    ensures cap_eq: result.cap == cap
+    ensures empty: result.len == 0
+  {
+    let keys: Vec<u64> = Vec.filled(cap, 0)
+    let vals: Vec<u64> = Vec.filled(cap, 0)
+    let prev: Vec<usize> = Vec.filled(cap, cap)
+    var next: Vec<usize> = Vec.filled(cap, cap)
+    for i in 0..cap
+        invariant hi: next.len == cap {
+      next[i] = if i + 1 < cap { i + 1 } else { cap }
+    }
+    let index = CacheIndex.new(cap)
+    {
+      cap,
+      head: cap,
+      tail: cap,
+      len: 0,
+      free_head: 0,
+      keys,
+      vals,
+      prev,
+      next,
+      index,
+      hits: 0,
+      misses: 0,
+    }
+  }
+
+  /// Current number of entries in `LruCache`.
+  pub fn len(self) -> usize = self.len
+
+  /// Cumulative hit ratio of `LruCache` in `[0.0, 1.0]`.
+  pub fn hit_rate(self) -> f64 = compute_hit_rate(self.hits, self.misses)
+
+  /// Lookup `key` in `LruCache`, promoting to MRU on hit.
+  pub fn get(mut self, key: u64) -> u64? {
+    let cap = self.cap
+    match self.index.get(key) {
+      Some(slot) => {
+        if slot < cap and self.vals.len == cap {
+          let v = self.vals[slot]
+          lru_unlink(&self, slot)
+          lru_push_front(&self, slot)
+          self.hits = self.hits +% 1
+          Some(v)
+        } else {
+          self.misses = self.misses +% 1
+          None
+        }
+      }
+      None => {
+        self.misses = self.misses +% 1
+        None
+      }
+    }
+  }
+
+  /// Insert or update `(key, val)` in `LruCache`, evicting the LRU tail when full.
+  pub fn put(mut self, key: u64, val: u64) {
+    let cap = self.cap
+    if cap == 0 or self.keys.len != cap or self.vals.len != cap or self.next.len != cap {
+      return ()
+    }
+    if let Some(slot) = self.index.get(key) {
+      if slot < cap {
+        self.vals[slot] = val
+        lru_unlink(&self, slot)
+        lru_push_front(&self, slot)
+      }
+      return ()
+    }
+    if self.len < cap and self.free_head < cap {
+      let slot = self.free_head
+      self.free_head = self.next[slot]
+      self.keys[slot] = key
+      self.vals[slot] = val
+      self.index.put(key, slot)
+      lru_push_front(&self, slot)
+    } else if self.tail < cap {
+      let victim = self.tail
+      let vic_key = self.keys[victim]
+      lru_unlink(&self, victim)
+      self.index.remove(vic_key)
+      self.keys[victim] = key
+      self.vals[victim] = val
+      self.index.put(key, victim)
+      lru_push_front(&self, victim)
+    }
+  }
+
+  /// Remove `key` from `LruCache`, returning its previous value if present. O(1) expected.
+  pub fn remove(mut self, key: u64) -> u64? {
+    let cap = self.cap
+    let Some(slot) = self.index.get(key) else {
+      return None
+    }
+    if slot < cap and self.vals.len == cap and self.next.len == cap {
+      let v = self.vals[slot]
+      lru_unlink(&self, slot)
+      self.index.remove(key)
+      self.next[slot] = self.free_head
+      self.free_head = slot
+      Some(v)
+    } else {
+      None
+    }
+  }
+}
+
+test "LruCache put, get, recency promotion, eviction, update, and remove" {
+  var c = LruCache.new(3)
+  assert_eq(LruCache.len(c), 0)
+  assert_eq(LruCache.get(&c, 1), None)
+  LruCache.put(&c, 1, 10)
+  LruCache.put(&c, 2, 20)
+  LruCache.put(&c, 3, 30)
+  assert_eq(LruCache.len(c), 3)
+  assert_eq(LruCache.get(&c, 1), Some(10))
+  LruCache.put(&c, 4, 40)
+  assert_eq(LruCache.len(c), 3)
+  assert_eq(LruCache.get(&c, 2), None)
+  assert_eq(LruCache.get(&c, 1), Some(10))
+  assert_eq(LruCache.get(&c, 3), Some(30))
+  assert_eq(LruCache.get(&c, 4), Some(40))
+  LruCache.put(&c, 3, 300)
+  assert_eq(LruCache.get(&c, 3), Some(300))
+  assert_eq(LruCache.remove(&c, 1), Some(10))
+  assert_eq(LruCache.len(c), 2)
+  assert_eq(LruCache.remove(&c, 1), None)
+  assert LruCache.hit_rate(c) > 0.5
+}
+
+test "WTinyLfuCache admission, scan resistance, update, and remove" {
+  var c = WTinyLfuCache.new(8)
+  assert_eq(WTinyLfuCache.capacity(c), 8)
+  assert_eq(WTinyLfuCache.len(c), 0)
+  for k in 1..9 {
+    WTinyLfuCache.put(&c, k as u64, k * 10 as u64)
+  }
+  assert_eq(WTinyLfuCache.len(c), 8)
+  for _r in 0..6 {
+    assert_eq(WTinyLfuCache.get(&c, 1), Some(10))
+    assert_eq(WTinyLfuCache.get(&c, 2), Some(20))
+  }
+  for s in 100..120 { WTinyLfuCache.put(&c, s as u64, s as u64) }
+  assert_eq(WTinyLfuCache.len(c), 8)
+  assert WTinyLfuCache.contains(c, 1)
+  assert WTinyLfuCache.contains(c, 2)
+  WTinyLfuCache.put(&c, 1, 999)
+  assert_eq(WTinyLfuCache.get(&c, 1), Some(999))
+  assert_eq(WTinyLfuCache.remove(&c, 1), Some(999))
+  assert not WTinyLfuCache.contains(c, 1)
+  assert_eq(WTinyLfuCache.len(c), 7)
+}
+
+test "TinyLfuSketch doorkeeper, saturation, and SWAR halving" {
+  var sk = TinyLfuSketch.new(16)
+  assert_eq(TinyLfuSketch.estimate(sk, 7), 0)
+  TinyLfuSketch.increment(&sk, 7)
+  assert_eq(TinyLfuSketch.estimate(sk, 7), 1)
+  for _i in 0..5 { TinyLfuSketch.increment(&sk, 7) }
+  let before = TinyLfuSketch.estimate(sk, 7)
+  assert before >= 5 and before <= 15
+  TinyLfuSketch.halve(&sk)
+  let after = TinyLfuSketch.estimate(sk, 7)
+  assert after < before
+}
+
+test "CacheIndex backward-shift deletion under collisions and cache min-capacity reuse" {
+  var idx = CacheIndex.new(32)
+  for k in 0..32 { idx.put((k as u64) * 17 + 3, k) }
+  for k in 0..32 {
+    if k % 2 == 1 { idx.remove((k as u64) * 17 + 3) }
+  }
+  for k in 0..32 {
+    let got = idx.get((k as u64) * 17 + 3)
+    if k % 2 == 0 { assert_eq(got, Some(k)) } else { assert_eq(got, None) }
+  }
+  var lru2 = LruCache.new(2)
+  assert_eq(lru2.hit_rate(), 0.0)
+  lru2.put(10, 100)
+  lru2.put(20, 200)
+  assert_eq(lru2.remove(10), Some(100))
+  lru2.put(30, 300)
+  assert_eq(lru2.len, 2)
+  assert_eq(lru2.get(20), Some(200))
+  assert_eq(lru2.get(30), Some(300))
+  var wt4 = WTinyLfuCache.new(4)
+  assert_eq(wt4.hit_rate(), 0.0)
+  for k in 1..5 { wt4.put(k as u64, (k as u64) * 10) }
+  assert_eq(wt4.len(), 4)
+  assert_eq(wt4.remove(2), Some(20))
+  assert_eq(wt4.len(), 3)
+  wt4.put(99, 990)
+  assert_eq(wt4.len(), 4)
+  assert wt4.contains(99)
+}

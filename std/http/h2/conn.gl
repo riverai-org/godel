@@ -1,0 +1,1745 @@
+//! RFC 9113 HTTP/2 multiplexed server connection state machine.
+//!
+//! Pure buffer-in / buffer-out HTTP/2 server engine (zero socket I/O, zero heap
+//! allocation), composable over plaintext `h2c` TCP or TLS 1.3 ALPN `"h2"`:
+//! - Enforces monotonic odd client stream IDs (RFC 9113 §5.1.1), connection and
+//!   per-stream flow-control windows (§6.9), and request pseudo-headers (§8.1.2/§8.3).
+//! - Built-in DoS guards: Rapid Reset `RST_STREAM` cap (CVE-2023-44487),
+//!   `CONTINUATION` frame/size cap (CVE-2024-27316), and `PING`/`SETTINGS` flood limits.
+module std.http.h2.conn
+import std.array
+import std.array_buf.{ArrayBuf}
+import std.bits
+import std.format
+import std.http.h2.frame.{H2}
+import std.http.h2.hpack.{Hpack}
+import std.http.h2.stream.{
+  H2.FlowWindow,
+  H2.FlowWindow.consume,
+  H2.FlowWindow.credit,
+  H2.Stream,
+  H2.Stream.adjust_send_initial,
+  H2.Stream.append_body,
+  H2.Stream.append_raw_header,
+  H2.Stream.credit_send_win,
+  H2.Stream.empty,
+  H2.Stream.init_open,
+  H2.StreamIdSeq,
+  H2.StreamState,
+  H2.StreamState.on_recv_data,
+  H2.StreamState.on_recv_headers,
+  H2.copy_bounded,
+}
+import std.list
+import std.slice.*
+import std.text.*
+
+impl H2 {
+  inline const MAX_STREAMS: usize = 64
+
+  inline const RX_BUF_CAP: usize = 32768
+
+  inline const CONT_BUF_CAP: usize = 16384
+}
+
+/// Tunable RFC 9113 connection settings and DoS protection limits.
+pub struct H2.Config {
+  max_concurrent_streams: u32
+  max_frame_size: u32
+  initial_window_size: u32
+  header_table_size: u32
+  max_rst_streams: u32
+  max_continuations: u32
+  max_header_block_bytes: usize
+  max_pings: u32
+  max_settings: u32
+} deriving(Eq)
+
+impl H2.Config {
+  /// Default server configuration (64 concurrent streams, 16 KiB frame cap, DoS guards enabled).
+  pub fn default() -> H2.Config
+    ensures valid: result.max_concurrent_streams <= 64 and
+      result.max_frame_size >= 16384 and
+        result.max_frame_size <= 16384 and
+          result.initial_window_size <= 2147483647 and
+            result.header_table_size <= 4096 and result.max_header_block_bytes <= 16384
+  {
+    {
+      max_concurrent_streams: 64,
+      max_frame_size: 16384,
+      initial_window_size: 65535,
+      header_table_size: 4096,
+      max_rst_streams: 64,
+      max_continuations: 8,
+      max_header_block_bytes: 16384,
+      max_pings: 64,
+      max_settings: 64,
+    }
+  }
+}
+
+/// Lifecycle phase of an HTTP/2 server connection.
+pub enum H2.ConnPhase {
+  AwaitingPreface
+  Active
+  GoawaySent
+  Closed
+} deriving(Eq, Show)
+
+/// Pure HTTP/2 server connection state with fixed SoA stream tables and RX/continuation buffers.
+pub struct H2.Conn {
+  cfg: H2.Config
+  phase: H2.ConnPhase
+  last_error: u32
+  id_seq: H2.StreamIdSeq
+  conn_recv_win: H2.FlowWindow
+  conn_send_win: H2.FlowWindow
+  peer_max_frame_size: u32
+  peer_initial_window: u32
+  peer_header_table_size: u32
+  hpack_dyn: Hpack.DynTable
+  hpack_list: Hpack.HeaderList
+  stream_active: [u8; 64]
+  stream_ids: [u32; 64]
+  stream_ready: [u8; 64]
+  stream_sent: [u8; 64]
+  streams: [H2.Stream; 64]
+  open_count: u32
+  cont_stream_id: u32
+  cont_end_stream: bool
+  cont_count: u32
+  cont_buf: [u8; 16384]
+  cont_len: usize
+  rst_count: u32
+  ping_count: u32
+  settings_count: u32
+  rx: [u8; 32768]
+  rx_len: usize
+}
+
+impl H2.Conn {
+  /// Create a fresh HTTP/2 server connection awaiting the RFC 9113 §3.4 client preface.
+  pub fn new(cfg: H2.Config) -> H2.Conn
+    ensures init_ids: result.id_seq.last_client_id == 0
+    ensures init_wins: result.conn_recv_win.window <= 2147483647 and
+      result.conn_send_win.window <= 2147483647
+    ensures init_bufs: result.rx_len == 0 and result.cont_len == 0
+  {
+    let seq0: H2.StreamIdSeq = { last_client_id: 0 }
+    let rw0: H2.FlowWindow = { window: 65535 }
+    let sw0: H2.FlowWindow = { window: 65535 }
+    {
+      cfg,
+      phase: H2.ConnPhase.AwaitingPreface,
+      last_error: 0,
+      id_seq: seq0,
+      conn_recv_win: rw0,
+      conn_send_win: sw0,
+      peer_max_frame_size: 16384,
+      peer_initial_window: 65535,
+      peer_header_table_size: 4096,
+      hpack_dyn: Hpack.DynTable.new(),
+      hpack_list: Hpack.HeaderList.new(),
+      stream_active: [0; 64],
+      stream_ids: [0; 64],
+      stream_ready: [0; 64],
+      stream_sent: [0; 64],
+      streams: [H2.Stream.empty(); 64],
+      open_count: 0,
+      cont_stream_id: 0,
+      cont_end_stream: false,
+      cont_count: 0,
+      cont_buf: [0; 16384],
+      cont_len: 0,
+      rst_count: 0,
+      ping_count: 0,
+      settings_count: 0,
+      rx: [0; 32768],
+      rx_len: 0,
+    }
+  }
+
+  /// Format a zero-allocation diagnostic summary of connection state using `f"{...}"`.
+  fn format_diag(c: H2.Conn) -> ArrayBuf<u8, 128> {
+    var buf: ArrayBuf<u8, 128> = ArrayBuf.new(128, 0)
+    let err_nm: str = H2.error_name(c.last_error)
+    buf.write(
+      f"h2 last_sid={c.id_seq.last_client_id} open={c.open_count} rst={c.rst_count} err={err_nm}",
+    )
+    buf
+  }
+}
+
+impl H2 {
+  /// Byte-for-byte equality of two slices.
+  pub fn bytes_eq(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if a.len != b.len {
+      return false
+    }
+    var i: usize = 0
+    while i < a.len
+        invariant hi: i <= a.len and a.len == b.len
+        decreases a.len - i {
+      if a[i] != b[i] {
+        return false
+      }
+      i = i + 1
+    }
+    true
+  }
+
+  /// Compare a byte slice against a string literal's UTF-8 bytes.
+  pub fn bytes_eq_str(a: Slice<u8>, lit: str) -> bool = H2.bytes_eq(a, lit.as_bytes)
+
+  /// Check that an HTTP/2 header field name is non-empty and contains no uppercase ASCII (`A..Z`).
+  fn valid_header_name(name: Slice<u8>) -> bool {
+    if name.is_empty {
+      return false
+    }
+    var i: usize = 0
+    while i < name.len
+        invariant hi: i <= name.len
+        decreases name.len - i {
+      let b: u8 = name[i]
+      if b >= 65 and b <= 90 {
+        return false
+      }
+      i = i + 1
+    }
+    true
+  }
+
+  /// RFC 9113 §8.2.2: forbid HTTP/1.1 connection-specific headers.
+  fn is_forbidden_conn_header(name: Slice<u8>) -> bool {
+    H2.bytes_eq_str(name, "connection") or
+      H2.bytes_eq_str(name, "keep-alive") or
+        H2.bytes_eq_str(name, "proxy-connection") or
+          H2.bytes_eq_str(name, "transfer-encoding") or H2.bytes_eq_str(name, "upgrade")
+  }
+
+  /// Parse an ASCII unsigned decimal `content-length` value. Returns `none` if malformed.
+  fn parse_u64_dec(s: Slice<u8>) -> u64? {
+    if s.is_empty or s.len > 18 {
+      return None
+    }
+    var acc: u64 = 0
+    var i: usize = 0
+    while i < s.len
+        invariant hi: i <= s.len
+        invariant hacc: acc <= 999999999999999999
+        decreases s.len - i {
+      let b: u8 = s[i]
+      if b < 48 or b > 57 {
+        return None
+      }
+      if acc > 99999999999999999 {
+        return None
+      }
+      acc = acc * 10 + (b - 48 as u64)
+      i = i + 1
+    }
+    Some(acc)
+  }
+}
+
+impl H2.Conn {
+  /// Find the slot index (`0..63`) of an active stream with ID `sid`, or `64` if not found.
+  pub fn find_stream(c: H2.Conn, sid: u32) -> usize
+    ensures bounded: result <= 64
+  {
+    var i: usize = 0
+    while i < 64
+        invariant hi: i <= 64
+        decreases 64 - i {
+      if i < c.stream_active.len and i < c.stream_ids.len {
+        if c.stream_active[i] != 0 and c.stream_ids[i] == sid {
+          return i
+        }
+      }
+      i = i + 1
+    }
+    64
+  }
+
+  /// Find a free slot index (`0..63`) in `c`, or `64` if all 64 slots are active.
+  fn find_free_slot(c: H2.Conn) -> usize
+    ensures bounded: result <= 64
+  {
+    var i: usize = 0
+    while i < 64
+        invariant hi: i <= 64
+        decreases 64 - i {
+      if i < c.stream_active.len {
+        if c.stream_active[i] == 0 {
+          return i
+        }
+      }
+      i = i + 1
+    }
+    64
+  }
+
+  /// Return the slot index (`0..63`) of the first active stream with a complete request
+  /// awaiting a response, or `64` if none are ready.
+  pub fn next_ready_slot(c: H2.Conn) -> usize
+    ensures bounded: result <= 64
+  {
+    var i: usize = 0
+    while i < 64
+        invariant hi: i <= 64
+        decreases 64 - i {
+      if i < c.stream_active.len and i < c.stream_ready.len and i < c.stream_sent.len {
+        if c.stream_active[i] != 0 and c.stream_ready[i] != 0 and c.stream_sent[i] == 0 {
+          return i
+        }
+      }
+      i = i + 1
+    }
+    64
+  }
+
+  /// Close and release stream slot `slot` if active.
+  fn close_slot(mut c: H2.Conn, slot: usize)
+    requires slot < 64
+  {
+    if slot < c.stream_active.len and slot < c.streams.len {
+      if c.stream_active[slot] != 0 {
+        c.stream_active[slot] = 0
+        if slot < c.stream_ready.len {
+          c.stream_ready[slot] = 0
+        }
+        if slot < c.stream_sent.len {
+          c.stream_sent[slot] = 0
+        }
+        c.streams[slot].active = false
+        c.streams[slot].state = H2.StreamState.Closed
+        if c.open_count > 0 {
+          c.open_count = c.open_count - 1
+        }
+      }
+    }
+  }
+
+  /// Emit server connection preface (initial `SETTINGS` frame) into `out[out_len..]`.
+  pub fn init_server(c: H2.Conn, mut out: Slice<u8>, mut out_len: usize) -> bool
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    let ok = H2.emit_server_settings(
+      &out,
+      &out_len,
+      c.cfg.header_table_size,
+      c.cfg.max_concurrent_streams,
+      c.cfg.initial_window_size,
+      c.cfg.max_frame_size,
+    )
+    if out_len > out.len {
+      out_len = out.len
+    }
+    ok
+  }
+
+  /// Terminate the connection cleanly with a `GOAWAY` frame carrying `err_code`.
+  fn fail_conn(mut c: H2.Conn, err_code: u32, mut out: Slice<u8>, mut out_len: usize)
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    c.phase = H2.ConnPhase.GoawaySent
+    c.last_error = err_code
+    let lsid: u32 = if c.id_seq.last_client_id <= 2147483647 { c.id_seq.last_client_id } else { 0 }
+    let _sent = H2.emit_goaway(&out, &out_len, lsid, err_code)
+    if out_len > out.len {
+      out_len = out.len
+    }
+  }
+
+  /// Reset a single stream with `RST_STREAM(sid, err_code)` and release its slot if active.
+  fn reset_stream(mut c: H2.Conn, sid: u32, err_code: u32, mut out: Slice<u8>, mut out_len: usize)
+    requires sid <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    let slot = H2.Conn.find_stream(c, sid)
+    if slot < 64 { H2.Conn.close_slot(&c, slot) }
+    let _sent = H2.emit_rst_stream(&out, &out_len, sid, err_code)
+    if out_len > out.len {
+      out_len = out.len
+    }
+  }
+
+  /// Accept a newly initiated client stream ID into `c.id_seq`, enforcing odd parity,
+  /// strict monotonicity (`id > old last_client_id`), and 31-bit bounds (`<= 0x7fffffff`).
+  fn accept_client_stream_id(mut c: H2.Conn, new_id: u32) -> Result<u32, u32>
+    requires c.id_seq.last_client_id <= 2147483647
+    requires c.id_seq.last_client_id == 0 or c.id_seq.last_client_id % 2 == 1
+    ensures still_valid: c.id_seq.last_client_id <= 2147483647
+    ensures still_parity: c.id_seq.last_client_id == 0 or c.id_seq.last_client_id % 2 == 1
+    ensures mono: match result {
+      Ok(id) => {
+        id == new_id and
+          id % 2 == 1 and id > old(c).id_seq.last_client_id and c.id_seq.last_client_id == id
+      }
+      Err(code) => code == 1 and c.id_seq.last_client_id == old(c).id_seq.last_client_id
+    }
+  {
+    if new_id == 0 or new_id > 2147483647 or new_id % 2 == 0 or new_id <= c.id_seq.last_client_id {
+      Err(1)
+    } else {
+      c.id_seq.last_client_id = new_id
+      Ok(new_id)
+    }
+  }
+}
+
+impl H2 {
+  /// Check whether a stream declared a `content-length` that mismatches `received_body_bytes`.
+  fn stream_cl_mismatch(s: H2.Stream) -> u8 {
+    if s.has_content_length and s.received_body_bytes != s.expected_content_length { 1 } else { 0 }
+  }
+
+  /// Check whether `HEADERS` priority fields specify a forbidden self-dependency (RFC 9113
+  /// §5.3.1).
+  fn headers_self_dep(p: H2.HeadersParts, sid: u32) -> u8 {
+    if p.has_priority and p.stream_dep == sid { 1 } else { 0 }
+  }
+
+  /// Apply one decoded header `(name, val)` to stream `s`, enforcing RFC 9113 §8.1.2.
+  /// Returns `0` on success, or `ERR_PROTOCOL_ERROR` (1).
+  fn apply_one_header(
+    mut s: H2.Stream,
+    name: Slice<u8>,
+    val: Slice<u8>,
+    is_trailer: bool,
+    mut seen_regular: bool,
+    mut has_method: bool,
+    mut has_scheme: bool,
+    mut has_path: bool,
+    mut has_auth: bool,
+  ) -> u32 {
+    if not H2.valid_header_name(name) {
+      return 1
+    }
+    if H2.is_forbidden_conn_header(name) {
+      return 1
+    }
+    if not name.is_empty and name[0] == 58 {
+      if is_trailer or seen_regular {
+        return 1
+      }
+      if H2.bytes_eq_str(name, ":method") {
+        if has_method or val.is_empty {
+          return 1
+        }
+        has_method = true
+        s.method_len = H2.copy_bounded(&s.method[..], val)
+        return 0
+      } else if H2.bytes_eq_str(name, ":scheme") {
+        if has_scheme or val.is_empty {
+          return 1
+        }
+        has_scheme = true
+        s.scheme_len = H2.copy_bounded(&s.scheme[..], val)
+        return 0
+      } else if H2.bytes_eq_str(name, ":path") {
+        if has_path or val.is_empty {
+          return 1
+        }
+        has_path = true
+        s.path_len = H2.copy_bounded(&s.path[..], val)
+        return 0
+      } else if H2.bytes_eq_str(name, ":authority") {
+        if has_auth {
+          return 1
+        }
+        has_auth = true
+        s.authority_len = H2.copy_bounded(&s.authority[..], val)
+        return 0
+      } else {
+        return 1
+      }
+    }
+    seen_regular = true
+    if H2.bytes_eq_str(name, "te") and not H2.bytes_eq_str(val, "trailers") {
+      return 1
+    }
+    if H2.bytes_eq_str(name, "content-length") {
+      match H2.parse_u64_dec(val) {
+        None => {
+          return 1
+        }
+        Some(cl) => {
+          if s.has_content_length and s.expected_content_length != cl {
+            return 1
+          }
+          s.has_content_length = true
+          s.expected_content_length = cl
+        }
+      }
+    }
+    if not is_trailer { H2.Stream.append_raw_header(&s, name, val) }
+    0
+  }
+}
+
+impl H2.Conn {
+  /// Validate all headers in `c.hpack_list` and apply them onto `c.streams[slot]`.
+  /// Returns `0` on success, or `ERR_PROTOCOL_ERROR` (1).
+  fn apply_headers_to_slot(mut c: H2.Conn, slot: usize, is_trailer: bool) -> u32
+    requires slot < 64
+  {
+    if slot >= c.streams.len {
+      return 1
+    }
+    var seen_regular: bool = false
+    var has_method: bool = false
+    var has_scheme: bool = false
+    var has_path: bool = false
+    var has_auth: bool = false
+    let total: usize = if c.hpack_list.count <= 64 { c.hpack_list.count } else { 64 }
+    var i: usize = 0
+    while i < total
+        invariant hi: i <= total and total <= 64
+        decreases total - i {
+      if i < c.hpack_list.spans.len and slot < c.streams.len {
+        let sp = c.hpack_list.spans[i]
+        if sp.name_off >= 0 and
+          sp.name_off <= c.hpack_list.buf.len and
+            sp.name_len >= 0 and
+              sp.name_len <= c.hpack_list.buf.len - sp.name_off and
+                sp.val_off >= 0 and
+                  sp.val_off <= c.hpack_list.buf.len and
+                    sp.val_len >= 0 and sp.val_len <= c.hpack_list.buf.len - sp.val_off {
+          let nend: usize = sp.name_off + sp.name_len
+          let vend: usize = sp.val_off + sp.val_len
+          let rc = H2.apply_one_header(
+            &c.streams[slot],
+            c.hpack_list.buf[sp.name_off..nend],
+            c.hpack_list.buf[sp.val_off..vend],
+            is_trailer,
+            &seen_regular,
+            &has_method,
+            &has_scheme,
+            &has_path,
+            &has_auth,
+          )
+          if rc != 0 {
+            return rc
+          }
+        }
+      }
+      i = i + 1
+    }
+    if not is_trailer {
+      if not (has_method and has_scheme and has_path) {
+        return 1
+      }
+    }
+    0
+  }
+
+  /// Apply a peer `SETTINGS_INITIAL_WINDOW_SIZE` change to all active streams (RFC 9113 §6.9.2).
+  fn adjust_all_stream_windows(mut c: H2.Conn, old_init: u32, new_init: u32) -> bool
+    requires old_init <= 2147483647
+    requires new_init <= 2147483647
+  {
+    var i: usize = 0
+    while i < 64
+        invariant hi: i <= 64
+        decreases 64 - i {
+      if i < c.stream_active.len and i < c.streams.len {
+        if c.stream_active[i] != 0 {
+          if c.streams[i].send_win.window <= 2147483647 and c.streams[i].send_debt <= 2147483647 {
+            match H2.Stream.adjust_send_initial(&c.streams[i], old_init, new_init) {
+              Err(_) => {
+                return false
+              }
+              Ok(_) => ()
+            }
+          }
+        }
+      }
+      i = i + 1
+    }
+    true
+  }
+
+  /// Apply a single parsed 6-byte `SETTINGS` entry. Returns `0` on success or RFC 9113 error code.
+  fn apply_one_setting(mut self, st: H2.Setting) -> u32 {
+    if st.id == 1 {
+      self.peer_header_table_size = st.val
+      0
+    } else if st.id == 2 {
+      if st.val > 1 { 1 } else { 0 }
+    } else if st.id == 4 {
+      if st.val > 2147483647 {
+        return 3
+      }
+      let old_w: u32 = if self.peer_initial_window <= 2147483647 {
+        self.peer_initial_window
+      } else {
+        65535
+      }
+      if not H2.Conn.adjust_all_stream_windows(&self, old_w, st.val) {
+        return 3
+      }
+      self.peer_initial_window = st.val
+      0
+    } else if st.id == 5 {
+      if st.val < 16384 or st.val > 16777215 {
+        return 1
+      }
+      self.peer_max_frame_size = st.val
+      0
+    } else {
+      0
+    }
+  }
+
+  /// Handle RFC 9113 §6.5 `SETTINGS` frame (with SETTINGS flood guard).
+  fn handle_settings(
+    mut c: H2.Conn,
+    hdr: H2.FrameHdr,
+    payload: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  )
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if hdr.stream_id != 0 {
+      H2.Conn.fail_conn(&c, 1, &out, &out_len)
+      return
+    }
+    if (hdr.flags & 1) != 0 {
+      if payload.len != 0 { H2.Conn.fail_conn(&c, 6, &out, &out_len) }
+      return
+    }
+    if payload.len % 6 != 0 {
+      H2.Conn.fail_conn(&c, 6, &out, &out_len)
+      return
+    }
+    if c.settings_count >= c.cfg.max_settings {
+      H2.Conn.fail_conn(&c, 11, &out, &out_len)
+      return
+    }
+    c.settings_count = c.settings_count + 1
+    var off: usize = 0
+    while off + 6 <= payload.len
+        invariant hoff: off <= payload.len
+        invariant hpos_l: out_len <= out.len
+        invariant hsl_l: out.len == old(out).len
+        decreases payload.len - off {
+      let st = H2.parse_setting(payload, off)
+      let rc = H2.Conn.apply_one_setting(&c, st)
+      if rc != 0 {
+        H2.Conn.fail_conn(&c, rc, &out, &out_len)
+        return
+      }
+      off = off + 6
+    }
+    let _ack = H2.emit_settings_ack(&out, &out_len)
+    if out_len > out.len {
+      out_len = out.len
+    }
+  }
+
+  /// Handle RFC 9113 §6.7 `PING` frame (with PING flood guard).
+  fn handle_ping(
+    mut c: H2.Conn,
+    hdr: H2.FrameHdr,
+    payload: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  )
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if hdr.stream_id != 0 {
+      H2.Conn.fail_conn(&c, 1, &out, &out_len)
+      return
+    }
+    if payload.len != 8 {
+      H2.Conn.fail_conn(&c, 6, &out, &out_len)
+      return
+    }
+    if (hdr.flags & 1) != 0 {
+      return
+    }
+    if c.ping_count >= c.cfg.max_pings {
+      H2.Conn.fail_conn(&c, 11, &out, &out_len)
+      return
+    }
+    c.ping_count = c.ping_count + 1
+    let _ack = H2.emit_ping_ack(&out, &out_len, payload)
+    if out_len > out.len {
+      out_len = out.len
+    }
+  }
+
+  /// Handle RFC 9113 §6.9 `WINDOW_UPDATE` frame (connection & stream flow control).
+  fn handle_window_update(
+    mut c: H2.Conn,
+    hdr: H2.FrameHdr,
+    payload: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  )
+    requires hdr.stream_id <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    match H2.parse_window_update(payload) {
+      Err(_) => H2.Conn.fail_conn(&c, 6, &out, &out_len)
+      Ok(inc) => {
+        if hdr.stream_id == 0 {
+          if c.conn_send_win.window <= 2147483647 {
+            match H2.FlowWindow.credit(&c.conn_send_win, inc) {
+              Err(code) => {
+                let ec: u32 = if code == 3 { 3 } else { 1 }
+                H2.Conn.fail_conn(&c, ec, &out, &out_len)
+              }
+              Ok(_) => ()
+            }
+          }
+        } else {
+          let slot = H2.Conn.find_stream(c, hdr.stream_id)
+          if slot >= 64 {
+            if hdr.stream_id > c.id_seq.last_client_id {
+              H2.Conn.fail_conn(&c, 1, &out, &out_len)
+            } else if inc == 0 {
+              H2.Conn.reset_stream(&c, hdr.stream_id, 1, &out, &out_len)
+            }
+          } else if slot < c.streams.len {
+            if c.streams[slot].send_win.window <= 2147483647 and
+              c.streams[slot].send_debt <= 2147483647 {
+              match H2.Stream.credit_send_win(&c.streams[slot], inc) {
+                Err(code) => {
+                  let ec: u32 = if code == 3 { 3 } else { 1 }
+                  H2.Conn.reset_stream(&c, hdr.stream_id, ec, &out, &out_len)
+                }
+                Ok(_) => ()
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Handle RFC 9113 §6.4 `RST_STREAM` frame with CVE-2023-44487 Rapid-Reset flood guard.
+  fn handle_rst_stream(
+    mut c: H2.Conn,
+    hdr: H2.FrameHdr,
+    payload: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  )
+    requires hdr.stream_id <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if hdr.stream_id == 0 {
+      H2.Conn.fail_conn(&c, 1, &out, &out_len)
+      return
+    }
+    if payload.len != 4 {
+      H2.Conn.fail_conn(&c, 6, &out, &out_len)
+      return
+    }
+    let slot = H2.Conn.find_stream(c, hdr.stream_id)
+    if slot >= 64 and hdr.stream_id > c.id_seq.last_client_id {
+      H2.Conn.fail_conn(&c, 1, &out, &out_len)
+      return
+    }
+    if c.rst_count >= c.cfg.max_rst_streams {
+      H2.Conn.fail_conn(&c, 11, &out, &out_len)
+      return
+    }
+    c.rst_count = c.rst_count + 1
+    if slot < 64 { H2.Conn.close_slot(&c, slot) }
+  }
+
+  /// Handle RFC 9113 §6.3 `PRIORITY` frame.
+  fn handle_priority(
+    mut c: H2.Conn,
+    hdr: H2.FrameHdr,
+    payload: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  )
+    requires hdr.stream_id <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if hdr.stream_id == 0 {
+      H2.Conn.fail_conn(&c, 1, &out, &out_len)
+      return
+    }
+    if payload.len != 5 {
+      H2.Conn.fail_conn(&c, 6, &out, &out_len)
+      return
+    }
+    let pr = H2.parse_priority(payload, 0)
+    if pr.stream_dep == hdr.stream_id {
+      H2.Conn.reset_stream(&c, hdr.stream_id, 1, &out, &out_len)
+    }
+  }
+
+  /// Decode HPACK header block safely into `c.hpack_list`. Returns `false` on `COMPRESSION_ERROR`.
+  /// Normalize HPACK dynamic table bounds before decoding a header block.
+  fn sanitize_hpack_dyn(mut dyn: Hpack.DynTable)
+    ensures inv_ok: dyn.bytes_used <= dyn.max_bytes and
+      dyn.max_bytes <= dyn.hard_limit and
+        dyn.hard_limit <= 4096 and dyn.count <= 128 and dyn.pool_used <= 4096
+    ensures zero_ok: dyn.count == 0 ==> dyn.bytes_used == 0
+  {
+    if dyn.hard_limit > 4096 {
+      dyn.hard_limit = 4096
+    }
+    if dyn.max_bytes > dyn.hard_limit {
+      dyn.max_bytes = dyn.hard_limit
+    }
+    if dyn.bytes_used > dyn.max_bytes or dyn.count > 128 or dyn.pool_used > 4096 {
+      dyn.bytes_used = 0
+      dyn.count = 0
+      dyn.pool_used = 0
+    }
+    if dyn.count == 0 {
+      dyn.bytes_used = 0
+    }
+  }
+
+  /// Normalize HPACK header list counters before decoding a header block.
+  fn sanitize_hpack_list(mut lst: Hpack.HeaderList)
+    ensures ok: lst.count <= 64 and lst.buf_len <= 8192
+  {
+    if lst.count > 64 or lst.buf_len > 8192 {
+      lst.count = 0
+      lst.buf_len = 0
+    }
+  }
+
+  /// Decode an HPACK header block into `c.hpack_list` using `c.hpack_dyn`.
+  fn decode_hpack(mut self, block: Slice<u8>) -> bool {
+    var dyn = self.hpack_dyn
+    var lst = self.hpack_list
+    H2.Conn.sanitize_hpack_dyn(&dyn)
+    H2.Conn.sanitize_hpack_list(&lst)
+    let ok = match Hpack.decode_block(&dyn, block, &lst) {
+      Err(_) => false
+      Ok(_) => true
+    }
+    self.hpack_dyn = dyn
+    self.hpack_list = lst
+    ok
+  }
+
+  /// Finalize a completely received HPACK header block for `sid` (from either `HEADERS`
+  /// with `END_HEADERS` or the final `CONTINUATION` with `END_HEADERS`).
+  fn finalize_header_block(
+    mut c: H2.Conn,
+    sid: u32,
+    end_stream: bool,
+    block: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  )
+    requires sid > 0 and sid <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if not H2.Conn.decode_hpack(&c, block) {
+      H2.Conn.fail_conn(&c, 9, &out, &out_len)
+      return
+    }
+    let slot = H2.Conn.find_stream(c, sid)
+    if slot >= 64 or slot >= c.streams.len {
+      return
+    }
+    let is_trailer: bool = c.streams[slot].headers_complete
+    let cur_st = c.streams[slot].state
+    match H2.StreamState.on_recv_headers(cur_st, end_stream) {
+      Err(code) => {
+        let ec: u32 = if code == 5 { 5 } else { 1 }
+        H2.Conn.fail_conn(&c, ec, &out, &out_len)
+      }
+      Ok(next_st) => {
+        let vrc = H2.Conn.apply_headers_to_slot(&c, slot, is_trailer)
+        if vrc != 0 {
+          H2.Conn.reset_stream(&c, sid, vrc, &out, &out_len)
+          return
+        }
+        if slot < c.streams.len {
+          c.streams[slot].state = next_st
+          c.streams[slot].headers_complete = true
+          if end_stream {
+            let bad_cl: u8 = H2.stream_cl_mismatch(c.streams[slot])
+            if bad_cl != 0 {
+              H2.Conn.reset_stream(&c, sid, 1, &out, &out_len)
+              return
+            }
+            c.streams[slot].request_ready = true
+            if slot < c.stream_ready.len {
+              c.stream_ready[slot] = 1
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Open or look up a stream for an incoming `HEADERS` frame, enforcing monotonic
+  /// odd client stream IDs (RFC 9113 §5.1.1) and `MAX_CONCURRENT_STREAMS`.
+  /// Returns `0` to proceed, `1` if connection failed, `2` if refused (still decode HPACK).
+  fn prepare_headers_stream(mut c: H2.Conn, sid: u32, mut out: Slice<u8>, mut out_len: usize) -> u8
+    requires sid > 0 and sid <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    let existing = H2.Conn.find_stream(c, sid)
+    if existing < 64 {
+      if existing < c.streams.len {
+        let st = c.streams[existing].state
+        if st == H2.StreamState.HalfClosedRemote or st == H2.StreamState.Closed {
+          H2.Conn.fail_conn(&c, 5, &out, &out_len)
+          return 1
+        }
+      }
+      return 0
+    }
+    if sid % 2 == 1 and sid <= c.id_seq.last_client_id {
+      H2.Conn.fail_conn(&c, 5, &out, &out_len)
+      return 1
+    }
+    if c.id_seq.last_client_id <= 2147483647 and
+      (c.id_seq.last_client_id == 0 or c.id_seq.last_client_id % 2 == 1) {
+      match H2.Conn.accept_client_stream_id(&c, sid) {
+        Err(_) => {
+          H2.Conn.fail_conn(&c, 1, &out, &out_len)
+          return 1
+        }
+        Ok(_) => ()
+      }
+    } else {
+      H2.Conn.fail_conn(&c, 2, &out, &out_len)
+      return 1
+    }
+    let free_slot = H2.Conn.find_free_slot(c)
+    if free_slot >= 64 or c.open_count >= c.cfg.max_concurrent_streams {
+      let _rst = H2.emit_rst_stream(&out, &out_len, sid, 7)
+      if out_len > out.len {
+        out_len = out.len
+      }
+      return 2
+    }
+    let lw: u32 = if c.cfg.initial_window_size <= 2147483647 {
+      c.cfg.initial_window_size
+    } else {
+      65535
+    }
+    let pw: u32 = if c.peer_initial_window <= 2147483647 { c.peer_initial_window } else { 65535 }
+    if free_slot < c.streams.len and
+      free_slot < c.stream_active.len and free_slot < c.stream_ids.len {
+      H2.Stream.init_open(&c.streams[free_slot], sid, lw, pw)
+      c.stream_active[free_slot] = 1
+      c.stream_ids[free_slot] = sid
+      if free_slot < c.stream_ready.len {
+        c.stream_ready[free_slot] = 0
+      }
+      if free_slot < c.stream_sent.len {
+        c.stream_sent[free_slot] = 0
+      }
+      if c.open_count < 64 {
+        c.open_count = c.open_count + 1
+      }
+    }
+    0
+  }
+
+  /// Handle RFC 9113 §6.2 `HEADERS` frame (with zero-copy fast path when `END_HEADERS` is set).
+  pub fn handle_headers(
+    mut c: H2.Conn,
+    hdr: H2.FrameHdr,
+    payload: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  )
+    requires hdr.stream_id <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if hdr.stream_id == 0 {
+      H2.Conn.fail_conn(&c, 1, &out, &out_len)
+      return
+    }
+    match H2.strip_headers_payload(hdr.flags, payload) {
+      Err(_) => H2.Conn.fail_conn(&c, 1, &out, &out_len)
+      Ok(parts) => {
+        let self_dep: u8 = H2.headers_self_dep(parts, hdr.stream_id)
+        if self_dep != 0 {
+          H2.Conn.fail_conn(&c, 1, &out, &out_len)
+          return
+        }
+        let prep = H2.Conn.prepare_headers_stream(&c, hdr.stream_id, &out, &out_len)
+        if prep == 1 {
+          return
+        }
+        if parts.frag_off < 0 or
+          parts.frag_off > payload.len or
+            parts.frag_len < 0 or parts.frag_len > payload.len - parts.frag_off {
+          H2.Conn.fail_conn(&c, 1, &out, &out_len)
+          return
+        }
+        let frag_end: usize = parts.frag_off + parts.frag_len
+        let end_stream: bool = (hdr.flags & 1) != 0
+        if (hdr.flags & 4) != 0 {
+          H2.Conn.finalize_header_block(
+            &c,
+            hdr.stream_id,
+            end_stream,
+            payload[parts.frag_off..frag_end],
+            &out,
+            &out_len,
+          )
+        } else {
+          if parts.frag_len > c.cfg.max_header_block_bytes or parts.frag_len > 16384 {
+            H2.Conn.fail_conn(&c, 11, &out, &out_len)
+            return
+          }
+          if parts.frag_len > 0 and parts.frag_len <= c.cont_buf.len {
+            Slice.copy_from(&c.cont_buf[..parts.frag_len], payload[parts.frag_off..frag_end])
+          }
+          c.cont_len = parts.frag_len
+          c.cont_stream_id = hdr.stream_id
+          c.cont_end_stream = end_stream
+          c.cont_count = 0
+        }
+      }
+    }
+  }
+
+  /// Copy the completed continuation block out of `c.cont_buf[..blen]` and finalize it.
+  fn finish_continuation_block(
+    mut c: H2.Conn,
+    sid: u32,
+    end_s: bool,
+    blen: usize,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  )
+    requires sid > 0 and sid <= 2147483647
+    requires blen <= 16384
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    var block_copy: [u8; 16384] = [0; 16384]
+    var i: usize = 0
+    while i < blen
+        invariant hi: i <= blen and blen <= 16384
+        invariant hpos_l: out_len <= out.len
+        invariant hsl_l: out.len == old(out).len
+        decreases blen - i {
+      if i < c.cont_buf.len and i < block_copy.len {
+        block_copy[i] = c.cont_buf[i]
+      }
+      i = i + 1
+    }
+    if blen <= block_copy.len {
+      H2.Conn.finalize_header_block(&c, sid, end_s, block_copy[..blen], &out, &out_len)
+    }
+  }
+
+  /// Handle RFC 9113 §6.10 `CONTINUATION` frame with CVE-2024-27316 flood cap.
+  fn handle_continuation(
+    mut c: H2.Conn,
+    hdr: H2.FrameHdr,
+    payload: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  )
+    requires hdr.stream_id <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if c.cont_stream_id == 0 or hdr.stream_id != c.cont_stream_id {
+      H2.Conn.fail_conn(&c, 1, &out, &out_len)
+      return
+    }
+    if c.cont_count >= c.cfg.max_continuations or c.cont_count >= 1000000 {
+      H2.Conn.fail_conn(&c, 11, &out, &out_len)
+      return
+    }
+    c.cont_count = c.cont_count + 1
+    if c.cont_len > 16384 or
+      payload.len > c.cfg.max_header_block_bytes or
+        c.cont_len > c.cfg.max_header_block_bytes - payload.len or
+          payload.len > 16384 - c.cont_len {
+      H2.Conn.fail_conn(&c, 11, &out, &out_len)
+      return
+    }
+    let old_len: usize = c.cont_len
+    let new_len: usize = old_len + payload.len
+    var k: usize = 0
+    while k < payload.len
+        invariant hk: k <= payload.len and old_len + payload.len == new_len and new_len <= 16384
+        decreases payload.len - k {
+      let dst_i: usize = old_len + k
+      if dst_i < c.cont_buf.len {
+        c.cont_buf[dst_i] = payload[k]
+      }
+      k = k + 1
+    }
+    c.cont_len = new_len
+    if (hdr.flags & 4) != 0 {
+      let sid: u32 = c.cont_stream_id
+      let end_s: bool = c.cont_end_stream
+      let blen: usize = c.cont_len
+      c.cont_stream_id = 0
+      c.cont_len = 0
+      c.cont_count = 0
+      if sid > 0 and sid <= 2147483647 and blen <= 16384 and out_len <= out.len {
+        H2.Conn.finish_continuation_block(&c, sid, end_s, blen, &out, &out_len)
+        return
+      }
+    }
+  }
+
+  /// Replenish a stream receive window when below 32 KiB, returning the credited delta
+  /// (`<= 65535`).
+  fn credit_stream_recv_win(mut win: H2.FlowWindow, end_stream: bool) -> u32
+    ensures bound: result <= 65535
+  {
+    if not end_stream and win.window < 32768 {
+      let sinc: u32 = 65535 - win.window
+      if sinc > 0 {
+        match H2.FlowWindow.credit(&win, sinc) {
+          Ok(_) => {
+            return sinc
+          }
+          Err(_) => ()
+        }
+      }
+    }
+    0
+  }
+
+  /// Apply DATA payload bytes and stream flow control to an active stream slot.
+  fn apply_data_to_slot(
+    mut c: H2.Conn,
+    slot: usize,
+    sid: u32,
+    frame_len: u32,
+    end_stream: bool,
+    data_slice: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  )
+    requires slot < 64
+    requires sid > 0 and sid <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if slot >= c.streams.len {
+      return
+    }
+    let cur_st = c.streams[slot].state
+    match H2.StreamState.on_recv_data(cur_st, end_stream) {
+      Err(code) => {
+        let ec: u32 = if code == 5 { 5 } else { 1 }
+        H2.Conn.reset_stream(&c, sid, ec, &out, &out_len)
+      }
+      Ok(next_st) => {
+        var st = c.streams[slot]
+        if st.recv_win.window <= 2147483647 {
+          match H2.FlowWindow.consume(&st.recv_win, frame_len) {
+            Err(_) => {
+              c.streams[slot] = st
+              H2.Conn.reset_stream(&c, sid, 3, &out, &out_len)
+              return
+            }
+            Ok(_) => ()
+          }
+        }
+        st.state = next_st
+        if st.received_body_bytes <= 1073741824 and data_slice.len <= 1073741824 {
+          st.received_body_bytes = st.received_body_bytes + (data_slice.len as u64)
+        }
+        if st.body_len <= 4096 {
+          let _app = H2.Stream.append_body(&st, data_slice)
+        }
+        let emit_sinc = H2.Conn.credit_stream_recv_win(&st.recv_win, end_stream)
+        c.streams[slot] = st
+        if emit_sinc > 0 {
+          let _swu = H2.emit_window_update(&out, &out_len, sid, emit_sinc)
+          if out_len > out.len {
+            out_len = out.len
+          }
+        }
+        proof {
+          assert h_after_win: out_len <= out.len
+        }
+        if end_stream {
+          let bad_cl: u8 = H2.stream_cl_mismatch(c.streams[slot])
+          if bad_cl != 0 {
+            H2.Conn.reset_stream(&c, sid, 1, &out, &out_len)
+            return
+          }
+          c.streams[slot].request_ready = true
+          if slot < c.stream_ready.len {
+            c.stream_ready[slot] = 1
+          }
+        }
+      }
+    }
+  }
+
+  /// Replenish the connection receive flow-control window once it drops below 32 KiB.
+  fn maybe_credit_conn_win(mut c: H2.Conn, mut out: Slice<u8>, mut out_len: usize)
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if c.conn_recv_win.window < 32768 {
+      let inc: u32 = 65535 - c.conn_recv_win.window
+      if inc > 0 {
+        match H2.FlowWindow.credit(&c.conn_recv_win, inc) {
+          Ok(_) => {
+            let _wu = H2.emit_window_update(&out, &out_len, 0, inc)
+            if out_len > out.len {
+              out_len = out.len
+            }
+          }
+          Err(_) => ()
+        }
+      }
+    }
+  }
+
+  /// Consume `n` bytes from the connection receive window and replenish it when low.
+  fn consume_conn_recv_win(mut c: H2.Conn, n: u32, mut out: Slice<u8>, mut out_len: usize) -> bool
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if c.conn_recv_win.window <= 2147483647 {
+      match H2.FlowWindow.consume(&c.conn_recv_win, n) {
+        Err(_) => {
+          H2.Conn.fail_conn(&c, 3, &out, &out_len)
+          return false
+        }
+        Ok(_) => ()
+      }
+    }
+    H2.Conn.maybe_credit_conn_win(&c, &out, &out_len)
+    true
+  }
+
+  /// Handle RFC 9113 §6.1 `DATA` frame with connection & stream flow-control accounting.
+  pub fn handle_data(
+    mut c: H2.Conn,
+    hdr: H2.FrameHdr,
+    payload: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  )
+    requires hdr.stream_id <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if hdr.stream_id <= 0 {
+      H2.Conn.fail_conn(&c, 1, &out, &out_len)
+      return
+    }
+    if not H2.Conn.consume_conn_recv_win(&c, hdr.length, &out, &out_len) {
+      return
+    }
+    let slot = H2.Conn.find_stream(c, hdr.stream_id)
+    if slot >= 64 {
+      let ec: u32 = if hdr.stream_id > c.id_seq.last_client_id { 1 } else { 5 }
+      H2.Conn.fail_conn(&c, ec, &out, &out_len)
+      return
+    }
+    match H2.strip_data_padding(hdr.flags, payload) {
+      Err(_) => H2.Conn.fail_conn(&c, 1, &out, &out_len)
+      Ok(b) => {
+        if b.off <= payload.len and b.len <= payload.len - b.off {
+          let dend: usize = b.off + b.len
+          let end_stream: bool = (hdr.flags & 1) != 0
+          H2.Conn.apply_data_to_slot(
+            &c,
+            slot,
+            hdr.stream_id,
+            hdr.length,
+            end_stream,
+            payload[b.off..dend],
+            &out,
+            &out_len,
+          )
+        }
+      }
+    }
+  }
+
+  /// Dispatch one complete validated RFC 9113 frame.
+  pub fn handle_frame(
+    mut c: H2.Conn,
+    hdr: H2.FrameHdr,
+    payload: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  )
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if hdr.stream_id > 2147483647 {
+      H2.Conn.fail_conn(&c, 1, &out, &out_len)
+      return
+    }
+    if c.cont_stream_id != 0 {
+      if hdr.ftype != 9 or hdr.stream_id != c.cont_stream_id {
+        H2.Conn.fail_conn(&c, 1, &out, &out_len)
+        return
+      }
+      H2.Conn.handle_continuation(&c, hdr, payload, &out, &out_len)
+      return
+    }
+    if hdr.ftype == 0 {
+      H2.Conn.handle_data(&c, hdr, payload, &out, &out_len)
+    } else if hdr.ftype == 1 {
+      H2.Conn.handle_headers(&c, hdr, payload, &out, &out_len)
+    } else if hdr.ftype == 2 {
+      H2.Conn.handle_priority(&c, hdr, payload, &out, &out_len)
+    } else if hdr.ftype == 3 {
+      H2.Conn.handle_rst_stream(&c, hdr, payload, &out, &out_len)
+    } else if hdr.ftype == 4 {
+      H2.Conn.handle_settings(&c, hdr, payload, &out, &out_len)
+    } else if hdr.ftype == 5 {
+      H2.Conn.fail_conn(&c, 1, &out, &out_len)
+    } else if hdr.ftype == 6 {
+      H2.Conn.handle_ping(&c, hdr, payload, &out, &out_len)
+    } else if hdr.ftype == 7 {
+      if hdr.stream_id != 0 {
+        H2.Conn.fail_conn(&c, 1, &out, &out_len)
+      } else if payload.len < 8 {
+        H2.Conn.fail_conn(&c, 6, &out, &out_len)
+      } else {
+        c.phase = H2.ConnPhase.Closed
+      }
+    } else if hdr.ftype == 8 {
+      H2.Conn.handle_window_update(&c, hdr, payload, &out, &out_len)
+    } else if hdr.ftype == 9 {
+      H2.Conn.fail_conn(&c, 1, &out, &out_len)
+    }
+  }
+
+  /// Consume the first `k` bytes from `c.rx[0..c.rx_len]`.
+  fn consume_rx(mut c: H2.Conn, k: usize)
+    requires k <= c.rx_len and c.rx_len <= 32768
+    ensures new_len: c.rx_len == old(c).rx_len - k
+  {
+    let rem: usize = c.rx_len - k
+    if rem > 0 and k + rem <= c.rx.len { Slice.copy_within(&c.rx[..], k, 0, rem) }
+    c.rx_len = rem
+  }
+
+  /// Attempt to process ONE preface or complete frame from `c.rx`. Returns `true` to continue.
+  fn process_one_rx(mut c: H2.Conn, mut out: Slice<u8>, mut out_len: usize) -> bool
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if c.phase == H2.ConnPhase.GoawaySent or c.phase == H2.ConnPhase.Closed {
+      return false
+    }
+    if c.rx_len > 32768 or c.rx_len > c.rx.len {
+      H2.Conn.fail_conn(&c, 2, &out, &out_len)
+      return false
+    }
+    if c.phase == H2.ConnPhase.AwaitingPreface {
+      let st = H2.check_preface(c.rx[..c.rx_len])
+      if st == H2.PrefaceStatus.NeedMore {
+        return false
+      } else if st == H2.PrefaceStatus.Invalid {
+        H2.Conn.fail_conn(&c, 1, &out, &out_len)
+        return false
+      } else {
+        if c.rx_len < 24 {
+          return false
+        }
+        H2.Conn.consume_rx(&c, 24)
+        c.phase = H2.ConnPhase.Active
+        return true
+      }
+    }
+    if c.rx_len < 9 {
+      return false
+    }
+    let hdr = H2.parse_frame_hdr(c.rx[..c.rx_len], 0)
+    if hdr.length > c.cfg.max_frame_size {
+      H2.Conn.fail_conn(&c, 6, &out, &out_len)
+      return false
+    }
+    let flen: usize = hdr.length as usize
+    let total: usize = 9 + flen
+    if c.rx_len < total {
+      return false
+    }
+    if flen > 16384 or total > c.rx.len {
+      H2.Conn.fail_conn(&c, 6, &out, &out_len)
+      return false
+    }
+    var pbuf: [u8; 16384] = [0; 16384]
+    if flen > 0 and flen <= pbuf.len {
+      Slice.copy_from(&pbuf[..flen], c.rx[9..total])
+    }
+    H2.Conn.consume_rx(&c, total)
+    if flen <= pbuf.len {
+      H2.Conn.handle_frame(&c, hdr, pbuf[..flen], &out, &out_len)
+    }
+    c.phase == H2.ConnPhase.Active
+  }
+
+  /// Process all complete preface/frames currently buffered in `c.rx`.
+  fn process_rx(mut c: H2.Conn, mut out: Slice<u8>, mut out_len: usize)
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    var budget: usize = 4096
+    while budget > 0
+        invariant hpos_l: out_len <= out.len
+        invariant hsl_l: out.len == old(out).len
+        decreases budget {
+      if not H2.Conn.process_one_rx(&c, &out, &out_len) {
+        return
+      }
+      budget = budget - 1
+    }
+  }
+
+  /// Pure buffer-in / buffer-out connection feed!
+  /// Feeds arbitrary `incoming` byte slices (1 byte at a time, partial frames, or
+  /// multi-frame batches) into `c`, emitting protocol replies (`SETTINGS ACK`, `PING ACK`,
+  /// `WINDOW_UPDATE`, `RST_STREAM`, `GOAWAY`) into `out[out_len..]`.
+  /// Returns `true` while the connection remains alive (`awaiting_preface` or `active`).
+  pub fn feed(mut c: H2.Conn, incoming: Slice<u8>, mut out: Slice<u8>, mut out_len: usize) -> bool
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    var off: usize = 0
+    while off < incoming.len
+        invariant hoff: off <= incoming.len
+        invariant hpos_l: out_len <= out.len
+        invariant hsl_l: out.len == old(out).len
+        decreases incoming.len - off {
+      if c.phase == H2.ConnPhase.GoawaySent or c.phase == H2.ConnPhase.Closed {
+        return false
+      }
+      if c.rx_len > 32768 {
+        H2.Conn.fail_conn(&c, 2, &out, &out_len)
+        return false
+      }
+      let room: usize = 32768 - c.rx_len
+      if room == 0 {
+        H2.Conn.fail_conn(&c, 2, &out, &out_len)
+        return false
+      }
+      let rem: usize = incoming.len - off
+      let take: usize = if rem <= room { rem } else { room }
+      let new_rx_len: usize = c.rx_len + take
+      if take > 0 and new_rx_len <= c.rx.len {
+        Slice.copy_from(&c.rx[c.rx_len..new_rx_len], incoming[off..off + take])
+      }
+      c.rx_len = new_rx_len
+      off = off + take
+      H2.Conn.process_rx(&c, &out, &out_len)
+    }
+    c.phase == H2.ConnPhase.AwaitingPreface or c.phase == H2.ConnPhase.Active
+  }
+
+  /// Debit `chunk32` bytes from connection and stream send flow-control windows when available.
+  fn debit_send_windows(mut c: H2.Conn, slot: usize, chunk32: u32)
+    requires slot < 64
+  {
+    if c.conn_send_win.window <= 2147483647 and chunk32 <= c.conn_send_win.window {
+      let _cw = H2.FlowWindow.consume(&c.conn_send_win, chunk32)
+    }
+    if slot < c.streams.len and
+      c.streams[slot].send_win.window <= 2147483647 and chunk32 <= c.streams[slot].send_win.window {
+      let _sw = H2.FlowWindow.consume(&c.streams[slot].send_win, chunk32)
+    }
+  }
+
+  /// Emit chunked DATA frames for a response body, consuming connection & stream send windows.
+  /// When `end_stream_on_last` is false, leaves the stream open for a trailing
+  /// `HEADERS + END_STREAM`.
+  fn send_response_body_opts(
+    mut c: H2.Conn,
+    slot: usize,
+    sid: u32,
+    body: Slice<u8>,
+    end_stream_on_last: bool,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  ) -> bool
+    requires slot < 64
+    requires sid <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    var boff: usize = 0
+    while boff < body.len
+        invariant hbo: boff <= body.len
+        invariant hpos_l: out_len <= out.len
+        invariant hsl_l: out.len == old(out).len
+        decreases body.len - boff {
+      let rem: usize = body.len - boff
+      let chunk: usize = if rem <= 16384 { rem } else { 16384 }
+      H2.Conn.debit_send_windows(&c, slot, chunk as u32)
+      let is_last: bool = end_stream_on_last and boff + chunk == body.len
+      let prev_len: usize = out_len
+      let _ok_d: bool = H2.emit_data_frame(&out, &out_len, sid, body[boff..boff + chunk], is_last)
+      if out_len > out.len {
+        out_len = out.len
+      }
+      if out_len == prev_len {
+        return false
+      }
+      boff = boff + chunk
+    }
+    true
+  }
+
+  /// Emit chunked DATA frames for a response body, setting `END_STREAM` on the last frame.
+  fn send_response_body(
+    mut c: H2.Conn,
+    slot: usize,
+    sid: u32,
+    body: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  ) -> bool
+    requires slot < 64
+    requires sid <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    H2.Conn.send_response_body_opts(&c, slot, sid, body, true, &out, &out_len)
+  }
+
+  /// Emit one HEADERS frame with clamped `out_len` postcondition.
+  fn emit_headers_checked(
+    mut out: Slice<u8>,
+    mut out_len: usize,
+    sid: u32,
+    block: Slice<u8>,
+    end_stream: bool,
+  ) -> bool
+    requires sid > 0 and sid <= 2147483647
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if block.len > 16777215 {
+      return false
+    }
+    let p0: usize = out_len
+    let _ok: bool = H2.emit_headers_frame(&out, &out_len, sid, block, end_stream)
+    if out_len > out.len {
+      out_len = out.len
+    }
+    out_len > p0
+  }
+
+  /// Send a complete HTTP/2 response from pre-encoded HPACK header and optional trailer blocks.
+  /// When `body` is empty and `trailer_block` is non-empty (gRPC `Trailers-Only`), merges headers
+  /// and trailers into a single `HEADERS + END_STREAM` frame. When `body` and `trailer_block`
+  /// are both non-empty, emits `HEADERS` (`END_STREAM=false`), `DATA` (`END_STREAM=false`),
+  /// and a trailing `HEADERS + END_STREAM` frame.
+  pub fn send_response_blocks(
+    mut c: H2.Conn,
+    slot: usize,
+    header_block: Slice<u8>,
+    body: Slice<u8>,
+    trailer_block: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  ) -> bool
+    requires slot < 64
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if slot >= c.stream_active.len or slot >= c.stream_ids.len or slot >= c.streams.len {
+      return false
+    }
+    if c.stream_active[slot] == 0 or header_block.len == 0 {
+      return false
+    }
+    let sid: u32 = c.stream_ids[slot]
+    if sid == 0 or sid > 2147483647 {
+      return false
+    }
+    let has_trailers = trailer_block.len > 0
+    if body.len == 0 and
+      has_trailers and header_block.len <= 4096 and trailer_block.len <= 4096 - header_block.len {
+      var merged: [u8; 4096] = [0; 4096]
+      let hlen = header_block.len
+      let tlen = trailer_block.len
+      let mlen = hlen + tlen
+      Slice.copy_from(&merged[0..hlen], header_block)
+      Slice.copy_from(&merged[hlen..mlen], trailer_block)
+      if not H2.Conn.emit_headers_checked(&out, &out_len, sid, merged[0..mlen], true) {
+        return false
+      }
+      if slot < c.streams.len {
+        c.streams[slot].response_sent = true
+      }
+      if slot < c.stream_sent.len {
+        c.stream_sent[slot] = 1
+      }
+      H2.Conn.close_slot(&c, slot)
+      return true
+    }
+    let hdr_end_stream = body.len == 0 and not has_trailers
+    if not H2.Conn.emit_headers_checked(&out, &out_len, sid, header_block, hdr_end_stream) {
+      return false
+    }
+    proof {
+      assert h_after_hdr: out_len <= out.len
+    }
+    if body.len > 0 {
+      if not H2.Conn.send_response_body_opts(
+        &c,
+        slot,
+        sid,
+        body,
+        not has_trailers,
+        &out,
+        &out_len,
+      ) {
+        return false
+      }
+    }
+    proof {
+      assert h_after_body: out_len <= out.len
+    }
+    if has_trailers {
+      if not H2.Conn.emit_headers_checked(&out, &out_len, sid, trailer_block, true) {
+        return false
+      }
+    }
+    proof {
+      assert h_after_tr: out_len <= out.len
+    }
+    if slot < c.streams.len {
+      c.streams[slot].response_sent = true
+    }
+    if slot < c.stream_sent.len {
+      c.stream_sent[slot] = 1
+    }
+    H2.Conn.close_slot(&c, slot)
+    true
+  }
+
+  /// Send a complete HTTP/2 response (`HEADERS` + chunked `DATA` frames respecting
+  /// `peer_max_frame_size`, `conn_send_win`, and `stream.send_win`) for stream slot `slot`.
+  /// Closes and frees the slot once `END_STREAM` is emitted.
+  pub fn send_response(
+    mut c: H2.Conn,
+    slot: usize,
+    status: u16,
+    content_type: Slice<u8>,
+    body: Slice<u8>,
+    mut out: Slice<u8>,
+    mut out_len: usize,
+  ) -> bool
+    requires slot < 64
+    requires out_len <= out.len
+    ensures ok_pos: out_len <= out.len
+    ensures same_len: out.len == old(out).len
+  {
+    if slot >= c.stream_active.len or slot >= c.stream_ids.len or slot >= c.streams.len {
+      return false
+    }
+    if c.stream_active[slot] == 0 {
+      return false
+    }
+    let sid: u32 = c.stream_ids[slot]
+    if sid == 0 or sid > 2147483647 {
+      return false
+    }
+    var hbuf: [u8; 512] = [0; 512]
+    var hlen: usize = 0
+    let _ok_enc: bool =
+      Hpack.encode_response_headers(&hbuf[..], &hlen, status, content_type, body.len)
+    if hlen == 0 or hlen > hbuf.len {
+      return false
+    }
+    H2.Conn.send_response_blocks(&c, slot, hbuf[..hlen], body, "".as_bytes, &out, &out_len)
+  }
+}
+
+test "H2 Conn preface, GET request stream dispatch, and response emission" {
+  var c = H2.Conn.new(H2.Config.default())
+  var out: [u8; 512] = [0; 512]
+  var out_len: usize = 0
+  var req: [u8; 64] = [0; 64]
+  let pref = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_bytes
+  Slice.copy_from(&req[..24], pref)
+  var rpos: usize = 24
+  let settings_hdr: H2.FrameHdr = { length: 0, ftype: H2.FT_SETTINGS, flags: 0, stream_id: 0 }
+  H2.write_frame_hdr(settings_hdr, &req[..], rpos)
+  rpos = rpos + 9
+  let hblk: [u8; 3] = [130, 132, 134]
+  assert H2.emit_headers_frame(&req[..], &rpos, 1, hblk, true)
+  assert H2.Conn.feed(&c, req[..rpos], &out[..], &out_len)
+  assert_eq(c.phase, H2.ConnPhase.Active)
+  assert_eq(c.id_seq.last_client_id, 1 as u32)
+  let slot = H2.Conn.find_stream(c, 1)
+  assert slot < 64
+  assert c.streams[slot].request_ready
+  var resp: [u8; 256] = [0; 256]
+  var resp_len: usize = 0
+  assert H2.Conn.send_response(
+    &c,
+    slot,
+    200,
+    "text/plain".as_bytes,
+    "ok".as_bytes,
+    &resp[..],
+    &resp_len,
+  )
+  assert resp_len > 18
+  let rh = H2.parse_frame_hdr(resp, 0)
+  assert_eq(rh.ftype, H2.FT_HEADERS)
+  assert_eq(rh.stream_id, 1 as u32)
+}
+
+test "H2 Conn rejects invalid preface with GOAWAY PROTOCOL_ERROR" {
+  var c = H2.Conn.new(H2.Config.default())
+  var out: [u8; 128] = [0; 128]
+  var out_len: usize = 0
+  assert not H2.Conn.feed(&c, "GET / HTTP/1.1\r\n\r\n".as_bytes, &out[..], &out_len)
+  assert_eq(c.phase, H2.ConnPhase.GoawaySent)
+  assert_eq(c.last_error, H2.ERR_PROTOCOL_ERROR)
+}

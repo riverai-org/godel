@@ -1,0 +1,341 @@
+module bench.gb300.p5_flash_attn_flashinfer.gb68_fi_paged_gqa_decode_splitkv
+import std.gpu.{Block, DevMem, Gpu, Simt, Warp}
+import std.gpu.tensor.{MmaAccF32x4, MmaFragA, MmaFragB, TensorCore}
+
+/* GB300 Pack 5 — Deliverable GB68: Paged KV-Cache GQA Decode with Split-KV + LSE combine
+   (`q[B = 64, H_q = 32, D = 128]` BF16, `paged_kv_cache[16384 pages, 2, page_size = 16, H_kv = 4,
+   128]` BF16 (flashinfer NHD), `kv_indptr[65]`, `kv_indices[16384]`, `4096` cached tokens per
+   request), semantics of `flashinfer.BatchDecodeWithPagedKVCacheWrapper.run`.
+
+   Kernel 1 (`gb68_fi_paged_gqa_decode_splitkv`): grid `(8 splits, 64 x 4 (b, kv_head))`, 4 warps.
+     - The 8 query heads sharing a KV head form the 8 valid rows of an m16 A fragment held in
+       registers for the whole CTA (rows 8..16 are the constant zero registers), so
+       `S = Q K^T` and `O += P V` run on `mma.sync.m16n8k16` Tensor Cores.
+     - Each split streams `512` tokens in `64`-token chunks (4 pages, `32 KiB` K + V) through a
+       2-stage `cp.async.cg` ring (page ids gathered from `kv_indices`); warp `w` owns page `w` of
+       each chunk with its own online-softmax state.
+     - The 4 warp states are merged through SMEM; each split writes its normalised partial
+       `O` (FP32) and log2-domain LSE to the workspace.
+   Kernel 2 (`gb68_fi_decode_lse_combine`): one 128-thread CTA per `(b, h)` merges the 8 split
+   partials with `exp(lse_s - max)` weights into BF16 `out[b, h, :]`. */
+/// Verified paged cache byte offset of (page, kv-half, slot, kv-head, 16 B chunk).
+@[gpu_device]
+fn gb68_cache_off(page: u32, half: u32, slot: u32, kvh: u32, c: u32) -> u32
+  requires page < 16384 and half < 2 and slot < 16 and kvh < 4 and c < 16
+  ensures bound: result < 536870912
+{
+  page * 32768 + half * 16384 + slot * 1024 + kvh * 256 + c * 16
+}
+
+@[gpu_device]
+fn gb68_pv(o: MmaAccF32x4, pa: MmaFragA, vb: MmaFragB) -> MmaAccF32x4 ! TensorCore {
+  TensorCore.mma_m16n8k16_bf16(o, pa, vb)
+}
+
+@[gpu_device]
+fn gb68_resc(o: MmaAccF32x4, al: f32) -> MmaAccF32x4 {
+  { c0: o.c0 * al, c1: o.c1 * al, c2: 0.0, c3: 0.0 }
+}
+
+@[gpu_device]
+fn gb68_qmax(a: f32, b: f32, c: f32, d: f32) -> f32 ! {DevMem, Warp} {
+  let t = DevMem.max_f32(DevMem.max_f32(a, b), DevMem.max_f32(c, d))
+  let t1 = DevMem.max_f32(t, Warp.shfl_xor(0xffffffff, t, 1))
+  DevMem.max_f32(t1, Warp.shfl_xor(0xffffffff, t1, 2))
+}
+
+@[gpu_device]
+fn gb68_qsum(x: f32) -> f32 ! Warp {
+  let t = x + Warp.shfl_xor(0xffffffff, x, 1)
+  t + Warp.shfl_xor(0xffffffff, t, 2)
+}
+
+@[gpu_kernel("sm_103a")]
+@[reqntid(128)]
+@[min_ctas(3)]
+@[max_smem(69632)]
+fn gb68_fi_paged_gqa_decode_splitkv(
+  q_ptr: u64,
+  cache_ptr: u64,
+  indptr_ptr: u64,
+  indices_ptr: u64,
+  po_ptr: u64,
+  plse_ptr: u64,
+) -> Unit ! {Simt, Warp, Block, DevMem, TensorCore} {
+  @[shared]
+  var smem: [u32; 17408] = [0; 17408]
+  let split = Gpu.block_x() % 8
+  let bk = Gpu.block_y() % 256
+  let b = bk >> 2
+  let kvh = bk & 3
+  let tid = Gpu.thread_x() % 128
+  let wid = tid >> 5
+  let lane = tid & 31
+  let gid = lane >> 2
+  let tgrp = lane & 3
+  let ld_r = tid >> 4
+  let ld_c = tid & 15
+  let page0 = DevMem.ld_nc_u32(indptr_ptr, b) +% split *% 32
+  for r in 0..8 {
+    let row = r *% 8 +% ld_r
+    let page = DevMem.ld_nc_u32(indices_ptr, page0 +% 0 *% 4 +% (row >> 4)) % 16384
+    let g = gb68_cache_off(page, 0, row & 15, kvh, ld_c)
+    let so = 0 *% 34816 +% row *% 272 +% ld_c *% 16
+    TensorCore.cp_async_cg_16b(so, cache_ptr, g)
+    TensorCore.cp_async_cg_16b(so +% 17408, cache_ptr, g +% 16384)
+  }
+  TensorCore.cp_async_commit()
+  let qrow = (b *% 32 +% kvh *% 8 +% gid) *% 64 +% tgrp
+  let qa0: MmaFragA =
+    { a0: DevMem.ld_nc_u32(q_ptr, qrow), a1: 0, a2: DevMem.ld_nc_u32(q_ptr, qrow +% 4), a3: 0 }
+  let qa1: MmaFragA = {
+    a0: DevMem.ld_nc_u32(q_ptr, qrow +% 8),
+    a1: 0,
+    a2: DevMem.ld_nc_u32(q_ptr, qrow +% 12),
+    a3: 0,
+  }
+  let qa2: MmaFragA = {
+    a0: DevMem.ld_nc_u32(q_ptr, qrow +% 16),
+    a1: 0,
+    a2: DevMem.ld_nc_u32(q_ptr, qrow +% 20),
+    a3: 0,
+  }
+  let qa3: MmaFragA = {
+    a0: DevMem.ld_nc_u32(q_ptr, qrow +% 24),
+    a1: 0,
+    a2: DevMem.ld_nc_u32(q_ptr, qrow +% 28),
+    a3: 0,
+  }
+  let qa4: MmaFragA = {
+    a0: DevMem.ld_nc_u32(q_ptr, qrow +% 32),
+    a1: 0,
+    a2: DevMem.ld_nc_u32(q_ptr, qrow +% 36),
+    a3: 0,
+  }
+  let qa5: MmaFragA = {
+    a0: DevMem.ld_nc_u32(q_ptr, qrow +% 40),
+    a1: 0,
+    a2: DevMem.ld_nc_u32(q_ptr, qrow +% 44),
+    a3: 0,
+  }
+  let qa6: MmaFragA = {
+    a0: DevMem.ld_nc_u32(q_ptr, qrow +% 48),
+    a1: 0,
+    a2: DevMem.ld_nc_u32(q_ptr, qrow +% 52),
+    a3: 0,
+  }
+  let qa7: MmaFragA = {
+    a0: DevMem.ld_nc_u32(q_ptr, qrow +% 56),
+    a1: 0,
+    a2: DevMem.ld_nc_u32(q_ptr, qrow +% 60),
+    a3: 0,
+  }
+  var o0: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o1: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o2: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o3: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o4: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o5: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o6: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o7: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o8: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o9: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o10: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o11: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o12: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o13: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o14: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var o15: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var m: f32 = -1.0e20
+  var l: f32 = 0.0
+  let k_rel = (wid *% 16 +% (lane & 7) +% ((lane >> 4) & 1) *% 8) *% 272 +% ((lane >> 3) & 1) *% 16
+  let v_rel = 17408 +% (wid *% 16 +% (lane & 15)) *% 272
+  var ch: u32 = 0
+  while ch < 8
+      decreases 8 - ch {
+    if ch +% 1 < 8 {
+      for r in 0..8 {
+        let row = r *% 8 +% ld_r
+        let page = DevMem.ld_nc_u32(indices_ptr, page0 +% (ch +% 1) *% 4 +% (row >> 4)) % 16384
+        let g = gb68_cache_off(page, 0, row & 15, kvh, ld_c)
+        let so = ((ch +% 1) & 1) *% 34816 +% row *% 272 +% ld_c *% 16
+        TensorCore.cp_async_cg_16b(so, cache_ptr, g)
+        TensorCore.cp_async_cg_16b(so +% 17408, cache_ptr, g +% 16384)
+      }
+      TensorCore.cp_async_commit()
+      TensorCore.cp_async_wait_1()
+    } else {
+      TensorCore.cp_async_wait_0()
+    }
+    Block.sync()
+    let kb = (ch & 1) *% 34816 +% k_rel
+    let vb = (ch & 1) *% 34816 +% v_rel
+    let k0 = TensorCore.ldmatrix_x4(kb)
+    let k1 = TensorCore.ldmatrix_x4(kb +% 32)
+    let k2 = TensorCore.ldmatrix_x4(kb +% 64)
+    let k3 = TensorCore.ldmatrix_x4(kb +% 96)
+    let k4 = TensorCore.ldmatrix_x4(kb +% 128)
+    let k5 = TensorCore.ldmatrix_x4(kb +% 160)
+    let k6 = TensorCore.ldmatrix_x4(kb +% 192)
+    let k7 = TensorCore.ldmatrix_x4(kb +% 224)
+    var s0: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+    var s1: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+    s0 = TensorCore.mma_m16n8k16_bf16(s0, qa0, { b0: k0.a0, b1: k0.a1 })
+    s1 = TensorCore.mma_m16n8k16_bf16(s1, qa0, { b0: k0.a2, b1: k0.a3 })
+    s0 = TensorCore.mma_m16n8k16_bf16(s0, qa1, { b0: k1.a0, b1: k1.a1 })
+    s1 = TensorCore.mma_m16n8k16_bf16(s1, qa1, { b0: k1.a2, b1: k1.a3 })
+    s0 = TensorCore.mma_m16n8k16_bf16(s0, qa2, { b0: k2.a0, b1: k2.a1 })
+    s1 = TensorCore.mma_m16n8k16_bf16(s1, qa2, { b0: k2.a2, b1: k2.a3 })
+    s0 = TensorCore.mma_m16n8k16_bf16(s0, qa3, { b0: k3.a0, b1: k3.a1 })
+    s1 = TensorCore.mma_m16n8k16_bf16(s1, qa3, { b0: k3.a2, b1: k3.a3 })
+    s0 = TensorCore.mma_m16n8k16_bf16(s0, qa4, { b0: k4.a0, b1: k4.a1 })
+    s1 = TensorCore.mma_m16n8k16_bf16(s1, qa4, { b0: k4.a2, b1: k4.a3 })
+    s0 = TensorCore.mma_m16n8k16_bf16(s0, qa5, { b0: k5.a0, b1: k5.a1 })
+    s1 = TensorCore.mma_m16n8k16_bf16(s1, qa5, { b0: k5.a2, b1: k5.a3 })
+    s0 = TensorCore.mma_m16n8k16_bf16(s0, qa6, { b0: k6.a0, b1: k6.a1 })
+    s1 = TensorCore.mma_m16n8k16_bf16(s1, qa6, { b0: k6.a2, b1: k6.a3 })
+    s0 = TensorCore.mma_m16n8k16_bf16(s0, qa7, { b0: k7.a0, b1: k7.a1 })
+    s1 = TensorCore.mma_m16n8k16_bf16(s1, qa7, { b0: k7.a2, b1: k7.a3 })
+    let r0 = s0.c0 * 0.12751743
+    let r1 = s0.c1 * 0.12751743
+    let r2 = s1.c0 * 0.12751743
+    let r3 = s1.c1 * 0.12751743
+    let mn = DevMem.max_f32(m, gb68_qmax(r0, r1, r2, r3))
+    let al = Gpu.fast_exp2_f32(m - mn)
+    m = mn
+    let p0 = Gpu.fast_exp2_f32(r0 - mn)
+    let p1 = Gpu.fast_exp2_f32(r1 - mn)
+    let p2 = Gpu.fast_exp2_f32(r2 - mn)
+    let p3 = Gpu.fast_exp2_f32(r3 - mn)
+    l = l * al + (p0 + p1 + (p2 + p3))
+    let pa: MmaFragA = {
+      a0: TensorCore.cvt_f32x2_to_bf16x2(p0, p1),
+      a1: 0,
+      a2: TensorCore.cvt_f32x2_to_bf16x2(p2, p3),
+      a3: 0,
+    }
+    o0 = gb68_pv(gb68_resc(o0, al), pa, TensorCore.ldmatrix_x2_trans(vb))
+    o1 = gb68_pv(gb68_resc(o1, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 16))
+    o2 = gb68_pv(gb68_resc(o2, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 32))
+    o3 = gb68_pv(gb68_resc(o3, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 48))
+    o4 = gb68_pv(gb68_resc(o4, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 64))
+    o5 = gb68_pv(gb68_resc(o5, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 80))
+    o6 = gb68_pv(gb68_resc(o6, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 96))
+    o7 = gb68_pv(gb68_resc(o7, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 112))
+    o8 = gb68_pv(gb68_resc(o8, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 128))
+    o9 = gb68_pv(gb68_resc(o9, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 144))
+    o10 = gb68_pv(gb68_resc(o10, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 160))
+    o11 = gb68_pv(gb68_resc(o11, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 176))
+    o12 = gb68_pv(gb68_resc(o12, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 192))
+    o13 = gb68_pv(gb68_resc(o13, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 208))
+    o14 = gb68_pv(gb68_resc(o14, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 224))
+    o15 = gb68_pv(gb68_resc(o15, al), pa, TensorCore.ldmatrix_x2_trans(vb +% 240))
+    Block.sync()
+    ch = ch + 1
+  }
+  let lt = gb68_qsum(l)
+  if tgrp == 0 {
+    DevMem.st_shared_f32(wid *% 8 +% gid, m)
+    DevMem.st_shared_f32(32 +% wid *% 8 +% gid, lt)
+  }
+  let ob = 64 +% (wid *% 8 +% gid) *% 128 +% tgrp *% 2
+  DevMem.st_shared_f32(ob, o0.c0)
+  DevMem.st_shared_f32(ob +% 1, o0.c1)
+  DevMem.st_shared_f32(ob +% 8, o1.c0)
+  DevMem.st_shared_f32(ob +% 9, o1.c1)
+  DevMem.st_shared_f32(ob +% 16, o2.c0)
+  DevMem.st_shared_f32(ob +% 17, o2.c1)
+  DevMem.st_shared_f32(ob +% 24, o3.c0)
+  DevMem.st_shared_f32(ob +% 25, o3.c1)
+  DevMem.st_shared_f32(ob +% 32, o4.c0)
+  DevMem.st_shared_f32(ob +% 33, o4.c1)
+  DevMem.st_shared_f32(ob +% 40, o5.c0)
+  DevMem.st_shared_f32(ob +% 41, o5.c1)
+  DevMem.st_shared_f32(ob +% 48, o6.c0)
+  DevMem.st_shared_f32(ob +% 49, o6.c1)
+  DevMem.st_shared_f32(ob +% 56, o7.c0)
+  DevMem.st_shared_f32(ob +% 57, o7.c1)
+  DevMem.st_shared_f32(ob +% 64, o8.c0)
+  DevMem.st_shared_f32(ob +% 65, o8.c1)
+  DevMem.st_shared_f32(ob +% 72, o9.c0)
+  DevMem.st_shared_f32(ob +% 73, o9.c1)
+  DevMem.st_shared_f32(ob +% 80, o10.c0)
+  DevMem.st_shared_f32(ob +% 81, o10.c1)
+  DevMem.st_shared_f32(ob +% 88, o11.c0)
+  DevMem.st_shared_f32(ob +% 89, o11.c1)
+  DevMem.st_shared_f32(ob +% 96, o12.c0)
+  DevMem.st_shared_f32(ob +% 97, o12.c1)
+  DevMem.st_shared_f32(ob +% 104, o13.c0)
+  DevMem.st_shared_f32(ob +% 105, o13.c1)
+  DevMem.st_shared_f32(ob +% 112, o14.c0)
+  DevMem.st_shared_f32(ob +% 113, o14.c1)
+  DevMem.st_shared_f32(ob +% 120, o15.c0)
+  DevMem.st_shared_f32(ob +% 121, o15.c1)
+  Block.sync()
+  for row in 0..8 {
+    let m0 = DevMem.ld_shared_f32(row)
+    let m1 = DevMem.ld_shared_f32(8 +% row)
+    let m2 = DevMem.ld_shared_f32(16 +% row)
+    let m3 = DevMem.ld_shared_f32(24 +% row)
+    let mx = DevMem.max_f32(DevMem.max_f32(m0, m1), DevMem.max_f32(m2, m3))
+    let w0 = Gpu.fast_exp2_f32(m0 - mx)
+    let w1 = Gpu.fast_exp2_f32(m1 - mx)
+    let w2 = Gpu.fast_exp2_f32(m2 - mx)
+    let w3 = Gpu.fast_exp2_f32(m3 - mx)
+    let lsum = DevMem.ld_shared_f32(32 +% row) * w0 + DevMem.ld_shared_f32(40 +% row) * w1 +
+      (DevMem.ld_shared_f32(48 +% row) * w2 + DevMem.ld_shared_f32(56 +% row) * w3)
+    let c = 64 +% row *% 128 +% tid
+    let acc = DevMem.ld_shared_f32(c) * w0 + DevMem.ld_shared_f32(c +% 1024) * w1 +
+      (DevMem.ld_shared_f32(c +% 2048) * w2 + DevMem.ld_shared_f32(c +% 3072) * w3)
+    let hrow = (b *% 32 +% kvh *% 8 +% row) *% 8 +% split
+    DevMem.st_global_f32(po_ptr, hrow *% 128 +% tid, acc * Gpu.fast_rcp_f32(lsum))
+    if tid == 0 {
+      DevMem.st_global_f32(plse_ptr, hrow, mx + Gpu.fast_log2_f32(lsum))
+    }
+  }
+}
+
+/// Kernel 2: merge the 8 split partials of `(b, h)` (log2-domain LSEs) into BF16 `out[b, h, :]`.
+@[gpu_kernel("sm_103a")]
+@[reqntid(128)]
+@[min_ctas(8)]
+fn gb68_fi_decode_lse_combine(
+  po_ptr: u64,
+  plse_ptr: u64,
+  o_ptr: u64,
+) -> Unit ! {Simt, Warp, DevMem, TensorCore} {
+  let bh = Gpu.block_x() % 2048
+  let tid = Gpu.thread_x() % 128
+  let base = bh *% 8
+  let s0 = DevMem.ld_nc_f32(plse_ptr, base)
+  let s1 = DevMem.ld_nc_f32(plse_ptr, base +% 1)
+  let s2 = DevMem.ld_nc_f32(plse_ptr, base +% 2)
+  let s3 = DevMem.ld_nc_f32(plse_ptr, base +% 3)
+  let s4 = DevMem.ld_nc_f32(plse_ptr, base +% 4)
+  let s5 = DevMem.ld_nc_f32(plse_ptr, base +% 5)
+  let s6 = DevMem.ld_nc_f32(plse_ptr, base +% 6)
+  let s7 = DevMem.ld_nc_f32(plse_ptr, base +% 7)
+  let mx = DevMem.max_f32(
+    DevMem.max_f32(DevMem.max_f32(s0, s1), DevMem.max_f32(s2, s3)),
+    DevMem.max_f32(DevMem.max_f32(s4, s5), DevMem.max_f32(s6, s7)),
+  )
+  let w0 = Gpu.fast_exp2_f32(s0 - mx)
+  let w1 = Gpu.fast_exp2_f32(s1 - mx)
+  let w2 = Gpu.fast_exp2_f32(s2 - mx)
+  let w3 = Gpu.fast_exp2_f32(s3 - mx)
+  let w4 = Gpu.fast_exp2_f32(s4 - mx)
+  let w5 = Gpu.fast_exp2_f32(s5 - mx)
+  let w6 = Gpu.fast_exp2_f32(s6 - mx)
+  let w7 = Gpu.fast_exp2_f32(s7 - mx)
+  let inv = Gpu.fast_rcp_f32(w0 + w1 + (w2 + w3) + (w4 + w5 + (w6 + w7)))
+  let pb = base *% 128 +% tid
+  let acc = DevMem.ld_nc_f32(po_ptr, pb) * w0 + DevMem.ld_nc_f32(po_ptr, pb +% 128) * w1 +
+    (DevMem.ld_nc_f32(po_ptr, pb +% 256) * w2 + DevMem.ld_nc_f32(po_ptr, pb +% 384) * w3) +
+    (DevMem.ld_nc_f32(po_ptr, pb +% 512) * w4 + DevMem.ld_nc_f32(po_ptr, pb +% 640) * w5 +
+      (DevMem.ld_nc_f32(po_ptr, pb +% 768) * w6 + DevMem.ld_nc_f32(po_ptr, pb +% 896) * w7))
+  let v = acc * inv
+  let nb = Warp.shfl_xor(0xffffffff, v, 1)
+  if (tid & 1) == 0 {
+    DevMem.st_global_u32(o_ptr, bh *% 64 +% (tid >> 1), TensorCore.cvt_f32x2_to_bf16x2(v, nb))
+  }
+}

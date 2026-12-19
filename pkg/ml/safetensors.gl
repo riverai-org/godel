@@ -1,0 +1,1090 @@
+//! Zero-copy HuggingFace `safetensors` binary format validator, reader, and writer
+//! (`ml.safetensors`).
+//!
+//! Wire format: 8-byte little-endian `header_len` (`1..=100_000_000`) + strict
+//! UTF-8 JSON header (`{"dtype", "shape", "data_offsets"}` + optional
+//! `"__metadata__"`) + raw tensor bytes. Enforces overflow-free
+//! `8 + header_len + end <= file.len`, `begin <= end`,
+//! `prod(shape) * dtype_size == end - begin`, pairwise non-overlapping spans,
+//! duplicate-key rejection, and O(1) zero-copy `Slice<u8>` tensor views.
+//!
+//! ```godel
+//! import ml.safetensors.{SafetensorsWriter, SdU8}
+//!
+//! var w = SafetensorsWriter.new()
+//! let sh: [usize; 2] = [2, 2]
+//! let raw: [u8; 4] = [1, 2, 3, 4]
+//! assert_ok(w.add_tensor("weights", SdU8, sh, raw))
+//! let enc = w.finish()
+//! assert_ok(enc)
+//! ```
+module ml.safetensors
+import std.format
+import std.seq
+import std.slice.*
+import std.text
+
+/// All 15 standard HuggingFace `safetensors` element data types.
+pub enum SafeDtype {
+  SdBool
+  SdU8
+  SdI8
+  SdF8E5M2
+  SdF8E4M3
+  SdI16
+  SdU16
+  SdF16
+  SdBF16
+  SdI32
+  SdU32
+  SdF32
+  SdI64
+  SdU64
+  SdF64
+} deriving(Eq, Clone, Show)
+
+/// Errors returned by `Safetensors.parse`, `Safetensors.validate`, and `SafetensorsWriter`.
+pub enum SafetensorsError {
+  StTooShort
+  StHeaderTooLarge
+  StInvalidUtf8(pos: usize)
+  StInvalidJson(pos: usize)
+  StUnknownDtype
+  StMissingField
+  StDuplicateField
+  StDuplicateTensor
+  StInvalidShape
+  StInvalidOffsets
+  StOverflow
+  StSizeMismatch
+  StOverlappingData
+  StTooManyTensors
+  StInvalidMetadata
+} deriving(Eq, Show)
+
+/// Validated metadata for one tensor inside a `safetensors` file.
+pub struct TensorMeta {
+  name: String
+  dtype: SafeDtype
+  ndim: usize
+  shape: [usize; 8]
+  data_begin: usize
+  data_end: usize
+  elem_count: usize
+  byte_len: usize
+} deriving(Eq)
+
+/// Validated zero-copy index over a `safetensors` byte buffer.
+pub struct SafetensorsFile {
+  file_len: usize
+  header_len: usize
+  data_base: usize
+  tensors: Vec<TensorMeta>
+}
+
+struct SafeCursor {
+  pos: usize
+}
+
+@[large_copy]
+struct SafeShape {
+  dims: [usize; 8]
+  ndim: usize
+  elem_count: usize
+}
+
+// 1. Proved security & overflow-freedom kernels (gkernel-checked)
+impl SafeDtype {
+  /// Exact element byte width (`1`, `2`, `4`, or `8`) for each `SafeDtype`.
+  pub fn byte_size(dt: SafeDtype) -> usize
+    ensures valid: result == 1 or result == 2 or result == 4 or result == 8
+  {
+    match dt {
+      SdBool | SdU8 | SdI8 | SdF8E5M2 | SdF8E4M3 => 1
+      SdI16 | SdU16 | SdF16 | SdBF16 => 2
+      SdI32 | SdU32 | SdF32 => 4
+      SdI64 | SdU64 | SdF64 => 8
+    }
+  }
+
+  /// Canonical HuggingFace dtype wire name.
+  fn name_str(self) -> str {
+    match self {
+      SdBool => "BOOL"
+      SdU8 => "U8"
+      SdI8 => "I8"
+      SdF8E5M2 => "F8_E5M2"
+      SdF8E4M3 => "F8_E4M3"
+      SdI16 => "I16"
+      SdU16 => "U16"
+      SdF16 => "F16"
+      SdBF16 => "BF16"
+      SdI32 => "I32"
+      SdU32 => "U32"
+      SdF32 => "F32"
+      SdI64 => "I64"
+      SdU64 => "U64"
+      SdF64 => "F64"
+    }
+  }
+}
+
+/// `Safetensors` entry points and operations.
+pub struct Safetensors {
+}
+
+impl Safetensors {
+  /// Overflow-free bounded addition: returns `Some(a + b)` iff `a + b <= limit`.
+  fn checked_add_bounded(a: usize, b: usize, limit: usize) -> usize?
+    ensures ok: forall r => result == Some(r) ==> r == a + b and r <= limit
+  {
+    if a > limit or b > limit - a { None } else { Some(a + b) }
+  }
+
+  /// Overflow-free multiplication by a dtype byte size (`1`, `2`, `4`, or `8`), bounded by `limit`.
+  fn checked_scale_dtype(elems: usize, sz: usize, limit: usize) -> usize?
+    requires sz == 1 or sz == 2 or sz == 4 or sz == 8
+    requires limit <= 1099511627776
+    ensures ok: forall r => result == Some(r) ==> r == elems * sz and r <= limit
+  {
+    if sz == 1 {
+      if elems <= limit { Some(elems) } else { None }
+    } else if sz == 2 {
+      if elems <= limit / 2 { Some(elems * 2) } else { None }
+    } else if sz == 4 {
+      if elems <= limit / 4 { Some(elems * 4) } else { None }
+    } else if elems <= limit / 8 {
+      Some(elems * 8)
+    } else {
+      None
+    }
+  }
+
+  /// Overflow-free general multiplication `a * b` bounded by `limit <= 2^40`.
+  fn checked_mul_bounded(a: usize, b: usize, limit: usize) -> usize?
+    requires limit <= 1099511627776
+    ensures zero_a: a == 0 ==> result == Some(0)
+    ensures zero_b: b == 0 ==> result == Some(0)
+    ensures bounded: forall r => result == Some(r) ==> r <= limit
+  {
+    if a == 0 or b == 0 {
+      Some(0)
+    } else if a > limit or b > limit or a > limit / b {
+      None
+    } else {
+      let prod: u64 = (a as u64) *% (b as u64)
+      if prod > limit as u64 { None } else { Some(prod as usize) }
+    }
+  }
+
+  /// Proved span validator: checks `header_len`, `8 + header_len + end <= file_len`,
+  /// `begin <= end`, and exact `elem_count * dt_sz == end - begin`.
+  fn validate_tensor_span(
+    header_len: usize,
+    begin: usize,
+    end: usize,
+    file_len: usize,
+    elem_count: usize,
+    dt_sz: usize,
+  ) -> Result<usize, SafetensorsError>
+    requires file_len <= 1099511627776
+    requires dt_sz == 1 or dt_sz == 2 or dt_sz == 4 or dt_sz == 8
+    ensures ok_span: forall blen =>
+      result == Ok(blen) ==>
+        header_len > 0 and
+          header_len <= 100000000 and
+            8 + header_len + end <= file_len and
+              begin <= end and end - begin == blen and blen == elem_count * dt_sz
+  {
+    if header_len == 0 or header_len > 100000000 or file_len < 8 + header_len {
+      Err(StHeaderTooLarge)
+    } else {
+      let data_len = file_len - (8 + header_len)
+      if begin > end or end > data_len {
+        Err(StInvalidOffsets)
+      } else {
+        let span_len = end - begin
+        match Safetensors.checked_scale_dtype(elem_count, dt_sz, data_len) {
+          None => Err(StOverflow)
+          Some(expected) => if expected == span_len { Ok(expected) } else { Err(StSizeMismatch) }
+        }
+      }
+    }
+  }
+
+  /// Check that two validated intervals `[b1..e1)` and `[b2..e2)` do not overlap.
+  fn spans_disjoint(b1: usize, e1: usize, b2: usize, e2: usize) -> bool
+    requires b1 <= e1 and b2 <= e2
+    ensures exact: result <==> b1 == e1 or b2 == e2 or e1 <= b2 or e2 <= b1
+  { b1 == e1 or b2 == e2 or e1 <= b2 or e2 <= b1 }
+
+  /// Decode the 8-byte LE `header_len` prefix, returning `0` if invalid or out of bounds.
+  fn decode_header_len(buf: Slice<u8>) -> usize
+    ensures bound_hdr: result <= 100000000
+    ensures bound_in: result > 0 ==> 8 + result <= buf.len
+    ensures bound_file: result > 0 ==> buf.len <= 1099511627776
+  {
+    if buf.len < 8 {
+      return 0
+    }
+    if buf.len > 1099511627776 {
+      return 0
+    }
+    if (buf[4] | buf[5] | buf[6] | buf[7]) != 0 {
+      return 0
+    }
+    let n: usize = buf[0] as usize + (buf[1] as usize) * 256 + (buf[2] as usize) * 65536 +
+      (buf[3] as usize) * 16777216
+    if n == 0 or n > 100000000 or n > buf.len - 8 { 0 } else { n }
+  }
+
+  /// Read and validate the 8-byte little-endian `header_len` prefix of a `safetensors` buffer.
+  fn read_header_len(buf: Slice<u8>) -> Result<usize, SafetensorsError>
+    ensures ok_bounds: forall n =>
+      result == Ok(n) ==> n > 0 and n <= 100000000 and 8 + n <= buf.len and buf.len <= 1099511627776
+  {
+    if buf.len < 8 {
+      Err(StTooShort)
+    } else {
+      let n = Safetensors.decode_header_len(buf)
+      if n == 0 { Err(StHeaderTooLarge) } else { Ok(n) }
+    }
+  }
+
+  /// Compute overflow-free element count for a validated `ndim <= 8` shape array.
+  fn shape_elem_count(shape: [usize; 8], ndim: usize) -> usize?
+    ensures bounded: forall r => result == Some(r) ==> r <= 1099511627776
+  {
+    if ndim > 8 {
+      return None
+    }
+    var acc: usize = 1
+    for i in 0..ndim
+        invariant hacc: acc <= 1099511627776 {
+      match Safetensors.checked_mul_bounded(acc, shape[i], 1099511627776) {
+        None => {
+          return None
+        }
+        Some(next) => {
+          acc = next
+        }
+      }
+    }
+    Some(acc)
+  }
+}
+
+// 2. Strict UTF-8 validation & zero-alloc byte helpers
+fn safe_peek(s: Slice<u8>, pos: usize) -> u16
+  ensures le_256: result <= 256
+  ensures in_bounds: result < 256 ==> pos < s.len
+{
+  if 0 <= pos and pos < s.len { s[pos] as u16 } else { 256 }
+}
+
+fn safe_is_cont(b: u16) -> bool = b >= 128 and b <= 191
+
+impl Safetensors {
+  /// Strict RFC 3629 UTF-8 validator over `hdr` (rejects pickle bytes, overlongs, surrogates).
+  fn validate_utf8(hdr: Slice<u8>) -> Result<Unit, SafetensorsError> {
+    var i: usize = 0
+    var fuel: usize = hdr.len + 1
+    while fuel > 0 and i < hdr.len
+        decreases fuel {
+      fuel -= 1
+      let b0 = safe_peek(hdr, i)
+      let b1 = safe_peek(hdr, i + 1)
+      let b2 = safe_peek(hdr, i + 2)
+      let b3 = safe_peek(hdr, i + 3)
+      if b0 < 128 {
+        i += 1
+      } else if b0 >= 194 and b0 <= 223 and safe_is_cont(b1) {
+        i += 2
+      } else if b0 >= 224 and
+        b0 <= 239 and
+          safe_is_cont(b1) and
+            safe_is_cont(b2) and not (b0 == 224 and b1 < 160 or b0 == 237 and b1 >= 160) {
+        i += 3
+      } else if b0 >= 240 and
+        b0 <= 244 and
+          safe_is_cont(b1) and
+            safe_is_cont(b2) and
+              safe_is_cont(b3) and not (b0 == 240 and b1 < 144 or b0 == 244 and b1 > 143) {
+        i += 4
+      } else {
+        return Err(StInvalidUtf8(i))
+      }
+    }
+    Ok()
+  }
+}
+
+impl SafeDtype {
+  /// Parse a `SafeDtype` from its canonical ASCII tag bytes.
+  pub fn parse(bs: Slice<u8>) -> SafeDtype? {
+    if bs.eq("F32".as_bytes) {
+      Some(SdF32)
+    } else if bs.eq("F16".as_bytes) {
+      Some(SdF16)
+    } else if bs.eq("BF16".as_bytes) {
+      Some(SdBF16)
+    } else if bs.eq("F64".as_bytes) {
+      Some(SdF64)
+    } else if bs.eq("F8_E4M3".as_bytes) {
+      Some(SdF8E4M3)
+    } else if bs.eq("F8_E5M2".as_bytes) {
+      Some(SdF8E5M2)
+    } else if bs.eq("I64".as_bytes) {
+      Some(SdI64)
+    } else if bs.eq("U64".as_bytes) {
+      Some(SdU64)
+    } else if bs.eq("I32".as_bytes) {
+      Some(SdI32)
+    } else if bs.eq("U32".as_bytes) {
+      Some(SdU32)
+    } else if bs.eq("I16".as_bytes) {
+      Some(SdI16)
+    } else if bs.eq("U16".as_bytes) {
+      Some(SdU16)
+    } else if bs.eq("I8".as_bytes) {
+      Some(SdI8)
+    } else if bs.eq("U8".as_bytes) {
+      Some(SdU8)
+    } else if bs.eq("BOOL".as_bytes) {
+      Some(SdBool)
+    } else {
+      None
+    }
+  }
+}
+
+// 3. Streaming RFC 8259 JSON header parser (fuel-bounded, zero recursion)
+fn safe_skip_ws(hdr: Slice<u8>, mut c: SafeCursor) {
+  var fuel: usize = hdr.len + 1
+  while fuel > 0
+      decreases fuel {
+    fuel -= 1
+    let b = safe_peek(hdr, c.pos)
+    if b == 32 or b == 9 or b == 10 or b == 13 {
+      c.pos += 1
+    } else {
+      return
+    }
+  }
+}
+
+fn safe_consume(hdr: Slice<u8>, mut c: SafeCursor, ch: u16) -> bool {
+  safe_skip_ws(hdr, &c)
+  if ch < 256 and safe_peek(hdr, c.pos) == ch {
+    c.pos += 1
+    safe_skip_ws(hdr, &c)
+    true
+  } else {
+    false
+  }
+}
+
+fn safe_hex_val(b: u16) -> u32 {
+  if b >= 48 and b <= 57 {
+    b - 48 as u32
+  } else if b >= 97 and b <= 102 {
+    b - 97 as u32 + 10
+  } else if b >= 65 and b <= 70 {
+    b - 65 as u32 + 10
+  } else {
+    16
+  }
+}
+
+fn safe_push_utf8(mut out: Vec<u8>, cp: u32) ! Alloc {
+  if cp < 128 {
+    out.push(cp as% u8)
+  } else if cp < 2048 {
+    out.push(192 | (cp >> 6) as% u8)
+    out.push(128 | (cp & 63) as% u8)
+  } else {
+    out.push(224 | (cp >> 12) as% u8)
+    out.push(128 | ((cp >> 6) & 63) as% u8)
+    out.push(128 | (cp & 63) as% u8)
+  }
+}
+
+fn safe_parse_str(hdr: Slice<u8>, mut c: SafeCursor) -> Result<Vec<u8>, SafetensorsError> ! Alloc {
+  if safe_peek(hdr, c.pos) != 34 {
+    return Err(StInvalidJson(c.pos))
+  }
+  c.pos += 1
+  var out: Vec<u8> = Vec.new()
+  var fuel: usize = hdr.len + 1
+  while fuel > 0
+      decreases fuel {
+    fuel -= 1
+    let b = safe_peek(hdr, c.pos)
+    if b == 256 or b < 32 {
+      return Err(StInvalidJson(c.pos))
+    }
+    if b == 34 {
+      c.pos += 1
+      return Ok(out)
+    }
+    if b == 92 {
+      let ep = c.pos
+      c.pos += 1
+      let esc = safe_peek(hdr, c.pos)
+      if esc == 256 {
+        return Err(StInvalidJson(ep))
+      }
+      c.pos += 1
+      if esc == 34 or esc == 92 or esc == 47 {
+        out.push(esc as% u8)
+      } else if esc == 98 {
+        out.push(8)
+      } else if esc == 102 {
+        out.push(12)
+      } else if esc == 110 {
+        out.push(10)
+      } else if esc == 114 {
+        out.push(13)
+      } else if esc == 116 {
+        out.push(9)
+      } else if esc == 117 {
+        var cp: u32 = 0
+        for _ in 0..4 {
+          let ch = safe_peek(hdr, c.pos)
+          let d = safe_hex_val(ch)
+          if d >= 16 {
+            return Err(StInvalidJson(ep))
+          }
+          if c.pos < hdr.len {
+            c.pos += 1
+          }
+          cp = (cp << 4) | d
+        }
+        if cp >= 55296 and cp <= 57343 {
+          return Err(StInvalidJson(ep))
+        }
+        safe_push_utf8(&out, cp)
+      } else {
+        return Err(StInvalidJson(ep))
+      }
+    } else {
+      out.push(b as% u8)
+      c.pos += 1
+    }
+  }
+  Err(StInvalidJson(c.pos))
+}
+
+fn safe_parse_uint(
+  hdr: Slice<u8>,
+  mut c: SafeCursor,
+  bad_err: SafetensorsError,
+) -> Result<usize, SafetensorsError>
+  ensures bounded: forall v => result == Ok(v) ==> v <= 1099511627776
+{
+  let first = safe_peek(hdr, c.pos)
+  if first < 48 or first > 57 {
+    return Err(bad_err)
+  }
+  if first == 48 {
+    c.pos += 1
+    let nxt = safe_peek(hdr, c.pos)
+    if nxt >= 48 and nxt <= 57 {
+      return Err(bad_err)
+    }
+    return Ok(0)
+  }
+  var acc: usize = 0
+  var fuel: usize = hdr.len + 1
+  while fuel > 0
+      invariant hacc: acc <= 1099511627776
+      decreases fuel {
+    fuel -= 1
+    let ch = safe_peek(hdr, c.pos)
+    if ch < 48 or ch > 57 {
+      return Ok(acc)
+    }
+    let digit: usize = ch - 48 as usize
+    if acc > (1099511627776 - digit) / 10 {
+      return Err(StOverflow)
+    }
+    acc = acc * 10 + digit
+    c.pos += 1
+  }
+  Ok(acc)
+}
+
+fn safe_parse_metadata_obj(
+  hdr: Slice<u8>,
+  mut c: SafeCursor,
+) -> Result<Unit, SafetensorsError> ! Alloc {
+  if not safe_consume(hdr, &c, 123) {
+    return Err(StInvalidMetadata)
+  }
+  if safe_consume(hdr, &c, 125) {
+    return Ok()
+  }
+  var fuel: usize = hdr.len + 1
+  while fuel > 0
+      decreases fuel {
+    fuel -= 1
+    match safe_parse_str(hdr, &c) {
+      Err(_) => {
+        return Err(StInvalidMetadata)
+      }
+      Ok(_) => ()
+    }
+    if not safe_consume(hdr, &c, 58) {
+      return Err(StInvalidMetadata)
+    }
+    match safe_parse_str(hdr, &c) {
+      Err(_) => {
+        return Err(StInvalidMetadata)
+      }
+      Ok(_) => ()
+    }
+    if safe_consume(hdr, &c, 125) {
+      return Ok()
+    }
+    if not safe_consume(hdr, &c, 44) {
+      return Err(StInvalidMetadata)
+    }
+  }
+  Err(StInvalidMetadata)
+}
+
+fn safe_parse_shape(hdr: Slice<u8>, mut c: SafeCursor) -> Result<SafeShape, SafetensorsError> {
+  if not safe_consume(hdr, &c, 91) {
+    return Err(StInvalidShape)
+  }
+  var dims: [usize; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+  if safe_consume(hdr, &c, 93) {
+    return Ok({ dims, ndim: 0, elem_count: 1 })
+  }
+  var ndim: usize = 0
+  var ec: usize = 1
+  for _ in 0..9
+      invariant hnd: 0 <= ndim and ndim <= 8
+      invariant hec: ec <= 1099511627776 {
+    if ndim >= 8 {
+      return Err(StInvalidShape)
+    }
+    let v = safe_parse_uint(hdr, &c, StInvalidShape)?
+    ec = match Safetensors.checked_mul_bounded(ec, v, 1099511627776) {
+      Some(p) => p
+      None => {
+        return Err(StOverflow)
+      }
+    }
+    dims[ndim] = v
+    ndim += 1
+    if safe_consume(hdr, &c, 93) {
+      return Ok({ dims, ndim, elem_count: ec })
+    }
+    if not safe_consume(hdr, &c, 44) {
+      return Err(StInvalidShape)
+    }
+  }
+  Err(StInvalidShape)
+}
+
+fn safe_parse_offsets(
+  hdr: Slice<u8>,
+  mut c: SafeCursor,
+) -> Result<(usize, usize), SafetensorsError> {
+  if not safe_consume(hdr, &c, 91) {
+    return Err(StInvalidOffsets)
+  }
+  let b = safe_parse_uint(hdr, &c, StInvalidOffsets)?
+  if not safe_consume(hdr, &c, 44) {
+    return Err(StInvalidOffsets)
+  }
+  let e = safe_parse_uint(hdr, &c, StInvalidOffsets)?
+  if not safe_consume(hdr, &c, 93) {
+    return Err(StInvalidOffsets)
+  }
+  Ok((b, e))
+}
+
+fn safe_parse_tensor_entry(
+  hdr: Slice<u8>,
+  mut c: SafeCursor,
+  header_len: usize,
+  file_len: usize,
+  own name: Vec<u8>,
+) -> Result<TensorMeta, SafetensorsError> ! Alloc
+  requires file_len <= 1099511627776
+{
+  if not safe_consume(hdr, &c, 123) {
+    return Err(StInvalidJson(c.pos))
+  }
+  if safe_peek(hdr, c.pos) == 125 or safe_peek(hdr, c.pos) == 256 {
+    return Err(StMissingField)
+  }
+  var has_dtype = false
+  var has_shape = false
+  var has_offs = false
+  var dt: SafeDtype = SdF32
+  var shape: [usize; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+  var ndim: usize = 0
+  var elem_count: usize = 1
+  var d_begin: usize = 0
+  var d_end: usize = 0
+  for _ in 0..4 {
+    let fkey = safe_parse_str(hdr, &c)?
+    if not safe_consume(hdr, &c, 58) {
+      return Err(StInvalidJson(c.pos))
+    }
+    if fkey.eq("dtype".as_bytes) {
+      if has_dtype {
+        return Err(StDuplicateField)
+      }
+      let dval = safe_parse_str(hdr, &c)?
+      dt = match SafeDtype.parse(dval) {
+        Some(parsed) => parsed
+        None => {
+          return Err(StUnknownDtype)
+        }
+      }
+      has_dtype = true
+    } else if fkey.eq("shape".as_bytes) {
+      if has_shape {
+        return Err(StDuplicateField)
+      }
+      let sh = safe_parse_shape(hdr, &c)?
+      shape = sh.dims
+      ndim = sh.ndim
+      elem_count = sh.elem_count
+      has_shape = true
+    } else if fkey.eq("data_offsets".as_bytes) {
+      if has_offs {
+        return Err(StDuplicateField)
+      }
+      let (ob, oe) = safe_parse_offsets(hdr, &c)?
+      d_begin = ob
+      d_end = oe
+      has_offs = true
+    } else {
+      return Err(StInvalidJson(c.pos))
+    }
+    if safe_consume(hdr, &c, 125) {
+      if not has_dtype or not has_shape or not has_offs {
+        return Err(StMissingField)
+      }
+      let ec: usize = if 0 <= elem_count { elem_count } else { 0 }
+      let byte_len = Safetensors.validate_tensor_span(
+        header_len,
+        d_begin,
+        d_end,
+        file_len,
+        ec,
+        SafeDtype.byte_size(dt),
+      )?
+      return Ok({
+        name: { bytes: name },
+        dtype: dt,
+        ndim,
+        shape,
+        data_begin: d_begin,
+        data_end: d_end,
+        elem_count: ec,
+        byte_len,
+      })
+    }
+    if not safe_consume(hdr, &c, 44) {
+      return Err(StInvalidJson(c.pos))
+    }
+  }
+  Err(StInvalidJson(c.pos))
+}
+
+// 4. Public zero-copy `Safetensors` parser, validator, and O(1) lookup API
+fn safe_has_dup_or_overlap(
+  tensors: Slice<TensorMeta>,
+  name: Slice<u8>,
+  b: usize,
+  e: usize,
+) -> SafetensorsError? {
+  if tensors.any(t => t.name.as_bytes.eq(name)) {
+    return Some(StDuplicateTensor)
+  }
+  if b <= e and
+    tensors.any(t => {
+      t.data_begin <= t.data_end and
+        not Safetensors.spans_disjoint(t.data_begin, t.data_end, b, e)
+    }) {
+    return Some(StOverlappingData)
+  }
+  None
+}
+
+impl Safetensors {
+  /// Parse and strictly validate a `safetensors` binary buffer in one pass.
+  pub fn parse(buf: Slice<u8>) -> Result<SafetensorsFile, SafetensorsError> ! Alloc {
+    let header_len = Safetensors.read_header_len(buf)?
+    let data_base: usize = 8 + header_len
+    let hdr = buf[8..data_base]
+    Safetensors.validate_utf8(hdr)?
+    var c: SafeCursor = { pos: 0 }
+    if not safe_consume(hdr, &c, 123) {
+      return Err(StInvalidJson(c.pos))
+    }
+    var tensors: Vec<TensorMeta> = Vec.new()
+    var has_meta = false
+    if safe_consume(hdr, &c, 125) {
+      return if c.pos != hdr.len {
+        Err(StInvalidJson(c.pos))
+      } else {
+        Ok({ file_len: buf.len, header_len, data_base, tensors })
+      }
+    }
+    var fuel: usize = hdr.len + 1
+    while fuel > 0
+        decreases fuel {
+      fuel -= 1
+      let key = safe_parse_str(hdr, &c)?
+      if not safe_consume(hdr, &c, 58) {
+        return Err(StInvalidJson(c.pos))
+      }
+      if key.eq("__metadata__".as_bytes) {
+        if has_meta {
+          return Err(StDuplicateField)
+        }
+        has_meta = true
+        safe_parse_metadata_obj(hdr, &c)?
+      } else {
+        if tensors.len >= 65536 {
+          return Err(StTooManyTensors)
+        }
+        let meta = safe_parse_tensor_entry(hdr, &c, header_len, buf.len, key)?
+        match safe_has_dup_or_overlap(tensors, meta.name.as_bytes, meta.data_begin, meta.data_end) {
+          Some(err) => {
+            return Err(err)
+          }
+          None => tensors.push(meta)
+        }
+      }
+      if safe_consume(hdr, &c, 125) {
+        return if c.pos != hdr.len {
+          Err(StInvalidJson(c.pos))
+        } else {
+          Ok({ file_len: buf.len, header_len, data_base, tensors })
+        }
+      }
+      if not safe_consume(hdr, &c, 44) {
+        return Err(StInvalidJson(c.pos))
+      }
+    }
+    Err(StInvalidJson(c.pos))
+  }
+
+  /// Validate a `safetensors` binary buffer and return its tensor count.
+  pub fn validate(buf: Slice<u8>) -> Result<usize, SafetensorsError> ! Alloc {
+    let sf = Safetensors.parse(buf)?
+    Ok(sf.tensors.len)
+  }
+
+  /// Bounds-checked byte range `(lo, hi)` within a buffer of length `buf_len` for tensor `idx`.
+  fn tensor_byte_range(buf_len: usize, sf: SafetensorsFile, idx: usize) -> (usize, usize)?
+    ensures valid: match result {
+      Some((lo, hi)) => {
+        idx < sf.tensors.len and
+          0 <= lo and lo <= hi and hi <= buf_len and hi - lo == sf.tensors[idx].byte_len
+      }
+      None => true
+    }
+  {
+    if idx >= sf.tensors.len or sf.data_base < 0 or sf.data_base > buf_len {
+      return None
+    }
+    let m = sf.tensors[idx]
+    let data_len = buf_len - sf.data_base
+    if m.data_begin < 0 or
+      m.data_begin > m.data_end or
+        m.data_end > data_len or m.data_end - m.data_begin != m.byte_len {
+      return None
+    }
+    Some((sf.data_base + m.data_begin, sf.data_base + m.data_end))
+  }
+
+  /// O(1) zero-copy tensor byte slice view by index (`! {}`, 0 heap allocs, 0 copies).
+  pub fn tensor_slice(buf: Slice<u8>, sf: SafetensorsFile, idx: usize) -> Slice<u8>?
+    ensures len_match: forall (s: Slice<u8>) =>
+      result == Some(s) ==> idx < sf.tensors.len and s.len == sf.tensors[idx].byte_len
+  {
+    let Some((lo, hi)) = Safetensors.tensor_byte_range(buf.len, sf, idx) else {
+      return None
+    }
+    Some(buf[lo..hi])
+  }
+
+  /// Zero-allocation tensor lookup by raw UTF-8 byte slice (`! {}`, 0 heap allocs).
+  pub fn find_tensor_bytes(sf: SafetensorsFile, name: Slice<u8>) -> usize?
+    ensures valid_idx: forall i => result == Some(i) ==> i < sf.tensors.len
+  {
+    for i in 0..sf.tensors.len {
+      if sf.tensors[i].name.as_bytes.eq(name) {
+        return Some(i)
+      }
+    }
+    None
+  }
+
+  /// Zero-allocation tensor lookup by name (`! {}`, 0 heap allocs).
+  pub fn find_tensor(sf: SafetensorsFile, name: str) -> usize?
+    ensures valid_idx: forall i => result == Some(i) ==> i < sf.tensors.len
+  {
+    Safetensors.find_tensor_bytes(sf, name.as_bytes)
+  }
+
+  /// Zero-copy, zero-allocation tensor byte view by name (`! {}`, 0 copies, 0 allocs).
+  pub fn get_tensor_slice(buf: Slice<u8>, sf: SafetensorsFile, name: str) -> Slice<u8>? {
+    let Some(idx) = Safetensors.find_tensor(sf, name) else {
+      return None
+    }
+    let Some((lo, hi)) = Safetensors.tensor_byte_range(buf.len, sf, idx) else {
+      return None
+    }
+    Some(buf[lo..hi])
+  }
+}
+
+// 5. Canonical HuggingFace-compatible `SafetensorsWriter` (8-byte aligned)
+struct WriterEntry {
+  name: String
+  dtype: SafeDtype
+  ndim: usize
+  shape: [usize; 8]
+  data_begin: usize
+  data_end: usize
+}
+
+/// One `"__metadata__"` key-value pair serialized by `SafetensorsWriter`.
+struct SafeMetaPair {
+  key: String
+  val: String
+}
+
+/// Builder that serializes verified tensors into an exact 8-byte aligned `safetensors` buffer.
+pub struct SafetensorsWriter {
+  entries: Vec<WriterEntry>
+  meta: Vec<SafeMetaPair>
+  payload: Vec<u8>
+}
+
+fn safe_push_json_str(mut out: Vec<u8>, bs: Slice<u8>) ! Alloc {
+  out.push(b'"')
+  bs.for_each(c => {
+    if c == b'"' or c == b'\\' {
+      out.push(b'\\')
+      out.push(c)
+    } else if c == 10 {
+      out.extend_from_slice("\\n".as_bytes)
+    } else if c == 13 {
+      out.extend_from_slice("\\r".as_bytes)
+    } else if c == 9 {
+      out.extend_from_slice("\\t".as_bytes)
+    } else {
+      out.push(c)
+    }
+  })
+  out.push(b'"')
+}
+
+impl SafetensorsWriter {
+  /// Create an empty `SafetensorsWriter`.
+  pub fn new() -> SafetensorsWriter ! Alloc {
+    { entries: Vec.new(), meta: Vec.new(), payload: Vec.new() }
+  }
+
+  /// Append a string `"__metadata__"` key-value pair.
+  pub fn add_metadata(mut self, key: str, val: str) ! Alloc {
+    self.meta.push({ key: key.to_string(), val: val.to_string() })
+  }
+
+  /// Append a named tensor entry and its raw little-endian payload bytes.
+  pub fn add_tensor(
+    mut self,
+    name: str,
+    dt: SafeDtype,
+    shape: Slice<usize>,
+    raw_bytes: Slice<u8>,
+  ) -> Result<Unit, SafetensorsError> ! Alloc {
+    if shape.len > 8 {
+      return Err(StInvalidShape)
+    }
+    if self.entries.len >= 65536 {
+      return Err(StTooManyTensors)
+    }
+    var sh_arr: [usize; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for d in 0..shape.len {
+      sh_arr[d] = shape[d]
+    }
+    if raw_bytes.len > 1099511627776 or self.payload.len > 1099511627776 {
+      return Err(StOverflow)
+    }
+    let Some(ec) = Safetensors.shape_elem_count(sh_arr, shape.len) else {
+      return Err(StOverflow)
+    }
+    let Some(expected) = Safetensors.checked_scale_dtype(ec, SafeDtype.byte_size(dt), 1099511627776) else {
+      return Err(StOverflow)
+    }
+    if expected != raw_bytes.len {
+      return Err(StSizeMismatch)
+    }
+    if self.entries.any(e => e.name.as_bytes.eq(name.as_bytes)) {
+      return Err(StDuplicateTensor)
+    }
+    let begin = self.payload.len
+    let Some(end_) = Safetensors.checked_add_bounded(begin, raw_bytes.len, 1099511627776) else {
+      return Err(StOverflow)
+    }
+    self.payload.extend_from_slice(raw_bytes)
+    self
+      .entries
+      .push({
+        name: name.to_string(),
+        dtype: dt,
+        ndim: shape.len,
+        shape: sh_arr,
+        data_begin: begin,
+        data_end: end_,
+      })
+    Ok()
+  }
+
+  /// Finalize the 8-byte aligned JSON header and raw payload into a `safetensors` byte buffer.
+  pub fn finish(own self) -> Result<Vec<u8>, SafetensorsError> ! Alloc {
+    var hdr: Vec<u8> = Vec.new()
+    hdr.push(b'{')
+    var wrote_any = false
+    if not self.meta.is_empty {
+      hdr.extend_from_slice("\"__metadata__\":{".as_bytes)
+      for mi in 0..self.meta.len {
+        if mi > 0 { hdr.push(b',') }
+        safe_push_json_str(&hdr, self.meta[mi].key.as_bytes)
+        hdr.push(b':')
+        safe_push_json_str(&hdr, self.meta[mi].val.as_bytes)
+      }
+      hdr.push(b'}')
+      wrote_any = true
+    }
+    for i in 0..self.entries.len {
+      if wrote_any { hdr.push(b',') }
+      wrote_any = true
+      let e = self.entries[i]
+      safe_push_json_str(&hdr, e.name.as_bytes)
+      hdr.extend_from_slice(":{\"dtype\":\"".as_bytes)
+      hdr.extend_from_slice(SafeDtype.name_str(e.dtype).as_bytes)
+      hdr.extend_from_slice("\",\"shape\":[".as_bytes)
+      let sh = e.shape
+      let nd: usize = if 0 <= e.ndim and e.ndim <= sh.len { e.ndim } else { 0 }
+      for d in 0..sh.len {
+        if d < nd {
+          if d > 0 { hdr.push(b',') }
+          let dim_u64: u64 = if 0 <= sh[d] { sh[d] as% u64 } else { 0 }
+          hdr.write(f"{dim_u64}")
+        }
+      }
+      let db_u64: u64 = if 0 <= e.data_begin { e.data_begin as% u64 } else { 0 }
+      let de_u64: u64 = if 0 <= e.data_end { e.data_end as% u64 } else { 0 }
+      hdr.write(f"],\"data_offsets\":[{db_u64},{de_u64}]}}")
+    }
+    hdr.push(b'}')
+    let rem = hdr.len % 8
+    for _ in 0..if rem == 0 { 0 } else { 8 - rem } { hdr.push(b' ') }
+    if hdr.len > 100000000 {
+      return Err(StHeaderTooLarge)
+    }
+    var out: Vec<u8> = Vec.with_capacity(8 + hdr.len + self.payload.len)
+    let hl = hdr.len as u64
+    for s in 0..8 {
+      let sh: u64 = ((s as u64) * 8) & 63
+      out.push((hl >> sh) as% u8)
+    }
+    out.extend_from_slice(hdr)
+    out.extend_from_slice(self.payload)
+    Ok(out)
+  }
+}
+
+test "ml.safetensors writer/parser round-trip and error validation" {
+  assert_eq(SafeDtype.parse("F32".as_bytes), Some(SdF32))
+  assert_eq(SafeDtype.parse("NOPE".as_bytes), None)
+  var w = SafetensorsWriter.new()
+  w.add_metadata("format", "pt")
+  let sh: [usize; 2] = [2, 2]
+  let raw: [u8; 4] = [1, 2, 3, 4]
+  assert_ok(w.add_tensor("weights", SdU8, sh, raw))
+  assert_err(w.add_tensor("weights", SdU8, sh, raw))
+  assert_err(w.add_tensor("bad_sz", SdU8, sh, raw[0..2]))
+  let enc_res = w.finish()
+  assert_ok(enc_res)
+  if let Ok(bytes) = enc_res {
+    let parsed_res = Safetensors.parse(bytes)
+    assert_ok(parsed_res)
+    if let Ok(sf) = parsed_res {
+      assert_eq(sf.tensors.len, 1 as usize)
+      assert_eq(sf.tensors[0].dtype, SdU8)
+      assert_eq(Safetensors.find_tensor(sf, "weights"), Some(0 as usize))
+      assert_eq(Safetensors.find_tensor(sf, "missing"), None)
+      if let Some(view) = Safetensors.tensor_slice(bytes, sf, 0) {
+        assert_eq(view.eq(raw), true)
+      } else {
+        assert false
+      }
+      if let Some(view) = Safetensors.get_tensor_slice(bytes, sf, "weights") {
+        assert_eq(view.eq(raw), true)
+      } else {
+        assert false
+      }
+      assert_eq(Safetensors.tensor_slice(bytes, sf, 1) is None, true)
+      assert_eq(Safetensors.get_tensor_slice(bytes, sf, "missing") is None, true)
+    }
+  }
+}
+
+test "ml.safetensors multi-tensor, scalar/empty shapes, metadata escapes, and errors" {
+  var w = SafetensorsWriter.new()
+  w.add_metadata("note", "line1\n\"quoted\"\t\\slash")
+  let sh_scalar: [usize; 0] = []
+  let raw_f32: [u8; 4] = [0, 0, 128, 63]
+  let sh_empty: [usize; 2] = [0, 4]
+  let raw_empty: [u8; 0] = []
+  let sh_bf16: [usize; 1] = [2]
+  let raw_bf16: [u8; 4] = [0x80, 0x3f, 0x00, 0xc0]
+  assert_ok(w.add_tensor("scalar", SdF32, sh_scalar, raw_f32))
+  assert_ok(w.add_tensor("empty", SdI64, sh_empty, raw_empty))
+  assert_ok(w.add_tensor("bf", SdBF16, sh_bf16, raw_bf16))
+  let enc = w.finish()
+  assert_ok(enc)
+  if let Ok(bytes) = enc {
+    assert_eq(Safetensors.validate(bytes), Ok(3 as usize))
+    if let Ok(sf) = Safetensors.parse(bytes) {
+      assert_eq(sf.tensors.len, 3 as usize)
+      assert_eq(sf.tensors[0].ndim, 0 as usize)
+      assert_eq(sf.tensors[1].byte_len, 0 as usize)
+      assert_eq(sf.tensors[2].dtype, SdBF16)
+      if let Some(v) = Safetensors.get_tensor_slice(bytes, sf, "bf") {
+        assert_eq(v.eq(raw_bf16), true)
+      } else {
+        assert false
+      }
+    } else {
+      assert false
+    }
+  }
+  let tiny: [u8; 4] = [1, 2, 3, 4]
+  assert_eq(Safetensors.parse(tiny) is Err(_), true)
+  var bad_utf8: [u8; 10] = [2, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xfe]
+  assert_eq(Safetensors.parse(bad_utf8) is Err(_), true)
+  let overlap_hdr = "{\"a\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,2]},\"b\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[1,3]}}".as_bytes
+  var ov_buf: Vec<u8> = Vec.with_capacity(8 + overlap_hdr.len + 4)
+  let ohl = overlap_hdr.len as u64
+  for s in 0..8 {
+    ov_buf.push((ohl >> (((s as u64) * 8) & 63)) as% u8)
+  }
+  ov_buf.extend_from_slice(overlap_hdr)
+  for _ in 0..4 { ov_buf.push(0) }
+  assert_eq(Safetensors.parse(ov_buf) is Err(_), true)
+}

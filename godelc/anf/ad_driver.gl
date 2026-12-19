@@ -1,0 +1,328 @@
+//! Topological multi-order Core ANF autograd and NSI driver.
+//!
+//! Runs at the end of elaboration before the canonical ANF pass pipeline:
+//! 1. Orders `AdRequest`s topologically by call-graph dependencies so higher-order
+//!    AD and cross-interpreter compositions (`grad(grad(f))`, `jvp(grad(f))`,
+//!    `interval(grad(f))`, `error_bound(grad(f))`) resolve in dependency order.
+//! 2. Dispatches each request to `ad_jvp`, `ad_rev`, or `ad_interval`, populating
+//!    `p.fns[req.synth_fn]` with canonical Core ANF.
+//! 3. Erases remaining `ad_stop_grad` primitives to `RUse`.
+module godelc.anf.ad_driver
+import std.classes
+import std.indexmap.{IndexMap}
+import std.slice.*
+import godelc.anf.ad_core.{
+  AdCustomRule,
+  AdErrorBound,
+  AdErrorBoundEps,
+  AdGrad,
+  AdInterval,
+  AdJvp,
+  AdMathOp,
+  AdMathPeers,
+  AdRequest,
+  AdValueAndGrad,
+  AdVjp,
+  ad_erase_stop_grad,
+  ad_find_math_peers,
+}
+import godelc.anf.ad_interval.{IvCtx, ad_run_interval_request, iv_ctx_new}
+import godelc.anf.ad_jvp.{JvpCtx, ad_run_jvp_request, jvp_ctx_new}
+import godelc.anf.ad_rev.{ad_run_rev_request}
+import godelc.anf.anf.{
+  AConst,
+  AeAssign,
+  AeCall,
+  AeDrop,
+  AeFixup,
+  AeIf,
+  AeJoin,
+  AeJump,
+  AeLet,
+  AeMatch,
+  AeRec,
+  AeSet,
+  AeTook,
+  AeTrap,
+  AeUnreach,
+  AeVal,
+  AjRest,
+  AkVal,
+  AnfArm,
+  AnfExpr,
+  AnfFn,
+  AnfProgram,
+  GVal,
+  KUnit,
+  RCall,
+  RPrim,
+  RUse,
+  anf_fn_empty,
+  lid,
+}
+import godelc.front.ty.{TF64, TUnit}
+
+/// Collect all direct function call targets referenced inside `e`.
+fn ad_collect_calls(e: AnfExpr, mut out: Vec<usize>) ! Alloc {
+  match e {
+    AeVal(_, _) | AeUnreach | AeTrap(_, _) | AeJump(_, _, _, _) => ()
+    AeLet(_, _, rv, _, body) => {
+      if let RCall(g, _) = rv { out.push(g) }
+      ad_collect_calls(body, &out)
+    }
+    AeCall(_, g, _, _, body) => {
+      out.push(g)
+      ad_collect_calls(body, &out)
+    }
+    AeSet(_, _, _, body) | AeAssign(_, _, _, body) | AeDrop(_, body) | AeTook(_, _, body) |
+    AeFixup(_, body) | AeRec(_, _, _, _, body) => ad_collect_calls(body, &out)
+    AeIf(_, _, t, el) => {
+      ad_collect_calls(t, &out)
+      ad_collect_calls(el, &out)
+    }
+    AeMatch(_, _, arms, dflt) => {
+      for i in 0usize..arms.len { ad_collect_calls(arms[i].anf_body, &out) }
+      if let Some(d) = dflt { ad_collect_calls(d, &out) }
+    }
+    AeJoin(_, _, _, jb, body) => {
+      ad_collect_calls(jb, &out)
+      ad_collect_calls(body, &out)
+    }
+  }
+}
+
+/// Whether `start_fn` transitively reaches any unresolved `synth_fn` in `reqs`.
+fn ad_reaches_unresolved(
+  p: AnfProgram,
+  start_fn: usize,
+  reqs: Slice<AdRequest>,
+  done: Slice<bool>,
+) -> bool ! Alloc {
+  let n_fns = p.fns.len
+  var visited: Vec<bool> = Vec.filled(n_fns, false)
+  var stack: Vec<usize> = Vec.new()
+  var callees: Vec<usize> = Vec.new()
+  if start_fn < n_fns {
+    visited[start_fn] = true
+    stack.push(start_fn)
+  }
+  var steps_left: usize = n_fns
+  while steps_left > 0usize
+      invariant visited.len == n_fns
+      decreases steps_left {
+    steps_left -= 1usize
+    let Some(cur) = stack.pop() else {
+      break
+    }
+    for k in 0usize..reqs.len {
+      if k < done.len and not done[k] and reqs[k].synth_fn == cur {
+        return true
+      }
+    }
+    if cur < p.fns.len {
+      callees.clear()
+      ad_collect_calls(p.fns[cur].body, &callees)
+      for nxt in callees {
+        if nxt < visited.len and not visited[nxt] {
+          visited[nxt] = true
+          stack.push(nxt)
+        }
+      }
+    }
+  }
+  false
+}
+
+/// Pick the first pending request whose target does not transitively reach any
+/// unresolved synthesized transform function.
+fn pick_ready_request(p: AnfProgram, reqs: Slice<AdRequest>, done: Slice<bool>) -> usize? ! Alloc
+  requires same_len: done.len == reqs.len
+  ensures valid: match result {
+    Some(i) => i < reqs.len and i < done.len and not done[i]
+    None => true
+  }
+{
+  for i in 0usize..reqs.len {
+    if not done[i] and not ad_reaches_unresolved(p, reqs[i].target_fn, reqs, done) {
+      return Some(i)
+    }
+  }
+  None
+}
+
+/// Dispatch one `AdRequest` to its Core ANF interpreter (`ad_jvp`, `ad_rev`, or `ad_interval`).
+fn ad_dispatch_one(
+  mut p: AnfProgram,
+  mut jctx: JvpCtx,
+  mut ictx: IvCtx,
+  rules: Vec<AdCustomRule>,
+  peers: AdMathPeers,
+  req: AdRequest,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  match req.kind {
+    AdJvp => ad_run_jvp_request(&p, &jctx, req)
+    AdVjp | AdGrad | AdValueAndGrad | AdErrorBound | AdErrorBoundEps => {
+      ad_run_rev_request(&p, rules, peers, req)
+    }
+    AdInterval => ad_run_interval_request(&p, &ictx, req)
+  }
+}
+
+/// Resolve all queued `AdRequest`s in topological dependency order and erase `ad_stop_grad`.
+pub fn ad_run_program(
+  mut p: AnfProgram,
+  reqs: Vec<AdRequest>,
+  rules: Vec<AdCustomRule>,
+  own math_ops: Vec<AdMathOp>,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  if not reqs.is_empty {
+    let peers = ad_find_math_peers(p, math_ops)
+    var jctx = jvp_ctx_new(rules.clone(), peers.clone())
+    var ictx = iv_ctx_new(peers.clone())
+    var done: Vec<bool> = Vec.filled(reqs.len, false)
+    var remaining: usize = reqs.len
+    while remaining > 0
+        invariant done_len: done.len == reqs.len
+        decreases remaining {
+      let idx: usize = match pick_ready_request(p, reqs, done) {
+        Some(i) => i
+        None => {
+          return Err(
+            Vec.from_slice(
+              "ad: cyclic dependency between nested differentiable transforms".as_bytes(),
+            ),
+          )
+        }
+      }
+      ad_dispatch_one(&p, &jctx, &ictx, rules, peers, reqs[idx])?
+      done[idx] = true
+      remaining = remaining - 1
+    }
+  }
+  for fi in 0usize..p.fns.len {
+    p.fns[fi].body = ad_erase_stop_grad(p.fns[fi].body)
+  }
+  Ok()
+}
+
+fn test_prog(own fns: Vec<AnfFn>) -> AnfProgram ! Alloc {
+  {
+    main: 0usize,
+    files: Vec.new(),
+    adts: Vec.new(),
+    adt_keys: IndexMap.new(),
+    check_ids: Vec.new(),
+    consts: Vec.new(),
+    statics: Vec.new(),
+    aborts: Vec.new(),
+    tail_calls: Vec.new(),
+    fns,
+    copy_params: Vec.new(),
+    fn_flags: Vec.new(),
+  }
+}
+
+fn test_fn_with_body(g: usize, own body: AnfExpr) -> AnfFn {
+  var f = anf_fn_empty()
+  f.g = g
+  f.body = body
+  f
+}
+
+fn test_req(target_fn: usize, synth_fn: usize) -> AdRequest {
+  {
+    kind: AdGrad,
+    target_fn,
+    synth_fn,
+    n_caps: 0usize,
+    in_ty: TF64,
+    out_ty: TF64,
+    tan_in_ty: TF64,
+    tan_out_ty: TF64,
+  }
+}
+
+test "ad_collect_calls traverses let, call, if, match, and join nodes" {
+  let u = AConst(KUnit, TUnit)
+  var arms: Vec<AnfArm> = Vec.new()
+  arms.push({
+    anf_ctor: 0usize,
+    anf_binds: Vec.new(),
+    anf_body: AeCall(lid(0u32), 3usize, Vec.new(), None, AeUnreach),
+  })
+  let m = AeMatch(
+    u.clone(),
+    None,
+    arms,
+    Some(AeCall(lid(0u32), 4usize, Vec.new(), None, AeUnreach)),
+  )
+  let j = AeJoin(AjRest, Vec.new(), None, AeCall(lid(0u32), 5usize, Vec.new(), None, AeUnreach), m)
+  let br = AeIf(
+    u.clone(),
+    None,
+    AeLet(lid(0u32), AkVal, RCall(1usize, Vec.new()), None, AeVal(u, None)),
+    j,
+  )
+  let root = AeCall(lid(0u32), 2usize, Vec.new(), None, br)
+  var out: Vec<usize> = Vec.new()
+  ad_collect_calls(root, &out)
+  assert_eq(out.len, 5usize)
+  assert_eq(out[0], 2usize)
+  assert_eq(out[1], 1usize)
+  assert_eq(out[2], 5usize)
+  assert_eq(out[3], 3usize)
+  assert_eq(out[4], 4usize)
+}
+
+test "pick_ready_request resolves dependency order and rejects cycles" {
+  var fns: Vec<AnfFn> = Vec.new()
+  fns.push(test_fn_with_body(0usize, AeCall(lid(0u32), 3usize, Vec.new(), None, AeUnreach)))
+  fns.push(test_fn_with_body(1usize, AeUnreach))
+  fns.push(test_fn_with_body(2usize, AeUnreach))
+  fns.push(test_fn_with_body(3usize, AeUnreach))
+  let p = test_prog(fns)
+  var reqs: Vec<AdRequest> = Vec.new()
+  reqs.push(test_req(0usize, 1usize))
+  reqs.push(test_req(2usize, 3usize))
+  var done: Vec<bool> = Vec.filled(2usize, false)
+  assert_eq(pick_ready_request(p, reqs, done), Some(1usize))
+  done[1] = true
+  assert_eq(pick_ready_request(p, reqs, done), Some(0usize))
+  done[0] = true
+  assert_eq(pick_ready_request(p, reqs, done), None)
+}
+
+test "ad_run_program rejects cyclic AD requests and erases stop_grad when empty" {
+  var cyc_fns: Vec<AnfFn> = Vec.new()
+  cyc_fns.push(test_fn_with_body(0usize, AeCall(lid(0u32), 3usize, Vec.new(), None, AeUnreach)))
+  cyc_fns.push(test_fn_with_body(1usize, AeUnreach))
+  cyc_fns.push(test_fn_with_body(2usize, AeCall(lid(0u32), 1usize, Vec.new(), None, AeUnreach)))
+  cyc_fns.push(test_fn_with_body(3usize, AeUnreach))
+  var cyc_p = test_prog(cyc_fns)
+  var cyc_reqs: Vec<AdRequest> = Vec.new()
+  cyc_reqs.push(test_req(0usize, 1usize))
+  cyc_reqs.push(test_req(2usize, 3usize))
+  let cyc_res = ad_run_program(&cyc_p, cyc_reqs, Vec.new(), Vec.new())
+  assert_err(cyc_res)
+  if let Err(msg) = cyc_res {
+    assert_eq(
+      msg.eq("ad: cyclic dependency between nested differentiable transforms".as_bytes()),
+      true,
+    )
+  }
+  let u = AConst(KUnit, TUnit)
+  var sg_args = Vec.new()
+  sg_args.push(GVal(u.clone()))
+  let sg_body =
+    AeLet(lid(0u32), AkVal, RPrim(b"ad_stop_grad".to_vec(), sg_args), None, AeVal(u, None))
+  var sg_fns: Vec<AnfFn> = Vec.new()
+  sg_fns.push(test_fn_with_body(0usize, sg_body))
+  var sg_p = test_prog(sg_fns)
+  let ok_res = ad_run_program(&sg_p, Vec.new(), Vec.new(), Vec.new())
+  assert_ok(ok_res)
+  let erased = match sg_p.fns[0].body {
+    AeLet(_, _, RUse(_), _, _) => true
+    _ => false
+  }
+  assert_eq(erased, true)
+}

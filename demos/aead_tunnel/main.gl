@@ -1,0 +1,683 @@
+//! Assembly-verified `@[constant_time]` encrypted authenticated network tunnel
+//! (`X25519` + `BLAKE3` KDF + `ChaCha20-Poly1305`, Noise-IK 1-RTT handshake).
+//!
+//! Run:
+//!   ./bin/godel test demos/aead_tunnel/main.gl
+//!   ./bin/godel build demos/aead_tunnel/main.gl --verify-ct --max-stack 65536 -o ./aead_tunnel
+//!   ./aead_tunnel selftest
+//!   ./aead_tunnel bench
+module demos.aead_tunnel.main
+import std.bits
+import std.blake3.{Blake3.hash}
+import std.io
+import std.secret.{Secret.ct_eq_slice_declassify}
+import std.seq
+import std.slice
+import std.time.{Clock, now_ms}
+import std.x25519.{X25519.public_key}
+import demos.aead_tunnel.handshake as Handshake
+import demos.aead_tunnel.session.{
+  AuthFailed,
+  EpochJumpTooLarge,
+  ReplayRejected,
+  StaleEpoch,
+  TunnelSession,
+  TunnelSession.from_keys,
+}
+import demos.aead_tunnel.spec as TunnelSpec
+
+// Loopback Socket Framing Helpers (Length-Prefixed Wire Frames over TCP)
+/// Send all `data.len` bytes on blocking loopback socket `sock`.
+fn send_all(sock: i32, data: Slice<u8>) -> bool ! IO {
+  var off: usize = 0
+  let n = data.len
+  while off < n
+      decreases n - off {
+    let sent = tcp_send(sock, data[off..n])
+    if sent <= 0 {
+      return false
+    }
+    off = off + (sent as usize)
+  }
+  true
+}
+
+/// Receive exactly `buf.len` bytes from blocking loopback socket `sock`.
+fn recv_exact(sock: i32, mut buf: Slice<u8>) -> bool ! IO {
+  var off: usize = 0
+  let n = buf.len
+  while off < n
+      decreases n - off {
+    let got = tcp_recv(sock, &buf[off..n])
+    if got <= 0 {
+      return false
+    }
+    off = off + (got as usize)
+  }
+  true
+}
+
+/// Send a 2-byte LE length prefix followed by `frame` on loopback socket `sock`.
+fn send_packet(sock: i32, frame: Slice<u8>) -> bool ! IO {
+  if frame.len > TunnelSpec.MAX_FRAME_LEN {
+    return false
+  }
+  var len_hdr: [u8; 2] = [0; 2]
+  TunnelSpec.write_le16(&len_hdr[..], 0, frame.len as% u16)
+  if not send_all(sock, len_hdr) {
+    return false
+  }
+  send_all(sock, frame)
+}
+
+/// Receive a 2-byte LE length-prefixed frame into `buf`; returns `some frame_len` or `none`.
+fn recv_packet(sock: i32, mut buf: Slice<u8>) -> usize? ! IO {
+  var len_hdr: [u8; 2] = [0; 2]
+  if not recv_exact(sock, &len_hdr[..]) {
+    return None
+  }
+  let flen: usize = len_hdr[0] as usize | ((len_hdr[1] as usize) << 8)
+  if flen == 0 or flen > buf.len {
+    return None
+  }
+  if not recv_exact(sock, &buf[0..flen]) {
+    return None
+  }
+  Some(flen)
+}
+
+// Deterministic Key Derivation Helper for Self-Tests & Benchmarks
+/// Derive a deterministic 32-byte test key from a `u64` tag using `BLAKE3`.
+fn derive_test_key(seed: u64) -> [u8; 32] {
+  var buf: [u8; 8] = [0; 8]
+  TunnelSpec.write_le64(&buf[..], 0, seed)
+  Blake3.hash(buf)
+}
+
+/// Perform a complete in-memory 1-RTT mutual Noise-IK handshake and return
+/// `(initiator, responder)`.
+fn establish_sessions(seed_base: u64, rekey_interval: u64) -> (TunnelSession, TunnelSession)? {
+  let init_priv = derive_test_key(seed_base + 1)
+  let resp_priv = derive_test_key(seed_base + 2)
+  let init_eph = derive_test_key(seed_base + 3)
+  let resp_eph = derive_test_key(seed_base + 4)
+  let init_pub = X25519.public_key(init_priv)
+  let resp_pub = X25519.public_key(resp_priv)
+  var msg1: [u8; 96] = [0; 96]
+  var ist = Handshake.start_initiator(
+    init_priv,
+    init_pub,
+    init_eph,
+    resp_pub,
+    0x11001100,
+    &msg1[..],
+  )
+  var msg2: [u8; 64] = [0; 64]
+  let r_resp =
+    Handshake.respond(resp_priv, resp_pub, resp_eph, init_pub, msg1, 0x22002200, &msg2[..])
+  let r_init = Handshake.finish_initiator(init_priv, &ist, msg2)
+  match (r_resp, r_init) {
+    (Ok(rk), Ok(ik)) => {
+      Some(
+        (TunnelSession.from_keys(ik, rekey_interval), TunnelSession.from_keys(rk, rekey_interval)),
+      )
+    }
+    _ => None
+  }
+}
+
+// 1. Loopback OS TCP Socket Encrypted Tunnel Test
+/// Seal a frame returning its byte length or `0` on error (helper for test/bench drivers).
+fn seal_or_zero(mut s: TunnelSession, pt: Slice<u8>, mut out: Slice<u8>) -> usize {
+  match s.seal_frame(pt, &out) {
+    Ok(n) => n
+    Err(_) => 0
+  }
+}
+
+/// Seal `pt` on `tx_s`, send over `tx_fd`, receive on `rx_fd`, open on `rx_s`, and verify exact
+/// match.
+fn send_and_verify_frame(
+  mut tx_s: TunnelSession,
+  tx_fd: i32,
+  mut rx_s: TunnelSession,
+  rx_fd: i32,
+  pt: Slice<u8>,
+) -> bool ! IO {
+  var wire_tx: [u8; 1056] = [0; 1056]
+  var wire_rx: [u8; 1056] = [0; 1056]
+  var dec: [u8; 1024] = [0; 1024]
+  let Ok(flen) = tx_s.seal_frame(pt, &wire_tx[..]) else {
+    return false
+  }
+  if not send_packet(tx_fd, wire_tx[0..flen]) {
+    return false
+  }
+  let Some(rlen) = recv_packet(rx_fd, &wire_rx[..]) else {
+    return false
+  }
+  if rlen != flen {
+    return false
+  }
+  let Ok(dlen) = rx_s.open_frame(wire_rx[0..rlen], &dec[..]) else {
+    return false
+  }
+  dlen == pt.len and Secret.ct_eq_slice_declassify(dec[0..dlen], pt)
+}
+
+/// Perform a 1-RTT Noise-IK handshake over `(cli_fd, srv_fd)` and return `(client, server)`
+/// sessions.
+fn handshake_over_sockets(
+  cli_fd: i32,
+  srv_fd: i32,
+  rekey_interval: u64,
+) -> (TunnelSession, TunnelSession)? ! IO {
+  let init_priv = derive_test_key(101)
+  let resp_priv = derive_test_key(102)
+  let init_eph = derive_test_key(103)
+  let resp_eph = derive_test_key(104)
+  let init_pub = X25519.public_key(init_priv)
+  let resp_pub = X25519.public_key(resp_priv)
+  var msg1_tx: [u8; 96] = [0; 96]
+  var ist = Handshake.start_initiator(init_priv, init_pub, init_eph, resp_pub, 4242, &msg1_tx[..])
+  if not send_packet(cli_fd, msg1_tx) {
+    return None
+  }
+  var msg1_rx: [u8; 96] = [0; 96]
+  if recv_packet(srv_fd, &msg1_rx[..]) != Some(96) {
+    return None
+  }
+  var msg2_tx: [u8; 64] = [0; 64]
+  let Ok(rk) = Handshake.respond(
+    resp_priv,
+    resp_pub,
+    resp_eph,
+    init_pub,
+    msg1_rx,
+    9001,
+    &msg2_tx[..],
+  ) else {
+    return None
+  }
+  if not send_packet(srv_fd, msg2_tx) {
+    return None
+  }
+  var msg2_rx: [u8; 64] = [0; 64]
+  if recv_packet(cli_fd, &msg2_rx[..]) != Some(64) {
+    return None
+  }
+  let Ok(ik) = Handshake.finish_initiator(init_priv, &ist, msg2_rx) else {
+    return None
+  }
+  Some((TunnelSession.from_keys(ik, rekey_interval), TunnelSession.from_keys(rk, rekey_interval)))
+}
+
+/// Run a live mutual handshake + 16 bidirectional encrypted frames (including mid-stream
+/// forward-secrecy rekeying) over real OS loopback sockets (`127.0.0.1`).
+fn run_loopback_socket_test() -> bool ! IO {
+  let listener = tcp_listen(0)
+  if listener < 0 {
+    return false
+  }
+  let port_i32 = tcp_port(listener)
+  if port_i32 <= 0 or port_i32 > 65535 {
+    tcp_close(listener)
+    return false
+  }
+  let cli_fd = tcp_connect(port_i32 as% u16)
+  if cli_fd < 0 {
+    tcp_close(listener)
+    return false
+  }
+  let srv_fd = tcp_accept(listener)
+  tcp_close(listener)
+  defer tcp_close(cli_fd)
+  if srv_fd < 0 {
+    return false
+  }
+  defer tcp_close(srv_fd)
+  let Some(pair) = handshake_over_sockets(cli_fd, srv_fd, 4) else {
+    return false
+  }
+  var cli = pair.0
+  var srv = pair.1
+  defer cli.zeroize()
+  defer srv.zeroize()
+  var pt: [u8; 1024] = [0; 1024]
+  let sizes: [usize; 4] = [0, 64, 512, 1024]
+  for round in 0..8 {
+    let sz = sizes[round & 3]
+    for i in 0..sz {
+      pt[i] = (round * 37 + i * 13 + 5) & 255 as% u8
+    }
+    if not send_and_verify_frame(&cli, cli_fd, &srv, srv_fd, pt[0..sz]) {
+      return false
+    }
+    for i in 0..sz {
+      pt[i] = pt[i] ^ 0x5a
+    }
+    if not send_and_verify_frame(&srv, srv_fd, &cli, cli_fd, pt[0..sz]) {
+      return false
+    }
+  }
+  cli.tx_epoch >= 1 and srv.rx_epoch >= 1 and srv.tx_epoch >= 1 and cli.rx_epoch >= 1
+}
+
+/// Verify ancient (`delta >= 64`) packet rejection on a fresh session pair.
+fn check_ancient_window_attack(payload: Slice<u8>) -> bool {
+  let Some(pair) = establish_sessions(600, 1000) else {
+    return false
+  }
+  var a_cli = pair.0
+  var a_srv = pair.1
+  defer a_cli.zeroize()
+  defer a_srv.zeroize()
+  var f_old: [u8; 128] = [0; 128]
+  var f_tmp: [u8; 128] = [0; 128]
+  var dec: [u8; 128] = [0; 128]
+  let n_old = seal_or_zero(&a_cli, payload, &f_old[..])
+  if n_old == 0 {
+    return false
+  }
+  var n_last: usize = 0
+  for _ in 0..65 {
+    n_last = seal_or_zero(&a_cli, payload, &f_tmp[..])
+  }
+  if n_last == 0 {
+    return false
+  }
+  a_srv.open_frame(f_tmp[0..n_last], &dec[..]) == Ok(payload.len) and
+    a_srv.open_frame(f_old[0..n_old], &dec[..]) == Err(ReplayRejected)
+}
+
+/// Verify wrong static peer key and MITM handshake tampering are rejected and zeroized.
+fn check_mitm_handshake_attacks() -> bool {
+  let ip = derive_test_key(701)
+  let rp = derive_test_key(702)
+  let ie = derive_test_key(703)
+  let re = derive_test_key(704)
+  let rogue_p = derive_test_key(799)
+  let ipub = X25519.public_key(ip)
+  let rpub = X25519.public_key(rp)
+  let rogue_pub = X25519.public_key(rogue_p)
+  var m1: [u8; 96] = [0; 96]
+  var m2: [u8; 64] = [0xee; 64]
+  var ist_rogue = Handshake.start_initiator(rogue_p, rogue_pub, ie, rpub, 55, &m1[..])
+  defer ist_rogue.zeroize()
+  if Handshake.respond(rp, rpub, re, ipub, m1, 66, &m2[..]) !=
+    Err(Handshake.HandshakeError.AuthFailed) {
+    return false
+  }
+  for i in 0..64 {
+    if m2[i] != 0 {
+      return false
+    }
+  }
+  var ist_good = Handshake.start_initiator(ip, ipub, ie, rpub, 56, &m1[..])
+  let Ok(_) = Handshake.respond(rp, rpub, re, ipub, m1, 67, &m2[..]) else {
+    ist_good.zeroize()
+    return false
+  }
+  m2[50] = m2[50] ^ 0xff
+  Handshake.finish_initiator(ip, &ist_good, m2) == Err(Handshake.HandshakeError.AuthFailed)
+}
+
+/// Verify that all `n` leading bytes of `buf` were branchlessly zeroized.
+fn all_zero(buf: Slice<u8>, n: usize) -> bool
+  requires n <= buf.len
+{ buf[0..n].all(b => b == 0u8) }
+
+/// Execute 8 hostile attacks against the tunnel protocol; returns `true` iff every single
+/// attack is rejected with zero plaintext leakage and zero state corruption.
+fn run_hostile_attacker_suite() -> bool ! IO {
+  let Some(pair) = establish_sessions(500, 5) else {
+    return false
+  }
+  var cli = pair.0
+  var srv = pair.1
+  defer cli.zeroize()
+  defer srv.zeroize()
+  let payload: Slice<u8> = "TOP-SECRET-TUNNEL-PAYLOAD-42-CONSTANT-TIME-VERIFIED"
+  var frame: [u8; 128] = [0; 128]
+  var dec: [u8; 128] = [0; 128]
+  let fl1 = seal_or_zero(&cli, payload, &frame[..])
+  if fl1 == 0 {
+    return false
+  }
+  var atk1 = frame
+  atk1[24] = atk1[24] ^ 0x01
+  var out1: [u8; 128] = [0xcc; 128]
+  if srv.open_frame(atk1[0..fl1], &out1[..]) != Err(AuthFailed) or not all_zero(out1, payload.len) {
+    return false
+  }
+  print_str("  [1/8] PASS bit-flipped ciphertext rejected (auth_failed, output 100% zeroized)\n")
+  var atk2 = frame
+  atk2[fl1 - 1] = atk2[fl1 - 1] ^ 0x40
+  var out2: [u8; 128] = [0xbb; 128]
+  if srv.open_frame(atk2[0..fl1], &out2[..]) != Err(AuthFailed) or not all_zero(out2, payload.len) {
+    return false
+  }
+  print_str("  [2/8] PASS forged Poly1305 MAC tag rejected (auth_failed, output 100% zeroized)\n")
+  var atk3 = frame
+  atk3[8] = atk3[8] ^ 0x02
+  var out3: [u8; 128] = [0xaa; 128]
+  if srv.open_frame(atk3[0..fl1], &out3[..]) != Err(AuthFailed) or not all_zero(out3, payload.len) {
+    return false
+  }
+  print_str("  [3/8] PASS tampered AAD header rejected (auth_failed, output 100% zeroized)\n")
+  if srv.open_frame(frame[0..fl1], &dec[..]) != Ok(payload.len) or
+    not Secret.ct_eq_slice_declassify(dec[0..payload.len], payload) {
+    return false
+  }
+  if srv.open_frame(frame[0..fl1], &dec[..]) != Err(ReplayRejected) {
+    return false
+  }
+  print_str("  [4/8] PASS exact packet replay rejected (replay_rejected)\n")
+  var f_c2: [u8; 128] = [0; 128]
+  var f_c3: [u8; 128] = [0; 128]
+  var f_c4: [u8; 128] = [0; 128]
+  let n_c2 = seal_or_zero(&cli, payload, &f_c2[..])
+  let n_c3 = seal_or_zero(&cli, payload, &f_c3[..])
+  let n_c4 = seal_or_zero(&cli, payload, &f_c4[..])
+  if n_c2 == 0 or n_c3 == 0 or n_c4 == 0 {
+    return false
+  }
+  if srv.open_frame(f_c4[0..n_c4], &dec[..]) != Ok(payload.len) or
+    srv.open_frame(f_c2[0..n_c2], &dec[..]) != Ok(payload.len) {
+    return false
+  }
+  if srv.open_frame(f_c2[0..n_c2], &dec[..]) != Err(ReplayRejected) or
+    srv.open_frame(f_c3[0..n_c3], &dec[..]) != Ok(payload.len) {
+    return false
+  }
+  if not check_ancient_window_attack(payload) {
+    return false
+  }
+  print_str(
+    "  [5/8] PASS out-of-order window, duplicate OOO replay, and ancient (delta>=64) enforced\n",
+  )
+  var f_c5: [u8; 128] = [0; 128]
+  let n_c5 = seal_or_zero(&cli, payload, &f_c5[..])
+  if n_c5 == 0 {
+    return false
+  }
+  var pollute = f_c5
+  let fake_hdr: TunnelSpec.TransportHdr = {
+    magic: TunnelSpec.MAGIC,
+    msg_type: TunnelSpec.MSG_TRANSPORT_DATA,
+    reserved: 0,
+    epoch: 0,
+    counter: 99999,
+  }
+  fake_hdr.write_at(&pollute[..], 0)
+  if srv.open_frame(pollute[0..n_c5], &dec[..]) != Err(AuthFailed) or srv.rx_window.max_seq != 4 {
+    return false
+  }
+  if srv.open_frame(f_c5[0..n_c5], &dec[..]) != Ok(payload.len) {
+    return false
+  }
+  print_str(
+    "  [6/8] PASS forged high-counter window-pollution attack defeated (window uncorrupted)\n",
+  )
+  if not check_mitm_handshake_attacks() {
+    return false
+  }
+  print_str("  [7/8] PASS wrong static peer key / MITM handshake forgery rejected & zeroized\n")
+  var f_ep1: [u8; 128] = [0; 128]
+  let n_ep1 = seal_or_zero(&cli, payload, &f_ep1[..])
+  if n_ep1 == 0 or cli.tx_epoch != 1 {
+    return false
+  }
+  var dos_jump = f_ep1
+  let dos_hdr: TunnelSpec.TransportHdr = {
+    magic: TunnelSpec.MAGIC,
+    msg_type: TunnelSpec.MSG_TRANSPORT_DATA,
+    reserved: 0,
+    epoch: 50,
+    counter: 6,
+  }
+  dos_hdr.write_at(&dos_jump[..], 0)
+  if srv.open_frame(dos_jump[0..n_ep1], &dec[..]) != Err(EpochJumpTooLarge) {
+    return false
+  }
+  if srv.open_frame(f_ep1[0..n_ep1], &dec[..]) != Ok(payload.len) or srv.rx_epoch != 1 {
+    return false
+  }
+  if srv.open_frame(f_c5[0..n_c5], &dec[..]) != Err(StaleEpoch) {
+    return false
+  }
+  print_str("  [8/8] PASS forward-secrecy rekey, stale-epoch erasure, and epoch-jump DoS defense\n")
+  true
+}
+
+fn bench_handshakes() ! {IO, Clock} {
+  let init_priv = derive_test_key(9001)
+  let resp_priv = derive_test_key(9002)
+  let init_eph = derive_test_key(9003)
+  let resp_eph = derive_test_key(9004)
+  let init_pub = X25519.public_key(init_priv)
+  let resp_pub = X25519.public_key(resp_priv)
+  var msg1: [u8; 96] = [0; 96]
+  var msg2: [u8; 64] = [0; 64]
+  let hs_iters: u64 = 25
+  let hs_t0 = now_ms()
+  var hs_ok: u64 = 0
+  var k: u64 = 0
+  while k < hs_iters
+      decreases hs_iters - k {
+    var ist = Handshake.start_initiator(
+      init_priv,
+      init_pub,
+      init_eph,
+      resp_pub,
+      k as% u32,
+      &msg1[..],
+    )
+    let r1 = Handshake.respond(resp_priv, resp_pub, resp_eph, init_pub, msg1, k as% u32, &msg2[..])
+    let r2 = Handshake.finish_initiator(init_priv, &ist, msg2)
+    if r1 is Ok(_) and r2 is Ok(_) {
+      hs_ok += 1
+    }
+    k += 1
+  }
+  let hs_t1 = now_ms()
+  let hs_ms: u64 = if hs_t1 > hs_t0 { hs_t1 - hs_t0 } else { 1 }
+  print_str("handshake_bench: handshakes=")
+  print_u64(hs_ok)
+  print_str(" elapsed_ms=")
+  print_u64(hs_ms)
+  print_str(" us_per_handshake=")
+  print_u64(hs_ms * 1000 / hs_iters)
+  print_str(" handshakes_per_sec=")
+  print_u64(hs_ok * 1000 / hs_ms)
+  print_nl()
+}
+
+fn bench_transport_inmem() ! {IO, Clock} {
+  let Some(pair) = establish_sessions(8000, 4096) else {
+    print_str("bench error: handshake failed\n")
+    exit(1)
+  }
+  var cli = pair.0
+  var srv = pair.1
+  defer cli.zeroize()
+  defer srv.zeroize()
+  var pt: [u8; 1024] = [0x55; 1024]
+  var wire: [u8; 1056] = [0; 1056]
+  var dec: [u8; 1024] = [0; 1024]
+  let pkts: u64 = 16384
+  let bytes: u64 = pkts * 1024
+  let t0 = now_ms()
+  var ok_pkts: u64 = 0
+  var p: u64 = 0
+  while p < pkts
+      decreases pkts - p {
+    pt[0] = p & 255 as% u8
+    if let Ok(flen) = cli.seal_frame(pt, &wire[..]) {
+      if srv.open_frame(wire[0..flen], &dec[..]) is Ok(_) {
+        ok_pkts += 1
+      }
+    }
+    p += 1
+  }
+  let t1 = now_ms()
+  let ms: u64 = if t1 > t0 { t1 - t0 } else { 1 }
+  print_str("transport_bench: packets=")
+  print_u64(ok_pkts)
+  print_str(" bytes=")
+  print_u64(bytes)
+  print_str(" epochs=")
+  print_u64(srv.rx_epoch as u64)
+  print_str(" elapsed_ms=")
+  print_u64(ms)
+  print_str(" throughput_MB_s=")
+  print_u64(bytes * 1000 / 1048576 / ms)
+  print_str(" packets_per_sec=")
+  print_u64(ok_pkts * 1000 / ms)
+  print_str(" check=")
+  print_u64(dec[0] as u64)
+  print_nl()
+}
+
+fn bench_loopback_socket() ! {IO, Clock} {
+  let listener = tcp_listen(0)
+  if listener < 0 {
+    return
+  }
+  let port_i32 = tcp_port(listener)
+  if port_i32 <= 0 or port_i32 > 65535 {
+    tcp_close(listener)
+    return
+  }
+  let cli_fd = tcp_connect(port_i32 as% u16)
+  let srv_fd = tcp_accept(listener)
+  tcp_close(listener)
+  if cli_fd < 0 or srv_fd < 0 {
+    if cli_fd >= 0 { tcp_close(cli_fd) }
+    if srv_fd >= 0 { tcp_close(srv_fd) }
+    return
+  }
+  defer tcp_close(cli_fd)
+  defer tcp_close(srv_fd)
+  let Some(spair) = establish_sessions(8500, 1024) else {
+    return
+  }
+  var scli = spair.0
+  var ssrv = spair.1
+  defer scli.zeroize()
+  defer ssrv.zeroize()
+  var spt: [u8; 1024] = [0x33; 1024]
+  var stx: [u8; 1056] = [0; 1056]
+  var srx: [u8; 1056] = [0; 1056]
+  var sdec: [u8; 1024] = [0; 1024]
+  let spkts: u64 = 2048
+  let sbytes: u64 = spkts * 1024
+  let st0 = now_ms()
+  var sok: u64 = 0
+  var j: u64 = 0
+  while j < spkts
+      decreases spkts - j {
+    spt[0] = j & 255 as% u8
+    if let Ok(flen) = scli.seal_frame(spt, &stx[..]) {
+      if send_packet(cli_fd, stx[0..flen]) {
+        if let Some(rlen) = recv_packet(srv_fd, &srx[..]) {
+          if ssrv.open_frame(srx[0..rlen], &sdec[..]) is Ok(_) {
+            sok += 1
+          }
+        }
+      }
+    }
+    j += 1
+  }
+  let st1 = now_ms()
+  let sms: u64 = if st1 > st0 { st1 - st0 } else { 1 }
+  print_str("loopback_socket_bench: packets=")
+  print_u64(sok)
+  print_str(" bytes=")
+  print_u64(sbytes)
+  print_str(" elapsed_ms=")
+  print_u64(sms)
+  print_str(" throughput_MB_s=")
+  print_u64(sbytes * 1000 / 1048576 / sms)
+  print_str(" packets_per_sec=")
+  print_u64(sok * 1000 / sms)
+  print_nl()
+}
+
+fn run_benchmarks() ! {IO, Clock} {
+  print_str("=== Godel AEAD Tunnel Benchmark (X25519 + BLAKE3 + ChaCha20-Poly1305) ===\n")
+  bench_handshakes()
+  bench_transport_inmem()
+  bench_loopback_socket()
+}
+
+fn main() ! {IO, Clock} {
+  var mode_bench = false
+  var mode_help = false
+  if arg_count() > 0 {
+    let cmd = arg(0)
+    if cmd.eq("bench".as_bytes) {
+      mode_bench = true
+    } else if cmd.eq("selftest".as_bytes) {
+      mode_bench = false
+    } else {
+      mode_help = true
+    }
+  }
+  if mode_help {
+    print_str("Usage: aead_tunnel [selftest | bench]\n")
+    return
+  }
+  if mode_bench {
+    run_benchmarks()
+    return
+  }
+  print_str("=== Godel AEAD Tunnel Self-Test (Noise-IK X25519 + BLAKE3 + ChaCha20-Poly1305) ===\n")
+  let ok_hostile = run_hostile_attacker_suite()
+  let ok_socket = run_loopback_socket_test()
+  print_str("loopback_socket_tunnel=")
+  print_bool(ok_socket)
+  print_str(" hostile_attacks_8of8=")
+  print_bool(ok_hostile)
+  print_nl()
+  if not (ok_hostile and ok_socket) { exit(1) }
+  print_str(
+    "PASS: all handshake, loopback socket, anti-replay, rekey, and hostile-attacker checks succeeded!\n",
+  )
+}
+
+test "all_zero and derive_test_key behave deterministically" {
+  var zeros: [u8; 8] = [0; 8]
+  assert_eq(all_zero(zeros, 8usize), true)
+  zeros[3] = 1u8
+  assert_eq(all_zero(zeros, 8usize), false)
+  let k1 = derive_test_key(101)
+  let k2 = derive_test_key(101)
+  let k3 = derive_test_key(102)
+  assert_eq(Secret.ct_eq_slice_declassify(k1, k2), true)
+  assert_eq(Secret.ct_eq_slice_declassify(k1, k3), false)
+}
+
+test "seal_or_zero round-trips an authenticated frame and zeroizes session state" {
+  let k_tx = derive_test_key(901)
+  let k_rx = derive_test_key(902)
+  let c_tx = derive_test_key(903)
+  let c_rx = derive_test_key(904)
+  let ik: Handshake.HandshakeKeys =
+    { tx_key: k_tx, rx_key: k_rx, tx_chain: c_tx, rx_chain: c_rx, local_idx: 1, peer_idx: 2 }
+  let rk: Handshake.HandshakeKeys =
+    { tx_key: k_rx, rx_key: k_tx, tx_chain: c_rx, rx_chain: c_tx, local_idx: 2, peer_idx: 1 }
+  var cli = TunnelSession.from_keys(ik, 16)
+  var srv = TunnelSession.from_keys(rk, 16)
+  var wire: [u8; 96] = [0; 96]
+  var dec: [u8; 64] = [0; 64]
+  let msg = "aead-tunnel-roundtrip".as_bytes
+  let n = seal_or_zero(&cli, msg, &wire[..])
+  assert_eq(n, msg.len + 32)
+  assert_eq(srv.open_frame(wire[0..n], &dec[..]), Ok(msg.len))
+  assert_eq(dec[0..msg.len].eq(msg), true)
+  cli.zeroize()
+  srv.zeroize()
+  assert_eq(all_zero(cli.tx_key, 32usize), true)
+  assert_eq(all_zero(srv.rx_key, 32usize), true)
+}

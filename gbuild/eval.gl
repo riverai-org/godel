@@ -1,0 +1,2499 @@
+//! Hermetic `workspace.gl` / `build.gl` static effect auditor, glob scope scanner, and in-memory
+//! `LR.run` evaluator.
+//!
+//! Statically parses every build manifest before execution to reject forbidden
+//! effects (`IO`, `FFI`, `Div`, `Net`, `Wait`, `Clock`, `Conc`, `Process`,
+//! `SysProcess`), `axiom` declarations, and `@[extern_c]` FFI. Then executes
+//! the manifest in memory under `LR.run` with all host I/O stubbed and decodes
+//! the resulting `GWSK01` / `GBZL01` wire payload.
+module gbuild.eval
+import std.bytes.{Bytes}
+import std.dir.{Dir}
+import std.env.{Env}
+import std.format.{format}
+import std.fs.{Fs}
+import std.gbuild.*
+import std.indexmap.{IndexMap, IndexSet}
+import std.io.{IO, file_size_b}
+import std.path.{Path}
+import std.sandbox.{Sandbox}
+import std.seq
+import std.slice.*
+import std.sort
+import std.string.*
+import std.sync.{clock_ns}
+import gbuild.cas.{
+  bzl_hash_bytes,
+  bzl_hex_encode32,
+  bzl_join_path,
+  bzl_join_str,
+  bzl_parent_dir,
+  bzl_read_all_file,
+  bzl_stem,
+  bzl_write_atomic,
+}
+import gbuild.label.{bzl_find_byte}
+import gbuild.remote_wire.{rem_put_bytes, rem_put_strings, rem_put_u32, rem_put_u64, rem_put_u8}
+import gbuild.target.{
+  BzlPackage,
+  BzlWorkspaceCfg,
+  TargetSpec,
+  bzl_decode_package_wire,
+  bzl_decode_workspace_wire,
+}
+import gbuild.toolchain.{gmk_stat_meta}
+import godelc.cli.doc.{DocCache, DocEnv, check_snippet_source_anf_cached}
+import godelc.codegen.pipeline.{anf_to_linir}
+import godelc.front.lex.{Tok, decode, is_k_ident, is_k_nl, is_k_str, lex_raw_v2}
+import godelc.front.parse.{block_words_v2, default_block_words_v2, parse_file_plain_v2}
+import godelc.front.syn.{
+  Decl,
+  DkAxiom,
+  DkDef,
+  EkApp,
+  EkArr,
+  EkAscribe,
+  EkBgroupOrRow,
+  EkBin,
+  EkBlock,
+  EkDot,
+  EkFtype,
+  EkId,
+  EkIndex,
+  EkList,
+  EkLit,
+  EkNamed,
+  EkParen,
+  EkPi,
+  EkRange,
+  EkRecord,
+  EkRow,
+  EkTuple,
+  EkUn,
+  Expr,
+  FieldInit,
+  File,
+  LkInt,
+  LkStr,
+  MbName,
+  PkVar,
+  SkExpr,
+  SkLet,
+  Stmt,
+}
+import godelc.lin.ir.linrun as LR
+import godelc.lin.ir.linrun.{host_dir_list, host_file_size, host_read, host_read_file}
+
+fn is_forbidden_effect(ef: Slice<u8>) -> bool {
+  ef.eq("IO".as_bytes) or
+    ef.eq("FFI".as_bytes) or
+      ef.eq("Div".as_bytes) or
+        ef.eq("Net".as_bytes) or
+          ef.eq("Wait".as_bytes) or
+            ef.eq("Clock".as_bytes) or
+              ef.eq("Conc".as_bytes) or ef.eq("Process".as_bytes) or ef.eq("SysProcess".as_bytes)
+}
+
+fn scan_forbidden_in_exprs(es: Vec<Expr>) -> String? ! Alloc {
+  for elem in es {
+    if let Some(bad) = scan_forbidden_in_ty(elem) {
+      return Some(bad)
+    }
+  }
+  None
+}
+
+fn scan_forbidden_in_ty(e: Expr) -> String? ! Alloc {
+  match e.kind {
+    EkId(nm) => if is_forbidden_effect(nm) { Some(String.from_bytes(nm)) } else { None }
+    EkParen(inner) | EkBgroupOrRow(inner) | EkUn(_, inner) | EkNamed(_, inner) |
+    EkFtype(inner, _) => scan_forbidden_in_ty(inner)
+    EkDot(inner, m) => {
+      if let MbName(id) = m {
+        if is_forbidden_effect(id.name) {
+          return Some(String.from_bytes(id.name))
+        }
+      }
+      scan_forbidden_in_ty(inner)
+    }
+    EkBin(_, l, r) | EkPi(l, r) | EkAscribe(l, r) | EkArr(l, r) => {
+      if let Some(f) = scan_forbidden_in_ty(l) { Some(f) } else { scan_forbidden_in_ty(r) }
+    }
+    EkApp(f, args) => {
+      if let Some(x) = scan_forbidden_in_ty(f) { Some(x) } else { scan_forbidden_in_exprs(args) }
+    }
+    EkTuple(es) | EkList(es) => scan_forbidden_in_exprs(es)
+    EkRow(es, tail) => {
+      if let Some(x) = scan_forbidden_in_exprs(es) {
+        return Some(x)
+      }
+      match tail {
+        Some(t) => scan_forbidden_in_ty(t)
+        None => None
+      }
+    }
+    EkRecord(fs) => {
+      for i in 0..fs.len {
+        if is_forbidden_effect(fs[i].name.name) {
+          return Some(String.from_bytes(fs[i].name.name))
+        }
+        if let Some(x) = scan_forbidden_in_ty(fs[i].value) {
+          return Some(x)
+        }
+      }
+      None
+    }
+    EkBlock(blk) => {
+      for i in 0..blk.stmts.len {
+        if let SkExpr(se) = blk.stmts[i].kind {
+          if let Some(x) = scan_forbidden_in_ty(se) {
+            return Some(x)
+          }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+/// Return `"std.gbuild"` if `std/gbuild.gl` exists under `doc_env.std_dir`,
+/// else `"std.gmk"` if `std/gmk.gl` exists, else `"std.build"`.
+fn bzl_manifest_dsl_module(doc_env: DocEnv) -> str ! {IO, Alloc} {
+  let gbuild_p = Path.join(doc_env.std_dir, "gbuild.gl".as_bytes)
+  if file_size_b(gbuild_p) >= 0 {
+    return "std.gbuild"
+  }
+  let gmk_p = Path.join(doc_env.std_dir, "gmk.gl".as_bytes)
+  if file_size_b(gmk_p) >= 0 { "std.gmk" } else { "std.build" }
+}
+
+fn line_starts_dsl_call(tr: Slice<u8>) -> bool {
+  let prefixes = [
+    "workspace_name(", "members(", "default_vis(", "flag(", "dep(", "remote(", "toolchain_spec(",
+    "bootstrap_toolchain(", "register_toolchains(", "toolchain(", "bootstrap(", "lib(", "bin(",
+    "test(", "bench(", "godel_lib(", "godel_bin(", "godel_test(", "py_lib(", "py_bin(", "py_test(",
+    "cc_lib(", "cc_bin(", "cc_test(", "sh_test(", "genrule(", "filegroup(", "oci_image(",
+    "vendor_repo(", "name(",
+  ]
+  prefixes.any(p => tr.starts_with(p.as_bytes))
+}
+
+/// Normalize `import std.gbuild.*`, `from std.gmk import *`, `import std.build.*`,
+/// `from std.build import *`,
+/// AND headerless `build.gl` / `workspace.gl` manifests (no `@[context_dsl]` or
+/// `import std.gbuild.*`)
+/// to target `dsl_mod` (prepending `@[context_dsl]` when targeting `std.gmk`).
+fn bzl_normalize_manifest_dsl(src: Slice<u8>, dsl_mod: str) -> String ! Alloc {
+  var out = String.with_capacity(src.len +% 48)
+  var has_ctx_attr = false
+  var saw_dsl_star = false
+  var saw_dsl_bare = false
+  var saw_fn_entry = false
+  var saw_dsl_call = false
+  var i: usize = 0
+  let n = src.len
+  while i < n
+      invariant hi: i <= n
+      decreases n - i {
+    var le = i
+    while le < n and src[le] != b'\n'
+        invariant hle: i <= le and le <= n
+        decreases n - le {
+      le = le + 1
+    }
+    let line = src[i..le]
+    let tr = Bytes.trim(line)
+    if tr.eq("@[context_dsl]".as_bytes) {
+      has_ctx_attr = true
+    }
+    if tr.starts_with("pub fn build(".as_bytes) or
+      tr.starts_with("fn build(".as_bytes) or
+        tr.starts_with("pub fn workspace(".as_bytes) or tr.starts_with("fn workspace(".as_bytes) {
+      saw_fn_entry = true
+    }
+    if line_starts_dsl_call(tr) {
+      saw_dsl_call = true
+    }
+    let is_star = tr.eq("import std.gbuild.*".as_bytes) or
+      tr.eq("from std.gbuild import *".as_bytes) or
+        tr.eq("import std.gmk.*".as_bytes) or
+          tr.eq("from std.gmk import *".as_bytes) or
+            tr.eq("import std.build.*".as_bytes) or tr.eq("from std.build import *".as_bytes)
+    let is_bare = tr.eq("import std.gbuild".as_bytes) or
+      tr.eq("import std.gmk".as_bytes) or tr.eq("import std.build".as_bytes)
+    if is_star {
+      saw_dsl_star = true
+      out.push_bytes(format(f"import {dsl_mod}.*"))
+    } else if is_bare {
+      saw_dsl_bare = true
+      out.push_bytes(format(f"import {dsl_mod}"))
+    } else {
+      out.push_bytes(line)
+    }
+    if le < n { out.push_byte(b'\n') }
+    i = if le < n { le + 1 } else { n }
+  }
+  if not saw_dsl_star and not saw_dsl_bare and not saw_fn_entry and saw_dsl_call {
+    let body = out
+    var with_hdr = String.with_capacity(body.bytes.len +% 48)
+    if not has_ctx_attr and not dsl_mod.as_bytes.eq("std.build".as_bytes) {
+      with_hdr.push_str("@[context_dsl]\n")
+    }
+    with_hdr.push_bytes(format(f"import {dsl_mod}.*\n"))
+    with_hdr.push_string(body)
+    return with_hdr
+  }
+  if saw_dsl_star and not has_ctx_attr and not dsl_mod.as_bytes.eq("std.build".as_bytes) {
+    let body = out
+    var with_attr = String.with_capacity(body.bytes.len +% 16)
+    with_attr.push_str("@[context_dsl]\n")
+    with_attr.push_string(body)
+    return with_attr
+  }
+  out
+}
+
+/// Parse `src_bytes`, statically verify `entry_fn_name` exists and is pure/total, and return
+/// `(entry_fn, parsed_file)`.
+fn bzl_audit_and_parse_build_ast(
+  file_label: String,
+  src_bytes: Slice<u8>,
+  entry_fn_name: str,
+) -> Result<(String, File), String> ! Alloc {
+  let norm_src = bzl_normalize_manifest_dsl(src_bytes, "std.build")
+  let chars = decode(norm_src.as_bytes)
+  let words = block_words_v2(chars.clone(), 0, default_block_words_v2())
+  let parsed = match parse_file_plain_v2(chars, false, words, false, false) {
+    Ok(f) => f
+    Err(pe) => {
+      let pl = pe.line as u64
+      let pc = pe.col as u64
+      let pm = String.from_bytes(pe.msg)
+      return Err(String { bytes: format(f"{file_label}:{pl}:{pc}: parse error: {pm}") })
+    }
+  }
+  var found_entry = String.new()
+  let entry_bs = entry_fn_name.as_bytes
+  let accept_dsl_build = entry_bs.eq("build".as_bytes)
+  for d in parsed.decls {
+    if d.kind is DkAxiom {
+      return Err(String {
+        bytes: format(f"{file_label}: 'axiom' declarations are forbidden in build files"),
+      })
+    }
+    if d.attrs.any(a => a.name.name.eq("extern_c".as_bytes)) {
+      return Err(String {
+        bytes: format(f"{file_label}: '@[extern_c]' FFI is forbidden in build files"),
+      })
+    }
+    if let Some(te) = d.ty {
+      if let Some(bad_ef) = scan_forbidden_in_ty(te) {
+        return Err(String {
+          bytes: format(
+            f"{file_label}: forbidden effect '!{bad_ef}' in hermetic build file (only pure / '! Alloc' functions are permitted)",
+          ),
+        })
+      }
+    }
+    if let Some(nm) = d.name {
+      if nm.eq(entry_bs) {
+        found_entry = String.from_bytes(nm)
+      } else if accept_dsl_build and nm.eq("__godel_build".as_bytes) {
+        found_entry = String.from_bytes(nm)
+      }
+    }
+  }
+  if found_entry.is_empty {
+    return Err(String {
+      bytes: format(
+        f"{file_label}: missing required entrypoint 'import std.gbuild.*' / 'import std.build.*' or 'pub fn {entry_fn_name}(...)'",
+      ),
+    })
+  }
+  Ok((found_entry, parsed))
+}
+
+/// Parse `src_bytes` and statically verify `entry_fn_name` (`"build"`/`"__godel_build"` or
+/// `"workspace"`) exists and is pure/total.
+fn bzl_audit_build_ast(
+  file_label: String,
+  src_bytes: Slice<u8>,
+  entry_fn_name: str,
+) -> Result<String, String> ! Alloc {
+  let (entry, _) = bzl_audit_and_parse_build_ast(file_label, src_bytes, entry_fn_name)?
+  Ok(entry)
+}
+
+fn expr_is_build_ty(e: Expr) -> bool {
+  match e.kind {
+    EkId(nm) => nm.eq("Build".as_bytes)
+    EkDot(_, MbName(id)) => id.name.eq("Build".as_bytes)
+    EkParen(inner) => expr_is_build_ty(inner)
+    _ => false
+  }
+}
+
+/// Structurally determine whether `path` is a `gmk` build manifest defining
+/// `fn build(<mut> b: Build)`.
+pub fn bzl_is_build_manifest(path: String) -> bool ! {IO, Alloc} {
+  let Some(src) = bzl_read_all_file(path) else {
+    return false
+  }
+  let norm_src = bzl_normalize_manifest_dsl(src, "std.build")
+  let chars = decode(norm_src.as_bytes)
+  let words = block_words_v2(chars.clone(), 0, default_block_words_v2())
+  let Ok(parsed) = parse_file_plain_v2(chars, false, words, false, false) else {
+    return false
+  }
+  for d in parsed.decls {
+    if let (DkDef, Some(nm)) = (d.kind, d.name) {
+      if (nm.eq("build".as_bytes) or nm.eq("__godel_build".as_bytes)) and d.binders.len == 1 {
+        if let Some(te) = d.binders[0].ty {
+          if expr_is_build_ty(te) {
+            return true
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+fn strip_module_and_lift_attrs(src: Slice<u8>) -> (String, String) ! Alloc {
+  var hdr_attrs = String.new()
+  var out = String.with_capacity(src.len)
+  var i: usize = 0
+  let n = src.len
+  var stripped = false
+  var in_leading = true
+  while i < n
+      decreases n - i {
+    var le = i
+    while le < n and src[le] != b'\n' {
+      le = le + 1
+    }
+    let line = src[i..le]
+    var ws: usize = 0
+    while ws < line.len and (line[ws] == b' ' or line[ws] == b'\t') {
+      ws = ws + 1
+    }
+    let trimmed = line[ws..line.len]
+    if in_leading and trimmed.starts_with("@[".as_bytes) {
+      hdr_attrs.push_bytes(line)
+      hdr_attrs.push_byte(b'\n')
+      out.push_byte(b'\n')
+    } else if not stripped and trimmed.starts_with("module ".as_bytes) {
+      stripped = true
+      in_leading = false
+      out.push_byte(b'\n')
+    } else {
+      if trimmed.len > 0 and not trimmed.starts_with("//".as_bytes) {
+        in_leading = false
+      }
+      out.push_bytes(line)
+      if le < n { out.push_byte(b'\n') }
+    }
+    i = if le < n { le + 1 } else { n }
+  }
+  (hdr_attrs, out)
+}
+
+fn escape_str_lit(s: Slice<u8>) -> String ! Alloc {
+  var out = String.with_capacity(s.len +% 2)
+  out.push_byte(b'"')
+  s.for_each(c => {
+    if c == b'\\' {
+      out.push_str("\\\\")
+    } else if c == b'"' {
+      out.push_str("\\\"")
+    } else if c == b'\n' {
+      out.push_str("\\n")
+    } else if c == b'\r' {
+      out.push_str("\\r")
+    } else if c == b'\t' {
+      out.push_str("\\t")
+    } else {
+      out.push_byte(c)
+    }
+  })
+  out.push_byte(b'"')
+  out
+}
+
+fn strip_diag_ctrl(s: Slice<u8>) -> String ! Alloc {
+  match bzl_find_byte(s, 1) {
+    Some(idx) => String.from_bytes(s[0..idx])
+    None => String.from_bytes(s)
+  }
+}
+
+fn exec_hermetic_wire(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  label: String,
+  own aug_src: Vec<u8>,
+) -> Result<Vec<u8>, String> ! {IO, Alloc} {
+  let anf_prog = match check_snippet_source_anf_cached(
+    doc_env,
+    &dc,
+    label.bytes.clone(),
+    aug_src,
+    true,
+  ) {
+    Ok(q) => q
+    Err(es) => {
+      var joined = String.new()
+      es.for_each(e => {
+        if not joined.is_empty { joined.push_byte(b'\n') }
+        joined.push_string(strip_diag_ctrl(e[..]))
+      })
+      return Err(
+        if not joined.is_empty {
+          joined
+        } else {
+          String { bytes: format(f"{label}: build file typecheck failed") }
+        },
+      )
+    }
+  }
+  let lprog = match anf_to_linir(anf_prog) {
+    Ok(lp) => lp
+    Err(e) => {
+      return Err(String { bytes: e })
+    }
+  }
+  let lims: LR.Limits = { ...LR.Limits.default(), max_steps: Some(20000000), max_depth: 4096 }
+  let out = handle LR.run(lprog, Vec.new(), lims) {
+    host_read(_) => resume Vec.new()
+    host_file_size(_) => resume (-1)
+    host_read_file(_, _) => resume Vec.new()
+    host_dir_list(_) => resume None
+  }
+  if out.status != 0 {
+    if out.stderr.len > 0 {
+      let se = String.from_bytes(out.stderr)
+      return Err(String { bytes: format(f"{label}: {se}") })
+    }
+    let st = out.status as% u64
+    return Err(String { bytes: format(f"{label}: build evaluation trapped with status {st}") })
+  }
+  Ok(out.stdout)
+}
+
+fn glob_static_dir_prefix(lit: Slice<u8>) -> String? ! Alloc {
+  var start: usize = 0
+  var end = lit.len
+  if end >= 2 and lit[0] == b'"' and lit[end - 1] == b'"' {
+    start = 1
+    end = end - 1
+  }
+  if start > end or end > lit.len {
+    return None
+  }
+  var last_slash: usize = start
+  var saw_slash = false
+  var i = start
+  while i < end
+      invariant hi: start <= i and i <= end and end <= lit.len and last_slash <= i
+      decreases end - i {
+    let c = lit[i]
+    if c == b'*' or c == b'?' or c == b'\\' {
+      break
+    }
+    if c == b'/' {
+      last_slash = i
+      saw_slash = true
+    }
+    i = i + 1
+  }
+  if not saw_slash or last_slash <= start or last_slash > lit.len {
+    return None
+  }
+  let pfx = String.from_bytes(lit[start..last_slash])
+  if Path.is_safe_rel(pfx.bytes) { Some(pfx) } else { None }
+}
+
+fn tok_ascii(chars: Vec<u32>, t: Tok) -> String ! Alloc {
+  var out = String.new()
+  let st = t.start as usize
+  let en = t.end as usize
+  if st >= en or en > chars.len {
+    return out
+  }
+  for i in st..en {
+    let cp = chars[i]
+    out.push_byte(if cp < 128 { cp as% u8 } else { b'?' })
+  }
+  out
+}
+
+fn collect_glob_scope_src(src_bytes: Slice<u8>) -> (bool, bool, Vec<String>) ! Alloc {
+  let chars = decode(src_bytes)
+  let Ok(toks) = lex_raw_v2(chars.clone()) else {
+    return (true, true, Vec.new())
+  }
+  var has_glob = false
+  var full_scan = false
+  var seen: IndexSet<String> = IndexSet.new()
+  for i in 0..toks.len {
+    if is_k_ident(toks[i]) {
+      let nm = tok_ascii(chars, toks[i])
+      if nm.eq_str("glob") or nm.eq_str("glob_exclude") {
+        var j = i + 1
+        while j < toks.len and is_k_nl(toks[j]) {
+          j = j + 1
+        }
+        if j < toks.len and tok_ascii(chars, toks[j]).eq_str("(") {
+          has_glob = true
+          var k = j + 1
+          while k < toks.len and is_k_nl(toks[k]) {
+            k = k + 1
+          }
+          if k < toks.len and is_k_str(toks[k]) {
+            let lit = tok_ascii(chars, toks[k])
+            match glob_static_dir_prefix(lit.bytes) {
+              Some(pfx) => {
+                let _ = seen.insert(pfx)
+              }
+              None => {
+                full_scan = true
+              }
+            }
+          } else {
+            full_scan = true
+          }
+        }
+      }
+    }
+  }
+  (has_glob, full_scan, seen.keys)
+}
+
+fn collect_pkg_files_rec(
+  pkg_dir: String,
+  rel_sub: String,
+  mut files: Vec<String>,
+  depth: usize,
+) -> Result<Unit, String> ! {IO, Alloc}
+  decreases depth
+{
+  if depth == 0 {
+    return Err(String {
+      bytes: format(
+        f"package '{pkg_dir}' exceeds maximum glob directory depth (16); split subdirectories into child build.gl packages",
+      ),
+    })
+  }
+  let full_dir = if rel_sub.is_empty { pkg_dir.clone() } else { bzl_join_path(pkg_dir, rel_sub) }
+  let Some(names0) = Dir.names(full_dir.as_bytes) else {
+    return Ok()
+  }
+  var names = names0.map((v: Vec<u8>) => String.from_bytes(v)).to_vec()
+  names.sort()
+  for nm in names {
+    let skip = nm.is_empty or
+      nm.starts_with(".") or
+        nm.eq_str("target") or
+          nm.eq_str("build-out") or nm.eq_str("tmp") or nm.eq_str("bin") or nm.eq_str("__pycache__")
+    if not skip {
+      @[allow(loop_clone)]
+      let rel = if rel_sub.is_empty { nm.clone() } else { bzl_join_path(rel_sub, nm) }
+      let full = bzl_join_path(pkg_dir, rel)
+      if let Some(st) = Sandbox.stat(full.as_bytes) {
+        if st.is_dir {
+          let sub_ws = bzl_join_str(full, "workspace.gl")
+          let sub_bf = bzl_join_str(full, "build.gl")
+          if file_size_b(sub_ws.as_bytes) < 0 and not bzl_is_build_manifest(sub_bf) {
+            collect_pkg_files_rec(pkg_dir, rel, &files, depth - 1)?
+          }
+        } else {
+          if files.len >= 2048 {
+            return Err(String {
+              bytes: format(
+                f"package '{pkg_dir}' exceeds maximum glob file limit (2048); split subdirectories into child build.gl packages or scope glob() to a subdirectory prefix",
+              ),
+            })
+          }
+          files.push(rel)
+        }
+      }
+    }
+  }
+  Ok()
+}
+
+fn dir_tree_stat_rec(pkg_dir: String, rel_sub: String, mut hb: Vec<u8>, depth: usize) ! {IO, Alloc}
+  decreases depth
+{
+  if depth == 0 {
+    return ()
+  }
+  let full_dir = if rel_sub.is_empty { pkg_dir.clone() } else { bzl_join_path(pkg_dir, rel_sub) }
+  if let Some(st) = gmk_stat_meta(full_dir.as_bytes) {
+    rem_put_bytes(&hb, rel_sub.as_bytes)
+    rem_put_u64(&hb, st.ino)
+    rem_put_u64(&hb, st.size)
+    rem_put_u64(&hb, st.mtime_sec as% u64)
+    rem_put_u32(&hb, st.mtime_nsec)
+  } else {
+    return ()
+  }
+  let Some(names0) = Dir.names(full_dir.as_bytes) else {
+    return ()
+  }
+  var names = names0.map((v: Vec<u8>) => String.from_bytes(v)).to_vec()
+  names.sort()
+  for nm in names {
+    let skip = nm.is_empty or
+      nm.starts_with(".") or
+        nm.eq_str("target") or
+          nm.eq_str("build-out") or nm.eq_str("tmp") or nm.eq_str("bin") or nm.eq_str("__pycache__")
+    if not skip {
+      @[allow(loop_clone)]
+      let rel = if rel_sub.is_empty { nm.clone() } else { bzl_join_path(rel_sub, nm) }
+      let full = bzl_join_path(pkg_dir, rel)
+      if let Some(st) = gmk_stat_meta(full.as_bytes) {
+        if st.is_dir {
+          let sub_ws = bzl_join_str(full, "workspace.gl")
+          let sub_bf = bzl_join_str(full, "build.gl")
+          if file_size_b(sub_ws.as_bytes) < 0 and not bzl_is_build_manifest(sub_bf) {
+            dir_tree_stat_rec(pkg_dir, rel, &hb, depth - 1)
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Recursively walk `pkg_dir` (and non-subpackage subdirectories, stopping at child dirs with
+/// their own `build.gl` / `workspace.gl`) and hash `(rel_dir, ino, size, mtime_sec, mtime_nsec)`
+/// of every traversed directory so nested file additions/deletions invalidate `eval_cache`
+/// immediately.
+fn dir_tree_stat_tag(
+  pkg_dir: String,
+  has_glob: bool,
+  full_scan: bool,
+  subdirs: Vec<String>,
+) -> [u8; 32] ! {IO, Alloc} {
+  if not has_glob {
+    return [0; 32]
+  }
+  var hb = format(f"DIRTREE01|")
+  if full_scan or subdirs.is_empty {
+    dir_tree_stat_rec(pkg_dir, String.new(), &hb, 16)
+  } else {
+    var sorted_sd = subdirs.clone()
+    sorted_sd.sort()
+    for sd in sorted_sd { dir_tree_stat_rec(pkg_dir, sd, &hb, 16) }
+  }
+  bzl_hash_bytes(hb)
+}
+
+/// List regular files under `pkg_dir` scoped to `subdirs` (when `has_glob`) and compute their
+/// combined `PKGFILES01` + recursive `dir_tree_stat_tag` Merkle digest.
+pub fn bzl_list_pkg_regular_files_scoped(
+  pkg_dir: String,
+  has_glob: bool,
+  full_scan: bool,
+  subdirs: Vec<String>,
+) -> Result<(Vec<String>, [u8; 32]), String> ! {IO, Alloc} {
+  var files: Vec<String> = Vec.new()
+  if has_glob {
+    if full_scan or subdirs.is_empty {
+      collect_pkg_files_rec(pkg_dir, String.new(), &files, 16)?
+    } else {
+      for sd in subdirs {
+        collect_pkg_files_rec(pkg_dir, sd, &files, 16)?
+      }
+    }
+  }
+  let dt_tag = dir_tree_stat_tag(pkg_dir, has_glob, full_scan, subdirs)
+  var hb = format(f"PKGFILES02\n")
+  hb.extend_from_slice(dt_tag)
+  for f in files {
+    hb.extend_from_slice(f.as_bytes)
+    hb.push(b'\n')
+  }
+  Ok((files, bzl_hash_bytes(hb)))
+}
+
+fn collect_dep_alias_lits(src_bytes: Slice<u8>) -> Vec<String> ! Alloc {
+  let chars = decode(src_bytes)
+  let Ok(toks) = lex_raw_v2(chars.clone()) else {
+    return Vec.new()
+  }
+  var seen: IndexSet<String> = IndexSet.new()
+  var i: usize = 0
+  while i + 2 < toks.len {
+    if tok_ascii(chars, toks[i]).eq_str("dep") and tok_ascii(chars, toks[i + 1]).eq_str("(") {
+      let lit = tok_ascii(chars, toks[i + 2])
+      let lb = lit.bytes
+      if lb.len >= 2 and lb[0] == b'"' and lb[lb.len - 1] == b'"' {
+        let nm = String.from_bytes(lb[1..lb.len - 1])
+        if not nm.is_empty {
+          let _ = seen.insert(nm)
+        }
+      }
+    }
+    i = i + 1
+  }
+  seen.keys
+}
+
+fn ast_unescape_str_lit(raw: Slice<u8>) -> String? ! Alloc {
+  if raw.len < 2 or raw[0] != b'"' or raw[raw.len - 1] != b'"' {
+    return None
+  }
+  let inner_end = raw.len - 1
+  var out = String.with_capacity(raw.len - 2)
+  var i: usize = 1
+  while i < inner_end
+      invariant hlo: 1 <= i and i <= inner_end and inner_end == raw.len - 1
+      decreases inner_end - i {
+    let c = raw[i]
+    if c == b'\\' {
+      if i + 1 >= inner_end {
+        return None
+      }
+      let nx = raw[i + 1]
+      let dec: u8 = match nx {
+        b'n' => b'\n'
+        b'r' => b'\r'
+        b't' => b'\t'
+        b'0' => 0
+        b'\\' => b'\\'
+        b'"' => b'"'
+        b'\'' => b'\''
+        _ => {
+          return None
+        }
+      }
+      out.push_byte(dec)
+      i += 2
+    } else {
+      out.push_byte(c)
+      i += 1
+    }
+  }
+  Some(out)
+}
+
+/// Validate that a `glob(...)` / `glob_exclude(...)` pattern is a safe package-relative pattern
+/// (non-empty, non-absolute, no NUL/backslash, and no `..` traversal segment).
+fn validate_rel_glob_pattern(pat: Slice<u8>) -> bool {
+  if pat.is_empty or pat[0] == b'/' {
+    return false
+  }
+  var seg_start: usize = 0
+  for i in 0..pat.len {
+    let c = pat[i]
+    if c == 0 or c == b'\\' {
+      return false
+    }
+    if c == b'/' {
+      if i - seg_start == 2 and pat[seg_start] == b'.' and pat[seg_start + 1] == b'.' {
+        return false
+      }
+      seg_start = i + 1
+    }
+  }
+  not (pat.len - seg_start == 2 and pat[seg_start] == b'.' and pat[seg_start + 1] == b'.')
+}
+
+fn ast_unwrap_paren(e: Expr) -> Expr ! Alloc {
+  match e.kind {
+    EkParen(inner) => ast_unwrap_paren(inner)
+    _ => e.clone()
+  }
+}
+
+fn ast_callee_method(callee0: Expr, b_name: Slice<u8>) -> Vec<u8>? ! Alloc {
+  let callee = ast_unwrap_paren(callee0)
+  match callee.kind {
+    EkId(nm) => Some(nm.clone())
+    EkDot(recv0, MbName(id)) => {
+      let recv = ast_unwrap_paren(recv0)
+      if let EkId(rnm) = recv.kind {
+        if rnm.eq(b_name) {
+          return Some(id.name.clone())
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn ast_ident_tail(e0: Expr) -> Vec<u8>? ! Alloc {
+  let e = ast_unwrap_paren(e0)
+  match e.kind {
+    EkId(nm) => Some(nm.clone())
+    EkDot(_, MbName(id)) => Some(id.name.clone())
+    _ => None
+  }
+}
+
+fn ast_effect_bit_name(nm: Slice<u8>) -> u32? {
+  if nm.eq("Pure".as_bytes) {
+    Some(1)
+  } else if nm.eq("Alloc".as_bytes) {
+    Some(2)
+  } else if nm.eq("IO".as_bytes) {
+    Some(4)
+  } else if nm.eq("Net".as_bytes) {
+    Some(8)
+  } else if nm.eq("FFI".as_bytes) {
+    Some(16)
+  } else if nm.eq("Time".as_bytes) {
+    Some(32)
+  } else if nm.eq("Env".as_bytes) {
+    Some(64)
+  } else if nm.eq("Gpu".as_bytes) {
+    Some(128)
+  } else {
+    None
+  }
+}
+
+fn ast_eval_bool(e0: Expr) -> bool? ! Alloc {
+  let nm = ast_ident_tail(e0)?
+  if nm.eq("true".as_bytes) {
+    Some(true)
+  } else if nm.eq("false".as_bytes) {
+    Some(false)
+  } else {
+    None
+  }
+}
+
+fn ast_eval_u32(e0: Expr) -> u32? ! Alloc {
+  let e = ast_unwrap_paren(e0)
+  if let EkLit(LkInt, raw) = e.kind {
+    let v = raw.parse_u64()?
+    if v <= 0xffffffff { Some(v as% u32) } else { None }
+  } else {
+    None
+  }
+}
+
+fn ast_eval_os_code(e0: Expr) -> u32? ! Alloc {
+  let nm = ast_ident_tail(e0)?
+  if nm.eq("Linux".as_bytes) { Some(0) } else if nm.eq("MacOs".as_bytes) { Some(1) } else { None }
+}
+
+fn ast_eval_arch_code(e0: Expr) -> u32? ! Alloc {
+  let nm = ast_ident_tail(e0)?
+  if nm.eq("Aarch64".as_bytes) {
+    Some(0)
+  } else if nm.eq("X86_64".as_bytes) {
+    Some(1)
+  } else {
+    None
+  }
+}
+
+fn ast_unwrap_list_elems(e0: Expr) -> Vec<Expr>? ! Alloc {
+  let e = ast_unwrap_paren(e0)
+  match e.kind {
+    EkList(es) => Some(es)
+    EkIndex(base, idx) => {
+      if let EkRange(None, None) = ast_unwrap_paren(idx).kind {
+        if let EkList(es) = ast_unwrap_paren(base).kind {
+          return Some(es)
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn ast_eval_effects_mask(e0: Expr) -> (u32, bool)? ! Alloc {
+  let es = ast_unwrap_list_elems(e0)?
+  if es.len == 0 {
+    return Some((0, false))
+  }
+  var mask: u32 = 0
+  for item in es {
+    let nm = ast_ident_tail(item)?
+    let bit = ast_effect_bit_name(nm)?
+    mask = mask | bit
+  }
+  Some((mask, true))
+}
+
+fn ast_put_vis(mut wire: Vec<u8>, tag: u8, pfx: String) ! Alloc {
+  rem_put_u8(&wire, tag)
+  rem_put_bytes(&wire, pfx.as_bytes)
+}
+
+fn ast_clamp_stages(s: u32) -> u32 {
+  if s < 2 { 2 } else if s > 8 { 8 } else { s }
+}
+
+/// Pure 1ms AST fast-path evaluator for declarative `build.gl` manifests emitting `GBZL01` wire
+/// bytes.
+struct AstBuildEval {
+  b_name: String
+  dir_files: Vec<String>
+  let_strs: IndexMap<String, String>
+  let_lists: IndexMap<String, Vec<String>>
+  wire: Vec<u8>
+  dep_count: u32 = 0
+}
+
+impl AstBuildEval {
+  fn new(own b_name: String, own dir_files: Vec<String>) -> AstBuildEval ! Alloc {
+    var wire: Vec<u8> = Vec.with_capacity(4096)
+    wire.extend_from_slice("GBZL01".as_bytes)
+    AstBuildEval {
+      b_name,
+      dir_files,
+      let_strs: IndexMap.new(),
+      let_lists: IndexMap.new(),
+      wire,
+      dep_count: 0,
+    }
+  }
+
+  fn eval_str(mut self, e0: Expr) -> String? ! Alloc {
+    match e0.kind {
+      EkParen(inner) => self.eval_str(inner)
+      EkLit(LkStr, raw) => ast_unescape_str_lit(raw)
+      EkId(nm) => self.let_strs.get_clone(nm[..])
+      EkApp(callee, args) => {
+        let m = ast_callee_method(callee, self.b_name.as_bytes)?
+        if m.eq("dep".as_bytes) { self.eval_dep_call(args) } else { None }
+      }
+      _ => None
+    }
+  }
+
+  fn eval_vis(mut self, e0: Expr) -> (u8, String)? ! Alloc {
+    let e = ast_unwrap_paren(e0)
+    match e.kind {
+      EkId(nm) => {
+        if nm.eq("Inherit".as_bytes) {
+          Some((0, String.new()))
+        } else if nm.eq("Private".as_bytes) {
+          Some((1, String.new()))
+        } else if nm.eq("Public".as_bytes) {
+          Some((2, String.new()))
+        } else {
+          None
+        }
+      }
+      EkDot(_, MbName(id)) => {
+        let nm = id.name
+        if nm.eq("Inherit".as_bytes) {
+          Some((0, String.new()))
+        } else if nm.eq("Private".as_bytes) {
+          Some((1, String.new()))
+        } else if nm.eq("Public".as_bytes) {
+          Some((2, String.new()))
+        } else {
+          None
+        }
+      }
+      EkApp(callee, args) => {
+        let nm = ast_ident_tail(callee)?
+        if nm.eq("Subtree".as_bytes) and args.len == 1 {
+          let pfx = self.eval_str(args[0])?
+          Some((3, pfx))
+        } else {
+          None
+        }
+      }
+      _ => None
+    }
+  }
+
+  fn eval_glob_call(self, pat: String, excl_opt: String?) -> Vec<String>? ! Alloc {
+    let pb = pat.as_bytes
+    if not validate_rel_glob_pattern(pb) {
+      return None
+    }
+    if let Some(ex) = excl_opt {
+      if not validate_rel_glob_pattern(ex.as_bytes) {
+        return None
+      }
+    }
+    Some(
+      self
+        .dir_files
+        .filter(f => {
+          let fb = f.as_bytes
+          if fb.eq("build.gl".as_bytes) or
+            fb.eq("workspace.gl".as_bytes) or not build_glob_match(pb, fb) {
+            false
+          } else {
+            match excl_opt {
+              Some(ex) => not build_glob_match(ex.as_bytes, fb)
+              None => true
+            }
+          }
+        })
+        .map(f => f.clone())
+        .to_vec,
+    )
+  }
+
+  fn eval_str_list(mut self, e0: Expr) -> Vec<String>? ! Alloc {
+    let e = ast_unwrap_paren(e0)
+    if let EkId(nm) = e.kind {
+      return self.let_lists.get_clone(nm[..])
+    }
+    if let EkApp(callee, args) = e.kind {
+      let m = ast_callee_method(callee, self.b_name.as_bytes)?
+      if m.eq("glob".as_bytes) and args.len == 1 {
+        let pat = self.eval_str(args[0])?
+        return self.eval_glob_call(pat, None)
+      }
+      if m.eq("glob_exclude".as_bytes) and args.len == 2 {
+        let pat = self.eval_str(args[0])?
+        let excl = self.eval_str(args[1])?
+        return self.eval_glob_call(pat, Some(excl))
+      }
+      return None
+    }
+    let es = ast_unwrap_list_elems(e)?
+    var out: Vec<String> = Vec.with_capacity(es.len)
+    for item in es { out.push(self.eval_str(item)?) }
+    Some(out)
+  }
+
+  fn eval_dep_record(mut self, name: String, rec_e: Expr) -> String? ! Alloc {
+    match rec_e.kind {
+      EkParen(inner) => self.eval_dep_record(name, inner)
+      EkRecord(fs) => {
+        var package_s = String.new()
+        var version_s = String.new()
+        var git_s = String.new()
+        var rev_s = String.new()
+        var path_s = String.new()
+        var eff_mask: u32 = 0
+        var has_eff = false
+        var proved = true
+        for i in 0..fs.len {
+          let fnm = fs[i].name.name
+          if fnm.eq("package".as_bytes) {
+            package_s = self.eval_str(fs[i].value)?
+          } else if fnm.eq("version".as_bytes) {
+            version_s = self.eval_str(fs[i].value)?
+          } else if fnm.eq("git".as_bytes) {
+            git_s = self.eval_str(fs[i].value)?
+          } else if fnm.eq("rev".as_bytes) {
+            rev_s = self.eval_str(fs[i].value)?
+          } else if fnm.eq("path".as_bytes) {
+            path_s = self.eval_str(fs[i].value)?
+          } else if fnm.eq("proved".as_bytes) {
+            proved = ast_eval_bool(fs[i].value)?
+          } else if fnm.eq("effects".as_bytes) {
+            let (em, he) = ast_eval_effects_mask(fs[i].value)?
+            eff_mask = em
+            has_eff = he
+          } else {
+            return None
+          }
+        }
+        let eff_bits: u32 = if not has_eff { 2 } else { eff_mask | 256 }
+        let idx = self.dep_count
+        rem_put_u8(&self.wire, BZL_REC_DEP)
+        rem_put_bytes(&self.wire, name.as_bytes)
+        rem_put_bytes(&self.wire, package_s.as_bytes)
+        rem_put_bytes(&self.wire, version_s.as_bytes)
+        rem_put_bytes(&self.wire, git_s.as_bytes)
+        rem_put_bytes(&self.wire, rev_s.as_bytes)
+        rem_put_bytes(&self.wire, path_s.as_bytes)
+        rem_put_u32(&self.wire, eff_bits)
+        rem_put_u8(&self.wire, if proved { 1 } else { 0 })
+        rem_put_u32(&self.wire, idx)
+        self.dep_count = self.dep_count +% 1
+        Some(String { bytes: format(f"@{name}") })
+      }
+      _ => None
+    }
+  }
+
+  fn eval_dep_call(mut self, args: Vec<Expr>) -> String? ! Alloc {
+    if args.len != 2 {
+      return None
+    }
+    let name = self.eval_str(args[0])?
+    self.eval_dep_record(name, args[1])
+  }
+
+  fn push_target(
+    mut self,
+    kind: u8,
+    name: String,
+    vis_t: u8,
+    vis_p: String,
+    main_s: String,
+    aux1: String,
+    aux2: String,
+    srcs: Vec<String>,
+    hdrs_outs: Vec<String>,
+    deps: Vec<String>,
+    data_tools: Vec<String>,
+    flags_args: Vec<String>,
+    ldflags: Vec<String>,
+    bits: u32,
+  ) ! Alloc {
+    rem_put_u8(&self.wire, BZL_REC_TARGET)
+    rem_put_u8(&self.wire, kind)
+    rem_put_bytes(&self.wire, name.as_bytes)
+    ast_put_vis(&self.wire, vis_t, vis_p)
+    rem_put_bytes(&self.wire, main_s.as_bytes)
+    rem_put_bytes(&self.wire, aux1.as_bytes)
+    rem_put_bytes(&self.wire, aux2.as_bytes)
+    rem_put_strings(&self.wire, srcs)
+    rem_put_strings(&self.wire, hdrs_outs)
+    rem_put_strings(&self.wire, deps)
+    rem_put_strings(&self.wire, data_tools)
+    rem_put_strings(&self.wire, flags_args)
+    rem_put_strings(&self.wire, ldflags)
+    rem_put_u32(&self.wire, bits)
+  }
+
+  fn emit_godel_target(
+    mut self,
+    is_lib: bool,
+    is_bin: bool,
+    is_test: bool,
+    name: String,
+    vis_t: u8,
+    vis_p: String,
+    own root_s: String,
+    own main_s: String,
+    size_s: String,
+    srcs: Vec<String>,
+    deps: Vec<String>,
+    data: Vec<String>,
+    args_v: Vec<String>,
+    proved: bool,
+    unchecked: bool,
+    lto: bool,
+    eff_mask: u32,
+    has_eff: bool,
+  ) ! Alloc {
+    let eff_b: u32 = if not has_eff { 0 } else { (eff_mask | 256) << 8 }
+    let p_b: u32 = if proved { 1 } else { 0 }
+    let u_b: u32 = if unchecked { 2 } else { 0 }
+    let l_b: u32 = if lto { 8 } else { 0 }
+    let entry = if is_lib {
+      if not root_s.is_empty { root_s } else { main_s }
+    } else if not main_s.is_empty {
+      main_s
+    } else {
+      root_s
+    }
+    let kind: u8 = if is_lib {
+      BZL_KIND_GODEL_LIB
+    } else if is_bin {
+      BZL_KIND_GODEL_BIN
+    } else if is_test {
+      BZL_KIND_GODEL_TEST
+    } else {
+      BZL_KIND_GODEL_BENCH
+    }
+    self.push_target(
+      kind,
+      name,
+      vis_t,
+      vis_p,
+      entry,
+      size_s,
+      String.new(),
+      srcs,
+      Vec.new(),
+      deps,
+      data,
+      args_v,
+      Vec.new(),
+      p_b | u_b | l_b | eff_b,
+    )
+  }
+
+  fn eval_godel_rule(mut self, rule: Slice<u8>, name: String, fs: Vec<FieldInit>) -> bool ! Alloc {
+    let is_lib = rule.eq("lib".as_bytes) or rule.eq("godel_lib".as_bytes)
+    let is_bin = rule.eq("bin".as_bytes) or rule.eq("godel_bin".as_bytes)
+    let is_test = rule.eq("test".as_bytes) or rule.eq("godel_test".as_bytes)
+    let is_bench = rule.eq("bench".as_bytes)
+    let is_short = rule.eq("lib".as_bytes) or
+      rule.eq("bin".as_bytes) or rule.eq("test".as_bytes) or rule.eq("bench".as_bytes)
+    var root_s = String.new()
+    var main_s = String.new()
+    var size_s = if rule.eq("godel_test".as_bytes) { "small".to_string() } else { String.new() }
+    var srcs: Vec<String> = Vec.new()
+    var has_srcs = false
+    var deps: Vec<String> = Vec.new()
+    var data: Vec<String> = Vec.new()
+    var args_v: Vec<String> = Vec.new()
+    var vis_t: u8 = if is_test or is_bench { 1 } else { 0 }
+    var vis_p = String.new()
+    var proved = false
+    var unchecked = false
+    var lto = false
+    var eff_mask: u32 = 0
+    var has_eff = false
+    for fld in fs {
+      let fnm = fld.name.name
+      if fnm.eq("root".as_bytes) and is_short {
+        let Some(v) = self.eval_str(fld.value) else {
+          return false
+        }
+        root_s = v
+      } else if fnm.eq("main".as_bytes) and not rule.eq("godel_lib".as_bytes) {
+        let Some(v) = self.eval_str(fld.value) else {
+          return false
+        }
+        main_s = v
+      } else if fnm.eq("size".as_bytes) and rule.eq("godel_test".as_bytes) {
+        let Some(v) = self.eval_str(fld.value) else {
+          return false
+        }
+        size_s = v
+      } else if fnm.eq("srcs".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        srcs = v
+        has_srcs = true
+      } else if fnm.eq("deps".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        deps = v
+      } else if fnm.eq("data".as_bytes) and
+        (rule.eq("godel_bin".as_bytes) or rule.eq("godel_test".as_bytes)) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        data = v
+      } else if fnm.eq("args".as_bytes) and rule.eq("godel_test".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        args_v = v
+      } else if fnm.eq("vis".as_bytes) and
+        not rule.eq("test".as_bytes) and not rule.eq("bench".as_bytes) {
+        let Some((vt, vp)) = self.eval_vis(fld.value) else {
+          return false
+        }
+        vis_t = vt
+        vis_p = vp
+      } else if fnm.eq("proved".as_bytes) and not is_bench {
+        let Some(v) = ast_eval_bool(fld.value) else {
+          return false
+        }
+        proved = v
+      } else if fnm.eq("unchecked".as_bytes) and rule.eq("godel_bin".as_bytes) {
+        let Some(v) = ast_eval_bool(fld.value) else {
+          return false
+        }
+        unchecked = v
+      } else if fnm.eq("lto".as_bytes) and is_bin {
+        let Some(v) = ast_eval_bool(fld.value) else {
+          return false
+        }
+        lto = v
+      } else if fnm.eq("effects".as_bytes) and
+        (rule.eq("lib".as_bytes) or rule.eq("bin".as_bytes)) {
+        let Some((em, he)) = ast_eval_effects_mask(fld.value) else {
+          return false
+        }
+        eff_mask = em
+        has_eff = he
+      } else {
+        return false
+      }
+    }
+    if not is_short and not has_srcs {
+      return false
+    }
+    self.emit_godel_target(
+      is_lib,
+      is_bin,
+      is_test,
+      name,
+      vis_t,
+      vis_p,
+      root_s,
+      main_s,
+      size_s,
+      srcs,
+      deps,
+      data,
+      args_v,
+      proved,
+      unchecked,
+      lto,
+      eff_mask,
+      has_eff,
+    )
+    true
+  }
+
+  fn eval_cc_rule(mut self, rule: Slice<u8>, name: String, fs: Vec<FieldInit>) -> bool ! Alloc {
+    let is_lib = rule.eq("cc_lib".as_bytes)
+    let is_test = rule.eq("cc_test".as_bytes)
+    var srcs: Vec<String> = Vec.new()
+    var has_srcs = false
+    var hdrs: Vec<String> = Vec.new()
+    var deps: Vec<String> = Vec.new()
+    var data: Vec<String> = Vec.new()
+    var cflags: Vec<String> = Vec.new()
+    var ldflags: Vec<String> = Vec.new()
+    var vis_t: u8 = if is_test { 1 } else { 0 }
+    var vis_p = String.new()
+    for fld in fs {
+      let fnm = fld.name.name
+      if fnm.eq("srcs".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        srcs = v
+        has_srcs = true
+      } else if fnm.eq("hdrs".as_bytes) and is_lib {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        hdrs = v
+      } else if fnm.eq("deps".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        deps = v
+      } else if fnm.eq("data".as_bytes) and not is_lib {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        data = v
+      } else if fnm.eq("cflags".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        cflags = v
+      } else if fnm.eq("ldflags".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        ldflags = v
+      } else if fnm.eq("vis".as_bytes) {
+        let Some((vt, vp)) = self.eval_vis(fld.value) else {
+          return false
+        }
+        vis_t = vt
+        vis_p = vp
+      } else {
+        return false
+      }
+    }
+    if not is_lib and not has_srcs {
+      return false
+    }
+    let kind: u8 = if is_lib {
+      BZL_KIND_CC_LIB
+    } else if is_test {
+      BZL_KIND_CC_TEST
+    } else {
+      BZL_KIND_CC_BIN
+    }
+    self.push_target(
+      kind,
+      name,
+      vis_t,
+      vis_p,
+      String.new(),
+      String.new(),
+      String.new(),
+      srcs,
+      hdrs,
+      deps,
+      data,
+      cflags,
+      ldflags,
+      0,
+    )
+    true
+  }
+
+  fn eval_py_rule(mut self, rule: Slice<u8>, name: String, fs: Vec<FieldInit>) -> bool ! Alloc {
+    let is_lib = rule.eq("py_lib".as_bytes)
+    let is_test = rule.eq("py_test".as_bytes)
+    var main_s = String.new()
+    var has_main = false
+    var srcs: Vec<String> = Vec.new()
+    var has_srcs = false
+    var deps: Vec<String> = Vec.new()
+    var data: Vec<String> = Vec.new()
+    var args_v: Vec<String> = Vec.new()
+    var vis_t: u8 = if is_test { 1 } else { 0 }
+    var vis_p = String.new()
+    for fld in fs {
+      let fnm = fld.name.name
+      if fnm.eq("main".as_bytes) and not is_lib {
+        let Some(v) = self.eval_str(fld.value) else {
+          return false
+        }
+        main_s = v
+        has_main = true
+      } else if fnm.eq("srcs".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        srcs = v
+        has_srcs = true
+      } else if fnm.eq("deps".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        deps = v
+      } else if fnm.eq("data".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        data = v
+      } else if fnm.eq("args".as_bytes) and not is_lib {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        args_v = v
+      } else if fnm.eq("vis".as_bytes) {
+        let Some((vt, vp)) = self.eval_vis(fld.value) else {
+          return false
+        }
+        vis_t = vt
+        vis_p = vp
+      } else {
+        return false
+      }
+    }
+    if is_lib and not has_srcs or not is_lib and not has_main {
+      return false
+    }
+    let kind: u8 = if is_lib {
+      BZL_KIND_PY_LIB
+    } else if is_test {
+      BZL_KIND_PY_TEST
+    } else {
+      BZL_KIND_PY_BIN
+    }
+    self.push_target(
+      kind,
+      name,
+      vis_t,
+      vis_p,
+      main_s,
+      String.new(),
+      String.new(),
+      srcs,
+      Vec.new(),
+      deps,
+      data,
+      args_v,
+      Vec.new(),
+      0,
+    )
+    true
+  }
+
+  fn eval_oci_rule(mut self, name: String, fs: Vec<FieldInit>) -> bool ! Alloc {
+    var tag_s = String.new()
+    var has_tag = false
+    var base_tar_s = String.new()
+    var entrypoint: Vec<String> = Vec.new()
+    var has_ep = false
+    var bins: Vec<String> = Vec.new()
+    var files: Vec<String> = Vec.new()
+    var env_v: Vec<String> = Vec.new()
+    var vis_t: u8 = 2
+    var vis_p = String.new()
+    for fld in fs {
+      let fnm = fld.name.name
+      if fnm.eq("tag".as_bytes) {
+        let Some(v) = self.eval_str(fld.value) else {
+          return false
+        }
+        tag_s = v
+        has_tag = true
+      } else if fnm.eq("base_tar".as_bytes) {
+        let Some(v) = self.eval_str(fld.value) else {
+          return false
+        }
+        base_tar_s = v
+      } else if fnm.eq("entrypoint".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        entrypoint = v
+        has_ep = true
+      } else if fnm.eq("bins".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        bins = v
+      } else if fnm.eq("files".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        files = v
+      } else if fnm.eq("env".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        env_v = v
+      } else if fnm.eq("vis".as_bytes) {
+        let Some((vt, vp)) = self.eval_vis(fld.value) else {
+          return false
+        }
+        vis_t = vt
+        vis_p = vp
+      } else {
+        return false
+      }
+    }
+    if not has_tag or not has_ep {
+      return false
+    }
+    self.push_target(
+      BZL_KIND_OCI_IMAGE,
+      name,
+      vis_t,
+      vis_p,
+      tag_s,
+      base_tar_s,
+      String.new(),
+      files,
+      Vec.new(),
+      bins,
+      Vec.new(),
+      entrypoint,
+      env_v,
+      0,
+    )
+    true
+  }
+
+  fn eval_filegroup_rule(mut self, name: String, fs: Vec<FieldInit>) -> bool ! Alloc {
+    var srcs: Vec<String> = Vec.new()
+    var vis_t: u8 = 0
+    var vis_p = String.new()
+    for fld in fs {
+      let fnm = fld.name.name
+      if fnm.eq("srcs".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        srcs = v
+      } else if fnm.eq("vis".as_bytes) {
+        let Some((vt, vp)) = self.eval_vis(fld.value) else {
+          return false
+        }
+        vis_t = vt
+        vis_p = vp
+      } else {
+        return false
+      }
+    }
+    self.push_target(
+      BZL_KIND_FILEGROUP,
+      name,
+      vis_t,
+      vis_p,
+      String.new(),
+      String.new(),
+      String.new(),
+      srcs,
+      Vec.new(),
+      Vec.new(),
+      Vec.new(),
+      Vec.new(),
+      Vec.new(),
+      0,
+    )
+    true
+  }
+
+  fn eval_toolchain_rule(mut self, name: String, fs: Vec<FieldInit>) -> bool ! Alloc {
+    var kind_s = String.new()
+    var compiler_s = String.new()
+    var sysroot_s = String.new()
+    var flags_v: Vec<String> = Vec.new()
+    var os_c: u32 = 0
+    var ar_c: u32 = 0
+    var vis_t: u8 = 2
+    var vis_p = String.new()
+    for fld in fs {
+      let fnm = fld.name.name
+      if fnm.eq("kind".as_bytes) {
+        let Some(v) = self.eval_str(fld.value) else {
+          return false
+        }
+        kind_s = v
+      } else if fnm.eq("compiler".as_bytes) {
+        let Some(v) = self.eval_str(fld.value) else {
+          return false
+        }
+        compiler_s = v
+      } else if fnm.eq("sysroot".as_bytes) {
+        let Some(v) = self.eval_str(fld.value) else {
+          return false
+        }
+        sysroot_s = v
+      } else if fnm.eq("flags".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        flags_v = v
+      } else if fnm.eq("target_os".as_bytes) {
+        let Some(v) = ast_eval_os_code(fld.value) else {
+          return false
+        }
+        os_c = v
+      } else if fnm.eq("target_arch".as_bytes) {
+        let Some(v) = ast_eval_arch_code(fld.value) else {
+          return false
+        }
+        ar_c = v
+      } else if fnm.eq("vis".as_bytes) {
+        let Some((vt, vp)) = self.eval_vis(fld.value) else {
+          return false
+        }
+        vis_t = vt
+        vis_p = vp
+      } else {
+        return false
+      }
+    }
+    self.push_target(
+      BZL_KIND_TOOLCHAIN,
+      name,
+      vis_t,
+      vis_p,
+      compiler_s,
+      kind_s,
+      sysroot_s,
+      Vec.new(),
+      Vec.new(),
+      Vec.new(),
+      Vec.new(),
+      flags_v,
+      Vec.new(),
+      (os_c << 8) | (ar_c << 16),
+    )
+    true
+  }
+
+  fn eval_bootstrap_rule(mut self, name: String, fs: Vec<FieldInit>) -> bool ! Alloc {
+    var seed_s = String.new()
+    var entry_s = String.new()
+    var deps: Vec<String> = Vec.new()
+    var stages: u32 = 3
+    var verify_fp = true
+    var vis_t: u8 = 2
+    var vis_p = String.new()
+    for fld in fs {
+      let fnm = fld.name.name
+      if fnm.eq("seed".as_bytes) {
+        let Some(v) = self.eval_str(fld.value) else {
+          return false
+        }
+        seed_s = v
+      } else if fnm.eq("entry".as_bytes) {
+        let Some(v) = self.eval_str(fld.value) else {
+          return false
+        }
+        entry_s = v
+      } else if fnm.eq("deps".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        deps = v
+      } else if fnm.eq("stages".as_bytes) {
+        let Some(v) = ast_eval_u32(fld.value) else {
+          return false
+        }
+        stages = v
+      } else if fnm.eq("verify_fixpoint".as_bytes) {
+        let Some(v) = ast_eval_bool(fld.value) else {
+          return false
+        }
+        verify_fp = v
+      } else if fnm.eq("vis".as_bytes) {
+        let Some((vt, vp)) = self.eval_vis(fld.value) else {
+          return false
+        }
+        vis_t = vt
+        vis_p = vp
+      } else {
+        return false
+      }
+    }
+    let bits: u32 = (if verify_fp { 4 } else { 0 }) | (ast_clamp_stages(stages) << 24)
+    self.push_target(
+      BZL_KIND_BOOTSTRAP,
+      name,
+      vis_t,
+      vis_p,
+      entry_s,
+      seed_s,
+      String.new(),
+      Vec.new(),
+      Vec.new(),
+      deps,
+      Vec.new(),
+      Vec.new(),
+      Vec.new(),
+      bits,
+    )
+    true
+  }
+
+  fn eval_sh_test_rule(mut self, name: String, fs: Vec<FieldInit>) -> bool ! Alloc {
+    var main_s = String.new()
+    var srcs: Vec<String> = Vec.new()
+    var deps: Vec<String> = Vec.new()
+    var data: Vec<String> = Vec.new()
+    var args_v: Vec<String> = Vec.new()
+    var vis_t: u8 = 1
+    var vis_p = String.new()
+    for fld in fs {
+      let fnm = fld.name.name
+      if fnm.eq("main".as_bytes) {
+        let Some(v) = self.eval_str(fld.value) else {
+          return false
+        }
+        main_s = v
+      } else if fnm.eq("srcs".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        srcs = v
+      } else if fnm.eq("deps".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        deps = v
+      } else if fnm.eq("data".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        data = v
+      } else if fnm.eq("args".as_bytes) {
+        let Some(v) = self.eval_str_list(fld.value) else {
+          return false
+        }
+        args_v = v
+      } else if fnm.eq("vis".as_bytes) {
+        let Some((vt, vp)) = self.eval_vis(fld.value) else {
+          return false
+        }
+        vis_t = vt
+        vis_p = vp
+      } else {
+        return false
+      }
+    }
+    self.push_target(
+      BZL_KIND_SH_TEST,
+      name,
+      vis_t,
+      vis_p,
+      main_s,
+      String.new(),
+      String.new(),
+      srcs,
+      Vec.new(),
+      deps,
+      data,
+      args_v,
+      Vec.new(),
+      0,
+    )
+    true
+  }
+
+  fn eval_aux_rule(mut self, rule: Slice<u8>, name: String, fs: Vec<FieldInit>) -> bool ! Alloc {
+    if rule.eq("filegroup".as_bytes) {
+      self.eval_filegroup_rule(name, fs)
+    } else if rule.eq("toolchain".as_bytes) {
+      self.eval_toolchain_rule(name, fs)
+    } else if rule.eq("bootstrap".as_bytes) {
+      self.eval_bootstrap_rule(name, fs)
+    } else if rule.eq("sh_test".as_bytes) {
+      self.eval_sh_test_rule(name, fs)
+    } else if rule.eq("cc_lib".as_bytes) or
+      rule.eq("cc_bin".as_bytes) or rule.eq("cc_test".as_bytes) {
+      self.eval_cc_rule(rule, name, fs)
+    } else if rule.eq("py_lib".as_bytes) or
+      rule.eq("py_bin".as_bytes) or rule.eq("py_test".as_bytes) {
+      self.eval_py_rule(rule, name, fs)
+    } else if rule.eq("oci_image".as_bytes) {
+      self.eval_oci_rule(name, fs)
+    } else {
+      false
+    }
+  }
+
+  fn eval_bootstrap_tc(mut self, args: Vec<Expr>) -> bool ! Alloc {
+    if args.len != 2 {
+      return false
+    }
+    let Some(name) = self.eval_str(args[0]) else {
+      return false
+    }
+    let EkRecord(fs) = ast_unwrap_paren(args[1]).kind else {
+      return false
+    }
+    var tag_s = String.new()
+    var repo_s = "riverai-org/godel".to_string()
+    var sha_a64_l = String.new()
+    var sha_x64_l = String.new()
+    var sha_a64_m = String.new()
+    var sha_x64_m = String.new()
+    for fld in fs {
+      let fnm = fld.name.name
+      let Some(v) = self.eval_str(fld.value) else {
+        return false
+      }
+      if fnm.eq("tag".as_bytes) {
+        tag_s = v
+      } else if fnm.eq("repo".as_bytes) {
+        repo_s = v
+      } else if fnm.eq("sha256_aarch64_linux".as_bytes) {
+        sha_a64_l = v
+      } else if fnm.eq("sha256_x86_64_linux".as_bytes) {
+        sha_x64_l = v
+      } else if fnm.eq("sha256_aarch64_macos".as_bytes) {
+        sha_a64_m = v
+      } else if fnm.eq("sha256_x86_64_macos".as_bytes) {
+        sha_x64_m = v
+      } else {
+        return false
+      }
+    }
+    rem_put_u8(&self.wire, BZL_REC_BOOTSTRAP_TOOLCHAIN)
+    rem_put_bytes(&self.wire, name.as_bytes)
+    rem_put_bytes(&self.wire, tag_s.as_bytes)
+    rem_put_bytes(&self.wire, repo_s.as_bytes)
+    rem_put_bytes(&self.wire, sha_a64_l.as_bytes)
+    rem_put_bytes(&self.wire, sha_x64_l.as_bytes)
+    rem_put_bytes(&self.wire, sha_a64_m.as_bytes)
+    rem_put_bytes(&self.wire, sha_x64_m.as_bytes)
+    true
+  }
+
+  fn eval_call(mut self, callee: Expr, args: Vec<Expr>) -> bool ! Alloc {
+    let Some(m) = ast_callee_method(callee, self.b_name.as_bytes) else {
+      return false
+    }
+    let ms = m
+    if ms.eq("workspace_name".as_bytes) and args.len == 1 {
+      let Some(v) = self.eval_str(args[0]) else {
+        return false
+      }
+      rem_put_u8(&self.wire, BZL_REC_WS_NAME)
+      rem_put_bytes(&self.wire, v.as_bytes)
+      return true
+    }
+    if ms.eq("members".as_bytes) and args.len == 1 {
+      let Some(vs) = self.eval_str_list(args[0]) else {
+        return false
+      }
+      rem_put_u8(&self.wire, BZL_REC_MEMBERS)
+      rem_put_strings(&self.wire, vs)
+      return true
+    }
+    if ms.eq("register_toolchains".as_bytes) and args.len == 1 {
+      let Some(vs) = self.eval_str_list(args[0]) else {
+        return false
+      }
+      rem_put_u8(&self.wire, BZL_REC_REGISTER_TOOLCHAINS)
+      rem_put_strings(&self.wire, vs)
+      return true
+    }
+    if ms.eq("default_vis".as_bytes) and args.len == 1 {
+      let Some((vt, vp)) = self.eval_vis(args[0]) else {
+        return false
+      }
+      rem_put_u8(&self.wire, BZL_REC_DEFAULT_VIS)
+      ast_put_vis(&self.wire, vt, vp)
+      return true
+    }
+    if ms.eq("bootstrap_toolchain".as_bytes) {
+      return self.eval_bootstrap_tc(args)
+    }
+    if ms.eq("dep".as_bytes) {
+      return self.eval_dep_call(args) is Some(_)
+    }
+    if ms.eq("remote".as_bytes) or
+      ms.eq("flag".as_bytes) or
+        ms.eq("config_setting".as_bytes) or
+          ms.eq("genrule".as_bytes) or
+            ms.eq("proto_lib".as_bytes) or ms.eq("vendor_repo".as_bytes) {
+      return false
+    }
+    if args.len == 2 {
+      let Some(name) = self.eval_str(args[0]) else {
+        return false
+      }
+      let EkRecord(fs) = ast_unwrap_paren(args[1]).kind else {
+        return false
+      }
+      if ms.eq("lib".as_bytes) or
+        ms.eq("bin".as_bytes) or
+          ms.eq("test".as_bytes) or
+            ms.eq("bench".as_bytes) or
+              ms.eq("godel_lib".as_bytes) or
+                ms.eq("godel_bin".as_bytes) or ms.eq("godel_test".as_bytes) {
+        return self.eval_godel_rule(ms, name, fs)
+      }
+      return self.eval_aux_rule(ms, name, fs)
+    }
+    false
+  }
+
+  fn eval_stmt(mut self, st: Stmt) -> bool ! Alloc {
+    match st.kind {
+      SkLet(pat, None, rhs) => {
+        if let PkVar(vn) = pat.kind {
+          if let Some(s) = self.eval_str(rhs) {
+            let _ = self.let_strs.insert(String.from_bytes(vn), s)
+            return true
+          }
+          if let Some(ls) = self.eval_str_list(rhs) {
+            let _ = self.let_lists.insert(String.from_bytes(vn), ls)
+            return true
+          }
+        }
+        false
+      }
+      SkExpr(e0) => {
+        let e = ast_unwrap_paren(e0)
+        if let EkApp(callee, args) = e.kind { self.eval_call(callee, args) } else { false }
+      }
+      _ => false
+    }
+  }
+}
+
+/// Fast-path pure AST evaluator for declarative `build.gl` manifests (`< 1 ms`, zero `LR.run`).
+/// Audits declarations (rejecting axioms, `@[extern_c]`, and forbidden effects) and returns `None`
+/// if the manifest uses loops, conditionals, helper functions, `select(...)`, unsupported rules,
+/// unrecognized fields, invalid globs (`..`), or dynamic expressions, falling back to `LR.run`.
+fn try_eval_build_ast_fast(
+  parsed: File,
+  entry_fn: String,
+  own dir_files: Vec<String>,
+) -> Vec<u8>? ! Alloc {
+  var entry_decl: Decl? = None
+  for i in 0..parsed.decls.len {
+    let d = parsed.decls[i]
+    if d.kind is DkAxiom or d.attrs.any(a => a.name.name.eq("extern_c".as_bytes)) {
+      return None
+    }
+    if let Some(te) = d.ty {
+      if scan_forbidden_in_ty(te) is Some(_) {
+        return None
+      }
+    }
+    if d.kind is DkDef {
+      if let Some(nm) = d.name {
+        if nm.eq(entry_fn.as_bytes) {
+          @[allow(loop_clone)]
+          entry_decl = Some(d.clone())
+          continue
+        }
+      }
+    }
+    return None
+  }
+  let ed = entry_decl?
+  let blk = ed.body?
+  let b_name = if ed.binders.len == 1 and ed.binders[0].names.len == 1 {
+    String.from_bytes(ed.binders[0].names[0].name)
+  } else {
+    "b".to_string()
+  }
+  var ev = AstBuildEval.new(b_name, dir_files)
+  for st in blk.stmts {
+    if not ev.eval_stmt(st) {
+      return None
+    }
+  }
+  Some(ev.wire)
+}
+
+fn eval_cache_dir_for(manifest_path: String) -> String? ! {IO, Alloc} {
+  if let Some(gc) = Env.get_var("GODEL_CAS") {
+    if gc.len > 0 {
+      return Some(bzl_join_str(String { bytes: gc }, "eval_cache"))
+    }
+  }
+  var cur = bzl_parent_dir(manifest_path)
+  while not cur.is_empty
+      decreases cur.bytes.len {
+    let dot_c = bzl_join_str(cur, ".godel-cache")
+    if let Some(st) = Sandbox.stat(dot_c.as_bytes) {
+      if st.is_dir {
+        return Some(bzl_join_str(dot_c, "bzl/eval_cache"))
+      }
+    }
+    if cur.eq_str("/") {
+      return None
+    }
+    let next = bzl_parent_dir(cur)
+    if next.bytes.len >= cur.bytes.len {
+      return None
+    }
+    cur = next
+  }
+  None
+}
+
+fn build_eval_cache_key(
+  src: Slice<u8>,
+  ino: u64,
+  size: u64,
+  msec: i64,
+  mnsec: u32,
+  dhash: [u8; 32],
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+) -> String ! Alloc {
+  let src_dg = bzl_hash_bytes(src)
+  var kb = format(f"GEV03|")
+  kb.extend_from_slice(src_dg)
+  rem_put_u64(&kb, ino)
+  rem_put_u64(&kb, size)
+  rem_put_u64(&kb, msec as% u64)
+  rem_put_u32(&kb, mnsec)
+  kb.extend_from_slice(dhash)
+  rem_put_u32(&kb, os_code)
+  rem_put_u32(&kb, arch_code)
+  rem_put_u32(&kb, mode_code)
+  rem_put_strings(&kb, flag_keys)
+  rem_put_strings(&kb, flag_vals)
+  let hex = bzl_hex_encode32(bzl_hash_bytes(kb))
+  String.from_bytes(hex.bytes[0..32])
+}
+
+/// Evaluate `workspace.gl` at `ws_file_path` hermetically.
+pub fn bzl_eval_workspace_file(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  ws_file_path: String,
+) -> Result<BzlWorkspaceCfg, String> ! {IO, Alloc} {
+  let Some(src) = bzl_read_all_file(ws_file_path) else {
+    return Ok(BzlWorkspaceCfg.empty())
+  }
+  let _ = bzl_audit_build_ast(ws_file_path, src, "workspace")?
+  let cdir_opt = eval_cache_dir_for(ws_file_path)
+  let cpath_opt: String? = match cdir_opt {
+    Some(cd) => {
+      let sh = bzl_hex_encode32(bzl_hash_bytes(src))
+      let nm = String { bytes: format(f"ws_{sh.bytes[0..32]}.gwsk") }
+      Some(bzl_join_path(cd, nm))
+    }
+    None => None
+  }
+  if let Some(cp) = cpath_opt {
+    if let Some(cached_wire) = bzl_read_all_file(cp) {
+      if let Ok(cfg) = bzl_decode_workspace_wire(cached_wire) {
+        return Ok(cfg)
+      }
+    }
+  }
+  let dsl_mod = bzl_manifest_dsl_module(doc_env)
+  let norm_src = bzl_normalize_manifest_dsl(src, dsl_mod)
+  let (lifted_attrs, body) = strip_module_and_lift_attrs(norm_src.as_bytes)
+  let aug = format(
+    f"{lifted_attrs}import {dsl_mod}\nopen {dsl_mod}\nimport {dsl_mod} as __SB\n{body}\nfn main() ! {{IO, Alloc}} {{\n  var __w = __SB.Workspace.init(16384)\n  workspace(&__w)\n  __SB.Workspace.emit_stdout(__w)\n}}\n",
+  )
+  let wire = exec_hermetic_wire(doc_env, &dc, ws_file_path, aug)?
+  let cfg = bzl_decode_workspace_wire(wire)?
+  if let Some(cp) = cpath_opt {
+    let _ = bzl_write_atomic(cp, wire, false)
+  }
+  Ok(cfg)
+}
+
+fn append_build_driver(
+  mut aug: String,
+  entry_fn: String,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  dir_files: Vec<String>,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+  dep_lits: Vec<String>,
+) ! Alloc {
+  let os64 = os_code as u64
+  let ar64 = arch_code as u64
+  let mo64 = mode_code as u64
+  let dfn = dir_files.len as u64
+  aug.push_bytes(
+    format(
+      f"\nfn main() ! {{IO, Alloc}} {{\n  let __plt = __SB.Build.make_platform({os64}, {ar64}, {mo64})\n  var __files: Vec<str> = Vec.with_capacity({dfn})\n  var __stems: Vec<str> = Vec.with_capacity({dfn})\n",
+    ),
+  )
+  for df in dir_files {
+    let ef = escape_str_lit(df.as_bytes)
+    let es = escape_str_lit(bzl_stem(df).as_bytes)
+    aug.push_bytes(format(f"  __files.push({ef})\n  __stems.push({es})\n"))
+  }
+  let nfl = if flag_keys.len < flag_vals.len { flag_keys.len } else { flag_vals.len }
+  let nfl64 = nfl as u64
+  aug.push_bytes(
+    format(
+      f"  var __fkeys: Vec<str> = Vec.with_capacity({nfl64})\n  var __fvals: Vec<str> = Vec.with_capacity({nfl64})\n",
+    ),
+  )
+  for ki in 0..nfl {
+    let ek = escape_str_lit(flag_keys[ki].as_bytes)
+    let ev = escape_str_lit(flag_vals[ki].as_bytes)
+    aug.push_bytes(format(f"  __fkeys.push({ek})\n  __fvals.push({ev})\n"))
+  }
+  let dln = dep_lits.len as u64
+  aug.push_bytes(
+    format(
+      f"  var __dnames: Vec<str> = Vec.with_capacity({dln})\n  var __datnames: Vec<str> = Vec.with_capacity({dln})\n",
+    ),
+  )
+  for dl in dep_lits {
+    let ed = escape_str_lit(dl.as_bytes)
+    let edat = escape_str_lit(format(f"@{dl}"))
+    aug.push_bytes(format(f"  __dnames.push({ed})\n  __datnames.push({edat})\n"))
+  }
+  aug.push_bytes(
+    format(
+      f"  var __b = __SB.Build.init_with_deps(__plt, __files, __stems, __fkeys, __fvals, __dnames, __datnames, 65536)\n  {entry_fn}(&__b)\n  __SB.Build.emit_stdout(__b)\n}}\n",
+    ),
+  )
+}
+
+/// Evaluate a single `pkg/build.gl` file hermetically without opening source files in `pkg_dir`.
+/// Uses a persistent disk wire cache and a 1 ms pure AST fast-path for declarative manifests,
+/// transparently falling back to hermetic `LR.run` for dynamic control flow or helper functions.
+pub fn bzl_eval_build_file(
+  doc_env: DocEnv,
+  mut dc: DocCache,
+  repo: String,
+  pkg: String,
+  pkg_dir: String,
+  build_file_path: String,
+  os_code: u32,
+  arch_code: u32,
+  mode_code: u32,
+  flag_keys: Vec<String>,
+  flag_vals: Vec<String>,
+) -> Result<BzlPackage, String> ! {IO, Alloc} {
+  let Some(st) = gmk_stat_meta(build_file_path.as_bytes) else {
+    return Err(String { bytes: format(f"missing build file '{build_file_path}'") })
+  }
+  let Some(src) = bzl_read_all_file(build_file_path) else {
+    return Err(String { bytes: format(f"failed reading build file '{build_file_path}'") })
+  }
+  let (entry_fn, parsed) = bzl_audit_and_parse_build_ast(build_file_path, src, "build")?
+  let (glob_has, glob_full, glob_subdirs) = collect_glob_scope_src(src)
+  let (dir_files, dhash) =
+    bzl_list_pkg_regular_files_scoped(pkg_dir, glob_has, glob_full, glob_subdirs.clone())?
+  let cdir_opt = eval_cache_dir_for(build_file_path)
+  let cpath_opt: String? = match cdir_opt {
+    Some(cd) => {
+      let ckey = build_eval_cache_key(
+        src,
+        st.ino,
+        st.size,
+        st.mtime_sec,
+        st.mtime_nsec,
+        dhash,
+        os_code,
+        arch_code,
+        mode_code,
+        flag_keys,
+        flag_vals,
+      )
+      Some(bzl_join_path(cd, String { bytes: format(f"pkg_{ckey}.gbzl") }))
+    }
+    None => None
+  }
+  if let Some(cp) = cpath_opt {
+    if let Some(cached_wire) = bzl_read_all_file(cp) {
+      if let Ok(dec_cached0) = bzl_decode_package_wire(
+        repo.clone(),
+        pkg.clone(),
+        pkg_dir.clone(),
+        build_file_path.clone(),
+        st.mtime_sec,
+        st.mtime_nsec,
+        st.size,
+        dhash,
+        cached_wire,
+      ) {
+        var dec_cached = dec_cached0
+        dec_cached.ino = st.ino
+        dec_cached.glob_has = glob_has
+        dec_cached.glob_full = glob_full
+        dec_cached.glob_subdirs = glob_subdirs
+        return Ok(dec_cached)
+      }
+    }
+  }
+  let wire = match try_eval_build_ast_fast(parsed, entry_fn.clone(), dir_files.clone()) {
+    Some(fast_wire) => fast_wire
+    None => {
+      let dep_lits = collect_dep_alias_lits(src)
+      let dsl_mod = bzl_manifest_dsl_module(doc_env)
+      let norm_src = bzl_normalize_manifest_dsl(src, dsl_mod)
+      let (lifted_attrs, stripped_body) = strip_module_and_lift_attrs(norm_src.as_bytes)
+      var aug = String {
+        bytes: format(
+          f"{lifted_attrs}import {dsl_mod}\nopen {dsl_mod}\nimport {dsl_mod} as __SB\n{stripped_body}",
+        ),
+      }
+      append_build_driver(
+        &aug,
+        entry_fn,
+        os_code,
+        arch_code,
+        mode_code,
+        dir_files,
+        flag_keys,
+        flag_vals,
+        dep_lits,
+      )
+      exec_hermetic_wire(doc_env, &dc, build_file_path, aug.bytes)?
+    }
+  }
+  var dec_pkg = bzl_decode_package_wire(
+    repo,
+    pkg,
+    pkg_dir,
+    build_file_path,
+    st.mtime_sec,
+    st.mtime_nsec,
+    st.size,
+    dhash,
+    wire,
+  )?
+  if let Some(cp) = cpath_opt {
+    let _ = bzl_write_atomic(cp, wire, false)
+  }
+  dec_pkg.ino = st.ino
+  dec_pkg.glob_has = glob_has
+  dec_pkg.glob_full = glob_full
+  dec_pkg.glob_subdirs = glob_subdirs
+  Ok(dec_pkg)
+}
+
+test "bzl_audit_build_ast rejects forbidden effects, parenthesized effects, axioms, and FFI" {
+  let ok_src = "pub fn build(mut b: Build) {\n  let _ = b\n}\n"
+  assert_ok(bzl_audit_build_ast("build.gl".to_string(), ok_src.as_bytes, "build"))
+  let bad_io = "pub fn build(mut b: Build) ! IO {\n  let _ = b\n}\n"
+  assert_err(bzl_audit_build_ast("build.gl".to_string(), bad_io.as_bytes, "build"))
+  let bad_paren_io = "pub fn build(mut b: Build) ! (IO) {\n  let _ = b\n}\n"
+  assert_err(bzl_audit_build_ast("build.gl".to_string(), bad_paren_io.as_bytes, "build"))
+  let ok_deep_paren = "pub fn build(mut b: Build) ! ((((((((((((((((((((((((((((((((((Alloc)))))))))))))))))))))))))))))))))) {\n  let _ = b\n}\n"
+  assert_ok(bzl_audit_build_ast("build.gl".to_string(), ok_deep_paren.as_bytes, "build"))
+  let bad_deep_paren_io = "pub fn build(mut b: Build) ! ((((((((((((((((((((((((((((((((((IO)))))))))))))))))))))))))))))))))) {\n  let _ = b\n}\n"
+  assert_err(bzl_audit_build_ast("build.gl".to_string(), bad_deep_paren_io.as_bytes, "build"))
+  let bad_ax = "axiom bad: Bool\npub fn build(mut b: Build) { let _ = b }\n"
+  assert_err(bzl_audit_build_ast("build.gl".to_string(), bad_ax.as_bytes, "build"))
+  let bad_ffi = "@[extern_c(\"puts\")] fn c_puts()\npub fn build(mut b: Build) { let _ = b }\n"
+  assert_err(bzl_audit_build_ast("build.gl".to_string(), bad_ffi.as_bytes, "build"))
+  let missing_entry = "fn helper(x: u64) -> u64 = x\n"
+  assert_err(bzl_audit_build_ast("build.gl".to_string(), missing_entry.as_bytes, "build"))
+}
+
+test "headerless build.gl normalizes and evaluates via 1ms AST fast-path" {
+  let src = "workspace_name(\"demo\")\nmembers([\"pkg\"])\nbootstrap_toolchain(\"godel_seed\", { tag: \"bootstrap-seed-v8\", sha256_aarch64_linux: \"abc\" })\nregister_toolchains([\"//godelc:toolchain\"])\nlib(\"core\", { srcs: glob(\"*.gl\"), vis: Public })\n"
+  let audited = bzl_audit_and_parse_build_ast("build.gl".to_string(), src.as_bytes, "build")
+  assert_ok(audited)
+  if let Ok((entry, parsed)) = audited {
+    var dir_files: Vec<String> = Vec.new()
+    dir_files.push("a.gl".to_string())
+    dir_files.push("build.gl".to_string())
+    let wire_opt = try_eval_build_ast_fast(parsed, entry, dir_files)
+    assert_some(wire_opt)
+    if let Some(wire) = wire_opt {
+      let dec = bzl_decode_package_wire(
+        String.new(),
+        String.new(),
+        ".".to_string(),
+        "build.gl".to_string(),
+        0,
+        0,
+        0,
+        [0; 32],
+        wire,
+      )
+      assert_ok(dec)
+      if let Ok(pkg) = dec {
+        assert_eq(pkg.ws_name, "demo".to_string())
+        assert_eq(pkg.members.len, 1usize)
+        assert_eq(pkg.bootstrap_toolchains.len, 1usize)
+        assert_eq(pkg.bootstrap_toolchains[0].tag, "bootstrap-seed-v8".to_string())
+        assert_eq(pkg.registered_toolchains.len, 1usize)
+        assert_eq(pkg.targets.len, 1usize)
+        assert_eq(pkg.targets[0].srcs.len, 1usize)
+        assert_eq(pkg.targets[0].srcs[0], "a.gl".to_string())
+      }
+    }
+  }
+  let dyn_src = "pub fn build(mut b: Build) {\n  if b.target.os is Linux { b.lib(\"a\", { srcs: [\"a.gl\"] }) }\n}\n"
+  let dyn_aud = bzl_audit_and_parse_build_ast("build.gl".to_string(), dyn_src.as_bytes, "build")
+  assert_ok(dyn_aud)
+  if let Ok((entry2, parsed2)) = dyn_aud {
+    assert_none(try_eval_build_ast_fast(parsed2, entry2, Vec.new()))
+  }
+}
+
+test "glob scoping and dep alias scanning" {
+  assert_eq(glob_static_dir_prefix("\"std/*.gl\"".as_bytes), Some("std".to_string()))
+  assert_eq(glob_static_dir_prefix("\"*.gl\"".as_bytes), None)
+  let (has_g, full_g, subs) =
+    collect_glob_scope_src("lib(\"x\", { srcs: glob(\"sub/*.gl\") })".as_bytes)
+  assert_eq(has_g, true)
+  assert_eq(full_g, false)
+  assert_eq(subs.len, 1 as usize)
+  let deps = collect_dep_alias_lits(
+    "dep(\"foo\", { path: \"../foo\" })\ndep(\"foo\", { path: \"../foo\" })".as_bytes,
+  )
+  assert_eq(deps.len, 1 as usize)
+  assert_eq(deps[0], "foo".to_string())
+}
+
+test "bzl_normalize_manifest_dsl accepts std.gbuild, legacy std.gmk, and std.build manifests" {
+  let gbuild_star = "import std.gbuild.*\nbin(\"app\", { main: \"main.gl\" })\n"
+  let gmk_from = "from std.gmk import *\nlib(\"core\", { srcs: [\"a.gl\"] })\n"
+  let legacy_star = "import std.build.*\nbin(\"app\", { main: \"main.gl\" })\n"
+  assert_ok(bzl_audit_build_ast("build.gl".to_string(), gbuild_star.as_bytes, "build"))
+  assert_ok(bzl_audit_build_ast("build.gl".to_string(), gmk_from.as_bytes, "build"))
+  assert_ok(bzl_audit_build_ast("build.gl".to_string(), legacy_star.as_bytes, "build"))
+  let norm_to_build = bzl_normalize_manifest_dsl(gmk_from.as_bytes, "std.build")
+  assert_eq(norm_to_build.starts_with("import std.build.*"), true)
+  let norm_to_gbuild = bzl_normalize_manifest_dsl(legacy_star.as_bytes, "std.gbuild")
+  assert_eq(norm_to_gbuild.starts_with("@[context_dsl]\nimport std.gbuild.*"), true)
+}
+
+test "dir_tree_stat_tag recursively invalidates nested glob additions and stops at child build.gl" {
+  assert_eq(dir_tree_stat_tag(".".to_string(), false, true, Vec.new()), [0; 32])
+  let root = String { bytes: format(f"/tmp/gmk_dir_tree_{Sandbox.tid()}_{clock_ns()}") }
+  let front = bzl_join_str(root, "front")
+  let subpkg = bzl_join_str(root, "childpkg")
+  if Fs.create_dir_all(front.as_bytes) is Ok(()) and Fs.create_dir_all(subpkg.as_bytes) is Ok(()) {
+    defer Sandbox.rm_rf(root.as_bytes, 16)
+    Fs.write(bzl_join_str(front, "lex.gl").as_bytes, "module front.lex\n".as_bytes).ignore
+    Fs.write(
+      bzl_join_str(subpkg, "build.gl").as_bytes,
+      "lib(\"c\", { srcs: [\"c.gl\"] })\n".as_bytes,
+    ).ignore
+    Fs.write(bzl_join_str(subpkg, "c.gl").as_bytes, "module c\n".as_bytes).ignore
+    let subdirs = Vec.new().push("front".to_string())
+    let r0 = bzl_list_pkg_regular_files_scoped(root, true, false, subdirs.clone())
+    assert_ok(r0)
+    let new_f = bzl_join_str(front, "new_file.gl")
+    Fs.write(new_f.as_bytes, "module front.new_file\n".as_bytes).ignore
+    let r1 = bzl_list_pkg_regular_files_scoped(root, true, false, subdirs.clone())
+    assert_ok(r1)
+    if let (Ok((fs0, dh0)), Ok((fs1, dh1))) = (r0, r1) {
+      assert_eq(fs0.len, 1usize)
+      assert_eq(fs1.len, 2usize)
+      assert_ne(dh0, dh1)
+    }
+    let full_res = bzl_list_pkg_regular_files_scoped(root, true, true, Vec.new())
+    assert_ok(full_res)
+    if let Ok((ffs, _)) = full_res {
+      assert_eq(ffs.any(p => p.starts_with("childpkg/")), false)
+    }
+  }
+}
+
+test "try_eval_build_ast_fast enforces audit, rejects traversal/unknown fields, and preserves literal wildcards" {
+  assert_eq(validate_rel_glob_pattern("front/*.gl".as_bytes), true)
+  assert_eq(validate_rel_glob_pattern("../*.gl".as_bytes), false)
+  assert_eq(validate_rel_glob_pattern("a/../b.gl".as_bytes), false)
+  assert_eq(validate_rel_glob_pattern("/abs/*.gl".as_bytes), false)
+  assert_none(ast_unescape_str_lit("\"bad\\xescape\"".as_bytes))
+  let trav_src = "lib(\"x\", { srcs: glob(\"../secret/*.gl\") })\n"
+  if let Ok((e, p)) = bzl_audit_and_parse_build_ast(
+    "build.gl".to_string(),
+    trav_src.as_bytes,
+    "build",
+  ) {
+    assert_none(try_eval_build_ast_fast(p, e, Vec.new()))
+  }
+  let bad_rules = [
+    "remote({ endpoint: \"127.0.0.1:9000\" })\n",
+    "flag(\"mode\", { default_val: \"a\" })\n",
+    "genrule(\"g\", { outs: [\"x\"], cmd: \"echo hi\" })\n",
+    "lib(\"x\", { srcs: [\"a.gl\"], bogus_field: 1 })\n",
+    "lib(\"x\", { srcs: select({ a: [\"a.gl\"] }) })\n",
+  ]
+  for bs in bad_rules {
+    if let Ok((e, p)) = bzl_audit_and_parse_build_ast(
+      "build.gl".to_string(),
+      bs.as_bytes,
+      "build",
+    ) {
+      assert_none(try_eval_build_ast_fast(p, e, Vec.new()))
+    }
+  }
+  let rich_src = "lib(\"gk\", { root: \"seal.gl\", srcs: [\"seal.gl\"], proved: true, vis: Public })\ncc_lib(\"c\", { srcs: [\"c.c\"], hdrs: [\"c.h\"], cflags: [\"-DGLOB=*.c\", \"-O2\"] })\ngodel_test(\"t\", { srcs: [\"t.gl\"], args: [\"*.txt\"], size: \"medium\" })\npy_bin(\"p\", { main: \"p.py\" })\noci_image(\"img\", { tag: \"app:v1\", base_tar: \"base.tar\", entrypoint: [\"/bin/app\"], env: [\"K=V\"] })\n"
+  let aud = bzl_audit_and_parse_build_ast("build.gl".to_string(), rich_src.as_bytes, "build")
+  assert_ok(aud)
+  if let Ok((e, p)) = aud {
+    var df: Vec<String> = Vec.new()
+    df.push("a.c".to_string())
+    df.push("a.txt".to_string())
+    let wo = try_eval_build_ast_fast(p, e, df)
+    assert_some(wo)
+    if let Some(w) = wo {
+      let dec = bzl_decode_package_wire(
+        String.new(),
+        String.new(),
+        ".".to_string(),
+        "build.gl".to_string(),
+        0,
+        0,
+        0,
+        [0; 32],
+        w,
+      )
+      assert_ok(dec)
+      if let Ok(pkg) = dec {
+        assert_eq(pkg.targets.len, 5usize)
+        assert_eq(pkg.targets[0].is_proved, true)
+        assert_eq(pkg.targets[1].spec is TargetSpec.Cc(_, _, _), true)
+        if let TargetSpec.Cc(hdrs, cflags, _) = pkg.targets[1].spec {
+          assert_eq(hdrs.len, 1usize)
+          assert_eq(hdrs[0], "c.h".to_string())
+          assert_eq(cflags[0], "-DGLOB=*.c".to_string())
+        }
+        assert_eq(pkg.targets[2].spec is TargetSpec.GodelExec(_, _, _, _, _, _, _), true)
+        if let TargetSpec.GodelExec(_, _, _, _, _, sz, args) = pkg.targets[2].spec {
+          assert_eq(sz, "medium".to_string())
+          assert_eq(args[0], "*.txt".to_string())
+        }
+        assert_eq(pkg.targets[3].main_file, "p.py".to_string())
+        assert_eq(pkg.targets[4].spec is TargetSpec.OciImage(_, _, _, _), true)
+        if let TargetSpec.OciImage(tag, btar, ep, env) = pkg.targets[4].spec {
+          assert_eq(tag, "app:v1".to_string())
+          assert_eq(btar, "base.tar".to_string())
+          assert_eq(ep.len, 1usize)
+          assert_eq(ep[0], "/bin/app".to_string())
+          assert_eq(env.len, 1usize)
+          assert_eq(env[0], "K=V".to_string())
+        }
+      }
+    }
+  }
+}

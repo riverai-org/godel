@@ -1,0 +1,2614 @@
+//! Register-pressure-bounded critical-path DAG list scheduler for `MachIR`.
+//!
+//! Operates per barrier-free intra-block scheduling region after load/trap
+//! pre-passes and before block placement:
+//! 1. Builds an exact multi-def-safe dependence DAG (`RAW`, `WAR`, `WAW`) plus
+//!    value-versioned memory alias edges and trapping-division ordering edges.
+//! 2. Preserves backend emitter fusion contracts (`ldp`/`stp` pairs,
+//!    `const_store32` quads, `MiCsel` flag-sharing groups, `zero_copy + MiCsel`,
+//!    `subs`/`adds`/`ands` + `csel`/`cmp`, `lsr+neg+alu` sign-mask, bitfield
+//!    pairs, `ldrsw`, `fmul+fadd`, `mul+umulh`, `MiCopy+MuBits`, and trailing
+//!    `MtBr` predicate producers) via contiguous macro-group contraction.
+//! 3. Runs a critical-path latency list scheduler parameterized for Neoverse-V2
+//!    and Zen 4 latencies & issue ports, with SSA-versioned GP/FP live-register
+//!    tracking, Goodman-Hsu register-releasing fallback at pressure limits, and
+//!    a strict makespan/pressure acceptance gate guaranteeing zero extra spills.
+module godelc.mach.opt.list_sched
+import std.bitset.{BitSet}
+import std.seq
+import std.slice.*
+import std.vec.*
+import godelc.mach.ir.mach.{
+  MALIAS_HEAP_FLAT,
+  MALIAS_SLOT_HDR,
+  MAddr,
+  MBinOp,
+  MBlock,
+  MF64,
+  MI32,
+  MI64,
+  MInst,
+  MLoadKind,
+  MOpnd,
+  MStoreKind,
+  MTerm,
+  MTy,
+  MbAdd,
+  MbAnd,
+  MbAshr,
+  MbBic,
+  MbEon,
+  MbFadd,
+  MbFdiv,
+  MbFmul,
+  MbFsub,
+  MbLshr,
+  MbMul,
+  MbOr,
+  MbOrn,
+  MbSdiv,
+  MbShl,
+  MbSmulh,
+  MbSrem,
+  MbSub,
+  MbUdiv,
+  MbUmulh,
+  MbUrem,
+  MbXor,
+  MbaseReg,
+  MbaseSlot,
+  McEq,
+  McNe,
+  McSge,
+  McSlt,
+  McalNeonCopy128,
+  MiBin,
+  MiBintrap,
+  MiCall,
+  MiCmp,
+  MiCopy,
+  MiCsel,
+  MiCselOp,
+  MiGlobalAddr,
+  MiLoad,
+  MiMadd,
+  MiMemcpyConst,
+  MiMsub,
+  MiSlotAddr,
+  MiStore,
+  MiTrapIf,
+  MiUn,
+  MlF32,
+  MlF64,
+  MlI64,
+  MlS16,
+  MlS32,
+  MlU32,
+  MoImm,
+  MoReg,
+  MsF32,
+  MsF64,
+  MsI32,
+  MsI64,
+  MtBr,
+  MtJmp,
+  MtRet,
+  MtUadd,
+  MuBits,
+  MuFabs,
+  MuFconv,
+  MuFneg,
+  MuFsqrt,
+  MuFtos,
+  MuFtou,
+  MuNeg,
+  MuSext16,
+  MuSext32,
+  MuStof,
+  MuUtof,
+  maddr_reg,
+  maddr_slot,
+}
+import godelc.mach.opt.ifconv_sched_cfg as C
+
+const MAX_REGION_INSTS: usize = 256
+const MAX_BLOCK_INSTS: usize = 512
+const MAX_LIVE_BLOCKS: usize = 1024
+const MAX_LIVE_VREGS: usize = 2048
+const ISSUE_WIDTH: u32 = 4u32
+const MAX_LD_PER_CYCLE: u32 = 2u32
+const MAX_HMUL_PER_CYCLE: u32 = 1u32
+
+// Soft cap keeps x86_64 live pressure bounded while still allowing 4-lane load-madd
+// interleaving (9 GP); hard cap skips regions already saturating 14-GPR x86_64.
+const GP_SOFT_CAP: i32 = 9
+const GP_HARD_CAP: i32 = 14
+const FP_SOFT_CAP: i32 = 13
+const NO_VAL: u32 = 0xffffffffu32
+const NO_GROUP: u16 = 0xffffu16
+
+/// Function-wide stack-slot escape summary for alias disambiguation.
+struct EscapeMap {
+  slot_escaped: Vec<u8>
+  reg_slot_addr: Vec<u8>
+}
+
+impl EscapeMap {
+  fn build(blocks: Slice<MBlock>, n_vregs: usize) -> EscapeMap ! Alloc {
+    var max_slot: usize = 0
+    for blk in blocks {
+      for ins in blk.insts {
+        match ins {
+          MiSlotAddr(_, sl, _) => {
+            let su = sl as usize
+            if su < 1000000 and su + 1 > max_slot {
+              max_slot = su + 1
+            }
+          }
+          MiLoad(_, _, addr) | MiStore(_, _, addr) => {
+            if let MbaseSlot(sl) = addr.base {
+              let su = sl as usize
+              if su < 1000000 and su + 1 > max_slot {
+                max_slot = su + 1
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    var slot_escaped: Vec<u8> = Vec.filled(max_slot, 0u8)
+    var reg_slot_addr: Vec<u8> = Vec.filled(n_vregs, 0u8)
+    for blk in blocks {
+      for ins in blk.insts {
+        if let MiSlotAddr(d, sl, _) = ins {
+          let su = sl as usize
+          let du = d as usize
+          if su < slot_escaped.len {
+            slot_escaped[su] = 1u8
+          }
+          if du < reg_slot_addr.len {
+            reg_slot_addr[du] = 1u8
+          }
+        }
+      }
+    }
+    { slot_escaped, reg_slot_addr }
+  }
+
+  fn slot_unescaped_vs_reg(self, sl: u32, r: u32) -> bool {
+    let su = sl as usize
+    let ru = r as usize
+    su < self.slot_escaped.len and
+      self.slot_escaped[su] == 0u8 and
+        (ru >= self.reg_slot_addr.len or self.reg_slot_addr[ru] == 0u8)
+  }
+}
+
+/// Versioned memory/div access key for one instruction inside a region.
+struct MemKey {
+  kind: u8
+  addr: MAddr
+  bytes: i64
+  base_root: u32
+  base_ver: u32
+  eff_off: i64
+  idx_ver: u32
+} deriving(Copy, Eq, Clone)
+
+/// Contiguous macro-group `[start .. end)` inside the region (in block coordinates).
+struct GroupSpan {
+  start: usize
+  end: usize
+} deriving(Copy, Eq, Clone)
+
+/// Directed DAG edge `u -> to` with latency weight `lat`.
+struct DagEdge {
+  to: u16
+  lat: u16
+} deriving(Copy, Eq, Clone)
+
+/// SSA value instance metadata for dynamic register-pressure tracking.
+struct ValInfo {
+  is_fp: bool
+  remat: bool
+  total_uses: u16
+} deriving(Copy, Eq, Clone)
+
+/// Per-group port demand summary (load ops and heavy-multiply ops).
+struct GroupPorts {
+  loads: u8
+  hmuls: u8
+  len: u8
+} deriving(Copy, Eq, Clone)
+
+/// Result of simulating one topological group order.
+struct SimMetrics {
+  makespan: u32
+  peak_gp: i32
+  peak_fp: i32
+} deriving(Copy, Eq, Clone)
+
+/// Per-region scheduling DAG, latency table, and value-instance pressure graph.
+struct RegionDag {
+  ng: usize
+  groups: Vec<GroupSpan>
+  ports: Vec<GroupPorts>
+  adj: Vec<Vec<DagEdge>>
+  in_deg: Vec<u16>
+  group_lat: Vec<u32>
+  cp_height: Vec<u32>
+  vals: Vec<ValInfo>
+  grp_uses: Vec<Vec<u32>>
+  grp_defs: Vec<Vec<u32>>
+  start_gp: i32
+  start_fp: i32
+}
+
+/// Affine base resolution entry `v = root + off` at `root_ver`.
+struct BaseAffine {
+  root: u32
+  root_ver: u32
+  off: i64
+} deriving(Copy, Eq, Clone)
+
+/// Mutable builder state while constructing a region's dependence DAG.
+struct DagBuilder {
+  nv: usize
+  ng: usize
+  adj: Vec<Vec<DagEdge>>
+  in_deg: Vec<u16>
+  group_lat: Vec<u32>
+  ports: Vec<GroupPorts>
+  vals: Vec<ValInfo>
+  grp_uses: Vec<Vec<u32>>
+  grp_defs: Vec<Vec<u32>>
+  cur_val: Vec<u32>
+  last_def: Vec<u16>
+  last_def_lat: Vec<u16>
+  uses_since_def: Vec<Vec<u16>>
+  ver: Vec<u32>
+  aff: Vec<BaseAffine>
+  mem_nodes: Vec<u16>
+  mem_keys: Vec<MemKey>
+  start_gp: i32
+  start_fp: i32
+}
+
+fn is_hard_barrier(ins: MInst) -> bool {
+  match ins {
+    MiCall(_, _, _) | MiTrapIf(_, _, _, _) | MiBintrap(_, _, _, _, _) | MiMemcpyConst(_, _, _) => {
+      true
+    }
+    _ => false
+  }
+}
+
+fn is_trapping_divrem(ins: MInst) -> bool {
+  match ins {
+    MiBin(MbUdiv, _, _, _) | MiBin(MbSdiv, _, _, _) | MiBin(MbUrem, _, _, _) |
+    MiBin(MbSrem, _, _, _) => true
+    _ => false
+  }
+}
+
+/// Neoverse-V2 & Zen 4 latency model for `MachIR` instructions.
+fn inst_latency(ins: MInst, vregs: Vec<MTy>) -> u32 {
+  match ins {
+    MiLoad(_, _, _) => 4u32
+    MiMadd(d, _, _, _) | MiMsub(d, _, _, _) => {
+      if C.vreg_ty(vregs, d).is_float() { 4u32 } else { 3u32 }
+    }
+    MiBin(op, _, _, _) => {
+      match op {
+        MbUdiv | MbSdiv | MbUrem | MbSrem | MbFdiv => 12u32
+        MbUmulh | MbSmulh => 4u32
+        MbMul | MbFmul | MbFadd | MbFsub => 3u32
+        _ => 1u32
+      }
+    }
+    MiUn(op, _, _) => {
+      match op {
+        MuFsqrt => 12u32
+        MuStof | MuUtof | MuFtos | MuFtou | MuFconv => 3u32
+        MuBits | MuFneg | MuFabs => 2u32
+        _ => 1u32
+      }
+    }
+    _ => 1u32
+  }
+}
+
+fn region_has_multi_cycle(insns: Slice<MInst>, vregs: Vec<MTy>, lo: usize, hi: usize) -> bool
+  requires lo <= hi and hi <= insns.len
+{
+  for i in lo..hi {
+    if inst_latency(insns[i], vregs) >= 3u32 {
+      return true
+    }
+  }
+  false
+}
+
+fn ranges_disjoint(o1: i64, s1: i64, o2: i64, s2: i64) -> bool {
+  if o1 < -65536 or o1 > 65536 or o2 < -65536 or o2 > 65536 {
+    return false
+  }
+  if s1 <= 0 or s1 > 65536 or s2 <= 0 or s2 > 65536 {
+    return false
+  }
+  o1 + s1 <= o2 or o2 + s2 <= o1
+}
+
+fn mem_may_alias(esc: EscapeMap, a: MemKey, b: MemKey) -> bool {
+  if a.kind == 0u8 or b.kind == 0u8 or a.kind == 1u8 and b.kind == 1u8 {
+    return false
+  }
+  if a.kind == 3u8 or b.kind == 3u8 {
+    return a.kind == 2u8 or b.kind == 2u8 or a.kind == 3u8 and b.kind == 3u8
+  }
+  if a.addr.disjoint_alias(b.addr) {
+    return false
+  }
+  match (a.addr.base, b.addr.base) {
+    (MbaseSlot(s1), MbaseSlot(s2)) => {
+      if s1 != s2 {
+        false
+      } else if not a.addr.has_idx and not b.addr.has_idx {
+        not ranges_disjoint(a.addr.off, a.bytes, b.addr.off, b.bytes)
+      } else {
+        true
+      }
+    }
+    (MbaseSlot(s1), MbaseReg(r2)) => not esc.slot_unescaped_vs_reg(s1, r2)
+    (MbaseReg(r1), MbaseSlot(s2)) => not esc.slot_unescaped_vs_reg(s2, r1)
+    (MbaseReg(_), MbaseReg(_)) => {
+      let same_base = a.base_root == b.base_root and a.base_ver == b.base_ver
+      let same_idx = a.addr.has_idx == b.addr.has_idx and
+        (not a.addr.has_idx or
+          a.addr.idx_reg == b.addr.idx_reg and
+            a.idx_ver == b.idx_ver and a.addr.idx_scale == b.addr.idx_scale)
+      if same_base and same_idx {
+        not ranges_disjoint(a.eff_off, a.bytes, b.eff_off, b.bytes)
+      } else {
+        true
+      }
+    }
+  }
+}
+
+fn mem_is_exact_fwd(a: MemKey, b: MemKey) -> bool {
+  if a.kind != 2u8 or b.kind != 1u8 or a.bytes != b.bytes {
+    return false
+  }
+  match (a.addr.base, b.addr.base) {
+    (MbaseSlot(s1), MbaseSlot(s2)) => {
+      s1 == s2 and not a.addr.has_idx and not b.addr.has_idx and a.addr.off == b.addr.off
+    }
+    (MbaseReg(_), MbaseReg(_)) => {
+      a.base_root == b.base_root and
+        a.base_ver == b.base_ver and
+          a.addr.has_idx == b.addr.has_idx and
+            (not a.addr.has_idx or
+              a.addr.idx_reg == b.addr.idx_reg and
+                a.idx_ver == b.idx_ver and a.addr.idx_scale == b.addr.idx_scale) and
+              a.eff_off == b.eff_off
+    }
+    _ => false
+  }
+}
+
+fn addr_uses_reg(addr: MAddr, r: u32) -> bool {
+  let b_hit = if let MbaseReg(br) = addr.base { br == r } else { false }
+  b_hit or addr.has_idx and addr.idx_reg == r
+}
+
+fn same_base_and_idx(a1: MAddr, a2: MAddr) -> bool {
+  a1.base == a2.base and
+    a1.has_idx == a2.has_idx and
+      (not a1.has_idx or a1.idx_reg == a2.idx_reg and a1.idx_scale == a2.idx_scale)
+}
+
+fn pair_off_in_range(esz: i64, o1: i64, o2: i64) -> bool {
+  if o1 < -512 or o1 > 512 or o2 < -512 or o2 > 512 {
+    return false
+  }
+  let diff = if o2 >= o1 { o2 - o1 } else { o1 - o2 }
+  if diff != esz {
+    return false
+  }
+  let lo = if o1 < o2 { o1 } else { o2 }
+  if esz == 8 {
+    lo >= -512 and lo <= 504 and (lo & 7) == 0
+  } else if esz == 4 {
+    lo >= -256 and lo <= 252 and (lo & 3) == 0
+  } else {
+    false
+  }
+}
+
+fn load_pair_width(vregs: Vec<MTy>, k: MLoadKind, d: u32) -> i64 {
+  match k {
+    MlF64 | MlI64 => 8
+    MlF32 | MlU32 => 4
+    MlS32 => if C.vreg_ty(vregs, d) == MI32 { 4 } else { 0 }
+    _ => 0
+  }
+}
+
+fn store_pair_width(k: MStoreKind) -> i64 {
+  match k {
+    MsF64 | MsI64 => 8
+    MsF32 | MsI32 => 4
+    _ => 0
+  }
+}
+
+fn is_ldp_pair(vregs: Vec<MTy>, a: MInst, b: MInst) -> bool {
+  let (MiLoad(k1, d1, a1), MiLoad(k2, d2, a2)) = (a, b) else {
+    return false
+  }
+  let w = load_pair_width(vregs, k1, d1)
+  w != 0 and
+    k1 == k2 and
+      load_pair_width(vregs, k2, d2) == w and
+        d1 != d2 and
+          not addr_uses_reg(a2, d1) and
+            same_base_and_idx(a1, a2) and pair_off_in_range(w, a1.off, a2.off)
+}
+
+fn is_stp_pair(a: MInst, b: MInst) -> bool {
+  let (MiStore(k1, _, a1), MiStore(k2, _, a2)) = (a, b) else {
+    return false
+  }
+  if let (MbaseSlot(s1), MbaseSlot(s2)) = (a1.base, a2.base) {
+    if s1 == s2 and
+      not a1.has_idx and
+        not a2.has_idx and (a1.off == 0 and a2.off == 8 or a1.off == 8 and a2.off == 0) {
+      return true
+    }
+  }
+  let w = store_pair_width(k1)
+  w != 0 and k1 == k2 and same_base_and_idx(a1, a2) and pair_off_in_range(w, a1.off, a2.off)
+}
+
+fn is_const_store32_quad(insns: Slice<MInst>, i: usize, hi: usize) -> bool
+  requires i <= hi and hi <= insns.len
+  ensures ok: result ==> hi - i >= 4
+{
+  if hi - i < 4 {
+    return false
+  }
+  let MiStore(MsI32, MoImm(_), a0) = insns[i] else {
+    return false
+  }
+  if a0.has_idx {
+    return false
+  }
+  (1..4usize).all(k => {
+    if let MiStore(MsI32, MoImm(_), ak) = insns[i + k] {
+      not ak.has_idx and ak.base == a0.base
+    } else {
+      false
+    }
+  })
+}
+
+fn is_shift_alu_consumer(op: MBinOp) -> bool {
+  match op {
+    MbAnd | MbOr | MbXor | MbBic | MbOrn | MbEon | MbAdd | MbSub => true
+    _ => false
+  }
+}
+
+fn bin_uses_reg(a: u32, b: MOpnd, r: u32) -> bool = a == r or b == MoReg(r)
+
+fn csel_cond_key(ins: MInst) -> (u32, MOpnd)? {
+  match ins {
+    MiCsel(_, _, ca, cb, _, _) | MiCselOp(_, _, _, ca, cb, _, _) => Some((ca, cb))
+    _ => None
+  }
+}
+
+fn cmp_or_csel_key(ins: MInst) -> (u32, MOpnd)? {
+  match ins {
+    MiCmp(_, _, ca, cb) | MiCsel(_, _, ca, cb, _, _) | MiCselOp(_, _, _, ca, cb, _, _) => {
+      Some((ca, cb))
+    }
+    _ => None
+  }
+}
+
+fn inst_defines_csel_key(ins: MInst, ca: u32, cb: MOpnd) -> bool {
+  var hit = false
+  ins.for_each_def(d => {
+    let cb_hit = if let MoReg(r) = cb { d == r } else { false }
+    if d == ca or cb_hit {
+      hit = true
+    }
+  })
+  hit
+}
+
+fn extend_csel_group(insns: Slice<MInst>, start: usize, hi: usize, ca: u32, cb: MOpnd) -> usize
+  requires start < hi and hi <= insns.len
+  ensures bounds: start < result and result <= hi
+{
+  var end = start + 1
+  if inst_defines_csel_key(insns[start], ca, cb) {
+    return end
+  }
+  while end < hi
+      invariant start < end and end <= hi
+      decreases hi - end {
+    if let Some((ca2, cb2)) = csel_cond_key(insns[end]) {
+      if ca2 == ca and cb2 == cb {
+        let stop = inst_defines_csel_key(insns[end], ca, cb)
+        end = end + 1
+        if stop {
+          return end
+        }
+      } else {
+        return end
+      }
+    } else {
+      return end
+    }
+  }
+  end
+}
+
+fn match_peephole_3op(insns: Slice<MInst>, i: usize, hi: usize) -> usize
+  requires i < hi and hi <= insns.len
+  ensures bounds: i < result and result <= hi
+{
+  if hi - i < 2 {
+    return i + 1
+  }
+  let cur = insns[i]
+  let nxt = insns[i + 1]
+  if let (MiBin(MbLshr, t1, _, MoImm(sh)), MiUn(MuNeg, t2, n_src)) = (cur, nxt) {
+    if (sh == 31 or sh == 63) and n_src == t1 {
+      if hi - i >= 3 {
+        if let MiBin(op3, _, a3, b3) = insns[i + 2] {
+          if is_shift_alu_consumer(op3) and bin_uses_reg(a3, b3, t2) {
+            return i + 3
+          }
+        }
+      }
+      return i + 2
+    }
+  }
+  if hi - i >= 3 {
+    if let (MiCmp(_, t1, _, _), MiCmp(_, t2, _, _), MiBin(op3, _, a3, MoReg(b3))) = (
+      cur,
+      nxt,
+      insns[i + 2],
+    ) {
+      if (op3 == MbAnd or op3 == MbOr) and (a3 == t1 and b3 == t2 or a3 == t2 and b3 == t1) {
+        return i + 3
+      }
+    }
+  }
+  i + 1
+}
+
+fn is_fused_2op_pair(vregs: Vec<MTy>, cur: MInst, nxt: MInst) -> bool {
+  if let (MiBin(op1, t1, _, MoImm(_)), MiBin(op2, _, a2, b2)) = (cur, nxt) {
+    let shift_fuse = (op1 == MbShl or op1 == MbLshr or op1 == MbAshr) and
+      is_shift_alu_consumer(op2) and bin_uses_reg(a2, b2, t1)
+    let bf_fuse = op1 == MbAnd and op2 == MbShl and a2 == t1 and b2 is MoImm(_)
+    if shift_fuse or bf_fuse {
+      return true
+    }
+  }
+  let pair_fuse = match (cur, nxt) {
+    (MiLoad(MlU32, t, _), MiUn(MuSext32, _, s)) | (MiLoad(MlS32, t, _), MiUn(MuSext32, _, s)) => {
+      s == t
+    }
+    (MiBin(MbFmul, t, _, MoReg(_)), MiBin(MbFadd, _, a2, MoReg(b2))) |
+    (MiBin(MbFmul, t, _, MoReg(_)), MiBin(MbFsub, _, a2, MoReg(b2))) => a2 == t or b2 == t
+    (MiBin(MbMul, _, a1, b1), MiBin(MbUmulh, _, a2, b2)) |
+    (MiBin(MbMul, _, a1, b1), MiBin(MbSmulh, _, a2, b2)) |
+    (MiBin(MbUmulh, _, a1, b1), MiBin(MbMul, _, a2, b2)) |
+    (MiBin(MbSmulh, _, a1, b1), MiBin(MbMul, _, a2, b2)) => a1 == a2 and b1 == b2
+    (MiCopy(d, MoImm(_)), MiUn(MuBits, _, s)) => s == d
+    _ => false
+  }
+  pair_fuse or is_ldp_pair(vregs, cur, nxt) or is_stp_pair(cur, nxt)
+}
+
+fn flags_alu_fuses_cmp(cur: MInst, ca: u32, cb: MOpnd) -> bool {
+  match cur {
+    MiBin(MbSub, d, a, b) => a == ca and b == cb or d == ca and cb == MoImm(0)
+    MiBin(MbAdd, d, _, _) | MiBin(MbAnd, d, _, _) | MiBin(MbBic, d, _, _) | MiUn(MuNeg, d, _) => {
+      d == ca and cb == MoImm(0)
+    }
+    MiBin(MbShl, d, _, MoImm(_)) | MiBin(MbLshr, d, _, MoImm(_)) |
+    MiBin(MbAshr, d, _, MoImm(_)) => ca == d or cb == MoReg(d)
+    _ => false
+  }
+}
+
+/// Detect 2- or 3-op AArch64/x86 emitter peephole chains starting at `i` (returning end index).
+fn match_peephole_group(insns: Slice<MInst>, vregs: Vec<MTy>, i: usize, hi: usize) -> usize
+  requires i < hi and hi <= insns.len
+  ensures bounds: i < result and result <= hi
+{
+  let e3 = match_peephole_3op(insns, i, hi)
+  if e3 > i + 1 {
+    return e3
+  }
+  if hi - i < 2 {
+    return i + 1
+  }
+  let cur = insns[i]
+  let nxt = insns[i + 1]
+  if let Some((ca, cb)) = cmp_or_csel_key(nxt) {
+    if flags_alu_fuses_cmp(cur, ca, cb) {
+      return if nxt is MiCmp(_, _, _, _) {
+        i + 2
+      } else {
+        extend_csel_group(insns, i + 1, hi, ca, cb)
+      }
+    }
+  }
+  if is_fused_2op_pair(vregs, cur, nxt) { i + 2 } else { i + 1 }
+}
+
+fn next_group_end(insns: Slice<MInst>, vregs: Vec<MTy>, i: usize, hi: usize) -> usize
+  requires i < hi and hi <= insns.len
+  ensures bounds: i < result and result <= hi
+{
+  if is_const_store32_quad(insns, i, hi) {
+    return i + 4
+  }
+  if insns[i] is MiCopy(_, MoImm(0)) and i + 1 < hi {
+    if let Some((ca, cb)) = csel_cond_key(insns[i + 1]) {
+      return extend_csel_group(insns, i + 1, hi, ca, cb)
+    }
+  } else if let Some((ca, cb)) = csel_cond_key(insns[i]) {
+    return extend_csel_group(insns, i, hi, ca, cb)
+  }
+  match_peephole_group(insns, vregs, i, hi)
+}
+
+/// Partition `[lo .. hi)` into emitter-fusion-preserving contiguous macro-groups.
+fn build_groups(
+  insns: Slice<MInst>,
+  vregs: Vec<MTy>,
+  lo: usize,
+  hi: usize,
+) -> Vec<GroupSpan> ! Alloc
+  requires lo <= hi and hi <= insns.len
+{
+  var groups: Vec<GroupSpan> = Vec.with_capacity(hi - lo)
+  var i = lo
+  while i < hi
+      invariant lo <= i and i <= hi
+      decreases hi - i {
+    let end = next_group_end(insns, vregs, i, hi)
+    groups.push({ start: i, end })
+    i = end
+  }
+  groups
+}
+
+/// True when `insns[n - 1]` is a branch-predicate producer fused with `MtBr` by the encoder.
+fn trailing_inst_fuses_with_term(insns: Slice<MInst>, term: MTerm, live_out: BitSet) -> bool {
+  let n = insns.len
+  if n == 0 {
+    return false
+  }
+  let MtBr(_, br_a, br_b, _, _) = term else {
+    return false
+  }
+  let pred_d: u32? = match insns[n - 1] {
+    MiCmp(_, d, _, _) => Some(d)
+    MiBin(MbAdd, d, _, _) | MiBin(MbSub, d, _, _) | MiBin(MbAnd, d, _, _) => {
+      if br_b == MoImm(0) { Some(d) } else { None }
+    }
+    _ => None
+  }
+  if let Some(d) = pred_d {
+    let du = d as usize
+    let live_after = du < live_out.limit and live_out.contains(du)
+    let br_uses_d = br_a == d or br_b == MoReg(d)
+    br_uses_d and not live_after
+  } else {
+    false
+  }
+}
+
+fn bitset_dup(src: BitSet) -> BitSet ! Alloc {
+  if src.limit > MAX_LIVE_VREGS {
+    return BitSet.new(0)
+  }
+  var dst = BitSet.new(src.limit)
+  if dst.limit == src.limit and dst.words.len == src.words.len {
+    let _ = dst.union_with(src)
+  }
+  dst
+}
+
+/// Compute per-block live-out vreg `BitSet`s across `blocks`.
+fn compute_live_out(blocks: Slice<MBlock>, n_vregs: usize) -> Vec<BitSet> ! Alloc {
+  let nb = blocks.len
+  if nb == 0 or nb > MAX_LIVE_BLOCKS or n_vregs == 0 or n_vregs > MAX_LIVE_VREGS {
+    return Vec.new()
+  }
+  var blk_use: Vec<BitSet> = Vec.with_capacity(nb)
+  var blk_def: Vec<BitSet> = Vec.with_capacity(nb)
+  var live_in: Vec<BitSet> = Vec.with_capacity(nb)
+  var live_out: Vec<BitSet> = Vec.with_capacity(nb)
+  for b in 0..nb
+      invariant blk_use.len == b and blk_def.len == b and live_in.len == b and live_out.len == b {
+    var u_set = BitSet.new(n_vregs)
+    var d_set = BitSet.new(n_vregs)
+    for ins in blocks[b].insts {
+      ins.for_each_use(r => {
+        let ru = r as usize
+        if ru < u_set.limit and not d_set.contains(ru) {
+          let _ = u_set.insert(ru)
+        }
+      })
+      ins.for_each_def(d => {
+        let du = d as usize
+        if du < d_set.limit {
+          let _ = d_set.insert(du)
+        }
+      })
+    }
+    blocks[b]
+      .term
+      .for_each_use(r => {
+        let ru = r as usize
+        if ru < u_set.limit and not d_set.contains(ru) {
+          let _ = u_set.insert(ru)
+        }
+      })
+    let li = bitset_dup(u_set)
+    blk_use.push(u_set)
+    blk_def.push(d_set)
+    live_in.push(li)
+    live_out.push(BitSet.new(n_vregs))
+  }
+  var changed = true
+  var iter: usize = 0
+  while changed and iter < 24
+      invariant live_out.len == nb and live_in.len == nb and blk_use.len == nb and blk_def.len == nb
+      decreases 24 - iter {
+    changed = false
+    iter = iter + 1
+    var bi = nb
+    while bi > 0
+        invariant bi <= nb and live_out.len == nb and live_in.len == nb
+        decreases bi {
+      bi = bi - 1
+      blocks[bi]
+        .term
+        .for_each_succ(s => {
+          let su = s as usize
+          if su < nb and
+            live_out[bi].limit == live_in[su].limit and
+              live_out[bi].words.len == live_in[su].words.len {
+            if live_out[bi].union_with(live_in[su]) {
+              changed = true
+            }
+          }
+        })
+      var next_in = bitset_dup(live_out[bi])
+      if next_in.limit == blk_def[bi].limit and next_in.words.len == blk_def[bi].words.len {
+        let _ = next_in.difference_with(blk_def[bi])
+      }
+      if next_in.limit == blk_use[bi].limit and next_in.words.len == blk_use[bi].words.len {
+        let _ = next_in.union_with(blk_use[bi])
+      }
+      if live_in[bi].limit == next_in.limit and live_in[bi].words.len == next_in.words.len {
+        if live_in[bi].union_with(next_in) {
+          changed = true
+        }
+      }
+    }
+  }
+  live_out
+}
+
+/// Mark single-definition cheaply rematerializable vregs (small immediates and stack/global addrs).
+fn compute_remat(blocks: Slice<MBlock>, n_vregs: usize) -> Vec<u8> ! Alloc {
+  var st: Vec<u8> = Vec.filled(n_vregs, 0u8)
+  for blk in blocks {
+    for ins in blk.insts {
+      let is_remat = match ins {
+        MiCopy(_, MoImm(iv)) => iv >= -65536 and iv <= 65535
+        MiSlotAddr(_, _, _) | MiGlobalAddr(_, _, _) => true
+        _ => false
+      }
+      ins.for_each_def(d => {
+        let du = d as usize
+        if du < st.len {
+          if st[du] == 0u8 and is_remat {
+            st[du] = 1u8
+          } else {
+            st[du] = 2u8
+          }
+        }
+      })
+    }
+  }
+  for k in 0..st.len {
+    if st[k] != 1u8 {
+      st[k] = 0u8
+    }
+  }
+  st
+}
+
+fn add_dag_edge(
+  mut adj: Vec<Vec<DagEdge>>,
+  mut in_deg: Vec<u16>,
+  u: usize,
+  v: usize,
+  lat: u16,
+) ! Alloc
+  requires u < v and v < adj.len and v < in_deg.len
+  ensures len_eq: adj.len == old(adj).len and in_deg.len == old(in_deg).len
+{
+  let vu: u16 = v as% u16
+  for k in 0..adj[u].len {
+    if adj[u][k].to == vu {
+      if lat > adj[u][k].lat {
+        adj[u][k] = { to: vu, lat }
+      }
+      return ()
+    }
+  }
+  adj[u].push({ to: vu, lat })
+  in_deg[v] = in_deg[v] +% 1u16
+}
+
+fn build_mem_key(
+  kind: u8,
+  addr: MAddr,
+  bytes: i64,
+  ver: Slice<u32>,
+  aff: Slice<BaseAffine>,
+) -> MemKey {
+  let iv: u32 = if addr.has_idx and addr.idx_reg as usize < ver.len {
+    ver[addr.idx_reg as usize]
+  } else {
+    0u32
+  }
+  match addr.base {
+    MbaseSlot(_) => { kind, addr, bytes, base_root: 0, base_ver: 0, eff_off: addr.off, idx_ver: iv }
+    MbaseReg(r) => {
+      let ru = r as usize
+      if ru < aff.len and ru < ver.len and not addr.has_idx {
+        let a = aff[ru]
+        let r_ver = if a.root as usize < ver.len { ver[a.root as usize] } else { 0u32 }
+        if a.root_ver == r_ver and
+          a.off >= -32768 and a.off <= 32768 and addr.off >= -32768 and addr.off <= 32768 {
+          {
+            kind,
+            addr,
+            bytes,
+            base_root: a.root,
+            base_ver: a.root_ver,
+            eff_off: a.off + addr.off,
+            idx_ver: iv,
+          }
+        } else {
+          { kind, addr, bytes, base_root: r, base_ver: ver[ru], eff_off: addr.off, idx_ver: iv }
+        }
+      } else {
+        let bv = if ru < ver.len { ver[ru] } else { 0u32 }
+        { kind, addr, bytes, base_root: r, base_ver: bv, eff_off: addr.off, idx_ver: iv }
+      }
+    }
+  }
+}
+
+fn mem_key_of(ins: MInst, ver: Slice<u32>, aff: Slice<BaseAffine>) -> MemKey {
+  let zero = MemKey {
+    kind: 0u8,
+    addr: maddr_reg(0, 0),
+    bytes: 0,
+    base_root: 0,
+    base_ver: 0,
+    eff_off: 0,
+    idx_ver: 0,
+  }
+  match ins {
+    MiLoad(lk, _, addr) => build_mem_key(1u8, addr, lk.bytes() as i64, ver, aff)
+    MiStore(sk, _, addr) => build_mem_key(2u8, addr, sk.bytes() as i64, ver, aff)
+    _ => if is_trapping_divrem(ins) { { ...zero, kind: 3u8 } } else { zero }
+  }
+}
+
+fn update_base_affine(ins: MInst, vregs: Vec<MTy>, ver: Slice<u32>, mut aff: Vec<BaseAffine>)
+  ensures len_eq: aff.len == old(aff).len
+{
+  let aff_step: (u32, u32, i64)? = match ins {
+    MiBin(MbAdd, d, a, MoImm(c)) => if c >= -4096 and c <= 4096 { Some((d, a, c)) } else { None }
+    MiBin(MbSub, d, a, MoImm(c)) => if c >= -4096 and c <= 4096 { Some((d, a, -c)) } else { None }
+    MiCopy(d, MoReg(a)) => Some((d, a, 0))
+    _ => None
+  }
+  if let Some((d, a, delta)) = aff_step {
+    let du = d as usize
+    let au = a as usize
+    if du < aff.len and
+      au < aff.len and
+        au < ver.len and
+          du < ver.len and C.vreg_ty(vregs, d) == MI64 and C.vreg_ty(vregs, a) == MI64 {
+      let prev = aff[au]
+      let rv = if prev.root as usize < ver.len { ver[prev.root as usize] } else { 0u32 }
+      if prev.root_ver == rv and
+        prev.off >= -16384 and
+          prev.off <= 16384 and delta >= -4096 and delta <= 4096 and prev.root != d {
+        aff[du] = { root: prev.root, root_ver: prev.root_ver, off: prev.off + delta }
+        return ()
+      }
+    }
+  }
+  ins.for_each_def(d => {
+    let du = d as usize
+    if du < aff.len and du < ver.len {
+      aff[du] = { root: d, root_ver: ver[du], off: 0 }
+    }
+  })
+}
+
+/// Compute the vregs live immediately after `hi` (`insns[hi..n]` + `term` + `live_out`).
+fn compute_live_after_region(
+  insns: Slice<MInst>,
+  hi: usize,
+  term: MTerm,
+  live_out: BitSet,
+  n_vregs: usize,
+) -> BitSet ! Alloc
+  requires hi <= insns.len and n_vregs <= MAX_LIVE_VREGS
+{
+  var live = if live_out.limit == n_vregs { bitset_dup(live_out) } else { BitSet.new(n_vregs) }
+  term.for_each_use(r => {
+    let ru = r as usize
+    if ru < live.limit {
+      let _ = live.insert(ru)
+    }
+  })
+  var k = insns.len
+  while k > hi
+      invariant hi <= k and k <= insns.len
+      decreases k - hi {
+    k = k - 1
+    insns[k].for_each_def(d => {
+      let du = d as usize
+      if du < live.limit {
+        let _ = live.remove(du)
+      }
+    })
+    insns[k].for_each_use(u => {
+      let uu = u as usize
+      if uu < live.limit {
+        let _ = live.insert(uu)
+      }
+    })
+  }
+  live
+}
+
+fn push_unique_u32(mut xs: Vec<u32>, v: u32) ! Alloc {
+  if not xs.any(e => e == v) { xs.push(v) }
+}
+
+impl DagBuilder {
+  fn new(nv: usize, ng: usize) -> DagBuilder ! Alloc
+    requires ng <= MAX_REGION_INSTS
+    ensures lens: result.adj.len == ng and
+      result.in_deg.len == ng and
+        result.group_lat.len == ng and
+          result.ports.len == ng and result.grp_uses.len == ng and result.grp_defs.len == ng
+  {
+    var adj: Vec<Vec<DagEdge>> = Vec.with_capacity(ng)
+    var grp_uses: Vec<Vec<u32>> = Vec.with_capacity(ng)
+    var grp_defs: Vec<Vec<u32>> = Vec.with_capacity(ng)
+    for k in 0..ng
+        invariant adj.len == k and grp_uses.len == k and grp_defs.len == k {
+      adj.push(Vec.new())
+      grp_uses.push(Vec.new())
+      grp_defs.push(Vec.new())
+    }
+    var uses_since_def: Vec<Vec<u16>> = Vec.with_capacity(nv)
+    var aff: Vec<BaseAffine> = Vec.with_capacity(nv)
+    for v in 0..nv
+        invariant uses_since_def.len == v and aff.len == v {
+      uses_since_def.push(Vec.new())
+      aff.push({ root: v as% u32, root_ver: 0u32, off: 0 })
+    }
+    {
+      nv,
+      ng,
+      adj,
+      in_deg: Vec.filled(ng, 0u16),
+      group_lat: Vec.filled(ng, 1u32),
+      ports: Vec.filled(ng, GroupPorts { loads: 0u8, hmuls: 0u8, len: 1u8 }),
+      vals: Vec.with_capacity(ng * 2),
+      grp_uses,
+      grp_defs,
+      cur_val: Vec.filled(nv, NO_VAL),
+      last_def: Vec.filled(nv, NO_GROUP),
+      last_def_lat: Vec.filled(nv, 1u16),
+      uses_since_def,
+      ver: Vec.filled(nv, 0u32),
+      aff,
+      mem_nodes: Vec.with_capacity(ng),
+      mem_keys: Vec.with_capacity(ng),
+      start_gp: 0,
+      start_fp: 0,
+    }
+  }
+
+  fn record_inst_uses(
+    mut self,
+    ins: MInst,
+    vregs: Vec<MTy>,
+    remat: Slice<u8>,
+    g: usize,
+    minted_in_g: Slice<u32>,
+  ) ! Alloc
+    requires g < self.adj.len and g < self.in_deg.len and g < self.grp_uses.len
+    ensures len_eq: self.adj.len == old(self).adj.len and
+      self.in_deg.len == old(self).in_deg.len and
+        self.grp_uses.len == old(self).grp_uses.len and
+          self.grp_defs.len == old(self).grp_defs.len and
+            self.group_lat.len == old(self).group_lat.len and self.ports.len == old(self).ports.len
+  {
+    let gu: u16 = g as% u16
+    ins.for_each_use(u => {
+      let uu = u as usize
+      if uu < self.nv and
+        uu < vregs.len and
+          uu < self.last_def.len and
+            uu < self.last_def_lat.len and uu < self.cur_val.len and uu < self.uses_since_def.len {
+        let pd = self.last_def[uu]
+        if pd != NO_GROUP and pd as usize < g {
+          add_dag_edge(&self.adj, &self.in_deg, pd as usize, g, self.last_def_lat[uu])
+        }
+        let ulen = self.uses_since_def[uu].len
+        if ulen == 0 or self.uses_since_def[uu][ulen - 1] != gu {
+          self.uses_since_def[uu].push(gu)
+        }
+        if self.cur_val[uu] == NO_VAL {
+          let vid = self.vals.len as% u32
+          let is_fp = vregs[uu].is_float()
+          let is_rm = uu < remat.len and remat[uu] != 0u8
+          self.vals.push({ is_fp, remat: is_rm, total_uses: 0u16 })
+          self.cur_val[uu] = vid
+          if not is_rm {
+            if is_fp {
+              self.start_fp = self.start_fp +% 1
+            } else {
+              self.start_gp = self.start_gp +% 1
+            }
+          }
+        }
+        let vid = self.cur_val[uu]
+        if not minted_in_g.any(m => m == vid) and not self.grp_uses[g].any(x => x == vid) {
+          self.grp_uses[g].push(vid)
+          let vu = vid as usize
+          if vu < self.vals.len {
+            self.vals[vu] = { ...self.vals[vu], total_uses: self.vals[vu].total_uses +% 1u16 }
+          }
+        }
+      }
+    })
+  }
+
+  fn record_inst_mem(mut self, esc: EscapeMap, ins: MInst, g: usize) ! Alloc
+    requires g < self.adj.len and g < self.in_deg.len
+    ensures len_eq: self.adj.len == old(self).adj.len and
+      self.in_deg.len == old(self).in_deg.len and
+        self.grp_uses.len == old(self).grp_uses.len and
+          self.grp_defs.len == old(self).grp_defs.len and
+            self.group_lat.len == old(self).group_lat.len and self.ports.len == old(self).ports.len
+  {
+    let mk = mem_key_of(ins, self.ver[..], self.aff[..])
+    if mk.kind == 0u8 {
+      return ()
+    }
+    let gu: u16 = g as% u16
+    for p in 0..self.mem_nodes.len
+        invariant self.adj.len == old(self).adj.len and self.in_deg.len == old(self).in_deg.len {
+      let pg = self.mem_nodes[p] as usize
+      if pg < g and p < self.mem_keys.len and mem_may_alias(esc, self.mem_keys[p], mk) {
+        let w: u16 = if mem_is_exact_fwd(self.mem_keys[p], mk) {
+          4u16
+        } else if self.mem_keys[p].kind == 2u8 and mk.kind == 1u8 {
+          1u16
+        } else {
+          0u16
+        }
+        add_dag_edge(&self.adj, &self.in_deg, pg, g, w)
+      }
+    }
+    self.mem_nodes.push(gu)
+    self.mem_keys.push(mk)
+  }
+
+  fn record_inst_defs(
+    mut self,
+    ins: MInst,
+    vregs: Vec<MTy>,
+    remat: Slice<u8>,
+    g: usize,
+    ilat: u32,
+    mut minted_in_g: Vec<u32>,
+  ) ! Alloc
+    requires g < self.adj.len and g < self.in_deg.len
+    ensures len_eq: self.adj.len == old(self).adj.len and
+      self.in_deg.len == old(self).in_deg.len and
+        self.grp_uses.len == old(self).grp_uses.len and
+          self.grp_defs.len == old(self).grp_defs.len and
+            self.group_lat.len == old(self).group_lat.len and self.ports.len == old(self).ports.len
+  {
+    let gu: u16 = g as% u16
+    ins.for_each_def(d => {
+      let du = d as usize
+      if du < self.nv and
+        du < vregs.len and
+          du < self.last_def.len and
+            du < self.last_def_lat.len and du < self.cur_val.len and du < self.uses_since_def.len {
+        let pd = self.last_def[du]
+        if pd != NO_GROUP and pd as usize < g {
+          add_dag_edge(&self.adj, &self.in_deg, pd as usize, g, 0u16)
+        }
+        for ug in self.uses_since_def[du] {
+          let ugu = ug as usize
+          if ugu < g {
+            add_dag_edge(&self.adj, &self.in_deg, ugu, g, 0u16)
+          }
+        }
+        self.uses_since_def[du].clear()
+        self.last_def[du] = gu
+        self.last_def_lat[du] = ilat as% u16
+        if du < self.ver.len {
+          self.ver[du] = self.ver[du] +% 1u32
+        }
+        let vid = self.vals.len as% u32
+        let is_fp = vregs[du].is_float()
+        let is_rm = du < remat.len and remat[du] != 0u8
+        self.vals.push({ is_fp, remat: is_rm, total_uses: 0u16 })
+        self.cur_val[du] = vid
+        minted_in_g.push(vid)
+      }
+    })
+    update_base_affine(ins, vregs, self.ver[..], &self.aff)
+  }
+
+  fn add_group(
+    mut self,
+    esc: EscapeMap,
+    insns: Slice<MInst>,
+    vregs: Vec<MTy>,
+    remat: Slice<u8>,
+    g: usize,
+    span: GroupSpan,
+  ) ! Alloc
+    requires g < self.adj.len and
+      g < self.in_deg.len and
+        g < self.group_lat.len and
+          g < self.ports.len and g < self.grp_uses.len and g < self.grp_defs.len
+    ensures len_eq: self.adj.len == old(self).adj.len and
+      self.in_deg.len == old(self).in_deg.len and
+        self.group_lat.len == old(self).group_lat.len and
+          self.ports.len == old(self).ports.len and
+            self.grp_uses.len == old(self).grp_uses.len and
+              self.grp_defs.len == old(self).grp_defs.len
+  {
+    var glat: u32 = 1u32
+    var n_ld: u8 = 0u8
+    var n_hmul: u8 = 0u8
+    var n_ins: u8 = 0u8
+    var minted_in_g: Vec<u32> = Vec.with_capacity(8)
+    var i = span.start
+    while i < span.end and i < insns.len
+        invariant self.adj.len == old(self).adj.len and
+          self.in_deg.len == old(self).in_deg.len and
+            self.group_lat.len == old(self).group_lat.len and
+              self.ports.len == old(self).ports.len and
+                self.grp_uses.len == old(self).grp_uses.len and
+                  self.grp_defs.len == old(self).grp_defs.len
+        decreases span.end - i {
+      let ins = insns[i]
+      let base_lat = inst_latency(ins, vregs)
+      var uses_minted = false
+      if not minted_in_g.is_empty {
+        ins.for_each_use(u => {
+          let uu = u as usize
+          if uu < self.cur_val.len {
+            let vid = self.cur_val[uu]
+            if vid != NO_VAL and minted_in_g.any(m => m == vid) {
+              uses_minted = true
+            }
+          }
+        })
+      }
+      let ilat: u32 = if uses_minted and base_lat < glat { glat } else { base_lat }
+      if ilat > glat {
+        glat = ilat
+      }
+      if ins is MiLoad(_, _, _) {
+        n_ld = n_ld +% 1u8
+      } else if ins is MiBin(MbUmulh, _, _, _) or ins is MiBin(MbSmulh, _, _, _) {
+        n_hmul = n_hmul +% 1u8
+      }
+      n_ins = n_ins +% 1u8
+      self.record_inst_uses(ins, vregs, remat, g, minted_in_g[..])
+      self.record_inst_mem(esc, ins, g)
+      self.record_inst_defs(ins, vregs, remat, g, ilat, &minted_in_g)
+      i = i + 1
+    }
+    self.group_lat[g] = glat
+    self.ports[g] = { loads: n_ld, hmuls: n_hmul, len: if n_ins == 0u8 { 1u8 } else { n_ins } }
+    for vid in minted_in_g {
+      var still_cur = false
+      var j = span.start
+      while j < span.end and j < insns.len
+          decreases span.end - j {
+        insns[j].for_each_def(d => {
+          let du = d as usize
+          if du < self.cur_val.len and self.cur_val[du] == vid {
+            still_cur = true
+          }
+        })
+        j = j + 1
+      }
+      if still_cur { push_unique_u32(&self.grp_defs[g], vid) }
+    }
+  }
+}
+
+fn compute_cp_heights(
+  groups: Slice<GroupSpan>,
+  insns: Slice<MInst>,
+  term: MTerm,
+  nv: usize,
+  adj: Vec<Vec<DagEdge>>,
+  group_lat: Slice<u32>,
+) -> Vec<u32> ! Alloc
+  requires groups.len == group_lat.len and groups.len == adj.len and nv <= MAX_LIVE_VREGS
+  ensures len_eq: result.len == groups.len
+{
+  let ng = groups.len
+  var term_uses = BitSet.new(nv)
+  term.for_each_use(r => {
+    let ru = r as usize
+    if ru < term_uses.limit {
+      let _ = term_uses.insert(ru)
+    }
+  })
+  var cp_height: Vec<u32> = Vec.filled(ng, 0u32)
+  var gi = ng
+  while gi > 0
+      invariant gi <= ng and cp_height.len == ng
+      decreases gi {
+    gi = gi - 1
+    var feeds_term = false
+    var k = groups[gi].start
+    while k < groups[gi].end and k < insns.len
+        decreases groups[gi].end - k {
+      insns[k].for_each_def(d => {
+        let du = d as usize
+        if du < term_uses.limit and term_uses.contains(du) {
+          feeds_term = true
+        }
+      })
+      k = k + 1
+    }
+    var h = group_lat[gi] +% (if feeds_term { 1u32 } else { 0u32 })
+    for e in adj[gi] {
+      let su = e.to as usize
+      if su < cp_height.len {
+        let cand = e.lat as u32 +% cp_height[su]
+        if cand > h {
+          h = cand
+        }
+      }
+    }
+    cp_height[gi] = h
+  }
+  cp_height
+}
+
+/// Build the complete dependence DAG, latency heights, and SSA value-instance graph for `groups`.
+fn build_region_dag(
+  esc: EscapeMap,
+  insns: Slice<MInst>,
+  term: MTerm,
+  vregs: Vec<MTy>,
+  remat: Slice<u8>,
+  live_after: BitSet,
+  own groups: Vec<GroupSpan>,
+) -> RegionDag ! Alloc
+  requires groups.len <= MAX_REGION_INSTS and vregs.len <= MAX_LIVE_VREGS
+  ensures wf: result.ng == result.groups.len and
+    result.ports.len == result.ng and
+      result.adj.len == result.ng and
+        result.in_deg.len == result.ng and
+          result.group_lat.len == result.ng and
+            result.cp_height.len == result.ng and
+              result.grp_uses.len == result.ng and result.grp_defs.len == result.ng
+{
+  let ng = groups.len
+  let nv = vregs.len
+  var db = DagBuilder.new(nv, ng)
+  for g in 0..ng
+      invariant db.adj.len == ng and
+        db.in_deg.len == ng and
+          db.group_lat.len == ng and
+            db.ports.len == ng and db.grp_uses.len == ng and db.grp_defs.len == ng {
+    db.add_group(esc, insns, vregs, remat, g, groups[g])
+  }
+  for v in 0..nv {
+    if v < live_after.limit and live_after.contains(v) and v < db.cur_val.len {
+      let vid = db.cur_val[v]
+      if vid != NO_VAL {
+        let vu = vid as usize
+        if vu < db.vals.len {
+          db.vals[vu] = { ...db.vals[vu], total_uses: db.vals[vu].total_uses +% 1u16 }
+        }
+      } else if v >= remat.len or remat[v] == 0u8 {
+        if vregs[v].is_float() {
+          db.start_fp = db.start_fp +% 1
+        } else {
+          db.start_gp = db.start_gp +% 1
+        }
+      }
+    }
+  }
+  let cp_height = compute_cp_heights(groups[..], insns, term, nv, db.adj, db.group_lat[..])
+  {
+    ng,
+    groups,
+    ports: db.ports,
+    adj: db.adj,
+    in_deg: db.in_deg,
+    group_lat: db.group_lat,
+    cp_height,
+    vals: db.vals,
+    grp_uses: db.grp_uses,
+    grp_defs: db.grp_defs,
+    start_gp: db.start_gp,
+    start_fp: db.start_fp,
+  }
+}
+
+/// Compute `(delta_gp, delta_fp)` if group `g` is scheduled with remaining use counts `rem_uses`.
+fn group_pressure_delta(dag: RegionDag, rem_uses: Slice<u16>, g: usize) -> (i32, i32) {
+  if g >= dag.grp_uses.len or g >= dag.grp_defs.len {
+    return (0, 0)
+  }
+  var dgp: i32 = 0
+  var dfp: i32 = 0
+  for vid in dag.grp_defs[g] {
+    let vu = vid as usize
+    if vu < dag.vals.len and vu < rem_uses.len and not dag.vals[vu].remat and rem_uses[vu] > 0u16 {
+      if dag.vals[vu].is_fp {
+        dfp = dfp +% 1
+      } else {
+        dgp = dgp +% 1
+      }
+    }
+  }
+  for vid in dag.grp_uses[g] {
+    let vu = vid as usize
+    if vu < dag.vals.len and vu < rem_uses.len and not dag.vals[vu].remat and rem_uses[vu] == 1u16 {
+      if dag.vals[vu].is_fp {
+        dfp = dfp -% 1
+      } else {
+        dgp = dgp -% 1
+      }
+    }
+  }
+  (dgp, dfp)
+}
+
+fn apply_group_uses(dag: RegionDag, mut rem_uses: Vec<u16>, g: usize) {
+  if g >= dag.grp_uses.len {
+    return ()
+  }
+  for vid in dag.grp_uses[g] {
+    let vu = vid as usize
+    if vu < rem_uses.len and rem_uses[vu] > 0u16 {
+      rem_uses[vu] = rem_uses[vu] - 1u16
+    }
+  }
+}
+
+/// Simulate estimated makespan (with load & heavy-mul port budgets) and peak GP/FP pressure.
+fn simulate_order(dag: RegionDag, order: Slice<usize>) -> SimMetrics ! Alloc {
+  let ng = dag.ng
+  var earliest: Vec<u32> = Vec.filled(ng, 0u32)
+  var rem_uses: Vec<u16> = dag.vals.map(v => v.total_uses).to_vec()
+  var cur_cycle: u32 = 0u32
+  var issued: u32 = 0u32
+  var cyc_ld: u32 = 0u32
+  var cyc_hmul: u32 = 0u32
+  var makespan: u32 = 0u32
+  var cur_gp = dag.start_gp
+  var cur_fp = dag.start_fp
+  var peak_gp = cur_gp
+  var peak_fp = cur_fp
+  for g in order {
+    if g < ng and g < dag.ports.len and g < dag.group_lat.len and g < dag.adj.len {
+      let pt = dag.ports[g]
+      let g_ld = pt.loads as u32
+      let g_hm = pt.hmuls as u32
+      let g_len = pt.len as u32
+      if earliest[g] > cur_cycle {
+        cur_cycle = earliest[g]
+        issued = 0u32
+        cyc_ld = 0u32
+        cyc_hmul = 0u32
+      } else if issued > 0u32 and
+        (issued +% g_len > ISSUE_WIDTH or
+          cyc_ld > 0u32 and cyc_ld +% g_ld > MAX_LD_PER_CYCLE or
+            cyc_hmul > 0u32 and cyc_hmul +% g_hm > MAX_HMUL_PER_CYCLE) {
+        cur_cycle = cur_cycle +% 1u32
+        issued = 0u32
+        cyc_ld = 0u32
+        cyc_hmul = 0u32
+      }
+      let fin = cur_cycle +% dag.group_lat[g]
+      if fin > makespan {
+        makespan = fin
+      }
+      for e in dag.adj[g] {
+        let su = e.to as usize
+        if su < earliest.len {
+          let ready_at = cur_cycle +% (e.lat as u32)
+          if ready_at > earliest[su] {
+            earliest[su] = ready_at
+          }
+        }
+      }
+      let (dgp, dfp) = group_pressure_delta(dag, rem_uses[..], g)
+      apply_group_uses(dag, &rem_uses, g)
+      cur_gp = cur_gp +% dgp
+      cur_fp = cur_fp +% dfp
+      if cur_gp > peak_gp {
+        peak_gp = cur_gp
+      }
+      if cur_fp > peak_fp {
+        peak_fp = cur_fp
+      }
+      issued = issued +% g_len
+      cyc_ld = cyc_ld +% g_ld
+      cyc_hmul = cyc_hmul +% g_hm
+      if issued >= ISSUE_WIDTH {
+        cur_cycle = cur_cycle +% 1u32
+        issued = 0u32
+        cyc_ld = 0u32
+        cyc_hmul = 0u32
+      }
+    }
+  }
+  { makespan, peak_gp, peak_fp }
+}
+
+fn is_buddy_group(
+  insns: Slice<MInst>,
+  vregs: Vec<MTy>,
+  groups: Slice<GroupSpan>,
+  prev_g: usize,
+  cand_g: usize,
+) -> bool {
+  if prev_g >= groups.len or cand_g >= groups.len {
+    return false
+  }
+  let p = groups[prev_g]
+  let c = groups[cand_g]
+  if p.start >= insns.len or c.start >= insns.len or p.end <= p.start or c.end <= c.start {
+    return false
+  }
+  if p.end - p.start != 1 or c.end - c.start != 1 {
+    return false
+  }
+  let a = insns[p.start]
+  let b = insns[c.start]
+  is_ldp_pair(vregs, a, b) or is_stp_pair(a, b)
+}
+
+fn group_fits_ports(dag: RegionDag, g: usize, issued: u32, cyc_ld: u32, cyc_hmul: u32) -> bool {
+  if g >= dag.ports.len or issued == 0u32 {
+    return true
+  }
+  let pt = dag.ports[g]
+  let ok_ld = cyc_ld == 0u32 or cyc_ld +% (pt.loads as u32) <= MAX_LD_PER_CYCLE
+  let ok_hm = cyc_hmul == 0u32 or cyc_hmul +% (pt.hmuls as u32) <= MAX_HMUL_PER_CYCLE
+  ok_ld and ok_hm
+}
+
+/// Compare two ready candidates; returns `true` when `cand` strictly beats `best`.
+fn cand_beats_best(
+  dag: RegionDag,
+  insns: Slice<MInst>,
+  vregs: Vec<MTy>,
+  earliest: Slice<u32>,
+  rem_uses: Slice<u16>,
+  cur_cycle: u32,
+  issued: u32,
+  cyc_ld: u32,
+  cyc_hmul: u32,
+  cur_gp: i32,
+  cur_fp: i32,
+  gp_cap: i32,
+  fp_cap: i32,
+  has_prev: bool,
+  prev_g: usize,
+  cand: usize,
+  best: usize,
+) -> bool {
+  if cand >= dag.ng or
+    best >= dag.ng or
+      cand >= earliest.len or
+        best >= earliest.len or cand >= dag.cp_height.len or best >= dag.cp_height.len {
+    return false
+  }
+  let (c_dgp, c_dfp) = group_pressure_delta(dag, rem_uses, cand)
+  let (b_dgp, b_dfp) = group_pressure_delta(dag, rem_uses, best)
+  let c_over = cur_gp +% c_dgp > gp_cap or cur_fp +% c_dfp > fp_cap
+  let b_over = cur_gp +% b_dgp > gp_cap or cur_fp +% b_dfp > fp_cap
+  if c_over != b_over {
+    return not c_over
+  }
+  if c_over and b_over {
+    let c_rel = 0 -% c_dgp +% (0 -% c_dfp)
+    let b_rel = 0 -% b_dgp +% (0 -% b_dfp)
+    if c_rel != b_rel {
+      return c_rel > b_rel
+    }
+  }
+  let c_now = earliest[cand] <= cur_cycle and group_fits_ports(dag, cand, issued, cyc_ld, cyc_hmul)
+  let b_now = earliest[best] <= cur_cycle and group_fits_ports(dag, best, issued, cyc_ld, cyc_hmul)
+  if c_now != b_now {
+    return c_now
+  }
+  let c_h = dag.cp_height[cand]
+  let b_h = dag.cp_height[best]
+  if has_prev and c_now and b_now {
+    let c_bud = is_buddy_group(insns, vregs, dag.groups[..], prev_g, cand)
+    let b_bud = is_buddy_group(insns, vregs, dag.groups[..], prev_g, best)
+    if c_bud != b_bud {
+      if c_bud and c_h +% 2u32 >= b_h {
+        return true
+      }
+      if b_bud and b_h +% 2u32 >= c_h {
+        return false
+      }
+    }
+  }
+  if c_h != b_h {
+    return c_h > b_h
+  }
+  cand < best
+}
+
+fn ready_next_cycle(
+  dag: RegionDag,
+  ready: Slice<usize>,
+  earliest: Slice<u32>,
+  cur_cycle: u32,
+  issued: u32,
+  cyc_ld: u32,
+  cyc_hmul: u32,
+) -> (u32, bool) {
+  var any_now = false
+  var min_e: u32 = 0xffffffffu32
+  for g in ready {
+    if g < earliest.len {
+      if earliest[g] <= cur_cycle and group_fits_ports(dag, g, issued, cyc_ld, cyc_hmul) {
+        any_now = true
+      }
+      if earliest[g] < min_e {
+        min_e = earliest[g]
+      }
+    }
+  }
+  if any_now {
+    (cur_cycle, false)
+  } else {
+    let nc = if min_e > cur_cycle and min_e < 0xffffffffu32 { min_e } else { cur_cycle +% 1u32 }
+    (nc, true)
+  }
+}
+
+fn sched_pick_best(
+  dag: RegionDag,
+  insns: Slice<MInst>,
+  vregs: Vec<MTy>,
+  ready: Slice<usize>,
+  earliest: Slice<u32>,
+  rem_uses: Slice<u16>,
+  cur_cycle: u32,
+  issued: u32,
+  cyc_ld: u32,
+  cyc_hmul: u32,
+  cur_gp: i32,
+  cur_fp: i32,
+  gp_cap: i32,
+  fp_cap: i32,
+  has_prev: bool,
+  prev_g: usize,
+) -> usize
+  requires ready.len > 0
+  ensures bounds: result < ready.len
+{
+  var best_pos: usize = 0
+  for r in 1..ready.len
+      invariant best_pos < ready.len {
+    if cand_beats_best(
+      dag,
+      insns,
+      vregs,
+      earliest,
+      rem_uses,
+      cur_cycle,
+      issued,
+      cyc_ld,
+      cyc_hmul,
+      cur_gp,
+      cur_fp,
+      gp_cap,
+      fp_cap,
+      has_prev,
+      prev_g,
+      ready[r],
+      ready[best_pos],
+    ) {
+      best_pos = r
+    }
+  }
+  best_pos
+}
+
+/// Run register-pressure-bounded critical-path list scheduling over `dag`.
+fn list_schedule_dag(
+  dag: RegionDag,
+  insns: Slice<MInst>,
+  vregs: Vec<MTy>,
+  gp_cap: i32,
+  fp_cap: i32,
+) -> Vec<usize> ! Alloc {
+  let ng = dag.ng
+  if dag.in_deg.len != ng or
+    dag.adj.len != ng or dag.groups.len != ng or dag.ports.len != ng or dag.cp_height.len != ng {
+    return Vec.new()
+  }
+  var in_deg = dag.in_deg.clone()
+  var earliest: Vec<u32> = Vec.filled(ng, 0u32)
+  var rem_uses: Vec<u16> = dag.vals.map(v => v.total_uses).to_vec()
+  var ready: Vec<usize> = Vec.with_capacity(ng)
+  for g in 0..ng {
+    if g < in_deg.len and in_deg[g] == 0u16 { ready.push(g) }
+  }
+  var order: Vec<usize> = Vec.with_capacity(ng)
+  var cur_cycle: u32 = 0u32
+  var issued: u32 = 0u32
+  var cyc_ld: u32 = 0u32
+  var cyc_hmul: u32 = 0u32
+  var cur_gp = dag.start_gp
+  var cur_fp = dag.start_fp
+  var has_prev = false
+  var prev_g: usize = 0
+  for _ in 0..ng {
+    if ready.is_empty {
+      return order
+    }
+    let (nc, reset) =
+      ready_next_cycle(dag, ready[..], earliest[..], cur_cycle, issued, cyc_ld, cyc_hmul)
+    if reset {
+      cur_cycle = nc
+      issued = 0u32
+      cyc_ld = 0u32
+      cyc_hmul = 0u32
+    }
+    let best_pos = sched_pick_best(
+      dag,
+      insns,
+      vregs,
+      ready[..],
+      earliest[..],
+      rem_uses[..],
+      cur_cycle,
+      issued,
+      cyc_ld,
+      cyc_hmul,
+      cur_gp,
+      cur_fp,
+      gp_cap,
+      fp_cap,
+      has_prev,
+      prev_g,
+    )
+    let chosen = ready[best_pos]
+    let last_idx = ready.len - 1
+    if best_pos != last_idx {
+      ready[best_pos] = ready[last_idx]
+    }
+    let _ = ready.pop()
+    order.push(chosen)
+    if chosen < ng {
+      let pt = dag.ports[chosen]
+      if earliest[chosen] > cur_cycle {
+        cur_cycle = earliest[chosen]
+        issued = 0u32
+        cyc_ld = 0u32
+        cyc_hmul = 0u32
+      }
+      for e in dag.adj[chosen] {
+        let su = e.to as usize
+        if su < earliest.len and su < in_deg.len {
+          let ready_at = cur_cycle +% (e.lat as u32)
+          if ready_at > earliest[su] {
+            earliest[su] = ready_at
+          }
+          if in_deg[su] > 0u16 {
+            in_deg[su] = in_deg[su] - 1u16
+            if in_deg[su] == 0u16 { ready.push(su) }
+          }
+        }
+      }
+      let (dgp, dfp) = group_pressure_delta(dag, rem_uses[..], chosen)
+      apply_group_uses(dag, &rem_uses, chosen)
+      cur_gp = cur_gp +% dgp
+      cur_fp = cur_fp +% dfp
+      issued = issued +% (pt.len as u32)
+      cyc_ld = cyc_ld +% (pt.loads as u32)
+      cyc_hmul = cyc_hmul +% (pt.hmuls as u32)
+      if issued >= ISSUE_WIDTH {
+        cur_cycle = cur_cycle +% 1u32
+        issued = 0u32
+        cyc_ld = 0u32
+        cyc_hmul = 0u32
+      }
+      has_prev = true
+      prev_g = chosen
+    }
+  }
+  order
+}
+
+fn order_is_identity(order: Slice<usize>) -> bool {
+  for i in 0..order.len {
+    if order[i] != i {
+      return false
+    }
+  }
+  true
+}
+
+fn apply_group_order(
+  mut insns: Vec<MInst>,
+  lo: usize,
+  hi: usize,
+  groups: Slice<GroupSpan>,
+  order: Slice<usize>,
+) ! Alloc
+  requires lo <= hi and hi <= insns.len
+  ensures len_eq: insns.len == old(insns).len
+{
+  let rlen = hi - lo
+  var buf: Vec<MInst> = Vec.with_capacity(rlen)
+  for g in order {
+    if g < groups.len {
+      let sp = groups[g]
+      var k = sp.start
+      while k < sp.end and k < hi
+          decreases sp.end - k {
+        buf.push(insns[k].clone())
+        k = k + 1
+      }
+    }
+  }
+  if buf.len == rlen {
+    for k in 0..rlen
+        invariant insns.len == old(insns).len {
+      insns[lo + k] = replace(&buf[k], C.dummy_inst())
+    }
+  }
+}
+
+/// Schedule one barrier-free region `[lo .. hi)` in place if makespan strictly improves within
+/// register pressure caps.
+fn schedule_region(
+  esc: EscapeMap,
+  mut insns: Vec<MInst>,
+  term: MTerm,
+  vregs: Vec<MTy>,
+  remat: Slice<u8>,
+  live_out: BitSet,
+  lo: usize,
+  hi: usize,
+) ! Alloc
+  requires lo <= hi and hi <= insns.len
+  ensures len_eq: insns.len == old(insns).len
+{
+  let rlen = hi - lo
+  if rlen < 3 or rlen > MAX_REGION_INSTS or vregs.len > MAX_LIVE_VREGS {
+    return ()
+  }
+  if not region_has_multi_cycle(insns[..], vregs, lo, hi) {
+    return ()
+  }
+  let groups = build_groups(insns[..], vregs, lo, hi)
+  if groups.len < 3 or groups.len > MAX_REGION_INSTS {
+    return ()
+  }
+  let live_after = compute_live_after_region(insns[..], hi, term, live_out, vregs.len)
+  let dag = build_region_dag(esc, insns[..], term, vregs, remat, live_after, groups)
+  var id_order: Vec<usize> = Vec.with_capacity(dag.ng)
+  for i in 0..dag.ng { id_order.push(i) }
+  let orig = simulate_order(dag, id_order[..])
+  if orig.peak_gp > GP_HARD_CAP {
+    return ()
+  }
+  let gp_cap = if orig.peak_gp <= GP_SOFT_CAP { GP_SOFT_CAP } else { orig.peak_gp }
+  let fp_cap = if orig.peak_fp <= FP_SOFT_CAP { FP_SOFT_CAP } else { orig.peak_fp }
+  let cand = list_schedule_dag(dag, insns[..], vregs, gp_cap, fp_cap)
+  if cand.len != dag.ng or order_is_identity(cand[..]) {
+    return ()
+  }
+  let sched = simulate_order(dag, cand[..])
+  let pressure_ok = sched.peak_gp <= gp_cap and sched.peak_fp <= fp_cap
+  if pressure_ok and sched.makespan < orig.makespan {
+    apply_group_order(&insns, lo, hi, dag.groups[..], cand[..])
+  }
+}
+
+/// Schedule all barrier-free regions inside one basic block.
+fn schedule_block(
+  esc: EscapeMap,
+  mut insns: Vec<MInst>,
+  term: MTerm,
+  vregs: Vec<MTy>,
+  remat: Slice<u8>,
+  live_out: BitSet,
+) ! Alloc
+  ensures len_eq: insns.len == old(insns).len
+{
+  let n = insns.len
+  if n < 3 or n > MAX_BLOCK_INSTS {
+    return ()
+  }
+  let limit = if trailing_inst_fuses_with_term(insns[..], term, live_out) { n - 1 } else { n }
+  var reg_lo: usize = 0
+  var i: usize = 0
+  while i < limit
+      invariant insns.len == n and reg_lo <= i and i <= limit and limit <= n
+      decreases limit - i {
+    if is_hard_barrier(insns[i]) {
+      if i > reg_lo and i - reg_lo >= 3 {
+        schedule_region(esc, &insns, term, vregs, remat, live_out, reg_lo, i)
+      }
+      reg_lo = i + 1
+    } else if i - reg_lo >= MAX_REGION_INSTS {
+      schedule_region(esc, &insns, term, vregs, remat, live_out, reg_lo, i)
+      reg_lo = i
+    }
+    i = i + 1
+  }
+  if limit > reg_lo and limit - reg_lo >= 3 {
+    schedule_region(esc, &insns, term, vregs, remat, live_out, reg_lo, limit)
+  }
+}
+
+/// Run register-pressure-bounded critical-path DAG list scheduling on every basic block in
+/// `blocks`.
+pub fn dag_list_sched(mut blocks: Vec<MBlock>, vregs: Vec<MTy>) ! Alloc {
+  let nb = blocks.len
+  let nv = vregs.len
+  if nb == 0 or nv == 0 or nv > MAX_LIVE_VREGS {
+    return ()
+  }
+  let has_work = blocks.any(blk => blk.insts.len >= 3 and blk.insts.len <= MAX_BLOCK_INSTS)
+  if not has_work {
+    return ()
+  }
+  let esc = EscapeMap.build(blocks[..], nv)
+  let live_outs = compute_live_out(blocks[..], nv)
+  let remat = compute_remat(blocks[..], nv)
+  for b in 0..nb {
+    let lo_set = if b < live_outs.len and live_outs[b].limit <= MAX_LIVE_VREGS {
+      bitset_dup(live_outs[b])
+    } else {
+      BitSet.new(nv)
+    }
+    var insns = replace(&blocks[b].insts, Vec.new())
+    schedule_block(esc, &insns, blocks[b].term, vregs, remat[..], lo_set)
+    blocks[b].insts = insns
+  }
+}
+
+test "dag_list_sched interleaves two independent load-mul-add-store lanes on disjoint offsets" {
+  var vregs: Vec<MTy> = Vec.filled(10, MI64)
+  var insns: Vec<MInst> = [
+    MiLoad(MlI64, 2, maddr_reg(0, 0)),
+    MiBin(MbMul, 3, 2, MoReg(1)),
+    MiBin(MbAdd, 4, 3, MoImm(7)),
+    MiStore(MsI64, MoReg(4), maddr_reg(0, 0)),
+    MiLoad(MlI64, 5, maddr_reg(0, 16)),
+    MiBin(MbMul, 6, 5, MoReg(1)),
+    MiBin(MbAdd, 7, 6, MoImm(9)),
+    MiStore(MsI64, MoReg(7), maddr_reg(0, 16)),
+  ]
+  var blocks: Vec<MBlock> = [{ insts: insns, term: MtRet(Vec.new()) }]
+  dag_list_sched(&blocks, vregs)
+  assert_eq(blocks[0].insts[0] is MiLoad(MlI64, 2, _), true)
+  assert_eq(blocks[0].insts[1] is MiLoad(MlI64, 5, _), true)
+}
+
+test "dag_list_sched preserves multi-def WAW and WAR register ordering" {
+  var vregs: Vec<MTy> = Vec.filled(8, MI64)
+  var insns: Vec<MInst> = [
+    MiLoad(MlI64, 2, maddr_reg(0, 0)),
+    MiBin(MbAdd, 3, 2, MoImm(1)),
+    MiLoad(MlI64, 2, maddr_reg(0, 16)),
+    MiBin(MbAdd, 4, 2, MoImm(2)),
+    MiBin(MbAdd, 5, 3, MoReg(4)),
+  ]
+  var blocks: Vec<MBlock> = [{ insts: insns, term: MtRet(Vec.from_slice([5u32])) }]
+  dag_list_sched(&blocks, vregs)
+  var pos_ld0: usize = 99
+  var pos_use0: usize = 99
+  var pos_ld1: usize = 99
+  var pos_use1: usize = 99
+  for k in 0..blocks[0].insts.len {
+    match blocks[0].insts[k] {
+      MiLoad(MlI64, 2, a) => {
+        if a.off == 0 {
+          pos_ld0 = k
+        } else {
+          pos_ld1 = k
+        }
+      }
+      MiBin(MbAdd, 3, 2, MoImm(1)) => {
+        pos_use0 = k
+      }
+      MiBin(MbAdd, 4, 2, MoImm(2)) => {
+        pos_use1 = k
+      }
+      _ => ()
+    }
+  }
+  assert_eq(pos_ld0 < pos_use0, true)
+  assert_eq(pos_use0 < pos_ld1, true)
+  assert_eq(pos_ld1 < pos_use1, true)
+}
+
+test "dag_list_sched catches multi-def base-pointer redefinition confounder" {
+  var vregs: Vec<MTy> = Vec.filled(8, MI64)
+  var insns: Vec<MInst> = [
+    MiStore(MsI64, MoReg(1), maddr_reg(0, 0)),
+    MiBin(MbAdd, 0, 0, MoImm(-8)),
+    MiLoad(MlI64, 2, maddr_reg(0, 8)),
+    MiBin(MbMul, 3, 2, MoReg(4)),
+  ]
+  var blocks: Vec<MBlock> = [{ insts: insns, term: MtRet(Vec.from_slice([3u32])) }]
+  dag_list_sched(&blocks, vregs)
+  var pos_st: usize = 99
+  var pos_add: usize = 99
+  var pos_ld: usize = 99
+  for k in 0..blocks[0].insts.len {
+    match blocks[0].insts[k] {
+      MiStore(_, _, _) => {
+        pos_st = k
+      }
+      MiBin(MbAdd, 0, 0, MoImm(-8)) => {
+        pos_add = k
+      }
+      MiLoad(_, 2, _) => {
+        pos_ld = k
+      }
+      _ => ()
+    }
+  }
+  assert_eq(pos_st < pos_add, true)
+  assert_eq(pos_add < pos_ld, true)
+}
+
+test "dag_list_sched respects overlapping offsets while hoisting disjoint same-base load" {
+  var vregs: Vec<MTy> = Vec.filled(8, MI64)
+  var overlap: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbMul, 2, 1, MoReg(6)),
+        MiStore(MsI64, MoReg(2), maddr_reg(0, 0)),
+        MiLoad(MlU32, 3, maddr_reg(0, 4)),
+        MiBin(MbMul, 4, 3, MoReg(5)),
+      ],
+      term: MtRet(Vec.from_slice([4u32])),
+    },
+  ]
+  dag_list_sched(&overlap, vregs)
+  var st_pos: usize = 99
+  var ld_pos: usize = 99
+  for k in 0..overlap[0].insts.len {
+    if overlap[0].insts[k] is MiStore(_, _, _) {
+      st_pos = k
+    }
+    if overlap[0].insts[k] is MiLoad(_, 3, _) {
+      ld_pos = k
+    }
+  }
+  assert_eq(st_pos < ld_pos, true)
+  var disj: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbMul, 2, 1, MoReg(6)),
+        MiStore(MsI64, MoReg(2), maddr_reg(0, 0)),
+        MiLoad(MlI64, 3, maddr_reg(0, 16)),
+        MiBin(MbMul, 4, 3, MoReg(5)),
+      ],
+      term: MtRet(Vec.from_slice([4u32])),
+    },
+  ]
+  dag_list_sched(&disj, vregs)
+  assert_eq(disj[0].insts[0] is MiLoad(MlI64, 3, _), true)
+}
+
+test "dag_list_sched hoists across unescaped stack slot but respects escaped slot" {
+  var vregs: Vec<MTy> = Vec.filled(8, MI64)
+  var unesc: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbMul, 2, 1, MoReg(6)),
+        MiStore(MsI64, MoReg(2), maddr_slot(0, 0)),
+        MiLoad(MlI64, 3, maddr_reg(0, 0)),
+        MiBin(MbMul, 4, 3, MoReg(2)),
+      ],
+      term: MtRet(Vec.from_slice([4u32])),
+    },
+  ]
+  dag_list_sched(&unesc, vregs)
+  assert_eq(unesc[0].insts[0] is MiLoad(MlI64, 3, _), true)
+  var esc_blks: Vec<MBlock> = [
+    {
+      insts: [
+        MiSlotAddr(5, 0, 0),
+        MiStore(MsI64, MoReg(1), maddr_slot(0, 0)),
+        MiLoad(MlI64, 3, maddr_reg(5, 0)),
+        MiBin(MbMul, 4, 3, MoReg(2)),
+      ],
+      term: MtRet(Vec.from_slice([4u32])),
+    },
+  ]
+  dag_list_sched(&esc_blks, vregs)
+  var st_p: usize = 99
+  var ld_p: usize = 99
+  for k in 0..esc_blks[0].insts.len {
+    if esc_blks[0].insts[k] is MiStore(_, _, _) {
+      st_p = k
+    }
+    if esc_blks[0].insts[k] is MiLoad(_, 3, _) {
+      ld_p = k
+    }
+  }
+  assert_eq(st_p < ld_p, true)
+}
+
+test "dag_list_sched uses MAddr.disjoint_alias to reorder heap load past slot-hdr store" {
+  var vregs: Vec<MTy> = Vec.filled(8, MI64)
+  let st_addr = maddr_reg(1, 0).with_alias(MALIAS_SLOT_HDR)
+  let ld_addr = maddr_reg(0, 0).with_alias(MALIAS_HEAP_FLAT)
+  var blocks: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbMul, 2, 3, MoReg(6)),
+        MiStore(MsI64, MoReg(2), st_addr),
+        MiLoad(MlI64, 4, ld_addr),
+        MiBin(MbMul, 5, 4, MoReg(2)),
+      ],
+      term: MtRet(Vec.from_slice([5u32])),
+    },
+  ]
+  dag_list_sched(&blocks, vregs)
+  assert_eq(blocks[0].insts[0] is MiLoad(MlI64, 4, _), true)
+}
+
+test "dag_list_sched never crosses MiCall, McalNeonCopy128, MiTrapIf, or MiBintrap barriers" {
+  var vregs: Vec<MTy> = Vec.filled(8, MI64)
+  var b_trap: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbAdd, 2, 1, MoImm(1)),
+        MiTrapIf(McEq, 0, MoImm(0), Vec.new()),
+        MiLoad(MlI64, 3, maddr_reg(0, 0)),
+        MiBin(MbMul, 4, 3, MoReg(2)),
+      ],
+      term: MtRet(Vec.from_slice([4u32])),
+    },
+  ]
+  dag_list_sched(&b_trap, vregs)
+  assert_eq(b_trap[0].insts[1] is MiTrapIf(_, _, _, _), true)
+  assert_eq(b_trap[0].insts[2] is MiLoad(MlI64, 3, _), true)
+  var b_neon: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbAdd, 2, 1, MoImm(1)),
+        MiCall(Vec.new(), McalNeonCopy128, Vec.from_slice([0u32, 1u32])),
+        MiLoad(MlI64, 3, maddr_reg(0, 0)),
+        MiBin(MbMul, 4, 3, MoReg(2)),
+      ],
+      term: MtRet(Vec.from_slice([4u32])),
+    },
+  ]
+  dag_list_sched(&b_neon, vregs)
+  assert_eq(b_neon[0].insts[1] is MiCall(_, McalNeonCopy128, _), true)
+  assert_eq(b_neon[0].insts[2] is MiLoad(MlI64, 3, _), true)
+  var b_ovf: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbAdd, 2, 1, MoImm(1)),
+        MiBintrap(MtUadd, 5, 0, MoImm(1), Vec.new()),
+        MiLoad(MlI64, 3, maddr_reg(0, 0)),
+        MiBin(MbMul, 4, 3, MoReg(2)),
+      ],
+      term: MtRet(Vec.from_slice([4u32, 5u32])),
+    },
+  ]
+  dag_list_sched(&b_ovf, vregs)
+  assert_eq(b_ovf[0].insts[1] is MiBintrap(_, _, _, _, _), true)
+  assert_eq(b_ovf[0].insts[2] is MiLoad(MlI64, 3, _), true)
+  var b_mc: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbAdd, 2, 1, MoImm(1)),
+        MiMemcpyConst(0, 1, 16),
+        MiLoad(MlI64, 3, maddr_reg(0, 0)),
+        MiBin(MbMul, 4, 3, MoReg(2)),
+      ],
+      term: MtRet(Vec.from_slice([4u32])),
+    },
+  ]
+  dag_list_sched(&b_mc, vregs)
+  assert_eq(b_mc[0].insts[1] is MiMemcpyConst(_, _, _), true)
+  assert_eq(b_mc[0].insts[2] is MiLoad(MlI64, 3, _), true)
+}
+
+test "dag_list_sched keeps trapping integer division ordered against memory stores" {
+  var vregs: Vec<MTy> = Vec.filled(8, MI64)
+  var blocks: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbAdd, 2, 1, MoImm(1)),
+        MiStore(MsI64, MoReg(2), maddr_reg(0, 0)),
+        MiBin(MbSdiv, 3, 4, MoReg(5)),
+        MiBin(MbAdd, 6, 3, MoImm(1)),
+      ],
+      term: MtRet(Vec.from_slice([6u32])),
+    },
+  ]
+  dag_list_sched(&blocks, vregs)
+  var st_p: usize = 99
+  var div_p: usize = 99
+  for k in 0..blocks[0].insts.len {
+    if blocks[0].insts[k] is MiStore(_, _, _) {
+      st_p = k
+    }
+    if blocks[0].insts[k] is MiBin(MbSdiv, _, _, _) {
+      div_p = k
+    }
+  }
+  assert_eq(st_p < div_p, true)
+}
+
+test "dag_list_sched preserves adjacent ldp/stp pairs as atomic macro-groups" {
+  var vregs: Vec<MTy> = Vec.filled(10, MI64)
+  var blocks: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbMul, 6, 1, MoReg(2)),
+        MiBin(MbAdd, 7, 6, MoImm(1)),
+        MiLoad(MlI64, 3, maddr_reg(0, 0)),
+        MiLoad(MlI64, 4, maddr_reg(0, 8)),
+        MiBin(MbAdd, 5, 3, MoReg(4)),
+        MiBin(MbAdd, 8, 5, MoReg(7)),
+      ],
+      term: MtRet(Vec.from_slice([8u32])),
+    },
+  ]
+  dag_list_sched(&blocks, vregs)
+  var p3: usize = 99
+  var p4: usize = 99
+  for k in 0..blocks[0].insts.len {
+    if blocks[0].insts[k] is MiLoad(MlI64, 3, _) {
+      p3 = k
+    }
+    if blocks[0].insts[k] is MiLoad(MlI64, 4, _) {
+      p4 = k
+    }
+  }
+  assert_eq(p3 + 1, p4)
+  assert_eq(p3 < 2, true)
+}
+
+test "dag_list_sched preserves MiCsel flag-sharing group and trailing MtBr cmp fusion" {
+  var vregs: Vec<MTy> = Vec.filled(10, MI64)
+  var blocks: Vec<MBlock> = [
+    {
+      insts: [
+        MiCopy(5, MoImm(0)),
+        MiCsel(McSlt, 6, 0, MoReg(1), 5, 2),
+        MiCsel(McSlt, 7, 0, MoReg(1), 3, 4),
+        MiLoad(MlI64, 8, maddr_reg(2, 0)),
+        MiBin(MbAdd, 9, 8, MoReg(6)),
+        MiCmp(McEq, 4, 9, MoImm(0)),
+      ],
+      term: MtBr(McNe, 4, MoImm(0), 1, 2),
+    },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([7u32])) },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([9u32])) },
+  ]
+  dag_list_sched(&blocks, vregs)
+  assert_eq(blocks[0].insts[5] is MiCmp(McEq, 4, 9, MoImm(0)), true)
+  var p_z: usize = 99
+  var p_c1: usize = 99
+  var p_c2: usize = 99
+  for k in 0..blocks[0].insts.len {
+    match blocks[0].insts[k] {
+      MiCopy(5, MoImm(0)) => {
+        p_z = k
+      }
+      MiCsel(McSlt, 6, _, _, _, _) => {
+        p_c1 = k
+      }
+      MiCsel(McSlt, 7, _, _, _, _) => {
+        p_c2 = k
+      }
+      _ => ()
+    }
+  }
+  assert_eq(p_z + 1, p_c1)
+  assert_eq(p_c1 + 1, p_c2)
+}
+
+test "dag_list_sched preserves subs+csneg, signmask lsr+neg+and, and mul+umulh emitter fusions" {
+  var vregs: Vec<MTy> = Vec.filled(14, MI32)
+  vregs[0] = MI64
+  var b_abs: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbSub, 4, 1, MoReg(2)),
+        MiCselOp(3, McSge, 5, 4, MoImm(0), 4, 4),
+        MiLoad(MlU32, 6, maddr_reg(0, 0)),
+        MiBin(MbAdd, 7, 5, MoReg(6)),
+      ],
+      term: MtRet(Vec.from_slice([7u32])),
+    },
+  ]
+  dag_list_sched(&b_abs, vregs)
+  var p_sub: usize = 99
+  var p_csneg: usize = 99
+  for k in 0..b_abs[0].insts.len {
+    if b_abs[0].insts[k] is MiBin(MbSub, 4, _, _) {
+      p_sub = k
+    }
+    if b_abs[0].insts[k] is MiCselOp(3, McSge, 5, _, _, _, _) {
+      p_csneg = k
+    }
+  }
+  assert_eq(p_sub + 1, p_csneg)
+  var b_mask: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbLshr, 4, 1, MoImm(31)),
+        MiUn(MuNeg, 5, 4),
+        MiBin(MbAnd, 6, 5, MoReg(2)),
+        MiLoad(MlU32, 7, maddr_reg(0, 0)),
+        MiBin(MbAdd, 8, 6, MoReg(7)),
+      ],
+      term: MtRet(Vec.from_slice([8u32])),
+    },
+  ]
+  dag_list_sched(&b_mask, vregs)
+  var p_lsr: usize = 99
+  var p_neg: usize = 99
+  var p_and: usize = 99
+  for k in 0..b_mask[0].insts.len {
+    match b_mask[0].insts[k] {
+      MiBin(MbLshr, 4, _, _) => {
+        p_lsr = k
+      }
+      MiUn(MuNeg, 5, 4) => {
+        p_neg = k
+      }
+      MiBin(MbAnd, 6, 5, _) => {
+        p_and = k
+      }
+      _ => ()
+    }
+  }
+  assert_eq(p_lsr + 1, p_neg)
+  assert_eq(p_neg + 1, p_and)
+  var vregs64: Vec<MTy> = Vec.filled(10, MI64)
+  var b_mul: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbMul, 3, 1, MoReg(2)),
+        MiBin(MbUmulh, 4, 1, MoReg(2)),
+        MiLoad(MlI64, 5, maddr_reg(0, 0)),
+        MiBin(MbAdd, 6, 4, MoReg(5)),
+        MiBin(MbAdd, 7, 6, MoReg(3)),
+      ],
+      term: MtRet(Vec.from_slice([7u32])),
+    },
+  ]
+  dag_list_sched(&b_mul, vregs64)
+  var p_mul: usize = 99
+  var p_umulh: usize = 99
+  for k in 0..b_mul[0].insts.len {
+    if b_mul[0].insts[k] is MiBin(MbMul, 3, _, _) {
+      p_mul = k
+    }
+    if b_mul[0].insts[k] is MiBin(MbUmulh, 4, _, _) {
+      p_umulh = k
+    }
+  }
+  assert_eq(p_mul + 1, p_umulh)
+}
+
+test "dag_list_sched hoists long-latency fdiv/fsqrt ahead of independent ALU chains" {
+  var vregs: Vec<MTy> = Vec.from_slice([MF64, MF64, MF64, MF64, MF64, MF64, MF64])
+  var blocks: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbFadd, 2, 0, MoReg(1)),
+        MiBin(MbFsub, 3, 2, MoReg(1)),
+        MiBin(MbFdiv, 4, 0, MoReg(1)),
+        MiUn(MuFsqrt, 5, 4),
+        MiBin(MbFadd, 6, 3, MoReg(5)),
+      ],
+      term: MtRet(Vec.from_slice([6u32])),
+    },
+  ]
+  dag_list_sched(&blocks, vregs)
+  assert_eq(blocks[0].insts[0] is MiBin(MbFdiv, 4, 0, MoReg(1)), true)
+}
+
+test "dag_list_sched enforces GP register-pressure cap and never increases peak spills" {
+  var vregs: Vec<MTy> = Vec.filled(20, MI64)
+  var ret_vs: Vec<u32> = Vec.from_slice([
+    0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 15u32, 18u32,
+  ])
+  var insns: Vec<MInst> = [
+    MiLoad(MlI64, 12, maddr_reg(0, 0)),
+    MiBin(MbMul, 13, 12, MoReg(1)),
+    MiBin(MbAdd, 15, 13, MoReg(2)),
+    MiLoad(MlI64, 16, maddr_reg(0, 16)),
+    MiBin(MbMul, 17, 16, MoReg(3)),
+    MiBin(MbAdd, 18, 17, MoReg(4)),
+  ]
+  var blocks: Vec<MBlock> = [{ insts: insns, term: MtRet(ret_vs) }]
+  let esc = EscapeMap.build(blocks[..], vregs.len)
+  let remat = compute_remat(blocks[..], vregs.len)
+  let groups0 = build_groups(blocks[0].insts[..], vregs, 0, blocks[0].insts.len)
+  let empty_bs = BitSet.new(vregs.len)
+  let live_after = compute_live_after_region(
+    blocks[0].insts[..],
+    blocks[0].insts.len,
+    blocks[0].term,
+    empty_bs,
+    vregs.len,
+  )
+  let dag0 = build_region_dag(
+    esc,
+    blocks[0].insts[..],
+    blocks[0].term,
+    vregs,
+    remat[..],
+    live_after,
+    groups0,
+  )
+  var id_ord: Vec<usize> = Vec.with_capacity(dag0.ng)
+  for k in 0..dag0.ng { id_ord.push(k) }
+  let m0 = simulate_order(dag0, id_ord[..])
+  dag_list_sched(&blocks, vregs)
+  let groups1 = build_groups(blocks[0].insts[..], vregs, 0, blocks[0].insts.len)
+  let dag1 = build_region_dag(
+    esc,
+    blocks[0].insts[..],
+    blocks[0].term,
+    vregs,
+    remat[..],
+    live_after,
+    groups1,
+  )
+  var id_ord1: Vec<usize> = Vec.with_capacity(dag1.ng)
+  for k in 0..dag1.ng { id_ord1.push(k) }
+  let m1 = simulate_order(dag1, id_ord1[..])
+  assert_eq(m1.peak_gp <= m0.peak_gp, true)
+}
+
+test "dag_list_sched interleaves 4-lane Barrett-style 16-bit load-madd-msub-store chains" {
+  var vregs: Vec<MTy> = Vec.filled(24, MI32)
+  vregs[0] = MI64
+  var insns: Vec<MInst> = [
+    MiLoad(MlS16, 4, maddr_reg(0, 0)),
+    MiMadd(5, 4, 1, 2),
+    MiUn(MuSext16, 5, 5),
+    MiMsub(6, 5, 3, 4),
+    MiStore(MsI32, MoReg(6), maddr_reg(0, 0)),
+    MiLoad(MlS16, 7, maddr_reg(0, 4)),
+    MiMadd(8, 7, 1, 2),
+    MiUn(MuSext16, 8, 8),
+    MiMsub(9, 8, 3, 7),
+    MiStore(MsI32, MoReg(9), maddr_reg(0, 4)),
+    MiLoad(MlS16, 10, maddr_reg(0, 8)),
+    MiMadd(11, 10, 1, 2),
+    MiUn(MuSext16, 11, 11),
+    MiMsub(12, 11, 3, 10),
+    MiStore(MsI32, MoReg(12), maddr_reg(0, 8)),
+    MiLoad(MlS16, 13, maddr_reg(0, 12)),
+    MiMadd(14, 13, 1, 2),
+    MiUn(MuSext16, 14, 14),
+    MiMsub(15, 14, 3, 13),
+    MiStore(MsI32, MoReg(15), maddr_reg(0, 12)),
+  ]
+  var blocks: Vec<MBlock> = [{ insts: insns, term: MtJmp(0) }]
+  dag_list_sched(&blocks, vregs)
+  assert_eq(blocks[0].insts[0] is MiLoad(MlS16, _, _), true)
+  assert_eq(blocks[0].insts[1] is MiLoad(MlS16, _, _), true)
+  assert_eq(blocks[0].insts[2] is MiLoad(MlS16, _, _), true)
+  assert_eq(blocks[0].insts[3] is MiLoad(MlS16, _, _), true)
+}
+
+test "dag_list_sched resolves affine MI64 pointer offset base+8 for alias disambiguation" {
+  var vregs: Vec<MTy> = Vec.filled(10, MI64)
+  var blocks: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbAdd, 2, 0, MoImm(8)),
+        MiBin(MbMul, 3, 1, MoReg(6)),
+        MiStore(MsI64, MoReg(3), maddr_reg(0, 0)),
+        MiLoad(MlI64, 4, maddr_reg(2, 0)),
+        MiBin(MbMul, 5, 4, MoReg(3)),
+      ],
+      term: MtRet(Vec.from_slice([5u32])),
+    },
+  ]
+  dag_list_sched(&blocks, vregs)
+  var ld_p: usize = 99
+  var st_p: usize = 99
+  for k in 0..blocks[0].insts.len {
+    if blocks[0].insts[k] is MiLoad(MlI64, 4, _) {
+      ld_p = k
+    }
+    if blocks[0].insts[k] is MiStore(MsI64, _, _) {
+      st_p = k
+    }
+  }
+  assert_eq(ld_p < st_p, true)
+}
+
+test "dag_list_sched skips regions already saturating GP_HARD_CAP" {
+  var vregs: Vec<MTy> = Vec.filled(24, MI64)
+  var ret_vs: Vec<u32> = Vec.from_slice([
+    0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32,
+    18u32, 21u32,
+  ])
+  var insns: Vec<MInst> = [
+    MiLoad(MlI64, 16, maddr_reg(0, 0)),
+    MiBin(MbMul, 17, 16, MoReg(1)),
+    MiBin(MbAdd, 18, 17, MoReg(2)),
+    MiLoad(MlI64, 19, maddr_reg(0, 16)),
+    MiBin(MbMul, 20, 19, MoReg(3)),
+    MiBin(MbAdd, 21, 20, MoReg(4)),
+  ]
+  var blocks: Vec<MBlock> = [{ insts: insns, term: MtRet(ret_vs) }]
+  dag_list_sched(&blocks, vregs)
+  assert_eq(blocks[0].insts[0] is MiLoad(MlI64, 16, _), true)
+  assert_eq(blocks[0].insts[1] is MiBin(MbMul, 17, 16, _), true)
+  assert_eq(blocks[0].insts[3] is MiLoad(MlI64, 19, _), true)
+}
+
+test "dag_list_sched models 4-cycle ldrsw macro-group latency and MbSub/MiCopy affine bases" {
+  var vregs: Vec<MTy> = [MI64, MI64, MI32, MI64, MI64, MI64, MI64, MI64]
+  var ldrsw_blks: Vec<MBlock> = [
+    {
+      insts: [
+        MiBin(MbAdd, 4, 1, MoImm(1)),
+        MiBin(MbAdd, 5, 4, MoImm(2)),
+        MiLoad(MlU32, 2, maddr_reg(0, 0)),
+        MiUn(MuSext32, 3, 2),
+        MiBin(MbAdd, 6, 3, MoReg(5)),
+      ],
+      term: MtRet(Vec.from_slice([6u32])),
+    },
+  ]
+  dag_list_sched(&ldrsw_blks, vregs)
+  assert ldrsw_blks[0].insts[0] is MiLoad(MlU32, 2, _)
+  assert ldrsw_blks[0].insts[1] is MiUn(MuSext32, 3, 2)
+  var vregs2: Vec<MTy> = Vec.filled(8, MI64)
+  var sub_blks: Vec<MBlock> = [
+    {
+      insts: [
+        MiCopy(7, MoReg(0)),
+        MiBin(MbSub, 2, 7, MoImm(8)),
+        MiBin(MbMul, 3, 1, MoReg(6)),
+        MiStore(MsI64, MoReg(3), maddr_reg(0, 0)),
+        MiLoad(MlI64, 4, maddr_reg(2, 0)),
+        MiBin(MbMul, 5, 4, MoReg(3)),
+      ],
+      term: MtRet(Vec.from_slice([5u32])),
+    },
+  ]
+  dag_list_sched(&sub_blks, vregs2)
+  var ld_p: usize = 99
+  var st_p: usize = 99
+  for k in 0..sub_blks[0].insts.len {
+    if sub_blks[0].insts[k] is MiLoad(MlI64, 4, _) {
+      ld_p = k
+    }
+    if sub_blks[0].insts[k] is MiStore(MsI64, _, _) {
+      st_p = k
+    }
+  }
+  assert ld_p < st_p
+}
+
+test "dag_list_sched preserves peak FP pressure on >FP_SOFT_CAP regions without increasing spills" {
+  var vregs: Vec<MTy> = Vec.filled(24, MF64)
+  vregs[0] = MI64
+  var ret_vs: Vec<u32> = Vec.from_slice([
+    1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 12u32, 13u32, 14u32, 15u32,
+    18u32, 21u32,
+  ])
+  var insns: Vec<MInst> = [
+    MiLoad(MlF64, 16, maddr_reg(0, 0)),
+    MiBin(MbFmul, 17, 16, MoReg(1)),
+    MiBin(MbFadd, 18, 17, MoReg(2)),
+    MiLoad(MlF64, 19, maddr_reg(0, 16)),
+    MiBin(MbFmul, 20, 19, MoReg(3)),
+    MiBin(MbFadd, 21, 20, MoReg(4)),
+  ]
+  var blocks: Vec<MBlock> = [{ insts: insns, term: MtRet(ret_vs) }]
+  let esc = EscapeMap.build(blocks[..], vregs.len)
+  let remat = compute_remat(blocks[..], vregs.len)
+  let groups0 = build_groups(blocks[0].insts[..], vregs, 0, blocks[0].insts.len)
+  let empty_bs = BitSet.new(vregs.len)
+  let live_after = compute_live_after_region(
+    blocks[0].insts[..],
+    blocks[0].insts.len,
+    blocks[0].term,
+    empty_bs,
+    vregs.len,
+  )
+  let dag0 = build_region_dag(
+    esc,
+    blocks[0].insts[..],
+    blocks[0].term,
+    vregs,
+    remat[..],
+    live_after,
+    groups0,
+  )
+  var id_ord: Vec<usize> = Vec.with_capacity(dag0.ng)
+  for k in 0..dag0.ng { id_ord.push(k) }
+  let m0 = simulate_order(dag0, id_ord[..])
+  dag_list_sched(&blocks, vregs)
+  let groups1 = build_groups(blocks[0].insts[..], vregs, 0, blocks[0].insts.len)
+  let dag1 = build_region_dag(
+    esc,
+    blocks[0].insts[..],
+    blocks[0].term,
+    vregs,
+    remat[..],
+    live_after,
+    groups1,
+  )
+  var id_ord1: Vec<usize> = Vec.with_capacity(dag1.ng)
+  for k in 0..dag1.ng { id_ord1.push(k) }
+  let m1 = simulate_order(dag1, id_ord1[..])
+  assert m1.peak_fp <= m0.peak_fp
+}

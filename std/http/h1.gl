@@ -1,0 +1,747 @@
+//! Unified sans-I/O RFC 9112 HTTP/1.1 connection state machine over `std.http.types`.
+//!
+//! Combines the NEON `Simd<16, u8>` scanner (`std.http.scan_simd`), keep-alive
+//! pipelining, RFC 9112 chunked transfer decoding/encoding with trailers,
+//! Server-Sent Events (`std.http.sse`), and RFC 6455 WebSocket upgrade bridging
+//! (`std.http.ws`) behind the wire-agnostic `Request -> Response` interface.
+module std.http.h1
+import std.bits
+import std.bytes
+import std.format.{format}
+import std.http.radix.{RouteParams}
+import std.http.scan_simd.{find_byte_fast, find_colon, find_crlf, find_header_end}
+import std.http.sse
+import std.http.types.{
+  HeaderSlice,
+  Headers,
+  Method,
+  Request,
+  Response,
+  Status,
+  Version,
+  header_name_valid,
+  split_target,
+  utf8_of_str,
+  utf8_or_empty,
+}
+import std.http.ws.{Ws}
+import std.slice.*
+import std.string.*
+import std.text.*
+import std.utf8
+
+/// Decoded chunked HTTP/1.1 body with parsed trailer section and total bytes consumed.
+pub struct ChunkedDecode {
+  body: Vec<u8>
+  trailers: Headers
+  consumed: usize
+}
+
+/// Outcome of attempting to decode a chunked HTTP/1.1 message body from `raw`.
+pub enum ChunkedStep {
+  NeedMore
+  Complete(decoded: ChunkedDecode)
+  Malformed
+}
+
+/// Parse one ASCII hex nibble (`0-9`, `a-f`, `A-F`), returning `255` on invalid byte.
+fn h1_hex_val(b: u8) -> u8
+  ensures bound: result < 16 or result == 255
+{
+  if b >= 48 and b <= 57 {
+    b - 48
+  } else if b >= 65 and b <= 70 {
+    b - 55
+  } else if b >= 97 and b <= 102 {
+    b - 87
+  } else {
+    255
+  }
+}
+
+/// Parse an RFC 9112 hex chunk-size line (`<hex>[;ext]`), capped at `max_body`.
+fn h1_parse_chunk_size(line: Slice<u8>, max_body: usize) -> usize? {
+  var end = line.len
+  for i in 0..line.len
+      invariant he: end <= line.len {
+    if line[i] == b';' or line[i] == 32 or line[i] == 9 {
+      end = i
+      break
+    }
+  }
+  if end == 0 or end > 12 or end > line.len {
+    return None
+  }
+  var acc: usize = 0
+  for i in 0..end {
+    let nib = h1_hex_val(line[i])
+    if nib >= 16 {
+      return None
+    }
+    if acc > max_body / 16 {
+      return None
+    }
+    let next = acc * 16 + (nib as usize)
+    if next > max_body {
+      return None
+    }
+    acc = next
+  }
+  Some(acc)
+}
+
+/// Parse optional RFC 9112 trailer lines starting at `pos` until the terminating `\r\n`.
+fn h1_parse_chunk_trailers(raw: Slice<u8>, pos0: usize) -> (Headers, usize)? ! Alloc
+  requires pos0 <= raw.len
+  ensures bound: match result {
+    Some((_, end)) => end <= raw.len
+    None => true
+  }
+{
+  var trailers = Headers.new()
+  var pos = pos0
+  var guard: usize = 0
+  while pos < raw.len and guard < 64
+      invariant hp: pos <= raw.len
+      decreases 64 - guard {
+    let nl = find_crlf(raw, pos)
+    if nl < pos or nl >= raw.len or raw.len - nl < 2 {
+      return None
+    }
+    if nl == pos {
+      return Some((trailers, nl + 2))
+    }
+    let line = raw[pos..nl]
+    let col = find_colon(line, 0)
+    if col > 0 and col < line.len {
+      let nm = line[0..col]
+      let vl = line[col + 1..line.len].trim_ascii()
+      if let Some(ns) = String.from_utf8(nm) {
+        if let Some(vs) = String.from_utf8(vl) {
+          let _ = trailers.append_string(ns, vs)
+        }
+      }
+    }
+    pos = nl + 2
+    guard += 1
+  }
+  None
+}
+
+/// Decode an RFC 9112 chunked transfer-coded body (plus optional trailers) from `raw`.
+pub fn h1_decode_chunked(raw: Slice<u8>, max_body: usize) -> ChunkedStep ! Alloc {
+  var body: Vec<u8> = Vec.new()
+  var pos: usize = 0
+  var guard: usize = 0
+  while guard < 4096
+      invariant hp: pos <= raw.len
+      decreases 4096 - guard {
+    let nl = find_crlf(raw, pos)
+    if nl < pos or nl >= raw.len or raw.len - nl < 2 {
+      return ChunkedStep.NeedMore
+    }
+    let Some(sz) = h1_parse_chunk_size(raw[pos..nl], max_body) else {
+      return ChunkedStep.Malformed
+    }
+    let data_start = nl + 2
+    if sz == 0 {
+      if let Some((trailers, end_pos)) = h1_parse_chunk_trailers(raw, data_start) {
+        return ChunkedStep.Complete({ body, trailers, consumed: end_pos })
+      }
+      return ChunkedStep.NeedMore
+    }
+    if body.len > max_body or sz > max_body - body.len {
+      return ChunkedStep.Malformed
+    }
+    if raw.len - data_start < 2 or raw.len - data_start - 2 < sz {
+      return ChunkedStep.NeedMore
+    }
+    if raw[data_start + sz] != 13 or raw[data_start + sz + 1] != 10 {
+      return ChunkedStep.Malformed
+    }
+    body.extend_from_slice(raw[data_start..data_start + sz])
+    pos = data_start + sz + 2
+    guard += 1
+  }
+  ChunkedStep.Malformed
+}
+
+/// Parsed HTTP/1.1 framing metadata extracted from request headers.
+struct H1HeaderMeta {
+  content_len: usize
+  is_chunked: bool
+  conn_close: bool
+  bad: bool
+}
+
+/// Parse a strict ASCII unsigned decimal `Content-Length` capped at `max_body`.
+/// Rejects empty values, signs, whitespace, and any non-digit character (RFC 9112 §6.3).
+fn h1_parse_strict_cl(bs: Slice<u8>, max_body: usize) -> usize? {
+  if bs.is_empty or bs.len > 18 {
+    return None
+  }
+  var acc: usize = 0
+  for i in 0..bs.len {
+    let b = bs[i]
+    if b < 48 or b > 57 {
+      return None
+    }
+    let d: usize = (b - 48) as usize
+    if acc > max_body / 10 {
+      return None
+    }
+    let scaled = acc * 10
+    if d > max_body - scaled {
+      return None
+    }
+    acc = scaled + d
+  }
+  Some(acc)
+}
+
+/// Validate a `Transfer-Encoding` header value per RFC 9112 §6.3.3.
+/// Accepts single `"chunked"` or composite lists whose final coding is `"chunked"` (e.g.
+/// `"gzip, chunked"`).
+/// Rejects empty tokens, invalid coding names, and any list whose final coding is not `"chunked"`.
+fn h1_te_final_is_chunked(val: Slice<u8>) -> bool {
+  if val.is_empty {
+    return false
+  }
+  var pos: usize = 0
+  var last_chunked = false
+  var count: usize = 0
+  while pos < val.len
+      invariant hp: pos <= val.len
+      decreases val.len - pos {
+    var comma = pos
+    while comma < val.len and val[comma] != b','
+        invariant hc: pos <= comma and comma <= val.len
+        decreases val.len - comma {
+      comma += 1
+    }
+    let tok = val[pos..comma].trim_ascii()
+    if tok.len == 0 or not header_name_valid(tok) {
+      return false
+    }
+    last_chunked = tok.eq_ignore_ascii_case("chunked".as_bytes)
+    count += 1
+    if comma < val.len {
+      pos = comma + 1
+      if pos == val.len {
+        return false
+      }
+    } else {
+      pos = val.len
+    }
+  }
+  count > 0 and last_chunked
+}
+
+/// Parse `Content-Length`, `Transfer-Encoding`, and `Connection` headers for HTTP/1.1 framing.
+/// Enforces RFC 9112 §6.3.3 smuggling defenses: rejects `TE + CL`, conflicting/malformed `CL`,
+/// and any `Transfer-Encoding` whose final coding is not `chunked`.
+fn h1_extract_meta(hs: HeaderSlice, is_h10: bool, max_body: usize) -> H1HeaderMeta {
+  var cl: usize = 0
+  var has_cl = false
+  var has_te = false
+  var is_chunked = false
+  var conn_close = is_h10
+  var bad = false
+  let n = hs.len()
+  for i in 0..n {
+    if let Some(nm) = hs.name_at(i) {
+      if let Some(vl) = hs.value_at(i) {
+        let nb = nm.as_bytes()
+        let vb = vl.as_bytes()
+        if nb.eq_ignore_ascii_case("content-length".as_bytes) {
+          if let Some(v) = h1_parse_strict_cl(vb, max_body) {
+            if has_cl and cl != v {
+              bad = true
+            } else {
+              cl = v
+              has_cl = true
+            }
+          } else {
+            bad = true
+          }
+        } else if nb.eq_ignore_ascii_case("transfer-encoding".as_bytes) {
+          has_te = true
+          if h1_te_final_is_chunked(vb) {
+            is_chunked = true
+          } else {
+            is_chunked = false
+            bad = true
+          }
+        } else if nb.eq_ignore_ascii_case("connection".as_bytes) {
+          if vb.eq_ignore_ascii_case("close".as_bytes) {
+            conn_close = true
+          } else if vb.eq_ignore_ascii_case("keep-alive".as_bytes) {
+            conn_close = false
+          }
+        }
+      }
+    }
+  }
+  if has_cl and has_te {
+    bad = true
+  }
+  { content_len: cl, is_chunked, conn_close, bad }
+}
+
+/// HTTP/1.1 SSE and RFC 6455 WebSocket unified response helpers.
+pub struct H1 {
+}
+
+impl H1 {
+  /// Build a `200 OK` Server-Sent Events (`text/event-stream`) unified `Response`.
+  pub fn sse_response(own events_body: Vec<u8>) -> Response ! Alloc {
+    Response.bytes(Status.OK, "text/event-stream", events_body)
+      .with_header("Cache-Control", "no-cache")
+      .with_header("X-Accel-Buffering", "no")
+  }
+
+  /// True iff `req` is a valid RFC 6455 WebSocket upgrade request (`Upgrade: websocket` +
+  /// `Sec-WebSocket-Key`).
+  pub fn is_ws_upgrade(req: Request) -> bool {
+    let Some(upg) = req.header("upgrade") else {
+      return false
+    }
+    if not upg.as_bytes().eq_ignore_ascii_case("websocket".as_bytes) {
+      return false
+    }
+    req.header("sec-websocket-key") is Some(_)
+  }
+
+  /// Build an RFC 6455 `101 Switching Protocols` WebSocket handshake response using
+  /// `Ws.compute_accept_key`.
+  pub fn ws_upgrade_response(req: Request) -> Response? ! Alloc {
+    if not H1.is_ws_upgrade(req) {
+      return None
+    }
+    let Some(key_u) = req.header("sec-websocket-key") else {
+      return None
+    }
+    let accept_arr = Ws.compute_accept_key(key_u.as_bytes())
+    let accept_s = String.from_bytes(accept_arr)
+    Some(
+      Response.empty(Status.SWITCHING_PROTOCOLS)
+        .with_header("Upgrade", "websocket")
+        .with_header_string("Sec-WebSocket-Accept".to_string(), accept_s),
+    )
+  }
+}
+
+/// Unified sans-I/O HTTP/1.1 keep-alive pipelining connection state machine.
+pub struct H1Conn {
+  rx: Vec<u8>
+  tx: Vec<u8>
+  tx_allocated: bool = false
+  alt_svc: String
+  closed: bool
+  reqs_served: u64
+  max_header_bytes: usize = 16384
+  max_body_bytes: usize = 4194304
+}
+
+impl H1Conn {
+  /// Construct a fresh keep-alive HTTP/1.1 connection state machine.
+  pub fn new() -> H1Conn ! Alloc {
+    {
+      rx: Vec.with_capacity(4096),
+      tx: Vec.with_capacity(4096),
+      tx_allocated: true,
+      alt_svc: String.new(),
+      closed: false,
+      reqs_served: 0,
+      ..
+    }
+  }
+
+  /// Configure automatic `Alt-Svc: h3=":<quic_port>"; ma=86400` header emission on responses.
+  pub fn with_alt_svc(own self, quic_port: u16) -> H1Conn ! Alloc {
+    let av = if quic_port > 0 {
+      String.from_bytes(format(f"h3=\":{quic_port}\"; ma=86400"))
+    } else {
+      String.new()
+    }
+    {
+      rx: self.rx,
+      tx: self.tx,
+      tx_allocated: self.tx_allocated,
+      alt_svc: av,
+      closed: self.closed,
+      reqs_served: self.reqs_served,
+      max_header_bytes: self.max_header_bytes,
+      max_body_bytes: self.max_body_bytes,
+    }
+  }
+
+  /// True while the connection remains open for further pipelined keep-alive requests.
+  pub fn is_open(self) -> bool = not self.closed
+
+  /// Append raw inbound wire bytes into `self.rx`.
+  pub fn feed(mut self, incoming: Slice<u8>) ! Alloc {
+    if not incoming.is_empty { self.rx.extend_from_slice(incoming) }
+  }
+
+  /// Drain all pending outbound HTTP/1.1 wire bytes from `self.tx`.
+  pub fn take_tx(mut self) -> Vec<u8> {
+    let out = self.tx
+    self.tx = Vec.new()
+    self.tx_allocated = false
+    out
+  }
+
+  /// Append a serialized HTTP/1.1 response (with optional `Alt-Svc`) directly onto `self.tx`
+  /// without intermediate `Vec<u8>` or `String` allocations.
+  fn emit_response(mut self, own resp0: Response, force_close: bool) ! Alloc
+    ensures rx_same: self.rx.len == old(self).rx.len
+  {
+    let r2 = if force_close { resp0.with_keep_alive(false) } else { resp0 }
+    if not r2.keep_alive {
+      self.closed = true
+    }
+    let tx0 = if self.tx_allocated {
+      let prev = self.tx
+      self.tx = Vec.new()
+      prev
+    } else {
+      Vec.with_capacity(160 + r2.body.as_bytes().len)
+    }
+    self.tx_allocated = true
+    if not self.alt_svc.is_empty() {
+      self.tx = r2.append_h1_to_with_extra("Alt-Svc".as_bytes, self.alt_svc.as_bytes(), tx0)
+    } else {
+      self.tx = r2.append_h1_to(tx0)
+    }
+  }
+
+  /// Dispatch the parsed request head and body starting at `src[body_start..]` to `handler`.
+  fn dispatch_body(
+    mut self,
+    src: Slice<u8>,
+    body_start: usize,
+    method: Method,
+    target_b: Slice<u8>,
+    hs: HeaderSlice,
+    meta: H1HeaderMeta,
+    handler: Request -> Response ! {Alloc | e},
+  ) -> usize? ! {Alloc | e}
+    requires body_start <= src.len
+    ensures rx_same: self.rx.len == old(self).rx.len
+  {
+    let (pe0, qs0) = split_target(target_b)
+    let path_end = if pe0 <= target_b.len { pe0 } else { target_b.len }
+    let query_start = if qs0 <= target_b.len { qs0 } else { target_b.len }
+    let path_b = target_b[0..path_end]
+    let query_b = target_b[query_start..target_b.len]
+    let auth_u = hs.get("host") ?: utf8_of_str("")
+    if meta.is_chunked {
+      match h1_decode_chunked(src[body_start..src.len], self.max_body_bytes) {
+        ChunkedStep.NeedMore => None
+        ChunkedStep.Malformed => {
+          self.emit_response(Response.bad_request("malformed chunked body"), true)
+          Some(src.len)
+        }
+        ChunkedStep.Complete(dec) => {
+          let nxt = if dec.consumed <= src.len - body_start {
+            body_start + dec.consumed
+          } else {
+            src.len
+          }
+          let req = Request.from_parts(
+            Version.H11,
+            method,
+            utf8_of_str("http"),
+            auth_u,
+            utf8_or_empty(path_b),
+            utf8_or_empty(query_b),
+            hs,
+            RouteParams.empty(path_b),
+            dec.body,
+          ).with_trailers(dec.trailers)
+          let resp0 = handler(req)
+          let resp = if method == Method.Head { resp0.with_head_only(true) } else { resp0 }
+          self.emit_response(resp, meta.conn_close)
+          Some(nxt)
+        }
+      }
+    } else {
+      if src.len - body_start < meta.content_len {
+        return None
+      }
+      let req_end = body_start + meta.content_len
+      let req = Request.from_parts(
+        Version.H11,
+        method,
+        utf8_of_str("http"),
+        auth_u,
+        utf8_or_empty(path_b),
+        utf8_or_empty(query_b),
+        hs,
+        RouteParams.empty(path_b),
+        src[body_start..req_end],
+      )
+      let resp0 = handler(req)
+      let resp = if method == Method.Head { resp0.with_head_only(true) } else { resp0 }
+      self.emit_response(resp, meta.conn_close)
+      Some(req_end)
+    }
+  }
+
+  /// Try to parse and dispatch one request starting at `src[consumed..]`.
+  /// Returns `Some(next_consumed)` if a request was processed, or `None` if more bytes are needed.
+  fn step_slice(
+    mut self,
+    src: Slice<u8>,
+    consumed: usize,
+    handler: Request -> Response ! {Alloc | e},
+  ) -> usize? ! {Alloc | e}
+    requires consumed <= src.len
+    ensures rx_same: self.rx.len == old(self).rx.len
+  {
+    let avail = src.len - consumed
+    if avail == 0 {
+      return None
+    }
+    let rx_slice = src[consumed..src.len]
+    let hend = find_header_end(rx_slice, 0)
+    if hend >= avail {
+      if avail > self.max_header_bytes {
+        self.emit_response(
+          Response.with_status_text(Status.PAYLOAD_TOO_LARGE, "header too large"),
+          true,
+        )
+        return Some(src.len)
+      }
+      return None
+    }
+    let head = rx_slice[0..hend]
+    let rl_end = find_crlf(head, 0)
+    let sp1 = if rl_end > 0 and rl_end <= head.len {
+      find_byte_fast(head[0..rl_end], 0, 32)
+    } else {
+      0
+    }
+    let sp2 = if sp1 < rl_end and rl_end <= head.len and sp1 + 1 < rl_end {
+      find_byte_fast(head[0..rl_end], sp1 + 1, 32)
+    } else {
+      rl_end
+    }
+    if rl_end == 0 or
+      rl_end > head.len or sp1 == 0 or sp1 >= rl_end or sp2 <= sp1 + 1 or sp2 >= rl_end {
+      self.emit_response(Response.bad_request("malformed request line"), true)
+      return Some(src.len)
+    }
+    let method_b = head[0..sp1]
+    let target_b = head[sp1 + 1..sp2]
+    let ver_b = head[sp2 + 1..rl_end]
+    let is_h10 = ver_b.eq("HTTP/1.0".as_bytes)
+    let is_h11 = ver_b.eq("HTTP/1.1".as_bytes)
+    if not is_h10 and not is_h11 {
+      self.emit_response(Response.bad_request("unsupported HTTP version"), true)
+      return Some(src.len)
+    }
+    let Some(method) = Method.from_bytes(method_b) else {
+      self.emit_response(
+        Response.with_status_text(Status.NOT_IMPLEMENTED, "unsupported method"),
+        true,
+      )
+      return Some(src.len)
+    }
+    let hdr_start = if rl_end <= head.len and head.len - rl_end >= 2 {
+      rl_end + 2
+    } else {
+      head.len
+    }
+    let hs = HeaderSlice.parse_h1(head[hdr_start..head.len])
+    let meta = h1_extract_meta(hs, is_h10, self.max_body_bytes)
+    if meta.bad {
+      self.emit_response(Response.bad_request("invalid framing headers"), true)
+      return Some(src.len)
+    }
+    if avail - hend < 4 {
+      return None
+    }
+    self.dispatch_body(src, consumed + hend + 4, method, target_b, hs, meta, handler)
+  }
+
+  /// Feed `incoming` bytes and process all complete pipelined HTTP/1.1 requests through `handler`.
+  /// When `self.rx` is empty, parses directly from `incoming` with zero intermediate RX copy.
+  pub fn pump(
+    mut self,
+    incoming: Slice<u8>,
+    handler: Request -> Response ! {Alloc | e},
+  ) -> u64 ! {Alloc | e} {
+    if self.rx.is_empty {
+      var consumed: usize = 0
+      var answered: u64 = 0
+      for _ in 0..64
+          invariant hc: consumed <= incoming.len
+          invariant ha: answered <= 64 {
+        if consumed >= incoming.len or self.closed {
+          break
+        }
+        let Some(nxt) = self.step_slice(incoming, consumed, handler) else {
+          break
+        }
+        if nxt <= consumed or nxt > incoming.len {
+          break
+        }
+        consumed = nxt
+        if answered < 64 {
+          answered += 1
+        }
+      }
+      if consumed < incoming.len and not self.closed {
+        self.rx.extend_from_slice(incoming[consumed..incoming.len])
+      }
+      self.reqs_served = self.reqs_served +% answered
+      return answered
+    }
+    self.feed(incoming)
+    var consumed: usize = 0
+    var answered: u64 = 0
+    for _ in 0..64
+        invariant hc: consumed <= self.rx.len
+        invariant ha: answered <= 64 {
+      if consumed >= self.rx.len or self.closed {
+        break
+      }
+      let rx_len = self.rx.len
+      let Some(nxt) = self.step_slice(self.rx[0..rx_len], consumed, handler) else {
+        break
+      }
+      if nxt <= consumed or nxt > self.rx.len {
+        break
+      }
+      consumed = nxt
+      if answered < 64 {
+        answered += 1
+      }
+    }
+    if consumed > 0 {
+      let rem = self.rx.len - consumed
+      if rem > 0 {
+        var next_rx: Vec<u8> = Vec.with_capacity(rem)
+        next_rx.extend_from_slice(self.rx[consumed..self.rx.len])
+        self.rx = next_rx
+      } else {
+        self.rx = Vec.new()
+      }
+    }
+    self.reqs_served = self.reqs_served +% answered
+    answered
+  }
+}
+
+test "H1Conn keep-alive pipelining, chunked request + response trailers, and WS/SSE helpers" {
+  var conn = H1Conn.new().with_alt_svc(443)
+  let pipelined = "GET /ping HTTP/1.1\r\nHost: local\r\n\r\nPOST /echo?k=v HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n6\r\n World\r\n0\r\nX-Req-Trailer: done\r\n\r\n".as_bytes
+  let served = conn.pump(
+    pipelined,
+    req => {
+      if req.path.as_bytes().eq("/ping".as_bytes) {
+        Response.text("pong")
+      } else if req.path.as_bytes().eq("/echo".as_bytes) {
+        Response.bytes(Status.OK, "text/plain", Vec.from_slice(req.body)).with_trailer(
+          "X-Digest",
+          "ok",
+        )
+      } else {
+        Response.not_found("missing")
+      }
+    },
+  )
+  assert_eq(served, 2u64)
+  assert_eq(conn.is_open(), true)
+  let tx = conn.take_tx()
+  assert_eq(Slice.contains_bytes(tx, "HTTP/1.1 200 OK\r\n".as_bytes), true)
+  assert_eq(Slice.contains_bytes(tx, "Connection: keep-alive\r\n".as_bytes), true)
+  assert_eq(Slice.contains_bytes(tx, "Alt-Svc: h3=\":443\"; ma=86400\r\n".as_bytes), true)
+  assert_eq(Slice.contains_bytes(tx, "Transfer-Encoding: chunked\r\n".as_bytes), true)
+  assert_eq(
+    Slice.contains_bytes(tx, "b\r\nHello World\r\n0\r\nX-Digest: ok\r\n\r\n".as_bytes),
+    true,
+  )
+  let ws_req = Request.new(
+    Version.H11,
+    Method.Get,
+    "/chat",
+    "",
+    "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n".as_bytes,
+    "".as_bytes,
+  )
+  assert_eq(H1.is_ws_upgrade(ws_req), true)
+  if let Some(ws_resp) = H1.ws_upgrade_response(ws_req) {
+    assert_eq(ws_resp.status, Status.SWITCHING_PROTOCOLS)
+    if let Some(acc) = ws_resp.header("sec-websocket-accept") {
+      assert_eq(acc.as_bytes().eq("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=".as_bytes), true)
+    } else {
+      assert false
+    }
+  } else {
+    assert false
+  }
+  let sse = H1.sse_response(b"data: hi\n\n".to_vec())
+  assert_eq(sse.status, Status.OK)
+  assert_eq(sse.header("content-type") is Some(_), true)
+}
+
+test "H1Conn RFC 9112 request smuggling defenses (TE+CL, malformed/conflicting CL, composite TE)" {
+  let ok_handler =
+    (req: Request) => Response.bytes(Status.OK, "text/plain", Vec.from_slice(req.body))
+  var c1 = H1Conn.new()
+  let te_cl = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n".as_bytes
+  assert_eq(c1.pump(te_cl, ok_handler), 1u64)
+  assert_eq(Slice.contains_bytes(c1.take_tx(), "HTTP/1.1 400 Bad Request".as_bytes), true)
+  assert_eq(c1.is_open(), false)
+  var c2 = H1Conn.new()
+  let dup_cl =
+    "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\n1234".as_bytes
+  assert_eq(c2.pump(dup_cl, ok_handler), 1u64)
+  assert_eq(Slice.contains_bytes(c2.take_tx(), "HTTP/1.1 400 Bad Request".as_bytes), true)
+  var c3 = H1Conn.new()
+  let bad_cl = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n".as_bytes
+  assert_eq(c3.pump(bad_cl, ok_handler), 1u64)
+  assert_eq(Slice.contains_bytes(c3.take_tx(), "HTTP/1.1 400 Bad Request".as_bytes), true)
+  var c3b = H1Conn.new()
+  let bad_cl2 = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5abc\r\n\r\n".as_bytes
+  assert_eq(c3b.pump(bad_cl2, ok_handler), 1u64)
+  assert_eq(Slice.contains_bytes(c3b.take_tx(), "HTTP/1.1 400 Bad Request".as_bytes), true)
+  var c4 = H1Conn.new()
+  let comp_te = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n".as_bytes
+  assert_eq(c4.pump(comp_te, ok_handler), 1u64)
+  let t4 = c4.take_tx()
+  assert_eq(Slice.contains_bytes(t4, "HTTP/1.1 200 OK".as_bytes), true)
+  assert_eq(Slice.contains_bytes(t4, "\r\n\r\nhi".as_bytes), true)
+  var c5 = H1Conn.new()
+  let bad_te1 =
+    "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n".as_bytes
+  assert_eq(c5.pump(bad_te1, ok_handler), 1u64)
+  assert_eq(Slice.contains_bytes(c5.take_tx(), "HTTP/1.1 400 Bad Request".as_bytes), true)
+  var c6 = H1Conn.new()
+  let bad_te2 = "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: bogus\r\n\r\n".as_bytes
+  assert_eq(c6.pump(bad_te2, ok_handler), 1u64)
+  assert_eq(Slice.contains_bytes(c6.take_tx(), "HTTP/1.1 400 Bad Request".as_bytes), true)
+}
+
+test "H1Conn preserves chunked request trailers on Request.trailers" {
+  var conn = H1Conn.new()
+  let raw = "POST /upload HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\nX-Checksum: sha256=abc\r\nX-Req-Trailer: done\r\n\r\n".as_bytes
+  let served = conn.pump(
+    raw,
+    req => {
+      let has_tr = req.has_trailers()
+      let ck = req.trailers.get_string("x-checksum") ?: String.new()
+      let rt = req.trailer_string("x-req-trailer") ?: String.new()
+      let ok = has_tr and
+        req.body.eq("data".as_bytes) and ck.eq_str("sha256=abc") and rt.eq_str("done")
+      if ok { Response.text("trailers-ok") } else { Response.bad_request("missing trailers") }
+    },
+  )
+  assert_eq(served, 1u64)
+  let tx = conn.take_tx()
+  assert_eq(Slice.contains_bytes(tx, "HTTP/1.1 200 OK\r\n".as_bytes), true)
+  assert_eq(Slice.contains_bytes(tx, "\r\n\r\ntrailers-ok".as_bytes), true)
+}

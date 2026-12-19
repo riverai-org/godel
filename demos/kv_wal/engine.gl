@@ -1,0 +1,989 @@
+//! Crash-safe `io_uring` B+Tree and WAL key-value storage engine (`KvEngine`)
+//! with atomic multi-key `TxBatch` commits, 4 KiB slotted checkpoints, and
+//! ping-pong superblock crash recovery.
+module demos.kv_wal.engine
+import std.hash_fast
+import std.lawful
+import std.slice
+import std.text
+import std.uring.{
+  InFlightSqe.bid_of,
+  InFlightSqe.is_cancelled,
+  InFlightSqe.sqe_id_of,
+  LeaseBuf.len_of,
+  LeaseBuf.read_into,
+  LeaseBuf.write_from,
+  RingPool,
+  RingPool.acquire,
+  RingPool.available,
+  RingPool.cqe_for,
+  RingPool.harvest_cqe,
+  RingPool.in_flight,
+  RingPool.leased,
+  RingPool.mark_cancel,
+  RingPool.new,
+  RingPool.release,
+  RingPool.submit_recv,
+  RingPool.submit_send,
+  Uring.arena_bytes,
+  Uring.buf_size,
+  Uring.dma_offset,
+}
+import std.vec
+import std.wire.{IoUringCqe, IoUringCqe.write_at}
+import demos.kv_wal.format.{
+  NO_NEXT_PAGE,
+  OP_COMMIT,
+  OP_DEL,
+  OP_PUT,
+  PAGE_SIZE,
+  PageHeader.read_at,
+  SUPER_MAGIC,
+  SUPER_SIZE,
+  SUPER_VERSION,
+  SuperBlock,
+  WAL_HDR_SIZE,
+  WalDecode,
+  kv_bytes_cmp,
+  page_append_sorted,
+  page_binary_search,
+  page_can_fit,
+  page_entry_bounds,
+  page_init,
+  page_seal,
+  page_verify,
+  superblock_decode_verify,
+  superblock_encode,
+  wal_decode_at,
+  wal_encode_record,
+}
+
+const LEAF_MAX: usize = 64
+
+// 1. Verified Linear-Type `io_uring` DMA Block Device (`UringBlockDev`)
+/// Simulated NVMe/disk block device whose every WAL write, 4 KiB page write,
+/// and 4 KiB page read flows through `std.uring.RingPool` linear DMA tokens.
+pub struct UringBlockDev {
+  ring: Vec<RingPool>
+  arena: Vec<u8>
+  wal_disk: Vec<u8>
+  pages_disk: Vec<u8>
+  super_a: Vec<u8>
+  super_b: Vec<u8>
+  cqe_wire: Vec<u8>
+  sqe_writes: u64
+  sqe_reads: u64
+  sqe_fsyncs: u64
+  bytes_written: u64
+  bytes_read: u64
+}
+
+/// Fast 256 KiB heap-allocated DMA arena (64 x 4 KiB chunks via `extend_from_slice`).
+fn alloc_dma_arena() -> Vec<u8> ! Alloc {
+  var arena: Vec<u8> = Vec.with_capacity(Uring.arena_bytes)
+  let z4k: [u8; 4096] = [0; 4096]
+  for _i in 0..64 { arena.extend_from_slice(z4k) }
+  arena
+}
+
+/// Fast 4 KiB zeroed page buffer allocated on the heap.
+pub fn alloc_page_buf() -> Vec<u8> ! Alloc {
+  var p: Vec<u8> = Vec.with_capacity(PAGE_SIZE)
+  let z4k: [u8; 4096] = [0; 4096]
+  p.extend_from_slice(z4k)
+  p
+}
+
+impl UringBlockDev {
+  /// Create a fresh `UringBlockDev` with 64 x 4 KiB DMA slots (`256 KiB` arena).
+  pub fn new() -> UringBlockDev ! Alloc {
+    var rbox: Vec<RingPool> = Vec.with_capacity(1)
+    rbox.push(RingPool.new(1, 64))
+    {
+      ring: rbox,
+      arena: alloc_dma_arena(),
+      wal_disk: Vec.new(),
+      pages_disk: Vec.new(),
+      super_a: Vec.filled(SUPER_SIZE, 0),
+      super_b: Vec.filled(SUPER_SIZE, 0),
+      cqe_wire: Vec.filled(16, 0),
+      sqe_writes: 0,
+      sqe_reads: 0,
+      sqe_fsyncs: 0,
+      bytes_written: 0,
+      bytes_read: 0,
+    }
+  }
+
+  /// Record a Linux `struct io_uring_cqe` wire completion (`std.wire.IoUringCqe`).
+  fn record_cqe_wire(mut self, sqe_id: u64, res: u32, flags: u32) {
+    let wire_cqe: IoUringCqe = { user_data: sqe_id, res, flags }
+    if self.cqe_wire.len >= 16 {
+      IoUringCqe.write_at(&self.cqe_wire[..], 0, wire_cqe)
+    }
+  }
+
+  /// Append bytes to the WAL through linear `LeaseBuf` -> `InFlightSqe` (`IORING_OP_WRITE`)
+  /// -> `Cqe` harvest -> `RingPool.release` DMA cycles (4 KiB per DMA slot).
+  fn append_wal(mut dev: UringBlockDev, data: Slice<u8>) ! Alloc {
+    var off: usize = 0
+    while off < data.len
+        decreases data.len - off {
+      let rem = data.len - off
+      let chunk_len = if rem <= Uring.buf_size { rem } else { Uring.buf_size }
+      let chunk = data[off..off + chunk_len]
+      let b0 = RingPool.acquire(&dev.ring[0])
+      let b1 = LeaseBuf.write_from(b0, &dev.arena[..], chunk)
+      let sqe = RingPool.submit_send(&dev.ring[0], b1)
+      let dma_off = Uring.dma_offset(InFlightSqe.bid_of(sqe))
+      let sid = InFlightSqe.sqe_id_of(sqe)
+      dev.wal_disk.extend_from_slice(dev.arena[dma_off..dma_off + chunk_len])
+      UringBlockDev.record_cqe_wire(&dev, sid, chunk_len as% u32, 0)
+      let cqe = RingPool.cqe_for(sqe, chunk_len as% i32, false)
+      let b2 = RingPool.harvest_cqe(&dev.ring[0], sqe, cqe)
+      RingPool.release(&dev.ring[0], b2)
+      dev.sqe_writes = dev.sqe_writes + 1
+      dev.bytes_written = dev.bytes_written + (chunk_len as u64)
+      off = off + chunk_len
+    }
+  }
+
+  /// Execute an `IORING_OP_FSYNC` durability barrier on the block device.
+  fn fsync_barrier(mut self) {
+    self.sqe_fsyncs = self.sqe_fsyncs + 1
+  }
+
+  /// Write one sealed 4 KiB slotted page into `pages_disk` through a linear DMA slot.
+  fn append_page(mut self, page: Slice<u8>) -> bool ! Alloc {
+    if page.len != PAGE_SIZE {
+      return false
+    }
+    let b0 = RingPool.acquire(&self.ring[0])
+    let b1 = LeaseBuf.write_from(b0, &self.arena[..], page)
+    let sqe = RingPool.submit_send(&self.ring[0], b1)
+    let dma_off = Uring.dma_offset(InFlightSqe.bid_of(sqe))
+    let sid = InFlightSqe.sqe_id_of(sqe)
+    self.pages_disk.extend_from_slice(self.arena[dma_off..dma_off + PAGE_SIZE])
+    UringBlockDev.record_cqe_wire(&self, sid, PAGE_SIZE as% u32, 0)
+    let cqe = RingPool.cqe_for(sqe, PAGE_SIZE as% i32, false)
+    let b2 = RingPool.harvest_cqe(&self.ring[0], sqe, cqe)
+    RingPool.release(&self.ring[0], b2)
+    self.sqe_writes = self.sqe_writes + 1
+    self.bytes_written = self.bytes_written + (PAGE_SIZE as u64)
+    true
+  }
+
+  /// Read one 4 KiB page (`page_id`) from `pages_disk` through a linear `LeaseBuf` DMA read.
+  fn read_page(mut self, page_id: usize, mut out: Slice<u8>) -> bool {
+    if out.len != PAGE_SIZE {
+      return false
+    }
+    let byte_off = page_id * PAGE_SIZE
+    if byte_off + PAGE_SIZE > self.pages_disk.len {
+      return false
+    }
+    let b0 = RingPool.acquire(&self.ring[0])
+    let sqe = RingPool.submit_recv(&self.ring[0], b0)
+    let dma_off = Uring.dma_offset(InFlightSqe.bid_of(sqe))
+    let sid = InFlightSqe.sqe_id_of(sqe)
+    self.arena[dma_off..dma_off + PAGE_SIZE].copy_from(
+      self.pages_disk[byte_off..byte_off + PAGE_SIZE],
+    )
+    UringBlockDev.record_cqe_wire(&self, sid, PAGE_SIZE as% u32, 0)
+    let cqe = RingPool.cqe_for(sqe, PAGE_SIZE as% i32, false)
+    let b1 = RingPool.harvest_cqe(&self.ring[0], sqe, cqe)
+    let got = LeaseBuf.read_into(b1, self.arena, &out)
+    RingPool.release(&self.ring[0], b1)
+    self.sqe_reads = self.sqe_reads + 1
+    self.bytes_read = self.bytes_read + (got as u64)
+    got == PAGE_SIZE
+  }
+
+  /// Exercise linear `IORING_OP_ASYNC_CANCEL`: proves cancelled SQE cannot release its
+  /// DMA slot before harvesting the `-ECANCELED` CQE, conserving all 64 ring slots.
+  pub fn probe_cancel_safety(mut self) -> bool {
+    let avail_before = RingPool.available(self.ring[0])
+    let b0 = RingPool.acquire(&self.ring[0])
+    let sqe0 = RingPool.submit_recv(&self.ring[0], b0)
+    let sqe1 = RingPool.mark_cancel(&self.ring[0], sqe0)
+    let cancelled_flag = InFlightSqe.is_cancelled(sqe1)
+    let cqe = RingPool.cqe_for(sqe1, -125, true)
+    let b1 = RingPool.harvest_cqe(&self.ring[0], sqe1, cqe)
+    let len_zero = LeaseBuf.len_of(b1) == 0
+    RingPool.release(&self.ring[0], b1)
+    cancelled_flag and
+      len_zero and
+        RingPool.available(self.ring[0]) == avail_before and
+          RingPool.leased(self.ring[0]) == 0 and RingPool.in_flight(self.ring[0]) == 0
+  }
+}
+
+// 2. Flat Iterative 2-Level B+Tree In-Memory Ordered Index (`BTreeIndex`)
+/// Compact POD pointer into the flat key/value byte arenas.
+struct KvSlot {
+  key_off: u32
+  key_len: u16
+  val_off: u32
+  val_len: u16
+} deriving(Eq)
+
+impl KvSlot {
+  fn zero() -> KvSlot = { key_off: 0, key_len: 0, val_off: 0, val_len: 0 }
+}
+
+/// Flat iterative 2-level B+Tree ordered by `LawfulOrd` lexicographic byte-slice order.
+/// Leaf `lid` owns `entries[lid * 64 .. lid * 64 + leaf_cnt[lid])`.
+/// `leaf_order` lists active leaf IDs in ascending key order.
+struct BTreeIndex {
+  key_arena: Vec<u8>
+  val_arena: Vec<u8>
+  entries: Vec<KvSlot>
+  leaf_cnt: Vec<usize>
+  leaf_order: Vec<usize>
+  count: usize
+}
+
+impl BTreeIndex {
+  /// Allocate one fresh empty 64-slot leaf in the flat `entries` slab.
+  fn alloc_leaf(mut self) -> usize ! Alloc {
+    let lid = self.leaf_cnt.len
+    for _i in 0..LEAF_MAX { self.entries.push(KvSlot.zero()) }
+    self.leaf_cnt.push(0)
+    lid
+  }
+
+  /// Create an empty B+Tree index with one empty root leaf.
+  fn new() -> BTreeIndex ! Alloc {
+    var idx: BTreeIndex = {
+      key_arena: Vec.new(),
+      val_arena: Vec.new(),
+      entries: Vec.with_capacity(LEAF_MAX),
+      leaf_cnt: Vec.with_capacity(4),
+      leaf_order: Vec.with_capacity(4),
+      count: 0,
+    }
+    let root = BTreeIndex.alloc_leaf(&idx)
+    idx.leaf_order.push(root)
+    idx
+  }
+
+  /// Reset the B+Tree to an empty root leaf while retaining allocated slab capacity.
+  fn clear(mut self) ! Alloc {
+    self.key_arena.clear()
+    self.val_arena.clear()
+    self.entries.clear()
+    self.leaf_cnt.clear()
+    self.leaf_order.clear()
+    self.count = 0
+    let root = BTreeIndex.alloc_leaf(&self)
+    self.leaf_order.push(root)
+  }
+
+  /// Binary search `leaf_order` for the leaf position `ord_pos` that should contain `key`.
+  fn find_leaf_pos(idx: BTreeIndex, key: Slice<u8>) -> usize {
+    let n = idx.leaf_order.len
+    if n <= 1 {
+      return 0
+    }
+    var lo: usize = 1
+    var hi: usize = n
+    while lo < hi
+        decreases hi - lo {
+      let mid = lo + (hi - lo) / 2
+      let lid = idx.leaf_order[mid]
+      let cnt = idx.leaf_cnt[lid]
+      if cnt == 0 {
+        hi = mid
+      } else {
+        let first_k = kv_slot_key(idx.key_arena, idx.entries[lid * LEAF_MAX])
+        if kv_bytes_cmp(first_k, key) <= 0 {
+          lo = mid + 1
+        } else {
+          hi = mid
+        }
+      }
+    }
+    lo - 1
+  }
+
+  /// Binary search within one leaf's sorted entries, returning `(pos, found)`.
+  fn locate_in_leaf(idx: BTreeIndex, lid: usize, key: Slice<u8>) -> (usize, bool) {
+    let base = lid * LEAF_MAX
+    let cnt = idx.leaf_cnt[lid]
+    var lo: usize = 0
+    var hi: usize = cnt
+    while lo < hi
+        decreases hi - lo {
+      let mid = lo + (hi - lo) / 2
+      let mk = kv_slot_key(idx.key_arena, idx.entries[base + mid])
+      let c = kv_bytes_cmp(mk, key)
+      if c == 0 {
+        return (mid, true)
+      } else if c < 0 {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    (lo, false)
+  }
+
+  /// Look up `key` in the B+Tree in `O(log n)` time, copying its value bytes into `out`.
+  /// Returns `true` if found (replacing `out` with the value), or `false` if absent.
+  fn get_into(self, key: Slice<u8>, mut out: Vec<u8>) -> bool ! Alloc {
+    out.clear()
+    if self.count == 0 {
+      return false
+    }
+    let ord_pos = BTreeIndex.find_leaf_pos(self, key)
+    let lid = self.leaf_order[ord_pos]
+    let (pos, found) = BTreeIndex.locate_in_leaf(self, lid, key)
+    if not found {
+      return false
+    }
+    let s = self.entries[lid * LEAF_MAX + pos]
+    let vs = kv_slot_val(self.val_arena, s)
+    if not vs.is_empty { out.extend_from_slice(vs) }
+    true
+  }
+
+  /// Split leaf at `ord_pos` when it reaches `LEAF_MAX` entries into two balanced halves.
+  fn split_leaf(mut idx: BTreeIndex, ord_pos: usize) ! Alloc {
+    let lid = idx.leaf_order[ord_pos]
+    let total = idx.leaf_cnt[lid]
+    if total < LEAF_MAX {
+      return ()
+    }
+    let mid = total / 2
+    let right_cnt = total - mid
+    let new_lid = BTreeIndex.alloc_leaf(&idx)
+    let lbase = lid * LEAF_MAX
+    let rbase = new_lid * LEAF_MAX
+    var i: usize = 0
+    while i < right_cnt
+        decreases right_cnt - i {
+      idx.entries[rbase + i] = idx.entries[lbase + mid + i]
+      i = i + 1
+    }
+    idx.leaf_cnt[lid] = mid
+    idx.leaf_cnt[new_lid] = right_cnt
+    idx.leaf_order.push(new_lid)
+    var p: usize = idx.leaf_order.len - 1
+    while p > ord_pos + 1
+        decreases p {
+      idx.leaf_order[p] = idx.leaf_order[p - 1]
+      p = p - 1
+    }
+    idx.leaf_order[ord_pos + 1] = new_lid
+  }
+
+  /// Insert or overwrite `(key, val)` in the B+Tree in `O(log n)` time.
+  fn put(mut idx: BTreeIndex, key: Slice<u8>, val: Slice<u8>) ! Alloc {
+    let ord_pos = BTreeIndex.find_leaf_pos(idx, key)
+    let lid = idx.leaf_order[ord_pos]
+    let (pos, found) = BTreeIndex.locate_in_leaf(idx, lid, key)
+    let base = lid * LEAF_MAX
+    let vo = idx.val_arena.len as% u32
+    if not val.is_empty { idx.val_arena.extend_from_slice(val) }
+    if found {
+      let old_slot = idx.entries[base + pos]
+      idx.entries[base + pos] = {
+        key_off: old_slot.key_off,
+        key_len: old_slot.key_len,
+        val_off: vo,
+        val_len: val.len as% u16,
+      }
+      return ()
+    }
+    let ko = idx.key_arena.len as% u32
+    if not key.is_empty { idx.key_arena.extend_from_slice(key) }
+    let slot: KvSlot =
+      { key_off: ko, key_len: key.len as% u16, val_off: vo, val_len: val.len as% u16 }
+    let cnt = idx.leaf_cnt[lid]
+    var p: usize = cnt
+    while p > pos
+        decreases p {
+      idx.entries[base + p] = idx.entries[base + p - 1]
+      p = p - 1
+    }
+    idx.entries[base + pos] = slot
+    idx.leaf_cnt[lid] = cnt + 1
+    idx.count = idx.count + 1
+    if cnt + 1 >= LEAF_MAX { BTreeIndex.split_leaf(&idx, ord_pos) }
+  }
+
+  /// Delete `key` from the B+Tree if present; returns `true` iff a key was removed.
+  fn delete(mut idx: BTreeIndex, key: Slice<u8>) -> bool ! Alloc {
+    if idx.count == 0 {
+      return false
+    }
+    let ord_pos = BTreeIndex.find_leaf_pos(idx, key)
+    let lid = idx.leaf_order[ord_pos]
+    let (pos, found) = BTreeIndex.locate_in_leaf(idx, lid, key)
+    if not found {
+      return false
+    }
+    let base = lid * LEAF_MAX
+    let cnt = idx.leaf_cnt[lid]
+    var p: usize = pos
+    while p + 1 < cnt
+        decreases cnt - p {
+      idx.entries[base + p] = idx.entries[base + p + 1]
+      p = p + 1
+    }
+    idx.leaf_cnt[lid] = cnt - 1
+    idx.count = idx.count - 1
+    if cnt - 1 == 0 and idx.leaf_order.len > 1 {
+      let on = idx.leaf_order.len
+      var j: usize = ord_pos
+      while j + 1 < on
+          decreases on - j {
+        idx.leaf_order[j] = idx.leaf_order[j + 1]
+        j = j + 1
+      }
+      let _drop_ord = idx.leaf_order.pop
+    }
+    true
+  }
+}
+
+/// Borrow the key slice for a `KvSlot` from `key_arena`.
+fn kv_slot_key(arena: Slice<u8>, s: KvSlot) -> Slice<u8> {
+  let ko = s.key_off as usize
+  let kl = s.key_len as usize
+  arena[ko..ko + kl]
+}
+
+/// Borrow the value slice for a `KvSlot` from `val_arena`.
+fn kv_slot_val(arena: Slice<u8>, s: KvSlot) -> Slice<u8> {
+  let vo = s.val_off as usize
+  let vl = s.val_len as usize
+  arena[vo..vo + vl]
+}
+
+// 3. Flat Atomic Transaction Batch (`TxBatch`) & Storage Engine (`KvEngine`)
+/// Flat, zero-nested-Vec atomic transaction batch (one arena for keys, one for values).
+pub struct TxBatch {
+  op_kinds: Vec<u8>
+  slots: Vec<KvSlot>
+  key_arena: Vec<u8>
+  val_arena: Vec<u8>
+}
+
+impl TxBatch {
+  /// Create an empty transaction batch.
+  pub fn new() -> TxBatch ! Alloc {
+    { op_kinds: Vec.new(), slots: Vec.new(), key_arena: Vec.new(), val_arena: Vec.new() }
+  }
+
+  /// Clear a transaction batch for reuse.
+  pub fn clear(mut self) ! Alloc {
+    self.op_kinds.clear()
+    self.slots.clear()
+    self.key_arena.clear()
+    self.val_arena.clear()
+  }
+
+  /// Number of operations staged in `b`.
+  pub fn len(self) -> usize = self.op_kinds.len
+
+  /// Append a `PUT(key, val)` operation to `b`.
+  pub fn put(mut self, key: Slice<u8>, val: Slice<u8>) ! Alloc {
+    let ko = self.key_arena.len as% u32
+    let vo = self.val_arena.len as% u32
+    if not key.is_empty { self.key_arena.extend_from_slice(key) }
+    if not val.is_empty { self.val_arena.extend_from_slice(val) }
+    self.op_kinds.push(OP_PUT)
+    self
+      .slots
+      .push({ key_off: ko, key_len: key.len as% u16, val_off: vo, val_len: val.len as% u16 })
+  }
+
+  /// Append a `DEL(key)` operation to `b`.
+  pub fn del(mut self, key: Slice<u8>) ! Alloc {
+    let ko = self.key_arena.len as% u32
+    if not key.is_empty { self.key_arena.extend_from_slice(key) }
+    self.op_kinds.push(OP_DEL)
+    self.slots.push({ key_off: ko, key_len: key.len as% u16, val_off: 0, val_len: 0 })
+  }
+}
+
+/// Diagnostic summary returned by `KvEngine.recover_from_image`.
+@[large_copy]
+pub struct RecoverReport {
+  epoch: u64
+  last_tx_seq: u64
+  committed_txs: u64
+  applied_ops: u64
+  rolled_back_ops: u64
+  pages_loaded: u64
+  wal_replayed_bytes: u64
+  wal_truncated_bytes: u64
+  corrupt_page_detected: bool
+} deriving(Eq)
+
+/// Root router entry for direct `O(log P + log K)` lookups on persisted 4 KiB pages.
+struct PageRouterEntry {
+  min_key_off: u32
+  min_key_len: u16
+  page_id: u32
+}
+
+/// Top-level crash-safe Key-Value Storage Engine.
+pub struct KvEngine {
+  index: BTreeIndex
+  dev: UringBlockDev
+  epoch: u64
+  last_committed_tx: u64
+  wal_checkpoint_off: u64
+  page_count: u32
+  router_keys: Vec<u8>
+  router: Vec<PageRouterEntry>
+}
+
+impl KvEngine {
+  /// Open a fresh empty `KvEngine`.
+  pub fn open() -> KvEngine ! Alloc {
+    {
+      index: BTreeIndex.new(),
+      dev: UringBlockDev.new(),
+      epoch: 0,
+      last_committed_tx: 0,
+      wal_checkpoint_off: 0,
+      page_count: 0,
+      router_keys: Vec.new(),
+      router: Vec.new(),
+    }
+  }
+
+  /// Execute an atomic multi-key transaction batch:
+  /// 1. Encodes every `PUT`/`DEL` frame plus a trailing `OP_COMMIT` frame with `CRC32C`.
+  /// 2. Flushes the entire batch through `io_uring` DMA (`append_wal` + `fsync_barrier`).
+  /// 3. Applies all mutations to the live B+Tree index only after the WAL barrier completes.
+  pub fn batch_commit(mut self, batch: TxBatch) -> u64 ! Alloc {
+    let tx_seq = self.last_committed_tx + 1
+    let n = batch.op_kinds.len
+    var wal_buf: Vec<u8> = Vec.with_capacity(n * 64 + WAL_HDR_SIZE)
+    for i in 0..n {
+      let kind = batch.op_kinds[i]
+      let s = batch.slots[i]
+      let k = kv_slot_key(batch.key_arena, s)
+      let v = kv_slot_val(batch.val_arena, s)
+      let _w = wal_encode_record(&wal_buf, tx_seq, kind, k, v)
+    }
+    let empty: [u8; 0] = []
+    let _cn = wal_encode_record(&wal_buf, tx_seq, OP_COMMIT, empty, empty)
+    UringBlockDev.append_wal(&self.dev, wal_buf)
+    UringBlockDev.fsync_barrier(&self.dev)
+    for i in 0..n {
+      let kind = batch.op_kinds[i]
+      let s = batch.slots[i]
+      let k = kv_slot_key(batch.key_arena, s)
+      let v = kv_slot_val(batch.val_arena, s)
+      if kind == OP_PUT {
+        BTreeIndex.put(&self.index, k, v)
+      } else if kind == OP_DEL {
+        let _removed = BTreeIndex.delete(&self.index, k)
+      }
+    }
+    self.last_committed_tx = tx_seq
+    tx_seq
+  }
+
+  /// Single-key atomic `PUT` (`PUT` + `COMMIT` flushed through `io_uring`).
+  pub fn put(mut self, key: Slice<u8>, val: Slice<u8>) -> u64 ! Alloc {
+    var batch = TxBatch.new()
+    TxBatch.put(&batch, key, val)
+    KvEngine.batch_commit(&self, batch)
+  }
+
+  /// Single-key atomic `DELETE` (`DEL` + `COMMIT` flushed through `io_uring`).
+  pub fn delete(mut self, key: Slice<u8>) -> u64 ! Alloc {
+    var batch = TxBatch.new()
+    TxBatch.del(&batch, key)
+    KvEngine.batch_commit(&self, batch)
+  }
+
+  /// Point lookup against the live in-memory B+Tree index into `out`.
+  pub fn get_into(self, key: Slice<u8>, mut out: Vec<u8>) -> bool ! Alloc {
+    BTreeIndex.get_into(self.index, key, &out)
+  }
+
+  /// Rebuild the in-memory page router from verified 4 KiB pages on `pages_disk`.
+  fn rebuild_router(mut eng: KvEngine) ! Alloc {
+    eng.router_keys.clear()
+    eng.router.clear()
+    let np = eng.page_count as usize
+    var pid: usize = 0
+    while pid < np
+        decreases np - pid {
+      let off = pid * PAGE_SIZE
+      if off + PAGE_SIZE <= eng.dev.pages_disk.len {
+        match page_entry_bounds(eng.dev.pages_disk[off..off + PAGE_SIZE], 0) {
+          Some((ko, kl, _vo, _vl)) => {
+            let rko = eng.router_keys.len as% u32
+            if kl > 0 {
+              eng.router_keys.extend_from_slice(eng.dev.pages_disk[off + ko..off + ko + kl])
+            }
+            eng.router.push({ min_key_off: rko, min_key_len: kl as% u16, page_id: pid as% u32 })
+          }
+          None => ()
+        }
+      }
+      pid = pid + 1
+    }
+  }
+
+  /// Compact the entire live B+Tree into sorted 4 KiB `CRC32C`-sealed slotted pages,
+  /// write all pages via `io_uring` DMA, and atomically advance the alternating
+  /// ping-pong `SuperBlock` (`super_a` / `super_b`) with `epoch + 1`.
+  pub fn checkpoint(mut eng: KvEngine) -> u64 ! Alloc {
+    let new_epoch = eng.epoch + 1
+    eng.dev.pages_disk.clear()
+    var page: Vec<u8> = alloc_page_buf()
+    var cur_pid: u32 = 0
+    var has_open_page = false
+    var pages_written: u32 = 0
+    let n_leaves = eng.index.leaf_order.len
+    var li: usize = 0
+    while li < n_leaves
+        decreases n_leaves - li {
+      let lid = eng.index.leaf_order[li]
+      let base = lid * LEAF_MAX
+      let n_ent = eng.index.leaf_cnt[lid]
+      var ei: usize = 0
+      while ei < n_ent
+          decreases n_ent - ei {
+        let s = eng.index.entries[base + ei]
+        let k = kv_slot_key(eng.index.key_arena, s)
+        let v = kv_slot_val(eng.index.val_arena, s)
+        if not has_open_page {
+          page_init(&page[..], cur_pid, 0, new_epoch, NO_NEXT_PAGE)
+          has_open_page = true
+        }
+        if not page_can_fit(page, k.len, v.len) {
+          var hdr = PageHeader.read_at(page, 0)
+          hdr.next_page = cur_pid + 1
+          hdr.write_at(&page[..], 0)
+          page_seal(&page[..])
+          let _ok = UringBlockDev.append_page(&eng.dev, page)
+          pages_written = pages_written + 1
+          cur_pid = cur_pid + 1
+          page_init(&page[..], cur_pid, 0, new_epoch, NO_NEXT_PAGE)
+        }
+        let _app = page_append_sorted(&page[..], k, v)
+        ei = ei + 1
+      }
+      li = li + 1
+    }
+    if has_open_page {
+      page_seal(&page[..])
+      let _ok = UringBlockDev.append_page(&eng.dev, page)
+      pages_written = pages_written + 1
+    }
+    UringBlockDev.fsync_barrier(&eng.dev)
+    let sb: SuperBlock = {
+      magic: SUPER_MAGIC,
+      version: SUPER_VERSION,
+      epoch: new_epoch,
+      last_tx_seq: eng.last_committed_tx,
+      wal_checkpoint_off: eng.dev.wal_disk.len as u64,
+      page_count: pages_written,
+      entry_count: eng.index.count as% u32,
+      root_page: 0,
+      crc32c: 0,
+    }
+    if (new_epoch & 1) == 1 {
+      superblock_encode(sb, &eng.dev.super_a[..])
+    } else {
+      superblock_encode(sb, &eng.dev.super_b[..])
+    }
+    UringBlockDev.fsync_barrier(&eng.dev)
+    eng.epoch = new_epoch
+    eng.wal_checkpoint_off = eng.dev.wal_disk.len as u64
+    eng.page_count = pages_written
+    KvEngine.rebuild_router(&eng)
+    new_epoch
+  }
+
+  /// Direct `O(log P + log K)` read against persisted 4 KiB slotted checkpoint pages
+  /// through `io_uring` linear DMA read + `CRC32C` verification + `page_binary_search`.
+  pub fn page_get_into(mut eng: KvEngine, key: Slice<u8>, mut out: Vec<u8>) -> bool ! Alloc {
+    out.clear()
+    let np = eng.router.len
+    if np == 0 {
+      return false
+    }
+    var lo: usize = 0
+    var hi: usize = np
+    while lo < hi
+        decreases hi - lo {
+      let mid = lo + (hi - lo) / 2
+      let r = eng.router[mid]
+      let ko = r.min_key_off as usize
+      let kl = r.min_key_len as usize
+      if kv_bytes_cmp(eng.router_keys[ko..ko + kl], key) <= 0 {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    if lo == 0 {
+      return false
+    }
+    let pid = eng.router[lo - 1].page_id as usize
+    var pbuf: Vec<u8> = alloc_page_buf()
+    if not UringBlockDev.read_page(&eng.dev, pid, &pbuf[..]) {
+      return false
+    }
+    if not page_verify(pbuf) {
+      return false
+    }
+    match page_binary_search(pbuf, key) {
+      Some((vo, vl)) => {
+        if vl > 0 { out.extend_from_slice(pbuf[vo..vo + vl]) }
+        true
+      }
+      None => false
+    }
+  }
+
+  /// Deterministic crash recovery into an existing `KvEngine` (reusing its 256 KiB
+  /// `io_uring` DMA arena to make exhaustive byte-by-byte crash sweeps allocation-light).
+  /// 1. Selects the valid `CRC32C` ping-pong superblock with the highest `epoch`.
+  /// 2. Loads and `CRC32C`-verifies all checkpointed 4 KiB B+Tree pages via `io_uring` DMA.
+  /// 3. Replays the WAL tail starting from `wal_checkpoint_off`, staging each transaction's
+  /// `PUT`/`DEL` records and applying them atomically ONLY when a valid `CRC32C` `OP_COMMIT`
+  /// marker is reached. Any torn, truncated, or uncommitted tail is cleanly rolled back.
+  fn load_checkpoint_pages(mut eng: KvEngine, sb: SuperBlock) -> (u64, bool) ! Alloc {
+    eng.epoch = sb.epoch
+    eng.last_committed_tx = sb.last_tx_seq
+    eng.wal_checkpoint_off = sb.wal_checkpoint_off
+    eng.page_count = sb.page_count
+    let np = sb.page_count as usize
+    var pbuf: Vec<u8> = alloc_page_buf()
+    var pages_loaded: u64 = 0
+    var corrupt_page = false
+    var pid: usize = 0
+    while pid < np and not corrupt_page
+        decreases np - pid {
+      if not UringBlockDev.read_page(&eng.dev, pid, &pbuf[..]) or not page_verify(pbuf) {
+        corrupt_page = true
+      } else {
+        let phdr = PageHeader.read_at(pbuf, 0)
+        let sc = phdr.slot_count as usize
+        var si: usize = 0
+        while si < sc
+            decreases sc - si {
+          match page_entry_bounds(pbuf, si) {
+            Some((ko, kl, vo, vl)) => {
+              BTreeIndex.put(&eng.index, pbuf[ko..ko + kl], pbuf[vo..vo + vl])
+            }
+            None => {
+              corrupt_page = true
+            }
+          }
+          si += 1
+        }
+        pages_loaded += 1
+      }
+      pid += 1
+    }
+    if not corrupt_page { KvEngine.rebuild_router(&eng) }
+    (pages_loaded, corrupt_page)
+  }
+
+  fn replay_wal_tail(
+    mut eng: KvEngine,
+    wal_disk: Slice<u8>,
+    start_wal_off: usize,
+    pages_loaded: u64,
+  ) -> RecoverReport ! Alloc {
+    var off: usize = if start_wal_off <= wal_disk.len { start_wal_off } else { wal_disk.len }
+    var staging = TxBatch.new()
+    var staging_tx: u64 = 0
+    var has_staging = false
+    var committed_txs: u64 = 0
+    var applied_ops: u64 = 0
+    var rolled_back_ops: u64 = 0
+    var replayed_bytes: u64 = 0
+    var stop = false
+    while off < wal_disk.len and not stop
+        decreases wal_disk.len - off {
+      match wal_decode_at(wal_disk, off) {
+        WalDecode.WalOk(hdr, ko, vo, next) => {
+          let rec_len = next - off as u64
+          if hdr.op_kind == OP_PUT or hdr.op_kind == OP_DEL {
+            if has_staging and hdr.tx_seq != staging_tx {
+              rolled_back_ops += TxBatch.len(staging) as u64
+              TxBatch.clear(&staging)
+            }
+            staging_tx = hdr.tx_seq
+            has_staging = true
+            if hdr.op_kind == OP_PUT {
+              TxBatch.put(&staging, wal_disk[ko..vo], wal_disk[vo..next])
+            } else {
+              TxBatch.del(&staging, wal_disk[ko..vo])
+            }
+            replayed_bytes += rec_len
+            off = next
+          } else if hdr.op_kind == OP_COMMIT {
+            if has_staging and hdr.tx_seq == staging_tx {
+              for i in 0..TxBatch.len(staging) {
+                let s = staging.slots[i]
+                let k = kv_slot_key(staging.key_arena, s)
+                let v = kv_slot_val(staging.val_arena, s)
+                if staging.op_kinds[i] == OP_PUT {
+                  BTreeIndex.put(&eng.index, k, v)
+                } else if staging.op_kinds[i] == OP_DEL {
+                  let _rm = BTreeIndex.delete(&eng.index, k)
+                }
+                applied_ops += 1
+              }
+              TxBatch.clear(&staging)
+              has_staging = false
+            } else if has_staging {
+              rolled_back_ops += TxBatch.len(staging) as u64
+              TxBatch.clear(&staging)
+              has_staging = false
+            }
+            if hdr.tx_seq > eng.last_committed_tx {
+              eng.last_committed_tx = hdr.tx_seq
+            }
+            committed_txs += 1
+            replayed_bytes += rec_len
+            off = next
+          } else {
+            stop = true
+          }
+        }
+        WalDecode.WalEof => {
+          stop = true
+        }
+        WalDecode.WalCorrupt(_code) => {
+          stop = true
+        }
+      }
+    }
+    if has_staging and TxBatch.len(staging) > 0 {
+      rolled_back_ops += TxBatch.len(staging) as u64
+      TxBatch.clear(&staging)
+    }
+    let truncated = if off <= wal_disk.len { wal_disk.len - off as u64 } else { 0 }
+    {
+      epoch: eng.epoch,
+      last_tx_seq: eng.last_committed_tx,
+      committed_txs,
+      applied_ops,
+      rolled_back_ops,
+      pages_loaded,
+      wal_replayed_bytes: replayed_bytes,
+      wal_truncated_bytes: truncated,
+      corrupt_page_detected: false,
+    }
+  }
+
+  pub fn recover_into(
+    mut self,
+    super_a: Slice<u8>,
+    super_b: Slice<u8>,
+    pages_disk: Slice<u8>,
+    wal_disk: Slice<u8>,
+  ) -> RecoverReport ! Alloc {
+    BTreeIndex.clear(&self.index)
+    self.dev.pages_disk.clear()
+    self.dev.wal_disk.clear()
+    self.router_keys.clear()
+    self.router.clear()
+    self.epoch = 0
+    self.last_committed_tx = 0
+    self.wal_checkpoint_off = 0
+    self.page_count = 0
+    let z48: [u8; 48] = [0; 48]
+    self.dev.super_a.copy_from(z48)
+    self.dev.super_b.copy_from(z48)
+    if super_a.len == SUPER_SIZE { self.dev.super_a.copy_from(super_a) }
+    if super_b.len == SUPER_SIZE { self.dev.super_b.copy_from(super_b) }
+    if not pages_disk.is_empty {
+      self.dev.pages_disk.extend_from_slice(pages_disk)
+    }
+    if not wal_disk.is_empty {
+      self.dev.wal_disk.extend_from_slice(wal_disk)
+    }
+    let chosen: SuperBlock? = match superblock_decode_verify(super_a), superblock_decode_verify(
+      super_b,
+    ) {
+      Some(a), Some(b) => if a.epoch >= b.epoch { Some(a) } else { Some(b) }
+      Some(a), None => Some(a)
+      None, Some(b) => Some(b)
+      None, None => None
+    }
+    var start_wal_off: usize = 0
+    var pages_loaded: u64 = 0
+    if let Some(sb) = chosen {
+      start_wal_off = sb.wal_checkpoint_off as usize
+      let (loaded, corrupt_page) = KvEngine.load_checkpoint_pages(&self, sb)
+      pages_loaded = loaded
+      if corrupt_page {
+        return {
+          epoch: self.epoch,
+          last_tx_seq: self.last_committed_tx,
+          committed_txs: 0,
+          applied_ops: 0,
+          rolled_back_ops: 0,
+          pages_loaded,
+          wal_replayed_bytes: 0,
+          wal_truncated_bytes: 0,
+          corrupt_page_detected: true,
+        }
+      }
+    }
+    KvEngine.replay_wal_tail(&self, wal_disk, start_wal_off, pages_loaded)
+  }
+
+  /// Convenience wrapper: open a fresh `KvEngine` and recover it from a raw disk image.
+  pub fn recover_from_image(
+    super_a: Slice<u8>,
+    super_b: Slice<u8>,
+    pages_disk: Slice<u8>,
+    wal_disk: Slice<u8>,
+  ) -> (KvEngine, RecoverReport) ! Alloc {
+    var eng = KvEngine.open()
+    let rep = KvEngine.recover_into(&eng, super_a, super_b, pages_disk, wal_disk)
+    (eng, rep)
+  }
+}
+
+// Built-in Engine Unit Tests (`godel test demos/kv_wal/engine.gl`)
+test "B+Tree leaf split, overwrite, delete, and sorted 4 KiB page compaction" {
+  var eng = KvEngine.open()
+  for i in 0..80 {
+    var kb: [u8; 6] = [b'k', b'_', b'0', b'0', b'0', b'0']
+    kb[3] = b'0' + (i / 100 % 10 as% u8)
+    kb[4] = b'0' + (i / 10 % 10 as% u8)
+    kb[5] = b'0' + (i % 10 as% u8)
+    var vb: [u8; 4] = [b'v', b'0', b'0', b'0']
+    vb[1] = kb[3]
+    vb[2] = kb[4]
+    vb[3] = kb[5]
+    let _tx = KvEngine.put(&eng, kb, vb)
+  }
+  assert_eq(eng.index.count, 80)
+  assert_eq(eng.index.leaf_order.len >= 2, true)
+  let _tx2 = KvEngine.put(&eng, "k_0042".as_bytes, "UPDATED".as_bytes)
+  let _tx3 = KvEngine.delete(&eng, "k_0010".as_bytes)
+  assert_eq(eng.index.count, 79)
+  let ep = KvEngine.checkpoint(&eng)
+  assert_eq(ep, 1)
+  assert_eq(eng.page_count >= 1, true)
+  var got: Vec<u8> = Vec.new()
+  assert_eq(KvEngine.page_get_into(&eng, "k_0042".as_bytes, &got), true)
+  assert_eq(got.eq("UPDATED".as_bytes), true)
+  assert_eq(KvEngine.page_get_into(&eng, "k_0010".as_bytes, &got), false)
+  assert_eq(KvEngine.get_into(eng, "k_0042".as_bytes, &got), true)
+  assert_eq(got.eq("UPDATED".as_bytes), true)
+  assert_eq(KvEngine.get_into(eng, "k_0010".as_bytes, &got), false)
+  assert_eq(UringBlockDev.probe_cancel_safety(&eng.dev), true)
+  assert_eq(RingPool.available(eng.dev.ring[0]), 64)
+  assert_eq(RingPool.in_flight(eng.dev.ring[0]), 0)
+}

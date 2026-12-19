@@ -1,0 +1,1578 @@
+//! Zero-lockfile dependency resolver, MVS unifier, capability auditor, and namespace isolator for
+//! `gbuild`.
+//!
+//! Core invariants:
+//! - Rejects raw 64-hex SHA digests and floating SemVer ranges (`^`, `~`, `>`,
+//!   `<`, `*`, `,`) in `build.gl` `dep(...)` declarations and inline `deps`.
+//! - Rejects duplicate dependency aliases within a package and conflicting
+//!   redeclarations across workspace packages.
+//! - Unifies same-major (`>= 1.x`) and same-minor (`0.x`) compatible versions
+//!   deterministically via Minimal Version Selection (MVS) in O(n), while
+//!   isolating distinct-major or distinct-alias versions under mangled module
+//!   namespaces (`pkg__<name>__<ver>`) with single-line import rewriting.
+//! - Audits external `.gl` files against declared `effects` ceilings, forbids
+//!   `axiom` declarations, checks `@[extern_c]`/`@[export_c]` uniqueness, and
+//!   computes deterministic CAS toolchain pin salts.
+//!
+//! ```godel
+//! import gbuild.deps.{BzlSemver, bzl_parse_semver}
+//!
+//! let v = bzl_parse_semver("1.4.2".as_bytes)
+//! assert_eq(v, Some(BzlSemver { major: 1, minor: 4, patch: 2 }))
+//! ```
+module gbuild.deps
+import std.blake3.{Blake3}
+import std.env.{Env}
+import std.format.{format}
+import std.fs.{Fs}
+import std.indexmap.{IndexMap, IndexSet}
+import std.io.{IO}
+import std.path.{Path}
+import std.seq
+import std.slice.*
+import std.smallstr.{SmallStr}
+import std.string.*
+import std.vec.*
+import godelc.front.lex.{decode}
+import godelc.front.parse.{
+  block_words_v2,
+  default_block_words_v2,
+  parse_file_plain_v2,
+  parse_source_v2,
+}
+import godelc.front.syn.{
+  DkAxiom,
+  DkDef,
+  DkEffect,
+  DkInstance,
+  EkApp,
+  EkBgroupOrRow,
+  EkBin,
+  EkId,
+  EkParen,
+  EkRecord,
+  EkRow,
+  Expr,
+}
+
+/// Declared external dependency from `dep(alias, { ... })` or inline `"pkg == ver"`.
+pub struct BzlDepDecl {
+  alias: String
+  package: String
+  version: String
+  git: String
+  rev: String
+  path: String
+  effects_mask: u32
+  proved: bool
+  slot_idx: u32
+} deriving(Eq, Clone, Show)
+
+impl BzlDepDecl {
+  fn effective_pkg_bytes(self) -> Slice<u8> {
+    if not self.package.is_empty { self.package.as_bytes } else { self.alias.as_bytes }
+  }
+
+  fn effective_pkg(self) -> String ! Alloc {
+    if not self.package.is_empty { self.package.clone() } else { self.alias.clone() }
+  }
+
+  fn same_spec(self, other: BzlDepDecl) -> bool {
+    self.effective_pkg_bytes.eq(other.effective_pkg_bytes) and
+      self.version.eq(other.version) and
+        self.git.eq(other.git) and
+          self.rev.eq(other.rev) and
+            self.path.eq(other.path) and
+              self.effects_mask == other.effects_mask and self.proved == other.proved
+  }
+}
+
+/// Pinned hermetic toolchain versions from `toolchain({ godel, cc, cuda, python })`.
+pub struct BzlToolchainSpec {
+  godel: String
+  cc: String
+  cuda: String
+  python: String
+  os_arch: u32
+} deriving(Eq, Clone, Show)
+
+impl BzlToolchainSpec {
+  /// Construct an empty toolchain specification with all paths unset.
+  pub fn empty() -> BzlToolchainSpec {
+    BzlToolchainSpec {
+      godel: String.new(),
+      cc: String.new(),
+      cuda: String.new(),
+      python: String.new(),
+      os_arch: 0,
+    }
+  }
+
+  /// True iff no toolchain binary path is configured.
+  pub fn is_empty(self) -> bool {
+    self.godel.is_empty and self.cc.is_empty and self.cuda.is_empty and self.python.is_empty
+  }
+}
+
+/// Parsed exact `MAJOR.MINOR.PATCH` semantic version.
+pub struct BzlSemver {
+  major: u64
+  minor: u64
+  patch: u64
+} deriving(Copy, Eq, Clone, Show)
+
+impl BzlSemver {
+  fn lt(self, other: BzlSemver) -> bool
+    ensures ok: result ==
+      (self.major < other.major or
+        self.major == other.major and self.minor < other.minor or
+          self.major == other.major and self.minor == other.minor and self.patch < other.patch)
+  {
+    self.major < other.major or
+      self.major == other.major and self.minor < other.minor or
+        self.major == other.major and self.minor == other.minor and self.patch < other.patch
+  }
+
+  fn max(self, other: BzlSemver) -> BzlSemver
+    ensures ge_a: result.major >= self.major
+    ensures ge_b: result.major >= other.major
+  {
+    if self.major < other.major {
+      other
+    } else if other.major < self.major {
+      self
+    } else if self.minor < other.minor {
+      other
+    } else if other.minor < self.minor {
+      self
+    } else if self.patch < other.patch {
+      other
+    } else {
+      self
+    }
+  }
+
+  fn same_compat_line(self, other: BzlSemver) -> bool {
+    if self.major > 0 or other.major > 0 {
+      self.major == other.major
+    } else {
+      self.minor == other.minor
+    }
+  }
+}
+
+/// Classified form of an entry in `deps: [...]`.
+pub enum BzlDepRefKind {
+  DepRefSibling(name: String)
+  DepRefExplicitLabel(raw: String)
+  DepRefAlias(alias: String)
+  DepRefInlinePkgVer(pkg: String, ver: String)
+  DepRefInlineGit(url: String, rev: String)
+  DepRefWorkspacePkg(pkg: String)
+} deriving(Eq, Clone, Show)
+
+/// Resolved external package binding after MVS unification and namespace mangling.
+pub struct BzlResolvedDep {
+  alias: String
+  package: String
+  version: String
+  mangled_mod: String
+  src_dir: String
+  effects_mask: u32
+  proved: bool
+} deriving(Eq, Clone, Show)
+
+/// Extracted `module` declaration and deduplicated `import` paths of a `.gl` file.
+pub struct BzlGlHeader {
+  mod_name: String
+  has_explicit_mod: bool
+  imports: Vec<String>
+  fn_count: usize
+} deriving(Eq, Clone, Show)
+
+/// True iff `s` is a raw 64-character hex string (SHA-256 / BLAKE3 hash noise forbidden in
+/// `build.gl`).
+fn bzl_is_hex64(s: Slice<u8>) -> bool
+  ensures len_req: result ==> s.len == 64
+{
+  s.len == 64 and s.all(c => c.is_ascii_hex_digit)
+}
+
+/// True iff `s` contains floating range operators (`^`, `~`, `>`, `<`, `*`, `,`).
+fn bzl_has_floating_range(s: Slice<u8>) -> bool {
+  s.any(c => c == b'^' or c == b'~' or c == b'>' or c == b'<' or c == b'*' or c == b',')
+}
+
+/// Parse exact `MAJOR.MINOR.PATCH` (no leading `v`, no floating operators, no pre-release
+/// suffixes).
+fn bzl_parse_semver(s: Slice<u8>) -> BzlSemver? {
+  if s.is_empty or s.len > 64 {
+    return None
+  }
+  var i: usize = 0
+  var parts: [u64; 3] = [0, 0, 0]
+  for part_idx in 0..3 {
+    if i >= s.len {
+      return None
+    }
+    var val: u64 = 0
+    var digits: usize = 0
+    while i < s.len and s[i] >= b'0' and s[i] <= b'9'
+        invariant hi: i <= s.len
+        decreases s.len - i {
+      if digits >= 12 {
+        return None
+      }
+      val = val *% 10 +% (s[i] - b'0' as u64)
+      digits += 1
+      i += 1
+    }
+    if digits == 0 {
+      return None
+    }
+    parts[part_idx] = val
+    if part_idx < 2 {
+      if i >= s.len or s[i] != b'.' {
+        return None
+      }
+      i += 1
+    }
+  }
+  if i != s.len {
+    return None
+  }
+  Some(BzlSemver { major: parts[0], minor: parts[1], patch: parts[2] })
+}
+
+/// Strict total ordering on `BzlSemver`.
+fn bzl_semver_lt(a: BzlSemver, b: BzlSemver) -> bool
+  ensures ok: result ==
+    (a.major < b.major or
+      a.major == b.major and a.minor < b.minor or
+        a.major == b.major and a.minor == b.minor and a.patch < b.patch)
+{ a.lt(b) }
+
+/// Return the MVS maximum of two SemVer versions.
+fn bzl_semver_max(a: BzlSemver, b: BzlSemver) -> BzlSemver
+  ensures ge_a: result.major >= a.major
+  ensures ge_b: result.major >= b.major
+{ a.max(b) }
+
+/// Irreflexivity of lexicographic SemVer ordering.
+theorem bzl_semver_lt_irrefl(ma: u64, mi: u64, pa: u64)
+  ensures irrefl: not (ma < ma or ma == ma and mi < mi or ma == ma and mi == mi and pa < pa)
+{ () }
+
+/// Antisymmetry of lexicographic SemVer ordering.
+theorem bzl_semver_lt_antisym(ma: u64, mi: u64, pa: u64, mb: u64, mib: u64, pb: u64)
+  requires h: ma < mb or ma == mb and mi < mib or ma == mb and mi == mib and pa < pb
+  ensures asym: not (mb < ma or mb == ma and mib < mi or mb == ma and mib == mi and pb < pa)
+{ () }
+
+/// True iff `a` and `b` belong to the same compatible MVS line (`>= 1.x` shares `major`; `0.x`
+/// shares `(0, minor)`).
+fn bzl_semver_same_compat_line(a: BzlSemver, b: BzlSemver) -> bool = a.same_compat_line(b)
+
+/// Byte offset of the first non-empty occurrence of `needle` in `hay`, or `None`.
+pub fn bzl_find_substr(hay: Slice<u8>, needle: Slice<u8>) -> usize?
+  ensures bound: match result {
+    Some(idx) => idx + needle.len <= hay.len
+    None => true
+  }
+{
+  if needle.len == 0 {
+    return None
+  }
+  if let Some(i) = hay.find(needle) {
+    if i <= hay.len and needle.len <= hay.len - i { Some(i) } else { None }
+  } else {
+    None
+  }
+}
+
+/// Sanitize a package or version segment into a valid ASCII identifier fragment (`[A-Za-z0-9_]`,
+/// `"x"` if empty).
+pub fn bzl_sanitize_ident_seg(s: Slice<u8>) -> String ! Alloc {
+  if s.is_empty {
+    return "x".to_string()
+  }
+  String { bytes: s.map(c => if c.is_ascii_alnum { c } else { b'_' }).to_vec() }
+}
+
+/// Deterministic mangled Gödel module prefix `pkg__<package>__<ver>_<hex8>` isolating
+/// symbols, TypeIds, and proofs across distinct packages, versions, and local paths.
+pub fn bzl_mangle_pkg_identity(
+  pkg: String,
+  ver_or_rev: String,
+  identity_key: String,
+) -> String ! Alloc {
+  let h_in = format(f"GPKGMANG01|{pkg}|{ver_or_rev}|{identity_key}")
+  let digest = Blake3.hash(h_in)
+  let hhex = format(f"{digest:x}")
+  let pseg = bzl_sanitize_ident_seg(pkg.as_bytes)
+  let vb = ver_or_rev.as_bytes
+  let vtag = if vb.len > 12 { vb[0..12] } else { vb }
+  let vseg = bzl_sanitize_ident_seg(vtag)
+  let h8 = if hhex.len >= 8 { hhex[0..8] } else { hhex }
+  String { bytes: format(f"pkg__{pseg}__{vseg}_{h8}") }
+}
+
+/// Deterministic mangled Gödel module prefix keyed by `(pkg, ver_or_rev)`.
+fn bzl_mangle_pkg_version(pkg: String, ver_or_rev: String) -> String ! Alloc {
+  bzl_mangle_pkg_identity(pkg, ver_or_rev, ver_or_rev)
+}
+
+/// Validate a single `dep(alias, opts)` declaration: zero 64-hex SHA strings,
+/// zero floating SemVer ranges, and an explicit immutable pin or local path.
+fn bzl_validate_dep_decl(d: BzlDepDecl) -> Result<Unit, String> ! Alloc {
+  if d.alias.is_empty {
+    return Err("dep(...): dependency alias must be non-empty".to_string())
+  }
+  if bzl_is_hex64(d.version.as_bytes) {
+    return Err(String {
+      bytes: format(
+        f"dep('{d.alias}'): 64-character SHA hashes are forbidden in build.gl; pin an immutable version like '1.4.2' or exact git rev",
+      ),
+    })
+  }
+  if bzl_has_floating_range(d.version.as_bytes) {
+    return Err(String {
+      bytes: format(
+        f"dep('{d.alias}'): floating version range '{d.version}' is forbidden; specify an exact immutable SemVer like '1.4.2'",
+      ),
+    })
+  }
+  if not d.version.is_empty {
+    let Some(_) = bzl_parse_semver(d.version.as_bytes) else {
+      return Err(String {
+        bytes: format(
+          f"dep('{d.alias}'): invalid immutable version '{d.version}' (expected exact MAJOR.MINOR.PATCH such as '1.4.2')",
+        ),
+      })
+    }
+    return Ok()
+  }
+  if not d.git.is_empty {
+    let rb = d.rev.as_bytes
+    if bzl_is_hex64(rb) {
+      return Err(String {
+        bytes: format(
+          f"dep('{d.alias}'): 64-character SHA-256 hashes are forbidden in `rev`; use a git commit hash (7..40 hex chars)",
+        ),
+      })
+    }
+    if rb.len < 7 or rb.len > 40 {
+      return Err(String {
+        bytes: format(
+          f"dep('{d.alias}'): git dependency requires an explicit immutable commit `rev` (7..40 hex chars)",
+        ),
+      })
+    }
+    if not rb.all(c => c.is_ascii_hex_digit) {
+      return Err(String { bytes: format(f"dep('{d.alias}'): git `rev` must be hexadecimal") })
+    }
+    return Ok()
+  }
+  if not d.path.is_empty {
+    return Ok()
+  }
+  Err(String {
+    bytes: format(f"dep('{d.alias}'): must specify exact `version`, `git`+`rev`, or local `path`"),
+  })
+}
+
+/// Classify a `deps: [...]` entry into one of the ergonomic dependency forms
+/// (sibling `:name`, explicit `pkg:target` / `@repo:target` / `@repo/pkg:target`, `@alias`,
+/// inline `pkg == x.y.z`, inline `<url>@<rev>`, or workspace package).
+pub fn bzl_classify_dep_ref(raw0: String) -> Result<BzlDepRefKind, String> ! Alloc {
+  let raw = raw0.trim
+  if raw.len == 0 {
+    return Err("empty entry in `deps`".to_string())
+  }
+  if bzl_is_hex64(raw) {
+    return Err("raw 64-character SHA hashes are forbidden in `deps`".to_string())
+  }
+  if raw.starts_with("//".as_bytes) {
+    return Ok(DepRefExplicitLabel(String.from_bytes(raw)))
+  }
+  if raw[0] == b'@' {
+    if bzl_find_substr(raw, "//".as_bytes) is Some(_) or
+      bzl_find_substr(raw, ":".as_bytes) is Some(_) or
+        bzl_find_substr(raw, "/".as_bytes) is Some(_) {
+      return Ok(DepRefExplicitLabel(String.from_bytes(raw)))
+    }
+    if raw.len < 2 {
+      return Err("invalid '@' dependency reference".to_string())
+    }
+    return Ok(DepRefAlias(String.from_bytes(raw[1..raw.len])))
+  }
+  if raw[0] == b':' {
+    if raw.len < 2 {
+      return Err("empty sibling target name ':' in `deps`".to_string())
+    }
+    return Ok(DepRefSibling(String.from_bytes(raw[1..raw.len])))
+  }
+  let eq_sep = "==".as_bytes
+  if let Some(eq_i) = bzl_find_substr(raw, eq_sep) {
+    let pkg = raw[0..eq_i].trim_ascii
+    let ver = raw[eq_i + eq_sep.len..raw.len].trim_ascii
+    if pkg.is_empty or ver.is_empty {
+      return Err(String {
+        bytes: format(f"invalid inline dependency '{raw}' (expected 'pkg == x.y.z')"),
+      })
+    }
+    if bzl_is_hex64(ver) {
+      return Err(String {
+        bytes: format(f"64-char SHA hashes are forbidden in inline dep '{raw}'"),
+      })
+    }
+    if bzl_has_floating_range(ver) or bzl_parse_semver(ver) is None {
+      return Err(String {
+        bytes: format(
+          f"inline dep '{raw}' requires an exact immutable SemVer (e.g. 'uuid == 1.0.1')",
+        ),
+      })
+    }
+    return Ok(DepRefInlinePkgVer(String.from_bytes(pkg), String.from_bytes(ver)))
+  }
+  if bzl_has_floating_range(raw) {
+    return Err(String {
+      bytes: format(
+        f"floating version ranges are forbidden in `deps` ('{raw}'); use exact 'pkg == x.y.z' or 'github.com/org/repo@<commit>'",
+      ),
+    })
+  }
+  if let Some(at_i) = bzl_find_substr(raw, "@".as_bytes) {
+    let url = raw[0..at_i].trim_ascii
+    let rev = raw[at_i + 1..raw.len].trim_ascii
+    if url.is_empty or rev.len < 7 {
+      return Err(String {
+        bytes: format(f"inline git dep '{raw}' requires '<url>@<commit>' with >= 7 commit chars"),
+      })
+    }
+    return Ok(DepRefInlineGit(String.from_bytes(url), String.from_bytes(rev)))
+  }
+  if bzl_find_substr(raw, ":".as_bytes) is Some(_) {
+    Ok(DepRefExplicitLabel(String.from_bytes(raw)))
+  } else {
+    Ok(DepRefWorkspacePkg(String.from_bytes(raw)))
+  }
+}
+
+/// Owned effective package name of `d` (`package` if set, otherwise `alias`).
+pub fn bzl_dep_effective_pkg(d: BzlDepDecl) -> String ! Alloc = d.effective_pkg
+
+/// Validate a package's `dep(...)` list in O(n), rejecting any duplicate alias
+/// inside one `build.gl`.
+pub fn bzl_check_pkg_duplicate_aliases(
+  bfile: String,
+  deps: Vec<BzlDepDecl>,
+) -> Result<Unit, String> ! Alloc {
+  var seen: IndexSet<SmallStr> = IndexSet.with_capacity(deps.len)
+  for d in deps {
+    bzl_validate_dep_decl(d)?
+    if not seen.insert(SmallStr.from_slice(d.alias.as_bytes)) {
+      let eff = d.effective_pkg_bytes
+      return Err(String {
+        bytes: format(
+          f"{bfile}: duplicate dependency alias '{d.alias}' — declare each alias once, or use a distinct alias (e.g. dep(\"{d.alias}_v2\", {{ package: \"{eff}\", version: \"...\" }})) for multi-version coexistence",
+        ),
+      })
+    }
+  }
+  Ok()
+}
+
+/// Merge root and sub-package `dep(...)` declarations in O(n + m), rejecting
+/// duplicate aliases whose specifications conflict.
+@[allow(loop_clone)]
+pub fn bzl_merge_workspace_deps(
+  root_deps: Vec<BzlDepDecl>,
+  pkg_deps: Vec<BzlDepDecl>,
+  bfile: String,
+) -> Result<Vec<BzlDepDecl>, String> ! Alloc {
+  bzl_check_pkg_duplicate_aliases(bfile, pkg_deps)?
+  var merged: Vec<BzlDepDecl> = Vec.with_capacity(root_deps.len + pkg_deps.len)
+  var by_alias: IndexMap<SmallStr, usize> = IndexMap.with_capacity(root_deps.len + pkg_deps.len)
+  for d in root_deps {
+    let idx = merged.len
+    if not by_alias.contains_key(d.alias) {
+      let _ = by_alias.insert(SmallStr.from_slice(d.alias.as_bytes), idx)
+    }
+    merged.push(d.clone())
+  }
+  for pd in pkg_deps {
+    if let Some(idx) = by_alias.get(pd.alias) {
+      if idx < merged.len and not merged[idx].same_spec(pd) {
+        let eff = pd.effective_pkg_bytes
+        return Err(String {
+          bytes: format(
+            f"{bfile}: duplicate dependency alias '{pd.alias}' conflicts with workspace dep('{merged[idx].alias}') — use a distinct alias (e.g. dep(\"{pd.alias}_v2\", {{ package: \"{eff}\", version: \"...\" }})) for multi-version coexistence",
+          ),
+        })
+      }
+    } else {
+      let idx = merged.len
+      let _ = by_alias.insert(SmallStr.from_slice(pd.alias.as_bytes), idx)
+      merged.push(pd.clone())
+    }
+  }
+  Ok(merged)
+}
+
+/// Canonical MVS compatibility-line key for `(pkg, v)`: `>= 1.x` groups by
+/// `(pkg, major, 0)`; `0.x` groups by `(pkg, 0, minor)`.
+fn mvs_compat_key(pkg: Slice<u8>, v: BzlSemver) -> String ! Alloc {
+  let cmaj = v.major
+  let cmin: u64 = if v.major > 0 { 0 } else { v.minor }
+  String { bytes: format(f"{pkg}|{cmaj}|{cmin}") }
+}
+
+/// Apply Minimal Version Selection (MVS) in O(n) across same-major compatible
+/// SemVer deps while keeping distinct-major and `0.x` minor lines isolated.
+pub fn bzl_mvs_unify_versions(deps: Vec<BzlDepDecl>) -> Vec<BzlDepDecl> ! Alloc {
+  var best: IndexMap<String, (usize, BzlSemver)> = IndexMap.with_capacity(deps.len)
+  for i in 0..deps.len {
+    if not deps[i].version.is_empty {
+      if let Some(v) = bzl_parse_semver(deps[i].version.as_bytes) {
+        let key = mvs_compat_key(deps[i].effective_pkg_bytes, v)
+        let replace = if let Some((_, cur)) = best.get(key) { cur.lt(v) } else { true }
+        if replace {
+          let _ = best.insert(key, (i, v))
+        }
+      }
+    }
+  }
+  deps
+    .map(d => {
+      if not d.version.is_empty {
+        if let Some(v) = bzl_parse_semver(d.version.as_bytes) {
+          let key = mvs_compat_key(d.effective_pkg_bytes, v)
+          if let Some((bi, best_v)) = best.get(key) {
+            if v.lt(best_v) and bi < deps.len {
+              return { ...d.clone(), version: deps[bi].version.clone() }
+            }
+          }
+        }
+      }
+      d.clone()
+    })
+    .to_vec()
+}
+
+/// Resolve the `$GODEL_CAS` root directory (`$GODEL_CAS`, or `<ws_root>/.godel-cache/bzl`).
+fn bzl_cas_base_dir(ws_root: String) -> String ! {IO, Alloc} {
+  if let Some(v) = Env.get_var("GODEL_CAS") {
+    if v.len > 0 {
+      return String { bytes: v }
+    }
+  }
+  String { bytes: Path.join(ws_root.as_bytes, ".godel-cache/bzl".as_bytes) }
+}
+
+/// Resolve an external `dep(...)` source directory from explicit `path`,
+/// `$GODEL_CAS/pkgs/<pkg>/<ver>`, `$GODEL_REGISTRY/<pkg>/<ver>`,
+/// `<ws>/vendor/<pkg>@<ver>`, or `<ws>/vendor/<alias>`.
+pub fn bzl_locate_dep_src_dir(
+  ws_root: String,
+  d: BzlDepDecl,
+) -> Result<String, String> ! {IO, Alloc} {
+  let pkg = d.effective_pkg_bytes
+  if not d.path.is_empty {
+    let p = if Path.is_abs(d.path.as_bytes) {
+      d.path.clone()
+    } else {
+      String { bytes: Path.join(ws_root.as_bytes, d.path.as_bytes) }
+    }
+    if Fs.is_dir(p.as_bytes) {
+      return Ok(p)
+    }
+    return Err(String { bytes: format(f"dep('{d.alias}'): local path not found: {p}") })
+  }
+  let cas_base = bzl_cas_base_dir(ws_root)
+  let vendor_dir = Path.join(ws_root.as_bytes, "vendor".as_bytes)
+  if not d.version.is_empty {
+    let p1 = Path.join(
+      Path.join(Path.join(cas_base.as_bytes, "pkgs".as_bytes), pkg),
+      d.version.as_bytes,
+    )
+    if Fs.is_dir(p1) {
+      return Ok(String { bytes: p1 })
+    }
+    if let Some(reg) = Env.get_var("GODEL_REGISTRY") {
+      if reg.len > 0 {
+        let p2 = Path.join(Path.join(reg, pkg), d.version.as_bytes)
+        if Fs.is_dir(p2) {
+          return Ok(String { bytes: p2 })
+        }
+      }
+    }
+    let p3 = Path.join(vendor_dir, format(f"{pkg}@{d.version}"))
+    if Fs.is_dir(p3) {
+      return Ok(String { bytes: p3 })
+    }
+    let p4 = Path.join(vendor_dir, d.alias.as_bytes)
+    if Fs.is_dir(p4) {
+      return Ok(String { bytes: p4 })
+    }
+    return Err(String {
+      bytes: format(
+        f"external dep '{pkg} == {d.version}' not found in $GODEL_CAS/pkgs, $GODEL_REGISTRY, or vendor/ (alias '@{d.alias}')",
+      ),
+    })
+  }
+  if not d.git.is_empty {
+    let gseg = bzl_sanitize_ident_seg(d.git.as_bytes)
+    let p1 = Path.join(
+      Path.join(Path.join(cas_base.as_bytes, "git".as_bytes), gseg.as_bytes),
+      d.rev.as_bytes,
+    )
+    if Fs.is_dir(p1) {
+      return Ok(String { bytes: p1 })
+    }
+    let p2 = Path.join(vendor_dir, d.alias.as_bytes)
+    if Fs.is_dir(p2) {
+      return Ok(String { bytes: p2 })
+    }
+    return Err(String {
+      bytes: format(f"external git dep '{d.git}@{d.rev}' not cached in $GODEL_CAS/git or vendor/"),
+    })
+  }
+  Err(String { bytes: format(f"dep('{d.alias}'): cannot resolve source directory") })
+}
+
+/// Probe `$GODEL_CAS/toolchains/<tool>/<ver>/<tool>` and return `(path, blake3_hex)` if present.
+fn probe_cas_tool(tc_root: Slice<u8>, tool: str, ver: String) -> (String, String)? ! {IO, Alloc} {
+  if ver.is_empty {
+    return None
+  }
+  let cand = Path.join(Path.join(Path.join(tc_root, tool.as_bytes), ver.as_bytes), tool.as_bytes)
+  let Ok(bs) = Fs.read_bytes(cand) else {
+    return None
+  }
+  let digest = Blake3.hash(bs)
+  Some((String { bytes: cand }, String { bytes: format(f"{digest:x}") }))
+}
+
+/// Resolve hermetic CAS-pinned toolchain overrides (`$GODEL_CAS/toolchains/<tool>/<ver>/<bin>`)
+/// and compute a deterministic salt contribution hashed into every `gmk` action key.
+pub fn bzl_resolve_cas_toolchain_salt(
+  ws_root: String,
+  tc: BzlToolchainSpec,
+) -> (String, String?, String?) ! {IO, Alloc} {
+  if tc.is_empty {
+    return (String.new(), None, None)
+  }
+  let tc_root = Path.join(bzl_cas_base_dir(ws_root).as_bytes, "toolchains".as_bytes)
+  var salt = String {
+    bytes: format(f"|tc_pin:godel={tc.godel};cc={tc.cc};cuda={tc.cuda};py={tc.python}"),
+  }
+  var godel_override: String? = None
+  if let Some((cand, hex)) = probe_cas_tool(tc_root, "godel", tc.godel) {
+    salt.push_bytes(format(f";godel_cas={hex}"))
+    godel_override = Some(cand)
+  }
+  var cc_override: String? = None
+  if let Some((cand, hex)) = probe_cas_tool(tc_root, "cc", tc.cc) {
+    salt.push_bytes(format(f";cc_cas={hex}"))
+    cc_override = Some(cand)
+  }
+  (salt, godel_override, cc_override)
+}
+
+/// Map a Gödel effect name to its capability audit bitmask bit, or `0` if untracked.
+fn bzl_effect_name_to_bit(nm: Slice<u8>) -> u32 {
+  if nm.eq("Alloc".as_bytes) {
+    2
+  } else if nm.eq("IO".as_bytes) {
+    4
+  } else if nm.eq("Net".as_bytes) {
+    8
+  } else if nm.eq("FFI".as_bytes) {
+    16
+  } else if nm.eq("Time".as_bytes) or nm.eq("Clock".as_bytes) {
+    32
+  } else if nm.eq("Env".as_bytes) {
+    64
+  } else if nm.eq("Gpu".as_bytes) {
+    128
+  } else if nm.eq("Div".as_bytes) or nm.eq("Process".as_bytes) or nm.eq("SysProcess".as_bytes) {
+    512
+  } else {
+    0
+  }
+}
+
+/// Scan an effect row expression for the first effect outside `allowed_mask`.
+fn bzl_scan_disallowed_eff_in_expr(e: Expr, allowed_mask: u32) -> String? ! Alloc {
+  match e.kind {
+    EkId(nm) => {
+      let bit = bzl_effect_name_to_bit(nm)
+      if bit != 0 and (allowed_mask & bit) == 0 { Some(String.from_bytes(nm)) } else { None }
+    }
+    EkBin(_, l, r) => {
+      if let Some(f) = bzl_scan_disallowed_eff_in_expr(l, allowed_mask) {
+        Some(f)
+      } else {
+        bzl_scan_disallowed_eff_in_expr(r, allowed_mask)
+      }
+    }
+    EkRow(es, tail) => {
+      for i in 0..es.len {
+        if let Some(f) = bzl_scan_disallowed_eff_in_expr(es[i], allowed_mask) {
+          return Some(f)
+        }
+      }
+      if let Some(t) = tail {
+        bzl_scan_disallowed_eff_in_expr(t, allowed_mask)
+      } else {
+        None
+      }
+    }
+    EkRecord(fs) => {
+      for field in fs {
+        let bit = bzl_effect_name_to_bit(field.name.name)
+        if bit != 0 and (allowed_mask & bit) == 0 {
+          return Some(String.from_bytes(field.name.name))
+        }
+      }
+      None
+    }
+    EkParen(x) | EkBgroupOrRow(x) => bzl_scan_disallowed_eff_in_expr(x, allowed_mask)
+    EkApp(f, args) => {
+      if let Some(hit) = bzl_scan_disallowed_eff_in_expr(f, allowed_mask) {
+        return Some(hit)
+      }
+      for a in args {
+        if let Some(hit) = bzl_scan_disallowed_eff_in_expr(a, allowed_mask) {
+          return Some(hit)
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+/// Extract the first non-punctuation symbol argument from `@[extern_c(...)]` / `@[export_c(...)]`.
+fn extract_c_abi_sym(args: Vec<Vec<u8>>) -> String? ! Alloc {
+  for raw in args {
+    let rs: Slice<u8> = raw
+    if rs.eq("(".as_bytes) or rs.eq(")".as_bytes) or rs.eq(",".as_bytes) {
+      continue
+    }
+    let sym = if rs.len >= 2 and rs[0] == b'"' and rs[rs.len - 1] == b'"' {
+      rs[1..rs.len - 1]
+    } else {
+      rs
+    }
+    if sym.len > 0 {
+      return Some(String.from_bytes(sym))
+    }
+  }
+  None
+}
+
+/// Statically audit a `.gl` file against an external dependency's declared `effects_mask` ceiling
+/// and collect any `@[extern_c("...")]` / `@[export_c("...")]` C-ABI symbol names for `ffi_check`.
+pub fn bzl_audit_dep_file_effects_and_ffi(
+  dep_label: String,
+  file_path: String,
+  src: Slice<u8>,
+  allowed_mask: u32,
+  mut c_syms: Vec<String>,
+) -> Result<Unit, String> ! Alloc {
+  let chars = decode(src)
+  let words = block_words_v2(chars.clone(), 0, default_block_words_v2())
+  let parsed = match parse_file_plain_v2(chars, false, words, false, false) {
+    Ok(f) => f
+    Err(pe) => {
+      return Err(String {
+        bytes: format(
+          f"capability audit failed to parse dep '{dep_label}' ({file_path}): {pe.msg}",
+        ),
+      })
+    }
+  }
+  for d in parsed.decls {
+    if d.kind is DkAxiom {
+      return Err(String {
+        bytes: format(
+          f"capability error in dep '{dep_label}' ({file_path}): `axiom` declarations are forbidden in verified dependencies",
+        ),
+      })
+    }
+    for attr in d.attrs {
+      let anm = attr.name.name
+      if anm.eq("extern_c".as_bytes) or anm.eq("export_c".as_bytes) {
+        if let Some(sym) = extract_c_abi_sym(attr.args) { c_syms.push(sym) }
+      }
+    }
+    if allowed_mask != 0 {
+      if d.kind is DkEffect {
+        if let Some(rhs) = d.expr_body {
+          if let Some(bad) = bzl_scan_disallowed_eff_in_expr(rhs, allowed_mask) {
+            return Err(String {
+              bytes: format(
+                f"capability error in dep '{dep_label}' ({file_path}): unauthorized effect '! {bad}' exceeds declared `effects` ceiling in build.gl",
+              ),
+            })
+          }
+        }
+      }
+      if let Some(ty_e) = d.ty {
+        if let EkBin(op, _, rhs) = ty_e.kind {
+          if op.eq("!".as_bytes) {
+            if let Some(bad) = bzl_scan_disallowed_eff_in_expr(rhs, allowed_mask) {
+              return Err(String {
+                bytes: format(
+                  f"capability error in dep '{dep_label}' ({file_path}): unauthorized effect '! {bad}' exceeds declared `effects` ceiling in build.gl",
+                ),
+              })
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok()
+}
+
+/// Enforce `@[extern_c]` / `@[export_c]` C-symbol uniqueness across coexisting
+/// multi-version packages in O(total symbols) via `IndexMap`.
+pub fn bzl_check_ffi_symbol_uniqueness(
+  pkg_names: Vec<String>,
+  sym_lists: Vec<Vec<String>>,
+) -> Result<Unit, String> ! Alloc {
+  let n = if pkg_names.len < sym_lists.len { pkg_names.len } else { sym_lists.len }
+  var owners: IndexMap<SmallStr, usize> = IndexMap.new()
+  for i in 0..n {
+    for sym in sym_lists[i] {
+      if let Some(prev_i) = owners.get(sym) {
+        if prev_i != i and prev_i < pkg_names.len {
+          return Err(String {
+            bytes: format(
+              f"ffi_check error: C symbol '{sym}' collides across coexisting packages '{pkg_names[prev_i]}' and '{pkg_names[i]}' — deduplicate or unify onto one version",
+            ),
+          })
+        }
+      } else {
+        let _ = owners.insert(SmallStr.from_slice(sym.as_bytes), i)
+      }
+    }
+  }
+  Ok()
+}
+
+/// True iff `c` terminates a module-path identifier segment (` `, `\t`, `\r`, `\n`, `.`).
+fn bzl_is_mod_boundary(c: u8) -> bool {
+  c == b' ' or c == b'\t' or c == b'\r' or c == b'\n' or c == b'.'
+}
+
+/// Prefix length of the full dotted module path in `s` before any whitespace.
+fn leading_mod_path_len(s: Slice<u8>) -> usize
+  ensures bound: result <= s.len
+{
+  var i: usize = 0
+  while i < s.len and s[i] != b' ' and s[i] != b'\t' and s[i] != b'\r' and s[i] != b'\n'
+      invariant hi: i <= s.len
+      decreases s.len - i {
+    i += 1
+  }
+  i
+}
+
+/// True iff `line` begins with `kw` followed by `orig_pkg` on a module boundary.
+fn line_matches_pkg_header(line: Slice<u8>, kw: Slice<u8>, orig_pkg: Slice<u8>) -> bool
+  ensures bound: result ==> kw.len + orig_pkg.len <= line.len
+{
+  line.starts_with(kw) and
+    line.len >= kw.len + orig_pkg.len and
+      line[kw.len..kw.len + orig_pkg.len].eq(orig_pkg) and
+        (line.len == kw.len + orig_pkg.len or bzl_is_mod_boundary(line[kw.len + orig_pkg.len]))
+}
+
+/// Rewrite an external package's `.gl` source inside the isolated sandbox so `module <pkg>[.sub]`
+/// and internal `import <pkg>[.sub]` live under `module <mangled>[.sub]`.
+pub fn bzl_rewrite_pkg_module_src(
+  src: Slice<u8>,
+  orig_pkg: String,
+  mangled: String,
+) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(src.len + 64)
+  var i: usize = 0
+  let n = src.len
+  let mod_kw = "module ".as_bytes
+  let imp_kw = "import ".as_bytes
+  let nl = "\n".as_bytes
+  let opb = orig_pkg.as_bytes
+  while i < n
+      invariant hi: i <= n
+      decreases n - i {
+    let le = if let Some(off) = bzl_find_substr(src[i..n], nl) { i + off } else { n }
+    let line = src[i..le]
+    if line_matches_pkg_header(line, mod_kw, opb) {
+      let tail = line[mod_kw.len + opb.len..line.len]
+      out.extend_from_slice(format(f"module {mangled}{tail}"))
+    } else if line_matches_pkg_header(line, imp_kw, opb) {
+      let tail = line[imp_kw.len + opb.len..line.len]
+      out.extend_from_slice(format(f"import {mangled}{tail}"))
+    } else {
+      out.extend_from_slice(line)
+    }
+    if le < n { out.push(b'\n') }
+    i = if le < n { le + 1 } else { n }
+  }
+  out
+}
+
+/// Step `end` backward to the previous `'.'` boundary in `rest[0..end]`, or `0` if none.
+fn prev_dot_boundary(rest: Slice<u8>, end: usize) -> usize
+  requires end <= rest.len
+  ensures lt: end > 0 ==> result < end
+  ensures bound: result <= rest.len
+{
+  var p = end
+  while p > 0 and rest[p - 1] != b'.'
+      invariant hp: p <= end
+      decreases p {
+    p -= 1
+  }
+  if p > 0 { p - 1 } else { 0 }
+}
+
+struct ImportMatch {
+  idx: usize
+  mlen: usize
+}
+
+/// Find the longest dot-boundary prefix of `rest[0..path_len]` present in `alias_map`.
+fn match_alias_prefix(
+  rest: Slice<u8>,
+  path_len: usize,
+  alias_map: IndexMap<SmallStr, usize>,
+) -> ImportMatch? ! Alloc
+  requires path_len <= rest.len
+{
+  var end = path_len
+  while end > 0
+      invariant he: end <= path_len and path_len <= rest.len
+      decreases end {
+    if let Some(pi) = alias_map.get(rest[0..end]) {
+      return Some(ImportMatch { idx: pi, mlen: end })
+    }
+    end = prev_dot_boundary(rest, end)
+  }
+  None
+}
+
+/// Find the longest dot-boundary prefix of `rest[0..path_len]` present in `pkg_map`,
+/// returning an ambiguity error when multiple coexisting versions share that package name.
+fn match_pkg_prefix(
+  rest: Slice<u8>,
+  path_len: usize,
+  pkg_map: IndexMap<SmallStr, (usize, usize)>,
+) -> Result<ImportMatch?, String> ! Alloc
+  requires path_len <= rest.len
+{
+  var end = path_len
+  while end > 0
+      invariant he: end <= path_len and path_len <= rest.len
+      decreases end {
+    let seg = rest[0..end]
+    if let Some((first_i, hits)) = pkg_map.get(seg) {
+      if hits > 1 {
+        return Err(String {
+          bytes: format(
+            f"ambiguous import '{seg}': target depends on multiple coexisting versions of this package — import each by its distinct alias (e.g. `import tls_v2`)",
+          ),
+        })
+      }
+      return Ok(Some(ImportMatch { idx: first_i, mlen: end }))
+    }
+    end = prev_dot_boundary(rest, end)
+  }
+  Ok(None)
+}
+
+/// Rewrite one trimmed `import <rest>` body using pre-indexed alias and package maps,
+/// checking longest dotted alias prefixes before falling back to package names.
+fn rewrite_import_rest(
+  rest: Slice<u8>,
+  alias_map: IndexMap<SmallStr, usize>,
+  pkg_map: IndexMap<SmallStr, (usize, usize)>,
+  mangled_mods: Vec<String>,
+) -> Result<Vec<u8>?, String> ! Alloc {
+  let path_len = leading_mod_path_len(rest)
+  if path_len == 0 {
+    return Ok(None)
+  }
+  let hit = if let Some(a) = match_alias_prefix(rest, path_len, alias_map) {
+    Some(a)
+  } else {
+    match_pkg_prefix(rest, path_len, pkg_map)?
+  }
+  let Some(m) = hit else {
+    return Ok(None)
+  }
+  if m.idx >= mangled_mods.len or m.mlen > rest.len {
+    return Ok(None)
+  }
+  let seg = rest[0..m.mlen]
+  let mg = mangled_mods[m.idx]
+  let tail = rest[m.mlen..rest.len]
+  if bzl_find_substr(tail, " as ".as_bytes) is Some(_) {
+    return Ok(Some(format(f"import {mg}{tail}")))
+  }
+  let bind_nm = if tail.is_empty { seg } else { Path.file_name(tail) ?: tail }
+  Ok(Some(format(f"import {mg}{tail} as {bind_nm}")))
+}
+
+/// Rewrite a consumer target's `.gl` source inside the isolated sandbox on a single line
+/// (preserving 1-to-1 diagnostic line numbers) so `import <orig_pkg>` or `import <alias>`
+/// binds automatically to `import <mangled> as <orig_pkg>`.
+pub fn bzl_rewrite_consumer_imports(
+  src: Slice<u8>,
+  orig_pkgs: Vec<String>,
+  alias_names: Vec<String>,
+  mangled_mods: Vec<String>,
+) -> Result<Vec<u8>, String> ! Alloc {
+  let np = if orig_pkgs.len < mangled_mods.len { orig_pkgs.len } else { mangled_mods.len }
+  if np == 0 {
+    return Ok(Vec.from_slice(src))
+  }
+  var alias_map: IndexMap<SmallStr, usize> = IndexMap.with_capacity(np)
+  var pkg_map: IndexMap<SmallStr, (usize, usize)> = IndexMap.with_capacity(np)
+  for pi in 0..np {
+    if pi < alias_names.len and
+      not alias_names[pi].is_empty and not alias_map.contains_key(alias_names[pi]) {
+      let _ = alias_map.insert(SmallStr.from_slice(alias_names[pi].as_bytes), pi)
+    }
+    let pk = orig_pkgs[pi]
+    let next_entry = if let Some((first_i, cnt)) = pkg_map.get(pk) {
+      (first_i, cnt +% 1)
+    } else {
+      (pi, 1 as usize)
+    }
+    let _ = pkg_map.insert(SmallStr.from_slice(pk.as_bytes), next_entry)
+  }
+  var out: Vec<u8> = Vec.with_capacity(src.len + 128)
+  var i: usize = 0
+  let n = src.len
+  let nl = "\n".as_bytes
+  while i < n
+      invariant hi: i <= n
+      decreases n - i {
+    let le = if let Some(off) = bzl_find_substr(src[i..n], nl) { i + off } else { n }
+    let line = src[i..le]
+    var rewritten = false
+    if let Some(after_imp) = line.strip_prefix("import ".as_bytes) {
+      if let Some(new_line) = rewrite_import_rest(
+        after_imp.trim_ascii,
+        alias_map,
+        pkg_map,
+        mangled_mods,
+      )? {
+        out.extend_from_slice(new_line)
+        rewritten = true
+      }
+    }
+    if not rewritten { out.extend_from_slice(line) }
+    if le < n { out.push(b'\n') }
+    i = if le < n { le + 1 } else { n }
+  }
+  Ok(out)
+}
+
+/// Length of `rel_path` without a trailing `.gl` extension.
+fn bzl_strip_gl_ext_len(rel_path: Slice<u8>) -> usize
+  ensures le: result <= rel_path.len
+  ensures stripped: rel_path.len >= 3 and
+    rel_path[rel_path.len - 3] == b'.' and
+      rel_path[rel_path.len - 2] == b'g' and rel_path[rel_path.len - 1] == b'l' ==>
+    result == rel_path.len - 3
+  ensures kept: rel_path.len < 3 ==> result == rel_path.len
+{
+  let n = rel_path.len
+  if n >= 3 and rel_path[n - 3] == b'.' and rel_path[n - 2] == b'g' and rel_path[n - 1] == b'l' {
+    n - 3
+  } else {
+    n
+  }
+}
+
+/// Convert a relative `.gl` path (`"math/vec_math.gl"`) to a dotted module name
+/// (`"math.vec_math"`).
+pub fn bzl_rel_path_to_mod_name(rel_path: Slice<u8>) -> String ! Alloc
+  ensures len_le: result.bytes.len <= rel_path.len
+{
+  let lim = bzl_strip_gl_ext_len(rel_path)
+  var lo: usize = 0
+  while lo < lim and rel_path[lo] == b'/'
+      invariant hlo: lo <= lim and lim <= rel_path.len
+      decreases lim - lo {
+    lo += 1
+  }
+  var hi = lim
+  while hi > lo and rel_path[hi - 1] == b'/'
+      invariant hhi: lo <= hi and hi <= lim and lim <= rel_path.len
+      decreases hi - lo {
+    hi -= 1
+  }
+  let out = rel_path[lo..hi].map(c => if c == b'/' { b'.' } else { c }).to_vec()
+  String { bytes: if out.len <= rel_path.len { out } else { Vec.new() } }
+}
+
+/// Extract the leaf stem of a relative `.gl` path (`"math/vec_math.gl"` -> `"vec_math"`).
+pub fn bzl_rel_path_leaf_stem(rel_path: Slice<u8>) -> String ! Alloc
+  ensures len_le: result.bytes.len <= rel_path.len
+{
+  let stem = rel_path[0..bzl_strip_gl_ext_len(rel_path)]
+  let tail = if let Some(slash) = stem.rfind("/".as_bytes) {
+    if slash < stem.len { stem[slash + 1..stem.len] } else { stem }
+  } else {
+    stem
+  }
+  let out = Vec.from_slice(tail)
+  String { bytes: if out.len <= rel_path.len { out } else { Vec.new() } }
+}
+
+/// Pure specification of dot-boundary module suffix matching (`1` iff `path_mod == imp` or
+/// `path_mod` ends with `.<imp>`).
+pub spec fn bzl_mod_path_suffix_spec(path_mod: List<u8>, imp: List<u8>) -> Nat {
+  if imp.length == 0 or path_mod.length < imp.length {
+    0
+  } else if path_mod.length == imp.length {
+    1
+  } else if path_mod[path_mod.length - imp.length - 1] == 46 {
+    1
+  } else {
+    0
+  }
+}
+
+/// True iff `path_mod` equals `imp` or ends with `.<imp>` on a dot boundary.
+pub fn bzl_mod_path_has_suffix(path_mod: Slice<u8>, imp: Slice<u8>) -> bool
+  ensures empty_false: imp.len == 0 ==> not result
+  ensures short_false: path_mod.len < imp.len ==> not result
+  ensures dot_boundary: result and path_mod.len > imp.len ==>
+    path_mod[path_mod.len - imp.len - 1] == b'.'
+  ensures spec_sound: result ==> bzl_mod_path_suffix_spec(path_mod, imp) == 1
+{
+  proof {
+    let _s = bzl_mod_path_suffix_spec(path_mod, imp)
+    reveal bzl_mod_path_suffix_spec
+  }
+  if imp.len == 0 or path_mod.len < imp.len {
+    return false
+  }
+  if path_mod.len == imp.len {
+    return path_mod.eq(imp)
+  }
+  let off = path_mod.len - imp.len
+  path_mod[off - 1] == b'.' and path_mod[off..path_mod.len].eq(imp)
+}
+
+/// Canonicalize `lib.<mod>` and shorthand `std.<alias>` imports (matching `godelc.elab.load.src`).
+fn canonicalize_std_import(imp: Slice<u8>) -> String ! Alloc {
+  if let Some(rest) = imp.strip_prefix("lib.".as_bytes) {
+    let r = String.from_bytes(rest)
+    return String.from_bytes(format(f"std.{r}"))
+  }
+  if let Some(stem) = imp.strip_prefix("std.".as_bytes) {
+    if stem.eq("build".as_bytes) or stem.eq("gmk".as_bytes) {
+      return "std.gbuild".to_string()
+    }
+    if stem.eq("hex".as_bytes) or stem.eq("base64".as_bytes) or stem.eq("leb128".as_bytes) {
+      return "std.hex_base64".to_string()
+    }
+    if stem.eq("hash".as_bytes) or stem.eq("crc32c".as_bytes) or stem.eq("wyhash".as_bytes) {
+      return "std.hash_fast".to_string()
+    }
+  }
+  String.from_bytes(imp)
+}
+
+/// Parse a `.gl` source buffer with the Variant-1 parser, extracting `(module, imports, fn_count)`
+/// accurately across comments, multiline strings, attributes, and `import ... as`.
+pub fn bzl_scan_gl_header(src: Slice<u8>, rel_path: String) -> BzlGlHeader ! Alloc {
+  let chars = decode(src)
+  let words = block_words_v2(chars.clone(), 0, default_block_words_v2())
+  var mod_name = String.new()
+  var has_explicit_mod = false
+  var imports: Vec<String> = Vec.new()
+  var seen: IndexSet<String> = IndexSet.new()
+  var fn_count: usize = 0
+  if let Ok(f) = parse_source_v2(chars, false, words) {
+    if let Some(m) = f.module {
+      if m.len > 0 {
+        mod_name = String { bytes: m }
+        has_explicit_mod = true
+      }
+    }
+    for imp in f.imports {
+      if imp.len > 0 {
+        let _ = seen.insert(canonicalize_std_import(imp))
+      }
+    }
+    for imp_as in f.import_as {
+      if imp_as.path.len > 0 {
+        let _ = seen.insert(canonicalize_std_import(imp_as.path))
+      }
+    }
+    imports = seen.keys
+    fn_count = f
+      .decls
+      .fold(
+        0 as usize,
+        (acc, d) => {
+          match d.kind {
+            DkDef => acc +% 1
+            DkInstance => acc +% d.ops.len
+            _ => acc
+          }
+        },
+      )
+  }
+  if mod_name.is_empty {
+    mod_name = bzl_rel_path_to_mod_name(rel_path.as_bytes)
+  }
+  BzlGlHeader { mod_name, has_explicit_mod, imports, fn_count }
+}
+
+/// Dot-boundary separation law: a strict suffix match (`path_mod.length > imp.length`)
+/// can never accept a partial identifier suffix because the preceding byte must be `'.'` (ASCII
+/// 46).
+theorem bzl_mod_path_suffix_dot_guard(path_mod: List<u8>, imp: List<u8>)
+  requires h_gt: path_mod.length > imp.length
+  requires h_not_dot: path_mod[path_mod.length - imp.length - 1] != 46
+  ensures rejected: bzl_mod_path_suffix_spec(path_mod, imp) == 0
+{
+  let _s = bzl_mod_path_suffix_spec(path_mod, imp)
+  reveal bzl_mod_path_suffix_spec
+  ()
+}
+
+fn mk_test_dep(
+  alias: str,
+  pkg: str,
+  ver: str,
+  git: str,
+  rev: str,
+  path: str,
+) -> BzlDepDecl ! Alloc {
+  BzlDepDecl {
+    alias: alias.to_string(),
+    package: pkg.to_string(),
+    version: ver.to_string(),
+    git: git.to_string(),
+    rev: rev.to_string(),
+    path: path.to_string(),
+    effects_mask: 0,
+    proved: true,
+    slot_idx: 0,
+  }
+}
+
+test "semver parsing, ordering, MVS max, hex64, and floating-range guards" {
+  let v1 = bzl_parse_semver("1.4.2".as_bytes)
+  let v2 = bzl_parse_semver("1.9.0".as_bytes)
+  let v0a = bzl_parse_semver("0.2.1".as_bytes)
+  let v0b = bzl_parse_semver("0.3.0".as_bytes)
+  assert_eq(v1, Some(BzlSemver { major: 1, minor: 4, patch: 2 }))
+  assert_none(bzl_parse_semver("".as_bytes))
+  assert_none(bzl_parse_semver("v1.4.2".as_bytes))
+  assert_none(bzl_parse_semver("1.4".as_bytes))
+  assert_none(bzl_parse_semver("1.4.2-alpha".as_bytes))
+  let s1 = BzlSemver { major: 1, minor: 4, patch: 2 }
+  let s2 = BzlSemver { major: 1, minor: 9, patch: 0 }
+  let s0a = BzlSemver { major: 0, minor: 2, patch: 1 }
+  let s0b = BzlSemver { major: 0, minor: 3, patch: 0 }
+  assert_eq(v2, Some(s2))
+  assert_eq(v0a, Some(s0a))
+  assert_eq(v0b, Some(s0b))
+  assert_eq(bzl_semver_lt(s1, s2), true)
+  assert_eq(bzl_semver_lt(s2, s1), false)
+  assert_eq(bzl_semver_max(s1, s2), s2)
+  assert_eq(bzl_semver_same_compat_line(s1, s2), true)
+  assert_eq(bzl_semver_same_compat_line(s0a, s0b), false)
+  assert_eq(
+    bzl_is_hex64("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".as_bytes),
+    true,
+  )
+  assert_eq(bzl_is_hex64("0123456789abcdef".as_bytes), false)
+  assert_eq(
+    bzl_is_hex64("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz".as_bytes),
+    false,
+  )
+  assert_eq(bzl_has_floating_range("^1.2.3".as_bytes), true)
+  assert_eq(bzl_has_floating_range(">=1.0.0".as_bytes), true)
+  assert_eq(bzl_has_floating_range("1.2.3".as_bytes), false)
+  assert_eq(bzl_find_substr("abc".as_bytes, "".as_bytes), None)
+  assert_eq(bzl_find_substr("hello world".as_bytes, "world".as_bytes), Some(6))
+}
+
+test "bzl_validate_dep_decl and bzl_classify_dep_ref cover all forms and errors" {
+  assert_ok(bzl_validate_dep_decl(mk_test_dep("tls", "tls", "1.4.2", "", "", "")))
+  assert_ok(
+    bzl_validate_dep_decl(mk_test_dep("repo", "", "", "github.com/org/repo", "deadbeef123", "")),
+  )
+  assert_ok(bzl_validate_dep_decl(mk_test_dep("local", "", "", "", "", "vendor/local")))
+  assert_err(bzl_validate_dep_decl(mk_test_dep("", "tls", "1.4.2", "", "", "")))
+  assert_err(bzl_validate_dep_decl(mk_test_dep("tls", "tls", "^1.4.2", "", "", "")))
+  assert_err(
+    bzl_validate_dep_decl(
+      mk_test_dep(
+        "tls",
+        "tls",
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "",
+        "",
+        "",
+      ),
+    ),
+  )
+  assert_err(bzl_validate_dep_decl(mk_test_dep("repo", "", "", "github.com/org/repo", "12345", "")))
+  assert_err(
+    bzl_validate_dep_decl(mk_test_dep("repo", "", "", "github.com/org/repo", "nothex!!", "")),
+  )
+  assert_err(bzl_validate_dep_decl(mk_test_dep("empty", "", "", "", "", "")))
+  assert_eq(
+    bzl_classify_dep_ref("  :helper  ".to_string()),
+    Ok(DepRefSibling("helper".to_string())),
+  )
+  assert_eq(
+    bzl_classify_dep_ref("//pkg:lib".to_string()),
+    Ok(DepRefExplicitLabel("//pkg:lib".to_string())),
+  )
+  assert_eq(
+    bzl_classify_dep_ref("@repo//pkg:lib".to_string()),
+    Ok(DepRefExplicitLabel("@repo//pkg:lib".to_string())),
+  )
+  assert_eq(bzl_classify_dep_ref("@tls_v2".to_string()), Ok(DepRefAlias("tls_v2".to_string())))
+  assert_eq(
+    bzl_classify_dep_ref("uuid == 1.0.1".to_string()),
+    Ok(DepRefInlinePkgVer("uuid".to_string(), "1.0.1".to_string())),
+  )
+  assert_eq(
+    bzl_classify_dep_ref("github.com/org/r@deadbeef".to_string()),
+    Ok(DepRefInlineGit("github.com/org/r".to_string(), "deadbeef".to_string())),
+  )
+  assert_eq(
+    bzl_classify_dep_ref("std/net".to_string()),
+    Ok(DepRefWorkspacePkg("std/net".to_string())),
+  )
+  assert_err(bzl_classify_dep_ref("   ".to_string()))
+  assert_err(bzl_classify_dep_ref("@".to_string()))
+  assert_err(bzl_classify_dep_ref(":".to_string()))
+  assert_err(bzl_classify_dep_ref("uuid == ^1.0.1".to_string()))
+  assert_err(bzl_classify_dep_ref("github.com/org/r@abc".to_string()))
+}
+
+test "duplicate alias rejection, workspace merge, and MVS unification" {
+  let d1 = mk_test_dep("tls", "tls", "1.2.0", "", "", "")
+  let d1_bump = mk_test_dep("tls_hi", "tls", "1.5.3", "", "", "")
+  let d2 = mk_test_dep("tls_v2", "tls", "2.0.1", "", "", "")
+  let d0a = mk_test_dep("beta_a", "beta", "0.2.1", "", "", "")
+  let d0b = mk_test_dep("beta_b", "beta", "0.3.0", "", "", "")
+  var dup: Vec<BzlDepDecl> = Vec.new()
+  dup.push(d1.clone())
+  dup.push(d1.clone())
+  assert_err(bzl_check_pkg_duplicate_aliases("build.gl".to_string(), dup))
+  var root: Vec<BzlDepDecl> = Vec.new()
+  root.push(d1.clone())
+  var pkg_same: Vec<BzlDepDecl> = Vec.new()
+  pkg_same.push(d1.clone())
+  pkg_same.push(d1_bump.clone())
+  let merged = bzl_merge_workspace_deps(root, pkg_same, "app/build.gl".to_string())
+  assert_ok(merged)
+  if let Ok(ms) = merged { assert_eq(ms.len, 2) }
+  var pkg_conflict: Vec<BzlDepDecl> = Vec.new()
+  pkg_conflict.push(mk_test_dep("tls", "tls", "1.9.0", "", "", ""))
+  assert_err(bzl_merge_workspace_deps(root, pkg_conflict, "app/build.gl".to_string()))
+  var all: Vec<BzlDepDecl> = Vec.new()
+  all.push(d1)
+  all.push(d1_bump)
+  all.push(d2)
+  all.push(d0a)
+  all.push(d0b)
+  let unified = bzl_mvs_unify_versions(all)
+  assert_eq(unified.len, 5)
+  assert_eq(unified[0].version, "1.5.3".to_string())
+  assert_eq(unified[1].version, "1.5.3".to_string())
+  assert_eq(unified[2].version, "2.0.1".to_string())
+  assert_eq(unified[3].version, "0.2.1".to_string())
+  assert_eq(unified[4].version, "0.3.0".to_string())
+  var eq_spell: Vec<BzlDepDecl> = Vec.new()
+  eq_spell.push(mk_test_dep("a", "foo", "1.2.3", "", "", ""))
+  eq_spell.push(mk_test_dep("b", "foo", "01.2.3", "", "", ""))
+  let eq_out = bzl_mvs_unify_versions(eq_spell)
+  assert_eq(eq_out.len, 2)
+  assert_eq(eq_out[0].version, "1.2.3".to_string())
+  assert_eq(eq_out[1].version, "01.2.3".to_string())
+}
+
+test "mangle identity determinism, source rewriting, multi-segment alias, and ambiguous import error" {
+  assert_eq(bzl_sanitize_ident_seg("".as_bytes), "x".to_string())
+  assert_eq(bzl_sanitize_ident_seg("tls-1.4.2".as_bytes), "tls_1_4_2".to_string())
+  let m1 = bzl_mangle_pkg_version("tls".to_string(), "1.4.2".to_string())
+  let m2 = bzl_mangle_pkg_version("tls".to_string(), "1.4.2".to_string())
+  let m3 = bzl_mangle_pkg_version("tls".to_string(), "2.0.1".to_string())
+  assert_eq(m1, m2)
+  assert_ne(m1, m3)
+  assert_eq(m1.starts_with("pkg__tls__1_4_2_"), true)
+  let pkg_src = "module tls.client\nimport tls.wire\nfn f() -> u64 { 1 }\n"
+  let rw_pkg = bzl_rewrite_pkg_module_src(
+    pkg_src.as_bytes,
+    "tls".to_string(),
+    "pkg__tls__1_4_2_deadbeef".to_string(),
+  )
+  let exp_pkg = "module pkg__tls__1_4_2_deadbeef.client\nimport pkg__tls__1_4_2_deadbeef.wire\nfn f() -> u64 { 1 }\n"
+  assert_eq(rw_pkg.eq(exp_pkg.as_bytes), true)
+  var origs: Vec<String> = Vec.new()
+  var aliases: Vec<String> = Vec.new()
+  var mangleds: Vec<String> = Vec.new()
+  origs.push("tls".to_string())
+  aliases.push("tls".to_string())
+  mangleds.push("pkg__tls__1".to_string())
+  origs.push("tls".to_string())
+  aliases.push("tls_v2".to_string())
+  mangleds.push("pkg__tls__2".to_string())
+  let consumer = "module app\nimport tls_v2\nimport tls_v2.wire as w\n"
+  let rw_cons = bzl_rewrite_consumer_imports(consumer.as_bytes, origs, aliases, mangleds)
+  let exp_cons = "module app\nimport pkg__tls__2 as tls_v2\nimport pkg__tls__2.wire as w\n"
+  assert_eq(rw_cons, Ok(Vec.from_slice(exp_cons.as_bytes)))
+  var dotted_aliases: Vec<String> = Vec.new()
+  dotted_aliases.push("tls".to_string())
+  dotted_aliases.push("tls.v2".to_string())
+  let dotted_src =
+    "module app\nimport tls.v2 as t\nimport tls.v2.wire as w\nimport tls.client as c\n"
+  let dotted_exp = "module app\nimport pkg__tls__2 as t\nimport pkg__tls__2.wire as w\nimport pkg__tls__1.client as c\n"
+  assert_eq(
+    bzl_rewrite_consumer_imports(dotted_src.as_bytes, origs, dotted_aliases, mangleds),
+    Ok(Vec.from_slice(dotted_exp.as_bytes)),
+  )
+  var amb_aliases: Vec<String> = Vec.new()
+  amb_aliases.push("tls_a".to_string())
+  amb_aliases.push("tls_b".to_string())
+  assert_err(bzl_rewrite_consumer_imports("import tls\n".as_bytes, origs, amb_aliases, mangleds))
+}
+
+test "capability effect audit and FFI symbol uniqueness check" {
+  assert_eq(bzl_effect_name_to_bit("Alloc".as_bytes), 2)
+  assert_eq(bzl_effect_name_to_bit("Net".as_bytes), 8)
+  assert_eq(bzl_effect_name_to_bit("Clock".as_bytes), 32)
+  assert_eq(bzl_effect_name_to_bit("Unknown".as_bytes), 0)
+  var syms: Vec<String> = Vec.new()
+  let ok_src = "module dep_ok\n@[extern_c(\"c_foo\")]\nfn foo() -> u64 ! Alloc { 1 }\n"
+  assert_ok(
+    bzl_audit_dep_file_effects_and_ffi(
+      "dep_ok".to_string(),
+      "dep_ok.gl".to_string(),
+      ok_src.as_bytes,
+      2,
+      &syms,
+    ),
+  )
+  assert_eq(syms.len, 1)
+  assert_eq(syms[0], "c_foo".to_string())
+  let bad_eff = "module dep_bad\nfn leak() -> u64 ! Net { 1 }\n"
+  assert_err(
+    bzl_audit_dep_file_effects_and_ffi(
+      "dep_bad".to_string(),
+      "dep_bad.gl".to_string(),
+      bad_eff.as_bytes,
+      2,
+      &syms,
+    ),
+  )
+  let bad_eff_alias =
+    "module dep_bad_alias\neffect Sneaky = {Alloc, Net}\nfn leak() -> u64 ! Sneaky { 1 }\n"
+  assert_err(
+    bzl_audit_dep_file_effects_and_ffi(
+      "dep_bad_alias".to_string(),
+      "dep_bad_alias.gl".to_string(),
+      bad_eff_alias.as_bytes,
+      2,
+      &syms,
+    ),
+  )
+  let bad_ax = "module dep_ax\naxiom bogus: true\n"
+  assert_err(
+    bzl_audit_dep_file_effects_and_ffi(
+      "dep_ax".to_string(),
+      "dep_ax.gl".to_string(),
+      bad_ax.as_bytes,
+      0,
+      &syms,
+    ),
+  )
+  var pkgs: Vec<String> = Vec.new()
+  pkgs.push("p1".to_string())
+  pkgs.push("p2".to_string())
+  var l1: Vec<String> = Vec.new()
+  l1.push("sym_a".to_string())
+  l1.push("sym_a".to_string())
+  var l2: Vec<String> = Vec.new()
+  l2.push("sym_b".to_string())
+  var lists_ok: Vec<Vec<String>> = Vec.new()
+  lists_ok.push(l1.clone())
+  lists_ok.push(l2)
+  assert_ok(bzl_check_ffi_symbol_uniqueness(pkgs, lists_ok))
+  var l2_bad: Vec<String> = Vec.new()
+  l2_bad.push("sym_a".to_string())
+  var lists_bad: Vec<Vec<String>> = Vec.new()
+  lists_bad.push(l1)
+  lists_bad.push(l2_bad)
+  assert_err(bzl_check_ffi_symbol_uniqueness(pkgs, lists_bad))
+}
+
+test "module path conversion, dot-boundary suffix matching, header scan, and toolchain salt" {
+  assert_eq(bzl_strip_gl_ext_len("a/b.gl".as_bytes), 3)
+  assert_eq(bzl_strip_gl_ext_len("ab".as_bytes), 2)
+  assert_eq(bzl_rel_path_to_mod_name("/math/vec_math.gl".as_bytes), "math.vec_math".to_string())
+  assert_eq(bzl_rel_path_leaf_stem("math/vec_math.gl".as_bytes), "vec_math".to_string())
+  assert_eq(bzl_mod_path_has_suffix("a.b.c".as_bytes, "b.c".as_bytes), true)
+  assert_eq(bzl_mod_path_has_suffix("b.c".as_bytes, "b.c".as_bytes), true)
+  assert_eq(bzl_mod_path_has_suffix("xb.c".as_bytes, "b.c".as_bytes), false)
+  assert_eq(bzl_mod_path_has_suffix("a.b".as_bytes, "".as_bytes), false)
+  let hdr_src = """
+    module my.mod
+    import std.vec
+    import std.vec
+    import std.text as t
+    fn a() -> u64 { 1 }
+    fn b() -> u64 { 2 }
+    """
+  let hdr = bzl_scan_gl_header(hdr_src.as_bytes, "fallback/path.gl".to_string())
+  assert_eq(hdr.has_explicit_mod, true)
+  assert_eq(hdr.mod_name, "my.mod".to_string())
+  assert_eq(hdr.imports.len, 2)
+  assert_eq(hdr.fn_count, 2)
+  let fallback_hdr =
+    bzl_scan_gl_header("fn only() -> u64 { 0 }\n".as_bytes, "pkg/sub.gl".to_string())
+  assert_eq(fallback_hdr.has_explicit_mod, false)
+  assert_eq(fallback_hdr.mod_name, "pkg.sub".to_string())
+  assert_eq(fallback_hdr.fn_count, 1)
+  let empty_tc = BzlToolchainSpec.empty()
+  assert_eq(empty_tc.is_empty, true)
+  let (s0, g0, c0) = bzl_resolve_cas_toolchain_salt("/nonexistent".to_string(), empty_tc)
+  assert_eq(s0.is_empty, true)
+  assert_none(g0)
+  assert_none(c0)
+  let pinned_tc = BzlToolchainSpec {
+    godel: "1.0.0".to_string(),
+    cc: String.new(),
+    cuda: String.new(),
+    python: String.new(),
+    os_arch: 0,
+  }
+  let (s1, _, _) = bzl_resolve_cas_toolchain_salt("/nonexistent".to_string(), pinned_tc)
+  assert_eq(s1, "|tc_pin:godel=1.0.0;cc=;cuda=;py=".to_string())
+  assert_err(
+    bzl_locate_dep_src_dir(
+      "/nonexistent_ws".to_string(),
+      mk_test_dep("miss", "", "", "", "", "does_not_exist"),
+    ),
+  )
+}

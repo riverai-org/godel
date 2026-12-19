@@ -1,0 +1,4504 @@
+//! Multi-statement branchless if-conversion (`csel`/`csinc`/`csinv`/`csneg`/`fcsel`)
+//!
+//! and intra-block load-use latency scheduling facade.
+//!
+//! Coordinates three orthogonal, trap-preserving and memory-safe machine-IR passes:
+//! 1. CFG pre-passes (`mach_ifconv_sched_cfg`): constant-condition jump threading,
+//!    dense split-switch consolidation, and entry-block guarded equal-value coalescing.
+//! 2. Bottom-up fixed-point if-conversion (this module): pure diamonds, triangles,
+//!    shared tiny tail-arms, nested threshold ladders (`<= 12` selects), branch-ending
+//!    diamonds, same-address RMW & store diamonds, local unescaped stack-slot
+//!    conditional-store triangles, same-index base-pointer `CSEL` load hoisting, and
+//!    non-speculative address-selecting load diamonds.
+//! 3. Intra-block peepholes & scheduling (`mach_ifconv_sched_loads`): `MiCsel` CSE,
+//!    constant-pair `csinc`/`csinv`/`csneg` folding, conditional heap-store
+//!    un-if-conversion, and load-use / long-FP latency hoisting.
+module godelc.mach.opt.ifconv_sched
+import std.classes
+import std.graph.{dominates}
+import std.seq
+import std.slice.*
+import std.vec.*
+import godelc.mach.ir.mach.{
+  MALIAS_HEAP_FLAT,
+  MALIAS_SLOT_HDR,
+  MAddr,
+  MBlock,
+  MCond,
+  MF64,
+  MI32,
+  MI64,
+  MInst,
+  MLoadKind,
+  MOpnd,
+  MStoreKind,
+  MTerm,
+  MTy,
+  MbAdd,
+  MbFadd,
+  MbMul,
+  MbSdiv,
+  MbSmulh,
+  MbSub,
+  MbUmulh,
+  MbaseReg,
+  MbaseSlot,
+  McEq,
+  McNe,
+  McSgt,
+  McSlt,
+  McUle,
+  MiAddSh,
+  MiBin,
+  MiBintrap,
+  MiCall,
+  MiCmp,
+  MiCopy,
+  MiCsel,
+  MiCselOp,
+  MiGlobalAddr,
+  MiLoad,
+  MiMadd,
+  MiMemcpyConst,
+  MiMsub,
+  MiSelect,
+  MiSlotAddr,
+  MiStore,
+  MiSubSh,
+  MiTrapIf,
+  MiUn,
+  MlF32,
+  MlF64,
+  MlI64,
+  MlS32,
+  MlU32,
+  MoImm,
+  MoReg,
+  MsF32,
+  MsF64,
+  MsI16,
+  MsI32,
+  MsI64,
+  MtBr,
+  MtJmp,
+  MtRet,
+  MtTrap,
+  MuBits,
+  MuFabs,
+  MuFconv,
+  MuFneg,
+  MuFtos,
+  MuFtou,
+  MuNeg,
+  MuNot,
+  MuSext16,
+  MuSext32,
+  MuSext8,
+  MuStof,
+  MuUtof,
+  MuZext16,
+  MuZext32,
+  MuZext8,
+  maddr_reg,
+  maddr_reg_idx,
+  minst_defs,
+  minst_uses,
+  mterm_uses,
+}
+import godelc.mach.opt.egraph_opt as EG
+import godelc.mach.opt.ifconv_sched_cfg as C
+import godelc.mach.opt.ifconv_sched_loads as L
+import godelc.mach.opt.list_sched as LS
+
+struct ArmStats {
+  ok: bool = false
+  total: usize = 0
+  work: usize = 0
+  exp: usize = 0
+  csels: usize = 0
+  spec_loads: usize = 0
+}
+
+fn spec_def(ins: MInst) -> u32? {
+  if let MiLoad(_, d, _) = ins { Some(d) } else { C.pure_def(ins) }
+}
+
+/// True when `addr` is provably non-trapping if speculatively loaded at the end of `b_ins`:
+/// either a direct non-indexed frame slot (`MbaseSlot`) or an exact same-location access
+/// already executed unconditionally in `b_ins` with unchanged address registers.
+fn is_dom_deref_addr(b_ins: Slice<MInst>, lk: MLoadKind, addr: MAddr) -> bool {
+  if addr.base is MbaseSlot(_) and not addr.has_idx and addr.off >= 0 {
+    return true
+  }
+  let want_bytes = lk.bytes()
+  let n = b_ins.len
+  let max_back = if n < 32 { n } else { 32 }
+  for step in 0..max_back {
+    let k = n - 1 - step
+    let ins = b_ins[k]
+    if inst_defs_addr_reg(ins, addr) {
+      return false
+    }
+    match ins {
+      MiLoad(lk2, _, a2) => {
+        if a2.same_loc(addr) and lk2.bytes() >= want_bytes {
+          return true
+        }
+      }
+      MiStore(sk2, _, a2) => {
+        if a2.same_loc(addr) and sk2.bytes() >= want_bytes {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+impl ArmStats {
+  fn empty() -> ArmStats = { ok: true, .. }
+
+  fn analyze(insns: Slice<MInst>) -> ArmStats = ArmStats.analyze_with_dom(insns, insns[0..0], false)
+
+  fn analyze_with_dom(
+    insns: Slice<MInst>,
+    b_ins: Slice<MInst>,
+    allow_spec_loads: bool,
+  ) -> ArmStats {
+    var work: usize = 0
+    var exp: usize = 0
+    var csels: usize = 0
+    var spec_loads: usize = 0
+    for i in 0..insns.len {
+      let ins = insns[i]
+      if let MiLoad(lk, _, addr) = ins {
+        if not allow_spec_loads or
+          addr_regs_redef_slice(insns[0..i], addr) or not is_dom_deref_addr(b_ins, lk, addr) {
+          return ArmStats { .. }
+        }
+        spec_loads = spec_loads +% 1
+        work = work +% 1
+        exp = exp +% 1
+      } else {
+        if not C.inst_is_speculable(ins) or C.pure_def(ins) == None {
+          return ArmStats { .. }
+        }
+        match ins {
+          MiCopy(_, _) | MiCmp(_, _, _, _) => ()
+          MiUn(MuBits, _, _) | MiUn(MuZext8, _, _) | MiUn(MuZext16, _, _) | MiUn(MuZext32, _, _) |
+          MiUn(MuSext8, _, _) | MiUn(MuSext16, _, _) | MiUn(MuSext32, _, _) => ()
+          MiCsel(_, _, _, _, _, _) | MiCselOp(_, _, _, _, _, _, _) | MiSelect(_, _, _, _) => {
+            csels = csels +% 1
+          }
+          MiMadd(_, _, _, _) | MiMsub(_, _, _, _) => {
+            work = work +% 1
+            exp = exp +% 1
+          }
+          MiBin(op, _, _, _) => {
+            work = work +% 1
+            if op == MbMul or op == MbUmulh or op == MbSmulh or op.is_float() {
+              exp = exp +% 1
+            }
+          }
+          MiUn(op, _, _) => {
+            work = work +% 1
+            match op {
+              MuFneg | MuFabs | MuFconv | MuStof | MuUtof | MuFtos | MuFtou => {
+                exp = exp +% 1
+              }
+              _ => ()
+            }
+          }
+          _ => {
+            work = work +% 1
+          }
+        }
+      }
+    }
+    { ok: true, total: insns.len, work, exp, csels, spec_loads }
+  }
+
+  /// Unified cost check for diamonds and triangles (passing `ArmStats.empty()` for an absent arm).
+  fn pair_cost_ok(self, other: ArmStats, is_shared: bool) -> bool {
+    if not self.ok or not other.ok {
+      return false
+    }
+    if self.spec_loads +% other.spec_loads > 0 {
+      return not is_shared and
+        self.spec_loads +% other.spec_loads <= 1 and
+          self.total <= 6 and
+            other.total <= 6 and
+              self.total + other.total <= 8 and
+                self.work <= 4 and
+                  other.work <= 4 and
+                    self.work + other.work <= 5 and
+                      self.exp <= 2 and
+                        other.exp <= 2 and
+                          self.exp + other.exp <= 2 and self.csels == 0 and other.csels == 0
+    }
+    if is_shared {
+      return self.total <= 4 and
+        other.total <= 4 and
+          self.work <= 2 and
+            other.work <= 2 and
+              self.work + other.work <= 2 and
+                self.exp <= 1 and
+                  other.exp <= 1 and
+                    self.exp + other.exp <= 1 and self.csels == 0 and other.csels == 0
+    }
+    if self.total <= 10 and
+      other.total <= 10 and
+        self.total + other.total <= 14 and
+          self.work <= 6 and
+            other.work <= 6 and
+              self.work + other.work <= 10 and
+                self.exp <= 3 and
+                  other.exp <= 3 and
+                    self.exp + other.exp <= 5 and
+                      self.csels <= 4 and other.csels <= 4 and self.csels + other.csels <= 4 {
+      return true
+    }
+    let (small, big) = if self.total <= other.total { (self, other) } else { (other, self) }
+    small.total >= 1 and
+      small.total <= 4 and
+        small.exp <= 1 and
+          big.total <= 48 and
+            big.csels >= 1 and
+              big.csels <= 12 and
+                small.work <= 16 and
+                  big.work <= 16 and
+                    small.work + big.work <= 16 and
+                      small.exp <= 4 and big.exp <= 4 and small.exp + big.exp <= 4
+  }
+}
+
+fn is_trap_or_unreach_block(blocks: Vec<MBlock>, blk_u: u32) -> bool {
+  let bu = blk_u as usize
+  if bu >= blocks.len {
+    return true
+  }
+  match blocks[bu].term {
+    MtTrap(_) | MtUnreach => true
+    _ => false
+  }
+}
+
+struct IfcShape {
+  ok: bool = false
+  has_t: bool = false
+  has_f: bool = false
+  shared: bool = false
+  has_spec_load: bool = false
+  join_b: u32 = 0
+}
+
+fn ifc_match_shape(
+  blocks: Vec<MBlock>,
+  pred_cnt: Vec<u32>,
+  dead_blk: Vec<u8>,
+  b: usize,
+  bt_u: u32,
+  bf_u: u32,
+) -> IfcShape {
+  let no = IfcShape { .. }
+  let nb = blocks.len
+  let bt = bt_u as usize
+  let bf = bf_u as usize
+  if b >= nb or bt == bf or bt == b or bf == b or bt == 0 or bf == 0 {
+    return no
+  }
+  if bt >= nb or
+    bf >= nb or
+      bt >= dead_blk.len or bf >= dead_blk.len or bt >= pred_cnt.len or bf >= pred_cnt.len {
+    return no
+  }
+  if dead_blk[bt] != 0 or dead_blk[bf] != 0 {
+    return no
+  }
+  let b_ins = blocks[b].insts[..]
+  if let (MtJmp(jt), MtJmp(jf)) = (blocks[bt].term, blocks[bf].term) {
+    let jtu = jt as usize
+    if jt == jf and
+      jtu != b and jtu != bt and jtu != bf and not is_trap_or_unreach_block(blocks, jt) {
+      let is_shared = pred_cnt[bt] > 1 or pred_cnt[bf] > 1
+      let ts = ArmStats.analyze_with_dom(blocks[bt].insts, b_ins, not is_shared)
+      let fs = ArmStats.analyze_with_dom(blocks[bf].insts, b_ins, not is_shared)
+      if ts.pair_cost_ok(fs, is_shared) {
+        return {
+          ok: true,
+          has_t: true,
+          has_f: true,
+          shared: is_shared,
+          has_spec_load: ts.spec_loads +% fs.spec_loads > 0,
+          join_b: jt,
+        }
+      }
+    }
+  }
+  if pred_cnt[bt] >= 1 {
+    if let MtJmp(jt) = blocks[bt].term {
+      if jt == bf_u and not is_trap_or_unreach_block(blocks, bf_u) {
+        let is_sh = pred_cnt[bt] > 1
+        let ts = ArmStats.analyze_with_dom(blocks[bt].insts, b_ins, not is_sh)
+        if ts.pair_cost_ok(ArmStats.empty(), is_sh) {
+          return {
+            ok: true,
+            has_t: true,
+            has_f: false,
+            shared: is_sh,
+            has_spec_load: ts.spec_loads > 0,
+            join_b: bf_u,
+          }
+        }
+      }
+    }
+  }
+  if pred_cnt[bf] >= 1 {
+    if let MtJmp(jf) = blocks[bf].term {
+      if jf == bt_u and not is_trap_or_unreach_block(blocks, bt_u) {
+        let is_sh = pred_cnt[bf] > 1
+        let fs = ArmStats.analyze_with_dom(blocks[bf].insts, b_ins, not is_sh)
+        if fs.pair_cost_ok(ArmStats.empty(), is_sh) {
+          return {
+            ok: true,
+            has_t: false,
+            has_f: true,
+            shared: is_sh,
+            has_spec_load: fs.spec_loads > 0,
+            join_b: bt_u,
+          }
+        }
+      }
+    }
+  }
+  no
+}
+
+struct DefSet {
+  defs: Vec<u32>
+  in_t: Vec<u8>
+  in_f: Vec<u8>
+}
+
+impl DefSet {
+  fn new() -> DefSet = { defs: Vec.new(), in_t: Vec.new(), in_f: Vec.new() }
+
+  fn add(mut self, d: u32, is_true_arm: bool) ! Alloc {
+    for k in 0..self.defs.len {
+      if self.defs[k] == d {
+        if is_true_arm {
+          if k < self.in_t.len {
+            self.in_t[k] = 1
+          }
+        } else if k < self.in_f.len {
+          self.in_f[k] = 1
+        }
+        return ()
+      }
+    }
+    self.defs.push(d)
+    self.in_t.push(if is_true_arm { 1 } else { 0 })
+    self.in_f.push(if is_true_arm { 0 } else { 1 })
+  }
+
+  fn collect(mut self, insns: Slice<MInst>, is_true_arm: bool) ! Alloc {
+    for insn in insns {
+      if let Some(d) = spec_def(insn) { self.add(d, is_true_arm) }
+    }
+  }
+}
+
+fn mark_vregs(regs: Slice<u32>, all_defs: Slice<u32>, mut flags: Vec<u8>) {
+  for reg in regs {
+    for k in 0..all_defs.len {
+      if reg == all_defs[k] and k < flags.len {
+        flags[k] = 1
+      }
+    }
+  }
+}
+
+fn mark_blk_defs(blk: MBlock, all_defs: Slice<u32>, mut def_dom: Vec<u8>) ! Alloc {
+  var tmp_d: Vec<u32> = Vec.with_capacity(4)
+  for oi in 0..blk.insts.len {
+    tmp_d.clear()
+    minst_defs(blk.insts[oi], &tmp_d)
+    mark_vregs(tmp_d, all_defs, &def_dom)
+  }
+}
+
+fn mark_live_uses(
+  uses: Slice<u32>,
+  all_defs: Slice<u32>,
+  killed: Slice<u8>,
+  mut used_ext: Vec<u8>,
+) {
+  for k in 0..uses.len {
+    let v = uses[k]
+    for m in 0..all_defs.len {
+      if all_defs[m] == v and m < killed.len and killed[m] == 0 and m < used_ext.len {
+        used_ext[m] = 1
+      }
+    }
+  }
+}
+
+/// Mark vregs in `all_defs` that are read in `blk` before being defined in `blk`.
+fn mark_live_in(blk: MBlock, all_defs: Slice<u32>, mut used_ext: Vec<u8>) ! Alloc {
+  var killed: Vec<u8> = Vec.filled(all_defs.len, 0)
+  var tmp_u: Vec<u32> = Vec.with_capacity(8)
+  var tmp_d: Vec<u32> = Vec.with_capacity(4)
+  for i in 0..blk.insts.len {
+    tmp_u.clear()
+    minst_uses(blk.insts[i], &tmp_u)
+    mark_live_uses(tmp_u, all_defs, killed, &used_ext)
+    tmp_d.clear()
+    minst_defs(blk.insts[i], &tmp_d)
+    mark_vregs(tmp_d, all_defs, &killed)
+  }
+  tmp_u.clear()
+  mterm_uses(blk.term, &tmp_u)
+  mark_live_uses(tmp_u, all_defs, killed, &used_ext)
+}
+
+fn ifc_analyze_ext(
+  blocks: Vec<MBlock>,
+  dead_blk: Vec<u8>,
+  idom: Vec<usize>,
+  b_cond: usize,
+  params: Slice<u32>,
+  has_t: bool,
+  bt: usize,
+  has_f: bool,
+  bf: usize,
+  shared: bool,
+  ds: DefSet,
+) -> (bool, Vec<u8>) ! Alloc {
+  let nd = ds.defs.len
+  if shared and has_t and has_f {
+    for k in 0..nd {
+      if k < ds.in_t.len and k < ds.in_f.len and (ds.in_t[k] == 0 or ds.in_f[k] == 0) {
+        return (false, Vec.new())
+      }
+    }
+  }
+  var used_ext: Vec<u8> = Vec.filled(nd, 0)
+  var arm_live_in: Vec<u8> = Vec.filled(nd, 0)
+  var def_dom: Vec<u8> = Vec.filled(nd, 0)
+  if dominates(idom, 0, b_cond) { mark_vregs(params, ds.defs, &def_dom) }
+  for ob in 0..blocks.len {
+    let is_arm = has_t and ob == bt or has_f and ob == bf
+    if not is_arm and ob < dead_blk.len and dead_blk[ob] == 0 {
+      mark_live_in(blocks[ob], ds.defs, &used_ext)
+      if dominates(idom, ob, b_cond) { mark_blk_defs(blocks[ob], ds.defs, &def_dom) }
+    } else if is_arm and ob < dead_blk.len and dead_blk[ob] == 0 {
+      mark_live_in(blocks[ob], ds.defs, &arm_live_in)
+    }
+  }
+  for k in 0..nd {
+    if k < arm_live_in.len and k < used_ext.len and arm_live_in[k] != 0 {
+      used_ext[k] = 1
+    }
+  }
+  var safe = true
+  for k in 0..nd {
+    if k < used_ext.len and
+      k < arm_live_in.len and k < ds.in_t.len and k < ds.in_f.len and k < def_dom.len {
+      let needs_prior =
+        arm_live_in[k] != 0 or used_ext[k] != 0 and (ds.in_t[k] == 0 or ds.in_f[k] == 0)
+      if needs_prior and def_dom[k] == 0 {
+        safe = false
+      }
+    }
+  }
+  (safe, used_ext)
+}
+
+fn count_live_out(used_ext: Slice<u8>) -> usize {
+  var cnt: usize = 0
+  for elem in used_ext {
+    if elem != 0 {
+      cnt = cnt +% 1
+    }
+  }
+  cnt
+}
+
+fn ifc_emit_arm_from(
+  mut dst_insts: Vec<MInst>,
+  arm_insts: Slice<MInst>,
+  mut vregs: Vec<MTy>,
+  mut vm: C.VregMap,
+) ! Alloc {
+  for i in 0..arm_insts.len {
+    let ins = arm_insts[i]
+    if let MiLoad(lk, d, addr) = ins {
+      let nd = C.fresh_vreg(&vregs, C.vreg_ty(vregs, d))
+      dst_insts.push(MiLoad(lk, nd, vm.remap_addr(addr)))
+      vm.set(d, nd)
+    } else if let Some(d) = C.pure_def(ins) {
+      let nd = C.fresh_vreg(&vregs, C.vreg_ty(vregs, d))
+      dst_insts.push(vm.remap_pure_inst(ins, nd))
+      vm.set(d, nd)
+    }
+  }
+}
+
+fn ifc_emit_arm(
+  mut dst_insts: Vec<MInst>,
+  arm_insts: Slice<MInst>,
+  mut vregs: Vec<MTy>,
+) -> C.VregMap ! Alloc {
+  var vm = C.VregMap.new()
+  ifc_emit_arm_from(&dst_insts, arm_insts, &vregs, &vm)
+  vm
+}
+
+struct SelPlan {
+  sel_op: u8
+  is_const: bool
+  const_val: i64
+  is_copy: bool = false
+  copy_src: u32 = 0
+  cond: MCond
+  d: u32
+  vt: u32
+  vf: u32
+}
+
+impl SelPlan {
+  fn is_uncond(self) -> bool = self.is_const or self.is_copy
+
+  fn emit(self, dst: u32, ca: u32, cb_eff: MOpnd) -> MInst ! Alloc {
+    if self.is_const {
+      MiCopy(dst, MoImm(self.const_val))
+    } else if self.is_copy {
+      MiCopy(dst, MoReg(self.copy_src))
+    } else if self.sel_op == 0 {
+      MiCsel(self.cond, dst, ca, cb_eff.clone(), self.vt, self.vf)
+    } else {
+      MiCselOp(self.sel_op, self.cond, dst, ca, cb_eff.clone(), self.vt, self.vf)
+    }
+  }
+}
+
+fn same_pure_rhs(a: MInst, b: MInst) -> bool {
+  match (a, b) {
+    (MiCopy(_, s1), MiCopy(_, s2)) => s1 == s2
+    (MiBin(o1, _, x1, y1), MiBin(o2, _, x2, y2)) => o1 == o2 and x1 == x2 and y1 == y2
+    (MiUn(o1, _, x1), MiUn(o2, _, x2)) => o1 == o2 and x1 == x2
+    (MiCmp(c1, _, x1, y1), MiCmp(c2, _, x2, y2)) => c1 == c2 and x1 == x2 and y1 == y2
+    (MiMadd(_, a1, b1, c1), MiMadd(_, a2, b2, c2)) => a1 == a2 and b1 == b2 and c1 == c2
+    (MiMsub(_, a1, b1, c1), MiMsub(_, a2, b2, c2)) => a1 == a2 and b1 == b2 and c1 == c2
+    (MiAddSh(_, a1, b1, k1, s1), MiAddSh(_, a2, b2, k2, s2)) => {
+      a1 == a2 and b1 == b2 and k1 == k2 and s1 == s2
+    }
+    (MiSubSh(_, a1, b1, k1, s1), MiSubSh(_, a2, b2, k2, s2)) => {
+      a1 == a2 and b1 == b2 and k1 == k2 and s1 == s2
+    }
+    (MiUbfx(_, x1, l1, w1), MiUbfx(_, x2, l2, w2)) => x1 == x2 and l1 == l2 and w1 == w2
+    (MiSbfx(_, x1, l1, w1), MiSbfx(_, x2, l2, w2)) => x1 == x2 and l1 == l2 and w1 == w2
+    (MiUbfiz(_, x1, l1, w1), MiUbfiz(_, x2, l2, w2)) => x1 == x2 and l1 == l2 and w1 == w2
+    (MiExtr(_, h1, l1, s1, f1), MiExtr(_, h2, l2, s2, f2)) => {
+      h1 == h2 and l1 == l2 and s1 == s2 and f1 == f2
+    }
+    (MiSlotAddr(_, s1, o1), MiSlotAddr(_, s2, o2)) => s1 == s2 and o1 == o2
+    (MiGlobalAddr(_, g1, o1), MiGlobalAddr(_, g2, o2)) => g1 == g2 and o1 == o2
+    (MiFuncAddr(_, f1), MiFuncAddr(_, f2)) => f1 == f2
+    (MiSelect(_, c1, t1, f1), MiSelect(_, c2, t2, f2)) => c1 == c2 and t1 == t2 and f1 == f2
+    (MiCsel(c1, _, x1, y1, t1, f1), MiCsel(c2, _, x2, y2, t2, f2)) => {
+      c1 == c2 and x1 == x2 and y1 == y2 and t1 == t2 and f1 == f2
+    }
+    (MiCselOp(o1, c1, _, x1, y1, t1, f1), MiCselOp(o2, c2, _, x2, y2, t2, f2)) => {
+      o1 == o2 and c1 == c2 and x1 == x2 and y1 == y2 and t1 == t2 and f1 == f2
+    }
+    _ => false
+  }
+}
+
+/// True iff both `vt` and `vf` were defined inside `dst_insts[arm_start..]` by structurally
+/// identical pure instructions on the same inputs (so `vt` and `vf` always hold the same value).
+fn arm_same_pure_rhs(
+  dst_insts: Slice<MInst>,
+  arm_start: usize,
+  vregs: Vec<MTy>,
+  vt: u32,
+  vf: u32,
+) -> bool {
+  if C.vreg_ty(vregs, vt) != C.vreg_ty(vregs, vf) {
+    return false
+  }
+  let it = find_arm_def(dst_insts, arm_start, vt)
+  if it >= dst_insts.len {
+    return false
+  }
+  let ifv = find_arm_def(dst_insts, arm_start, vf)
+  if ifv >= dst_insts.len {
+    return false
+  }
+  same_pure_rhs(dst_insts[it], dst_insts[ifv])
+}
+
+fn find_arm_def(dst_insts: Slice<MInst>, arm_start: usize, r: u32) -> usize {
+  if arm_start >= dst_insts.len {
+    return dst_insts.len
+  }
+  var i = dst_insts.len
+  while i > arm_start
+      invariant arm_start <= i and i <= dst_insts.len
+      decreases i - arm_start {
+    i = i - 1
+    if let Some(d) = C.pure_def(dst_insts[i]) {
+      if d == r {
+        return i
+      }
+    }
+  }
+  dst_insts.len
+}
+
+fn find_arm_def_chase(
+  dst_insts: Slice<MInst>,
+  arm_start: usize,
+  vregs: Vec<MTy>,
+  r0: u32,
+) -> usize {
+  var r = r0
+  var end = dst_insts.len
+  for _ in 0..4
+      invariant end <= dst_insts.len {
+    let idx = find_arm_def(dst_insts[0..end], arm_start, r)
+    if idx >= end {
+      return dst_insts.len
+    }
+    if let MiCopy(_, MoReg(src)) = dst_insts[idx] {
+      if C.vreg_ty(vregs, r) == C.vreg_ty(vregs, src) {
+        r = src
+        end = idx
+      } else {
+        return idx
+      }
+    } else {
+      return idx
+    }
+  }
+  find_arm_def(dst_insts[0..end], arm_start, r)
+}
+
+fn arm_imm_of(
+  dst_insts: Slice<MInst>,
+  arm_start: usize,
+  vregs: Vec<MTy>,
+  r: u32,
+  want_ty: MTy,
+) -> (bool, i64) {
+  if C.vreg_ty(vregs, r) != want_ty {
+    return (false, 0)
+  }
+  let idx = find_arm_def_chase(dst_insts, arm_start, vregs, r)
+  if idx < dst_insts.len {
+    if let MiCopy(_, MoImm(iv)) = dst_insts[idx] { (true, iv) } else { (false, 0) }
+  } else {
+    (false, 0)
+  }
+}
+
+/// Inspect a freshly-emitted arm instruction for `r` to detect `x + 1` (`1`), `~x` (`2`), or `-x`
+/// (`3`).
+fn arm_unary_op_of(
+  dst_insts: Slice<MInst>,
+  arm_start: usize,
+  vregs: Vec<MTy>,
+  r: u32,
+  want_ty: MTy,
+) -> (u8, u32) {
+  if C.vreg_ty(vregs, r) != want_ty {
+    return (0, C.NO_VREG)
+  }
+  let idx = find_arm_def_chase(dst_insts, arm_start, vregs, r)
+  if idx >= dst_insts.len {
+    return (0, C.NO_VREG)
+  }
+  match dst_insts[idx] {
+    MiBin(MbAdd, _, x, MoImm(1)) | MiBin(MbSub, _, x, MoImm(-1)) => {
+      if C.vreg_ty(vregs, x) == want_ty { (1, x) } else { (0, C.NO_VREG) }
+    }
+    MiUn(MuNot, _, x) => if C.vreg_ty(vregs, x) == want_ty { (2, x) } else { (0, C.NO_VREG) }
+    MiUn(MuNeg, _, x) => if C.vreg_ty(vregs, x) == want_ty { (3, x) } else { (0, C.NO_VREG) }
+    _ => (0, C.NO_VREG)
+  }
+}
+
+fn plan_one_select(
+  dst_insts: Slice<MInst>,
+  arm_start: usize,
+  vregs: Vec<MTy>,
+  cond: MCond,
+  ca: u32,
+  d: u32,
+  vt: u32,
+  vf: u32,
+  allow_csel_op: bool,
+) -> SelPlan {
+  let td = C.vreg_ty(vregs, d)
+  let base_plan: SelPlan = { sel_op: 0, is_const: false, const_val: 0, cond, d, vt, vf, .. }
+  if arm_same_pure_rhs(dst_insts, arm_start, vregs, vt, vf) {
+    return { ...base_plan, is_copy: true, copy_src: vt }
+  }
+  if not td.is_int() {
+    return base_plan
+  }
+  let ca_int = C.vreg_is_int(vregs, ca)
+  let (ht, it) = arm_imm_of(dst_insts, arm_start, vregs, vt, td)
+  let (hf, ifv) = arm_imm_of(dst_insts, arm_start, vregs, vf, td)
+  if ht and hf {
+    let nt = C.imm_norm(td, it)
+    let nf = C.imm_norm(td, ifv)
+    let ones = C.imm_all_ones(td)
+    if nt == nf {
+      return { sel_op: 0, is_const: true, const_val: it, cond, d, vt, vf, .. }
+    }
+    if not allow_csel_op {
+      return base_plan
+    }
+    if nt == 1 and nf == ones {
+      return { ...base_plan, sel_op: 3, vf: vt }
+    }
+    if ca_int and nt == ones and nf == 1 {
+      return { ...base_plan, sel_op: 3, cond: cond.invert(), vt: vf }
+    }
+    if nt == 0 and nf == ones {
+      return { ...base_plan, sel_op: 2, vf: vt }
+    }
+    if ca_int and nt == ones and nf == 0 {
+      return { ...base_plan, sel_op: 2, cond: cond.invert(), vt: vf }
+    }
+    if nt == 0 and nf == 1 {
+      return { ...base_plan, sel_op: 1, vf: vt }
+    }
+    if ca_int and nt == 1 and nf == 0 {
+      return { ...base_plan, sel_op: 1, cond: cond.invert(), vt: vf }
+    }
+  }
+  if not allow_csel_op {
+    return base_plan
+  }
+  let (f_op, fx) = arm_unary_op_of(dst_insts, arm_start, vregs, vf, td)
+  if f_op != 0 and fx != C.NO_VREG {
+    return { ...base_plan, sel_op: f_op, vf: fx }
+  }
+  if ca_int {
+    let (t_op, tx) = arm_unary_op_of(dst_insts, arm_start, vregs, vt, td)
+    if t_op != 0 and tx != C.NO_VREG {
+      return { ...base_plan, sel_op: t_op, cond: cond.invert(), vt: vf, vf: tx }
+    }
+  }
+  base_plan
+}
+
+fn sel_needs_tmp(d: u32, ca: u32, cb_r: u32, plans: Slice<SelPlan>, start: usize) -> bool {
+  if start >= plans.len {
+    return false
+  }
+  let tail = plans[start..plans.len]
+  let has_later_sel = tail.any(p => not p.is_uncond())
+  if has_later_sel and (d == ca or d == cb_r) {
+    return true
+  }
+  tail.any(p => not p.is_uncond() and (p.vt == d or p.vf == d))
+}
+
+fn plan_dst_read_by_other(plans: Slice<SelPlan>, emitted: Slice<u8>, idx: usize, d: u32) -> bool {
+  for j in 0..plans.len {
+    if j != idx and
+      j < emitted.len and
+        emitted[j] == 0 and not plans[j].is_uncond() and (plans[j].vt == d or plans[j].vf == d) {
+      return true
+    }
+  }
+  false
+}
+
+/// Order select plans so non-cond-clobbering, unread destinations emit first, any select writing
+/// `ca`/`cb_r` emits last among non-const selects (avoiding temp vregs + trailing `MiCopy`), and
+/// unconditional copies/constants emit after all selects to preserve `MiCsel` flag-sharing groups.
+fn order_select_plans(plans: Slice<SelPlan>, ca: u32, cb_r: u32) -> Vec<SelPlan> ! Alloc {
+  let n = plans.len
+  var out: Vec<SelPlan> = Vec.with_capacity(n)
+  var emitted: Vec<u8> = Vec.filled(n, 0)
+  var n_sel: usize = 0
+  for i in 0..n {
+    if not plans[i].is_uncond() {
+      n_sel = n_sel + 1
+    }
+  }
+  for _ in 0..n_sel {
+    var best: usize = n
+    var best_rank: u8 = 8
+    for i in 0..n {
+      if i < emitted.len and emitted[i] == 0 and not plans[i].is_uncond() {
+        let p = plans[i]
+        let d = p.d
+        let clob_cond = d == ca or d == cb_r
+        let sel_cond_val = p.vt == ca or p.vf == ca or p.vt == cb_r or p.vf == cb_r
+        let read_other = plan_dst_read_by_other(plans, emitted, i, d)
+        let rank: u8 = if not clob_cond and not sel_cond_val and not read_other {
+          0
+        } else if not clob_cond and not sel_cond_val {
+          1
+        } else if not clob_cond and not read_other {
+          2
+        } else if not clob_cond {
+          3
+        } else if not read_other {
+          4
+        } else {
+          5
+        }
+        if rank < best_rank {
+          best_rank = rank
+          best = i
+        }
+      }
+    }
+    if best < n and best < emitted.len {
+      emitted[best] = 1
+      out.push(plans[best])
+    }
+  }
+  for i in 0..n {
+    if i < emitted.len and emitted[i] == 0 { out.push(plans[i]) }
+  }
+  out
+}
+
+fn find_arm_imm_vreg(
+  dst_insts: Slice<MInst>,
+  arm_start: usize,
+  vregs: Vec<MTy>,
+  plans: Slice<SelPlan>,
+  want_ty: MTy,
+  want_iv: i64,
+) -> u32 {
+  let want_n = C.imm_norm(want_ty, want_iv)
+  for plan in plans {
+    if not plan.is_uncond() {
+      let (ht, it) = arm_imm_of(dst_insts, arm_start, vregs, plan.vt, want_ty)
+      if ht and C.imm_norm(want_ty, it) == want_n {
+        return plan.vt
+      }
+      let (hf, ifv) = arm_imm_of(dst_insts, arm_start, vregs, plan.vf, want_ty)
+      if hf and C.imm_norm(want_ty, ifv) == want_n {
+        return plan.vf
+      }
+    }
+  }
+  C.NO_VREG
+}
+
+fn materialize_cb_eff_for(
+  mut dst_insts: Vec<MInst>,
+  arm_start: usize,
+  mut vregs: Vec<MTy>,
+  plans: Slice<SelPlan>,
+  ca: u32,
+  cb: MOpnd,
+) -> MOpnd ! Alloc {
+  match cb {
+    MoReg(r) => MoReg(r)
+    MoImm(iv) => {
+      let ca_ty = C.vreg_ty(vregs, ca)
+      if ca_ty.is_int() and (iv < -4095 or iv > 4095) {
+        let reuse = find_arm_imm_vreg(dst_insts, arm_start, vregs, plans, ca_ty, iv)
+        if reuse != C.NO_VREG {
+          return MoReg(reuse)
+        }
+        let iv_r = C.fresh_vreg(&vregs, ca_ty)
+        dst_insts.push(MiCopy(iv_r, MoImm(iv)))
+        MoReg(iv_r)
+      } else {
+        MoImm(iv)
+      }
+    }
+  }
+}
+
+fn materialize_cb_eff(
+  mut dst_insts: Vec<MInst>,
+  mut vregs: Vec<MTy>,
+  ca: u32,
+  cb: MOpnd,
+) -> MOpnd ! Alloc {
+  match cb {
+    MoReg(r) => MoReg(r)
+    MoImm(iv) => {
+      let ca_ty = C.vreg_ty(vregs, ca)
+      if ca_ty.is_int() and (iv < -4095 or iv > 4095) {
+        let iv_r = C.fresh_vreg(&vregs, ca_ty)
+        dst_insts.push(MiCopy(iv_r, MoImm(iv)))
+        MoReg(iv_r)
+      } else {
+        MoImm(iv)
+      }
+    }
+  }
+}
+
+fn ifc_emit_selects(
+  mut dst_insts: Vec<MInst>,
+  arm_start: usize,
+  mut vregs: Vec<MTy>,
+  cond: MCond,
+  ca: u32,
+  cb: MOpnd,
+  all_defs: Slice<u32>,
+  used_ext: Slice<u8>,
+  tmap: C.VregMap,
+  fmap: C.VregMap,
+  allow_csel_op: bool,
+) ! Alloc {
+  var raw_plans: Vec<SelPlan> = Vec.new()
+  for k in 0..all_defs.len {
+    if k < used_ext.len and used_ext[k] != 0 {
+      let d = all_defs[k]
+      let vt = tmap.lookup(d)
+      let vf = fmap.lookup(d)
+      if vt != vf {
+        raw_plans.push(
+          plan_one_select(dst_insts, arm_start, vregs, cond, ca, d, vt, vf, allow_csel_op),
+        )
+      }
+    }
+  }
+  let cb_eff = materialize_cb_eff_for(&dst_insts, arm_start, &vregs, raw_plans, ca, cb)
+  let cb_r: u32 = if let MoReg(r) = cb_eff { r } else { C.NO_VREG }
+  let plans = order_select_plans(raw_plans, ca, cb_r)
+  var post_copies: Vec<(u32, u32)> = Vec.new()
+  for si in 0..plans.len {
+    let p = plans[si]
+    let d = p.d
+    if not p.is_uncond() and sel_needs_tmp(d, ca, cb_r, plans, si + 1) {
+      let td = C.fresh_vreg(&vregs, C.vreg_ty(vregs, d))
+      dst_insts.push(p.emit(td, ca, cb_eff))
+      post_copies.push((d, td))
+    } else {
+      dst_insts.push(p.emit(d, ca, cb_eff))
+    }
+  }
+  for post_copy in post_copies {
+    dst_insts.push(MiCopy(post_copy.0, MoReg(post_copy.1)))
+  }
+}
+
+fn emit_equal_live_copies(
+  mut dst_insts: Vec<MInst>,
+  all_defs: Slice<u32>,
+  used_ext: Slice<u8>,
+  tmap: C.VregMap,
+  fmap: C.VregMap,
+) ! Alloc {
+  for k in 0..all_defs.len {
+    if k < used_ext.len and used_ext[k] != 0 {
+      let d = all_defs[k]
+      let vt = tmap.lookup(d)
+      let vf = fmap.lookup(d)
+      if vt == vf and vt != d { dst_insts.push(MiCopy(d, MoReg(vt))) }
+    }
+  }
+}
+
+fn trap_pair_compat(vregs: Vec<MTy>, t_ins: MInst, f_ins: MInst) -> bool {
+  let (MiTrapIf(tc, ta, tb, _), MiTrapIf(fc, fa, fb, _)) = (t_ins, f_ins) else {
+    return false
+  }
+  if tc != fc or ta != fa {
+    return false
+  }
+  if tb == fb {
+    return true
+  }
+  if let (MoReg(rt), MoReg(rf)) = (tb, fb) {
+    C.vreg_is_int(vregs, rt) and C.vreg_ty(vregs, rt) == C.vreg_ty(vregs, rf)
+  } else {
+    false
+  }
+}
+
+fn same_idx_terms_match(tb: MTerm, fb: MTerm, b: usize, bt: usize, bf: usize) -> (bool, bool) {
+  match (tb, fb) {
+    (MtJmp(jt), MtJmp(jf)) => {
+      let ju = jt as usize
+      (jt == jf and ju != b and ju != bt and ju != bf, false)
+    }
+    (MtBr(ct, cat, cbt, ttt, fft), MtBr(cf, caf, cbf, ttf, fff)) => {
+      let tu = ttt as usize
+      let fu = fft as usize
+      let ok = ct == cf and
+        cat == caf and
+          cbt == cbf and
+            ttt == ttf and fft == fff and tu != bt and tu != bf and fu != bt and fu != bf
+      (ok, true)
+    }
+    _ => (false, false)
+  }
+}
+
+fn dec_term_succ_preds(mut pred_cnt: Vec<u32>, term: MTerm) {
+  match term {
+    MtJmp(jt) => C.dec_pred_u32(&pred_cnt, jt as usize)
+    MtBr(_, _, _, ttt, fft) => {
+      C.dec_pred_u32(&pred_cnt, ttt as usize)
+      C.dec_pred_u32(&pred_cnt, fft as usize)
+    }
+    _ => ()
+  }
+}
+
+struct SameIdxLoadMatch {
+  ok: bool = false
+  is_br_join: bool = false
+  n_traps: usize = 0
+  diff_msg: bool = false
+  lk: MLoadKind = MlI64
+  dst_t: u32 = 0
+  dst_f: u32 = 0
+  base_t: u32 = 0
+  base_f: u32 = 0
+  addr_t: MAddr
+}
+
+fn single_pred_arms_ok(
+  blocks: Vec<MBlock>,
+  pred_cnt: Vec<u32>,
+  dead_blk: Vec<u8>,
+  b: usize,
+  bt: usize,
+  bf: usize,
+) -> bool
+  ensures valid: result ==> bt < blocks.len and bf < blocks.len and b < blocks.len and bt != bf
+{
+  let nb = blocks.len
+  if b >= nb or bt == bf or bt == b or bf == b or bt == 0 or bf == 0 {
+    return false
+  }
+  if bt >= nb or
+    bf >= nb or
+      bt >= dead_blk.len or bf >= dead_blk.len or bt >= pred_cnt.len or bf >= pred_cnt.len {
+    return false
+  }
+  dead_blk[bt] == 0 and dead_blk[bf] == 0 and pred_cnt[bt] == 1 and pred_cnt[bf] == 1
+}
+
+fn kill_both_arms(mut pred_cnt: Vec<u32>, mut dead_blk: Vec<u8>, bt: usize, bf: usize) {
+  if bt < pred_cnt.len {
+    pred_cnt[bt] = 0
+  }
+  if bt < dead_blk.len {
+    dead_blk[bt] = 1
+  }
+  if bf < pred_cnt.len {
+    pred_cnt[bf] = 0
+  }
+  if bf < dead_blk.len {
+    dead_blk[bf] = 1
+  }
+}
+
+fn match_same_idx_arms(
+  blocks: Vec<MBlock>,
+  vregs: Vec<MTy>,
+  pred_cnt: Vec<u32>,
+  dead_blk: Vec<u8>,
+  b: usize,
+  bt: usize,
+  bf: usize,
+) -> SameIdxLoadMatch ! Alloc {
+  let no = SameIdxLoadMatch { addr_t: maddr_reg(0, 0), .. }
+  if not single_pred_arms_ok(blocks, pred_cnt, dead_blk, b, bt, bf) {
+    return no
+  }
+  let (term_ok, is_br_join) = same_idx_terms_match(blocks[bt].term, blocks[bf].term, b, bt, bf)
+  if not term_ok {
+    return no
+  }
+  let t_ins = blocks[bt].insts
+  let f_ins = blocks[bf].insts
+  var n_traps: usize = 0
+  while n_traps < 2 and
+    n_traps < t_ins.len and
+      n_traps < f_ins.len and trap_pair_compat(vregs, t_ins[n_traps], f_ins[n_traps])
+      decreases 2 - n_traps {
+    n_traps = n_traps + 1
+  }
+  if n_traps >= t_ins.len or n_traps >= f_ins.len {
+    return no
+  }
+  var diff_msg = false
+  for k in 0..n_traps {
+    if k < t_ins.len and k < f_ins.len {
+      if let (MiTrapIf(_, _, _, tm), MiTrapIf(_, _, _, fm)) = (t_ins[k], f_ins[k]) {
+        if not tm.eq(fm) {
+          diff_msg = true
+        }
+      }
+    }
+  }
+  if diff_msg and (n_traps != 1 or blocks.len >= 2048) {
+    return no
+  }
+  let (MiLoad(lkt, dt, at), MiLoad(lkf, df, af)) = (t_ins[n_traps], f_ins[n_traps]) else {
+    return no
+  }
+  if lkt != lkf or
+    at.has_idx != af.has_idx or
+      at.has_idx and (at.idx_reg != af.idx_reg or at.idx_scale != af.idx_scale) or
+        at.off != af.off or C.vreg_ty(vregs, dt) != C.vreg_ty(vregs, df) {
+    return no
+  }
+  let (MbaseReg(bt_r), MbaseReg(bf_r)) = (at.base, af.base) else {
+    return no
+  }
+  if C.vreg_ty(vregs, bt_r) != MI64 or C.vreg_ty(vregs, bf_r) != MI64 {
+    return no
+  }
+  if t_ins.len - (n_traps + 1) > 4 or f_ins.len - (n_traps + 1) > 4 {
+    return no
+  }
+  let ts = ArmStats.analyze(t_ins[n_traps + 1..t_ins.len])
+  let fs = ArmStats.analyze(f_ins[n_traps + 1..f_ins.len])
+  if not ts.ok or not fs.ok or ts.work > 2 or fs.work > 2 {
+    return no
+  }
+  {
+    ok: true,
+    is_br_join,
+    n_traps,
+    diff_msg,
+    lk: lkt,
+    dst_t: dt,
+    dst_f: df,
+    base_t: bt_r,
+    base_f: bf_r,
+    addr_t: at.clone(),
+  }
+}
+
+fn emit_same_idx_body(
+  mut dst_insts: Vec<MInst>,
+  mut vregs: Vec<MTy>,
+  m: SameIdxLoadMatch,
+  p_base: u32,
+  t_tail: Slice<MInst>,
+  f_tail: Slice<MInst>,
+  all_defs: Slice<u32>,
+  used_ext: Slice<u8>,
+  cond: MCond,
+  ca: u32,
+  cb_eff: MOpnd,
+  allow_csel_op: bool,
+) ! Alloc {
+  let ld_v = C.fresh_vreg(&vregs, C.vreg_ty(vregs, m.dst_t))
+  let new_addr: MAddr = {
+    base: MbaseReg(p_base),
+    has_idx: m.addr_t.has_idx,
+    idx_reg: m.addr_t.idx_reg,
+    idx_scale: m.addr_t.idx_scale,
+    off: m.addr_t.off,
+  }
+  dst_insts.push(MiLoad(m.lk, ld_v, new_addr))
+  let arm_start = dst_insts.len
+  var tmap = C.VregMap.with_capacity(6)
+  tmap.set(m.dst_t, ld_v)
+  var fmap = C.VregMap.with_capacity(6)
+  fmap.set(m.dst_f, ld_v)
+  ifc_emit_arm_from(&dst_insts, t_tail, &vregs, &tmap)
+  ifc_emit_arm_from(&dst_insts, f_tail, &vregs, &fmap)
+  ifc_emit_selects(
+    &dst_insts,
+    arm_start,
+    &vregs,
+    cond,
+    ca,
+    cb_eff,
+    all_defs,
+    used_ext,
+    tmap,
+    fmap,
+    allow_csel_op,
+  )
+  emit_equal_live_copies(&dst_insts, all_defs, used_ext, tmap, fmap)
+}
+
+fn select_trap_len_vreg(
+  mut dst_insts: Vec<MInst>,
+  mut vregs: Vec<MTy>,
+  t_ins: MInst,
+  f_ins: MInst,
+  cond: MCond,
+  ca: u32,
+  cb_eff: MOpnd,
+) -> u32 ! Alloc {
+  if let (MiTrapIf(_, _, tb, _), MiTrapIf(_, _, fb, _)) = (t_ins, f_ins) {
+    if tb != fb {
+      if let (MoReg(rt), MoReg(rf)) = (tb, fb) {
+        let p_len = C.fresh_vreg(&vregs, C.vreg_ty(vregs, rt))
+        dst_insts.push(MiCsel(cond, p_len, ca, cb_eff.clone(), rt, rf))
+        return p_len
+      }
+    }
+  }
+  C.NO_VREG
+}
+
+fn push_trap_with_len(mut dst_insts: Vec<MInst>, own t_ins: MInst, p_len: u32) ! Alloc {
+  if let MiTrapIf(tc, ta, tb, tmsg) = t_ins {
+    let op_len = if p_len == C.NO_VREG { tb } else { MoReg(p_len) }
+    dst_insts.push(MiTrapIf(tc, ta, op_len, tmsg))
+  }
+}
+
+fn emit_same_idx_load(
+  mut dst_insts: Vec<MInst>,
+  mut vregs: Vec<MTy>,
+  own t_in: Vec<MInst>,
+  f_ins: Slice<MInst>,
+  m: SameIdxLoadMatch,
+  all_defs: Slice<u32>,
+  used_ext: Slice<u8>,
+  cond: MCond,
+  ca: u32,
+  cb: MOpnd,
+  allow_csel_op: bool,
+) ! Alloc {
+  if m.n_traps > 2 {
+    return ()
+  }
+  var t_ins = t_in
+  let cb_eff = materialize_cb_eff(&dst_insts, &vregs, ca, cb)
+  let p_base = if m.base_t == m.base_f {
+    m.base_t
+  } else {
+    let pb = C.fresh_vreg(&vregs, MI64)
+    dst_insts.push(MiCsel(cond, pb, ca, cb_eff.clone(), m.base_t, m.base_f))
+    pb
+  }
+  var trap_lens: Vec<u32> = Vec.with_capacity(m.n_traps)
+  for k in 0..m.n_traps {
+    if k < t_ins.len and k < f_ins.len {
+      trap_lens.push(select_trap_len_vreg(&dst_insts, &vregs, t_ins[k], f_ins[k], cond, ca, cb_eff))
+    }
+  }
+  for k in 0..m.n_traps {
+    if k < t_ins.len and k < trap_lens.len {
+      let ti = replace(&t_ins[k], C.dummy_inst())
+      push_trap_with_len(&dst_insts, ti, trap_lens[k])
+    }
+  }
+  let tail_off = m.n_traps + 1
+  if tail_off <= t_ins.len and tail_off <= f_ins.len {
+    emit_same_idx_body(
+      &dst_insts,
+      &vregs,
+      m,
+      p_base,
+      t_ins[tail_off..t_ins.len],
+      f_ins[tail_off..f_ins.len],
+      all_defs,
+      used_ext,
+      cond,
+      ca,
+      cb_eff,
+      allow_csel_op,
+    )
+  }
+}
+
+fn emit_same_idx_split_trap(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  mut pred_cnt: Vec<u32>,
+  mut dead_blk: Vec<u8>,
+  b: usize,
+  bt: usize,
+  bf: usize,
+  bt_u: u32,
+  bf_u: u32,
+  own t_in: Vec<MInst>,
+  own f_in: Vec<MInst>,
+  m: SameIdxLoadMatch,
+  all_defs: Slice<u32>,
+  used_ext: Slice<u8>,
+  cond: MCond,
+  ca: u32,
+  cb: MOpnd,
+  allow_csel_op: bool,
+  own new_term: MTerm,
+) -> bool ! Alloc {
+  var t_ins = t_in
+  var f_ins = f_in
+  if b >= blocks.len or
+    bt >= blocks.len or
+      bf >= blocks.len or
+        bt >= pred_cnt.len or
+          bf >= pred_cnt.len or bt >= dead_blk.len or bf >= dead_blk.len or blocks.len >= 2048 {
+    return false
+  }
+  if t_ins.len < 2 or f_ins.len < 2 {
+    return false
+  }
+  let t0 = replace(&t_ins[0], C.dummy_inst())
+  let f0 = replace(&f_ins[0], C.dummy_inst())
+  let (MiTrapIf(tc, ta, tb, tmsg), MiTrapIf(_, _, fb, fmsg)) = (t0, f0) else {
+    return false
+  }
+  var b_ins = replace(&blocks[b].insts, Vec.new())
+  let cb_eff = materialize_cb_eff(&b_ins, &vregs, ca, cb)
+  let p_base = if m.base_t == m.base_f {
+    m.base_t
+  } else {
+    let pb = C.fresh_vreg(&vregs, MI64)
+    b_ins.push(MiCsel(cond, pb, ca, cb_eff.clone(), m.base_t, m.base_f))
+    pb
+  }
+  let p_len_opnd: MOpnd = if tb == fb {
+    tb
+  } else if let (MoReg(rt), MoReg(rf)) = (tb, fb) {
+    let p_len = C.fresh_vreg(&vregs, C.vreg_ty(vregs, rt))
+    b_ins.push(MiCsel(cond, p_len, ca, cb_eff.clone(), rt, rf))
+    MoReg(p_len)
+  } else {
+    tb
+  }
+  blocks[b].insts = b_ins
+  let use_bt = bt == b +% 1 or bf != b +% 1
+  let b_cont = if use_bt { bt } else { bf }
+  let b_cont_u = if use_bt { bt_u } else { bf_u }
+  let b_dead = if use_bt { bf } else { bt }
+  let b_trap = blocks.len
+  var trap_insts: Vec<MInst> = Vec.with_capacity(1)
+  trap_insts.push(MiTrapIf(cond, ca, cb_eff.clone(), tmsg))
+  blocks.push({ insts: trap_insts, term: MtTrap(fmsg) })
+  pred_cnt.push(1)
+  dead_blk.push(0)
+  blocks[b].term = MtBr(tc, ta, p_len_opnd, b_trap as u32, b_cont_u)
+  var cont_insts: Vec<MInst> = Vec.new()
+  emit_same_idx_body(
+    &cont_insts,
+    &vregs,
+    m,
+    p_base,
+    t_ins[2..t_ins.len],
+    f_ins[2..f_ins.len],
+    all_defs,
+    used_ext,
+    cond,
+    ca,
+    cb_eff,
+    allow_csel_op,
+  )
+  if b_cont < blocks.len {
+    blocks[b_cont] = { insts: cont_insts, term: new_term }
+  }
+  if b_dead < pred_cnt.len {
+    pred_cnt[b_dead] = 0
+  }
+  if b_dead < dead_blk.len {
+    dead_blk[b_dead] = 1
+  }
+  true
+}
+
+/// Speculative same-index base-pointer `CSEL` load hoisting.
+fn ifc_try_same_idx_load(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  params: Slice<u32>,
+  mut pred_cnt: Vec<u32>,
+  mut dead_blk: Vec<u8>,
+  idom: Vec<usize>,
+  b: usize,
+  cond: MCond,
+  ca: u32,
+  cb: MOpnd,
+  bt_u: u32,
+  bf_u: u32,
+  allow_csel_op: bool,
+) -> bool ! Alloc {
+  let bt = bt_u as usize
+  let bf = bf_u as usize
+  let m = match_same_idx_arms(blocks, vregs, pred_cnt, dead_blk, b, bt, bf)
+  if not m.ok or m.n_traps > 2 or b >= blocks.len or bt >= blocks.len or bf >= blocks.len {
+    return false
+  }
+  let tail_off = m.n_traps + 1
+  if tail_off > blocks[bt].insts.len or tail_off > blocks[bf].insts.len {
+    return false
+  }
+  var ds = DefSet.new()
+  ds.add(m.dst_t, true)
+  ds.add(m.dst_f, false)
+  ds.collect(blocks[bt].insts[tail_off..blocks[bt].insts.len], true)
+  ds.collect(blocks[bf].insts[tail_off..blocks[bf].insts.len], false)
+  if ds.defs.len > 16 {
+    return false
+  }
+  let (safe0, used_ext0) =
+    ifc_analyze_ext(blocks, dead_blk, idom, b, params, true, bt, true, bf, false, ds)
+  var used_ext = used_ext0
+  if not safe0 {
+    return false
+  }
+  if m.is_br_join {
+    var t_uses: Vec<u32> = Vec.with_capacity(4)
+    mterm_uses(blocks[bt].term, &t_uses)
+    for t_use in t_uses {
+      for k in 0..ds.defs.len {
+        if ds.defs[k] == t_use {
+          if k >= ds.in_t.len or k >= ds.in_f.len or ds.in_t[k] == 0 or ds.in_f[k] == 0 {
+            return false
+          }
+          if k < used_ext.len {
+            used_ext[k] = 1
+          }
+        }
+      }
+    }
+  }
+  if count_live_out(used_ext) > 6 {
+    return false
+  }
+  let new_term = blocks[bt].term.clone()
+  let t_ins = replace(&blocks[bt].insts, Vec.new())
+  let f_ins = replace(&blocks[bf].insts, Vec.new())
+  if m.diff_msg {
+    if not emit_same_idx_split_trap(
+      &blocks,
+      &vregs,
+      &pred_cnt,
+      &dead_blk,
+      b,
+      bt,
+      bf,
+      bt_u,
+      bf_u,
+      t_ins,
+      f_ins,
+      m,
+      ds.defs,
+      used_ext,
+      cond,
+      ca,
+      cb,
+      allow_csel_op,
+      new_term.clone(),
+    ) {
+      return false
+    }
+  } else {
+    var b_ins = replace(&blocks[b].insts, Vec.new())
+    emit_same_idx_load(
+      &b_ins,
+      &vregs,
+      t_ins,
+      f_ins,
+      m,
+      ds.defs,
+      used_ext,
+      cond,
+      ca,
+      cb,
+      allow_csel_op,
+    )
+    blocks[b].insts = b_ins
+    blocks[b].term = new_term.clone()
+    kill_both_arms(&pred_cnt, &dead_blk, bt, bf)
+  }
+  dec_term_succ_preds(&pred_cnt, new_term)
+  true
+}
+
+fn find_single_load(insns: Slice<MInst>) -> usize {
+  let none_idx: usize = 0xffffffff
+  var found: usize = none_idx
+  for i in 0..insns.len {
+    if insns[i] is MiLoad(_, _, _) {
+      if found != none_idx {
+        return none_idx
+      }
+      found = i
+    } else if not C.inst_is_speculable(insns[i]) or C.pure_def(insns[i]) == None {
+      return none_idx
+    }
+  }
+  found
+}
+
+struct LoadAddrInfo {
+  ok: bool = false
+  br: u32 = 0
+  has_idx: bool = false
+  idx_reg: u32 = 0
+  idx_scale: u8 = 0u8
+  off: i64 = 0
+} deriving(Copy, Eq, Clone)
+
+fn addr_reg_off_ok(vregs: Vec<MTy>, a: MAddr) -> LoadAddrInfo {
+  let no = LoadAddrInfo { .. }
+  let MbaseReg(br) = a.base else {
+    return no
+  }
+  if C.vreg_ty(vregs, br) != MI64 {
+    no
+  } else if not a.has_idx and a.off >= 0 and a.off <= 4095 {
+    { ok: true, br, has_idx: false, idx_reg: 0, idx_scale: 0u8, off: a.off }
+  } else if a.has_idx and
+    a.idx_scale <= 3u8 and a.off >= 0 and a.off <= 4095 and C.vreg_ty(vregs, a.idx_reg) == MI64 {
+    { ok: true, br, has_idx: true, idx_reg: a.idx_reg, idx_scale: a.idx_scale, off: a.off }
+  } else {
+    no
+  }
+}
+
+fn mat_off_vreg(
+  mut dst_insts: Vec<MInst>,
+  mut vregs: Vec<MTy>,
+  has_idx: bool,
+  idx_r: u32,
+  off: i64,
+) -> u32 ! Alloc {
+  if has_idx {
+    idx_r
+  } else {
+    let ov = C.fresh_vreg(&vregs, MI64)
+    dst_insts.push(MiCopy(ov, MoImm(off)))
+    ov
+  }
+}
+
+fn mat_ptr_vreg(mut dst_insts: Vec<MInst>, mut vregs: Vec<MTy>, info: LoadAddrInfo) -> u32 ! Alloc {
+  var base_r = info.br
+  if info.has_idx {
+    let pv = C.fresh_vreg(&vregs, MI64)
+    if info.idx_scale == 0u8 {
+      dst_insts.push(MiBin(MbAdd, pv, base_r, MoReg(info.idx_reg)))
+    } else {
+      dst_insts.push(MiAddSh(pv, base_r, info.idx_reg, 0u8, info.idx_scale))
+    }
+    base_r = pv
+  }
+  if info.off == 0 {
+    base_r
+  } else {
+    let pv2 = C.fresh_vreg(&vregs, MI64)
+    dst_insts.push(MiBin(MbAdd, pv2, base_r, MoImm(info.off)))
+    pv2
+  }
+}
+
+struct LoadAddrMatch {
+  ok: bool = false
+  lt: usize = 0
+  lf: usize = 0
+  lk: MLoadKind = MlI64
+  dst_t: u32 = 0
+  dst_f: u32 = 0
+  at0: MAddr
+  af0: MAddr
+}
+
+fn match_load_addr_arms(
+  blocks: Vec<MBlock>,
+  vregs: Vec<MTy>,
+  pred_cnt: Vec<u32>,
+  dead_blk: Vec<u8>,
+  b: usize,
+  bt: usize,
+  bf: usize,
+) -> LoadAddrMatch ! Alloc {
+  let no = LoadAddrMatch { at0: maddr_reg(0, 0), af0: maddr_reg(0, 0), .. }
+  if not single_pred_arms_ok(blocks, pred_cnt, dead_blk, b, bt, bf) {
+    return no
+  }
+  let (term_ok, is_br_join) = same_idx_terms_match(blocks[bt].term, blocks[bf].term, b, bt, bf)
+  if not term_ok or is_br_join {
+    return no
+  }
+  let t_ins = blocks[bt].insts
+  let f_ins = blocks[bf].insts
+  let lt = find_single_load(t_ins)
+  let lf = find_single_load(f_ins)
+  if lt >= t_ins.len or
+    lf >= f_ins.len or lt > 20 or lf > 20 or t_ins.len - lt - 1 > 4 or f_ins.len - lf - 1 > 4 {
+    return no
+  }
+  let (MiLoad(lkt, dt, at), MiLoad(lkf, df, af)) = (t_ins[lt], f_ins[lf]) else {
+    return no
+  }
+  if lkt != lkf or C.vreg_ty(vregs, dt) != C.vreg_ty(vregs, df) {
+    return no
+  }
+  if not addr_reg_off_ok(vregs, at).ok or not addr_reg_off_ok(vregs, af).ok {
+    return no
+  }
+  let tps = ArmStats.analyze(t_ins[0..lt])
+  let fps = ArmStats.analyze(f_ins[0..lf])
+  let tts = ArmStats.analyze(t_ins[lt + 1..t_ins.len])
+  let fts = ArmStats.analyze(f_ins[lf + 1..f_ins.len])
+  if not tps.ok or
+    not fps.ok or
+      not tts.ok or not fts.ok or tps.work > 4 or fps.work > 4 or tts.work > 2 or fts.work > 2 {
+    return no
+  }
+  { ok: true, lt, lf, lk: lkt, dst_t: dt, dst_f: df, at0: at.clone(), af0: af.clone() }
+}
+
+/// Branchless address-selecting load if-conversion with zero speculative memory accesses.
+fn ifc_try_load_addr_csel(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  params: Slice<u32>,
+  mut pred_cnt: Vec<u32>,
+  mut dead_blk: Vec<u8>,
+  idom: Vec<usize>,
+  b: usize,
+  cond: MCond,
+  ca: u32,
+  cb: MOpnd,
+  bt_u: u32,
+  bf_u: u32,
+  allow_csel_op: bool,
+) -> bool ! Alloc {
+  let bt = bt_u as usize
+  let bf = bf_u as usize
+  let m = match_load_addr_arms(blocks, vregs, pred_cnt, dead_blk, b, bt, bf)
+  if not m.ok or b >= blocks.len or bt >= blocks.len or bf >= blocks.len {
+    return false
+  }
+  if m.lt >= blocks[bt].insts.len or m.lf >= blocks[bf].insts.len {
+    return false
+  }
+  var ds = DefSet.new()
+  ds.collect(blocks[bt].insts[0..m.lt], true)
+  ds.collect(blocks[bf].insts[0..m.lf], false)
+  ds.add(m.dst_t, true)
+  ds.add(m.dst_f, false)
+  ds.collect(blocks[bt].insts[m.lt + 1..blocks[bt].insts.len], true)
+  ds.collect(blocks[bf].insts[m.lf + 1..blocks[bf].insts.len], false)
+  if ds.defs.len > 32 {
+    return false
+  }
+  let (safe, used_ext) =
+    ifc_analyze_ext(blocks, dead_blk, idom, b, params, true, bt, true, bf, false, ds)
+  if not safe or count_live_out(used_ext) > 6 {
+    return false
+  }
+  let new_term = blocks[bt].term.clone()
+  var b_ins = replace(&blocks[b].insts, Vec.new())
+  if b >= blocks.len or
+    bt >= blocks.len or
+      bf >= blocks.len or m.lt >= blocks[bt].insts.len or m.lf >= blocks[bf].insts.len {
+    if b < blocks.len {
+      blocks[b].insts = b_ins
+    }
+    return false
+  }
+  let cb_eff = materialize_cb_eff(&b_ins, &vregs, ca, cb)
+  var tmap = ifc_emit_arm(&b_ins, blocks[bt].insts[0..m.lt], &vregs)
+  var fmap = ifc_emit_arm(&b_ins, blocks[bf].insts[0..m.lf], &vregs)
+  let info_t = addr_reg_off_ok(vregs, tmap.remap_addr(m.at0))
+  let info_f = addr_reg_off_ok(vregs, fmap.remap_addr(m.af0))
+  let ld_v = C.fresh_vreg(&vregs, C.vreg_ty(vregs, m.dst_t))
+  let same_scaled_idx = info_t.br == info_f.br and
+    info_t.has_idx and
+      info_f.has_idx and info_t.idx_scale == info_f.idx_scale and info_t.off == info_f.off
+  let same_unscaled = info_t.br == info_f.br and
+    (not info_t.has_idx or info_t.idx_scale == 0u8 and info_t.off == 0) and
+      (not info_f.has_idx or info_f.idx_scale == 0u8 and info_f.off == 0)
+  if same_scaled_idx {
+    let idx_sel = if info_t.idx_reg == info_f.idx_reg {
+      info_t.idx_reg
+    } else {
+      let isel = C.fresh_vreg(&vregs, MI64)
+      b_ins.push(MiCsel(cond, isel, ca, cb_eff.clone(), info_t.idx_reg, info_f.idx_reg))
+      isel
+    }
+    b_ins.push(MiLoad(m.lk, ld_v, maddr_reg_idx(info_t.br, idx_sel, info_t.idx_scale, info_t.off)))
+  } else if same_unscaled {
+    let ot = mat_off_vreg(&b_ins, &vregs, info_t.has_idx, info_t.idx_reg, info_t.off)
+    let of_v = mat_off_vreg(&b_ins, &vregs, info_f.has_idx, info_f.idx_reg, info_f.off)
+    let off_sel = if ot == of_v {
+      ot
+    } else {
+      let os = C.fresh_vreg(&vregs, MI64)
+      b_ins.push(MiCsel(cond, os, ca, cb_eff.clone(), ot, of_v))
+      os
+    }
+    b_ins.push(MiLoad(m.lk, ld_v, maddr_reg_idx(info_t.br, off_sel, 0, 0)))
+  } else {
+    let pt = mat_ptr_vreg(&b_ins, &vregs, info_t)
+    let pf = mat_ptr_vreg(&b_ins, &vregs, info_f)
+    let psel = C.fresh_vreg(&vregs, MI64)
+    b_ins.push(MiCsel(cond, psel, ca, cb_eff.clone(), pt, pf))
+    b_ins.push(MiLoad(m.lk, ld_v, maddr_reg(psel, 0)))
+  }
+  let arm_start = b_ins.len
+  tmap.set(m.dst_t, ld_v)
+  fmap.set(m.dst_f, ld_v)
+  ifc_emit_arm_from(&b_ins, blocks[bt].insts[m.lt + 1..blocks[bt].insts.len], &vregs, &tmap)
+  ifc_emit_arm_from(&b_ins, blocks[bf].insts[m.lf + 1..blocks[bf].insts.len], &vregs, &fmap)
+  ifc_emit_selects(
+    &b_ins,
+    arm_start,
+    &vregs,
+    cond,
+    ca,
+    cb_eff,
+    ds.defs,
+    used_ext,
+    tmap,
+    fmap,
+    allow_csel_op,
+  )
+  emit_equal_live_copies(&b_ins, ds.defs, used_ext, tmap, fmap)
+  blocks[b].insts = b_ins
+  blocks[b].term = new_term.clone()
+  kill_both_arms(&pred_cnt, &dead_blk, bt, bf)
+  dec_term_succ_preds(&pred_cnt, new_term)
+  true
+}
+
+fn find_matching_live_def(
+  all_defs: Slice<u32>,
+  used_ext: Slice<u8>,
+  tmap: C.VregMap,
+  fmap: C.VregMap,
+  vt: u32,
+  vf: u32,
+) -> u32 {
+  for k in 0..all_defs.len {
+    if k < used_ext.len and used_ext[k] != 0 {
+      let d = all_defs[k]
+      if tmap.lookup(d) == vt and fmap.lookup(d) == vf {
+        return d
+      }
+    }
+  }
+  C.NO_VREG
+}
+
+fn select_term_reg(
+  mut dst_insts: Vec<MInst>,
+  arm_start: usize,
+  mut vregs: Vec<MTy>,
+  cond: MCond,
+  ca: u32,
+  cb_eff: MOpnd,
+  all_defs: Slice<u32>,
+  used_ext: Slice<u8>,
+  tmap: C.VregMap,
+  fmap: C.VregMap,
+  vt: u32,
+  vf: u32,
+) -> u32 ! Alloc {
+  let matched = find_matching_live_def(all_defs, used_ext, tmap, fmap, vt, vf)
+  if matched != C.NO_VREG {
+    return matched
+  }
+  if vt == vf or arm_same_pure_rhs(dst_insts, arm_start, vregs, vt, vf) {
+    if not C.vec_has_u32(all_defs, vt) {
+      return vt
+    }
+    let tmp = C.fresh_vreg(&vregs, C.vreg_ty(vregs, vt))
+    dst_insts.push(MiCopy(tmp, MoReg(vt)))
+    return tmp
+  }
+  let res = C.fresh_vreg(&vregs, C.vreg_ty(vregs, vt))
+  dst_insts.push(MiCsel(cond, res, ca, cb_eff.clone(), vt, vf))
+  res
+}
+
+fn select_term_opnd(
+  mut dst_insts: Vec<MInst>,
+  arm_start: usize,
+  mut vregs: Vec<MTy>,
+  cond: MCond,
+  ca: u32,
+  cb_eff: MOpnd,
+  cat: u32,
+  all_defs: Slice<u32>,
+  used_ext: Slice<u8>,
+  tmap: C.VregMap,
+  fmap: C.VregMap,
+  cbt_r: MOpnd,
+  cbf_r: MOpnd,
+) -> MOpnd ! Alloc {
+  match (cbt_r, cbf_r) {
+    (MoImm(it), MoImm(ifv)) => {
+      if it == ifv {
+        MoImm(it)
+      } else {
+        let ty = C.vreg_ty(vregs, cat)
+        let rt = C.fresh_vreg(&vregs, ty)
+        let rf = C.fresh_vreg(&vregs, ty)
+        dst_insts.push(MiCopy(rt, MoImm(it)))
+        dst_insts.push(MiCopy(rf, MoImm(ifv)))
+        let rs = C.fresh_vreg(&vregs, ty)
+        dst_insts.push(MiCsel(cond, rs, ca, cb_eff.clone(), rt, rf))
+        MoReg(rs)
+      }
+    }
+    (MoReg(rt), MoReg(rf)) => {
+      MoReg(
+        select_term_reg(
+          &dst_insts,
+          arm_start,
+          &vregs,
+          cond,
+          ca,
+          cb_eff,
+          all_defs,
+          used_ext,
+          tmap,
+          fmap,
+          rt,
+          rf,
+        ),
+      )
+    }
+    (MoReg(rt), MoImm(ifv)) => {
+      let rf = C.fresh_vreg(&vregs, C.vreg_ty(vregs, rt))
+      dst_insts.push(MiCopy(rf, MoImm(ifv)))
+      MoReg(
+        select_term_reg(
+          &dst_insts,
+          arm_start,
+          &vregs,
+          cond,
+          ca,
+          cb_eff,
+          all_defs,
+          used_ext,
+          tmap,
+          fmap,
+          rt,
+          rf,
+        ),
+      )
+    }
+    (MoImm(it), MoReg(rf)) => {
+      let rt = C.fresh_vreg(&vregs, C.vreg_ty(vregs, rf))
+      dst_insts.push(MiCopy(rt, MoImm(it)))
+      MoReg(
+        select_term_reg(
+          &dst_insts,
+          arm_start,
+          &vregs,
+          cond,
+          ca,
+          cb_eff,
+          all_defs,
+          used_ext,
+          tmap,
+          fmap,
+          rt,
+          rf,
+        ),
+      )
+    }
+  }
+}
+
+struct BrDiamondMatch {
+  ok: bool = false
+  ct: MCond = McEq
+  cat: u32 = 0
+  caf: u32 = 0
+  cbt: MOpnd
+  cbf: MOpnd
+  ttt: u32 = 0
+  fft: u32 = 0
+}
+
+fn match_br_diamond_arms(
+  blocks: Vec<MBlock>,
+  vregs: Vec<MTy>,
+  pred_cnt: Vec<u32>,
+  dead_blk: Vec<u8>,
+  b: usize,
+  bt: usize,
+  bf: usize,
+) -> BrDiamondMatch ! Alloc {
+  let no = BrDiamondMatch { cbt: MoImm(0), cbf: MoImm(0), .. }
+  if not single_pred_arms_ok(blocks, pred_cnt, dead_blk, b, bt, bf) {
+    return no
+  }
+  let (MtBr(c1, a1, b1, t1, f1), MtBr(c2, a2, b2, t2, f2)) = (blocks[bt].term, blocks[bf].term) else {
+    return no
+  }
+  let tu = t1 as usize
+  let fu = f1 as usize
+  let same_br = c1 == c2 and t1 == t2 and f1 == f2
+  let inv_br = C.vreg_is_int(vregs, a1) and c1.invert() == c2 and t1 == f2 and f1 == t2
+  if not (same_br or inv_br) or
+    tu == bt or tu == bf or fu == bt or fu == bf or C.vreg_ty(vregs, a1) != C.vreg_ty(vregs, a2) {
+    return no
+  }
+  let b_compat = if b1 == b2 {
+    true
+  } else {
+    match (b1, b2) {
+      (MoReg(r1), MoReg(r2)) => C.vreg_ty(vregs, r1) == C.vreg_ty(vregs, r2)
+      (MoImm(_), MoImm(_)) => C.vreg_is_int(vregs, a1)
+      (MoReg(r1), MoImm(_)) => {
+        C.vreg_is_int(vregs, r1) and C.vreg_ty(vregs, r1) == C.vreg_ty(vregs, a1)
+      }
+      (MoImm(_), MoReg(r2)) => {
+        C.vreg_is_int(vregs, r2) and C.vreg_ty(vregs, r2) == C.vreg_ty(vregs, a1)
+      }
+    }
+  }
+  if not b_compat {
+    return no
+  }
+  let ts = ArmStats.analyze(blocks[bt].insts)
+  let fs = ArmStats.analyze(blocks[bf].insts)
+  if not ts.pair_cost_ok(fs, false) {
+    return no
+  }
+  { ok: true, ct: c1, cat: a1, caf: a2, cbt: b1.clone(), cbf: b2.clone(), ttt: t1, fft: f1 }
+}
+
+fn emit_both_arms_ordered(
+  mut dst_insts: Vec<MInst>,
+  t_arm: Slice<MInst>,
+  f_arm: Slice<MInst>,
+  mut vregs: Vec<MTy>,
+) -> (C.VregMap, C.VregMap) ! Alloc {
+  if t_arm.len >= f_arm.len {
+    let tmap = ifc_emit_arm(&dst_insts, t_arm, &vregs)
+    let fmap = ifc_emit_arm(&dst_insts, f_arm, &vregs)
+    (tmap, fmap)
+  } else {
+    let fmap = ifc_emit_arm(&dst_insts, f_arm, &vregs)
+    let tmap = ifc_emit_arm(&dst_insts, t_arm, &vregs)
+    (tmap, fmap)
+  }
+}
+
+/// Pure diamond whose two arms terminate in the same conditional branch shape.
+fn ifc_try_br_diamond(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  params: Slice<u32>,
+  mut pred_cnt: Vec<u32>,
+  mut dead_blk: Vec<u8>,
+  idom: Vec<usize>,
+  b: usize,
+  cond: MCond,
+  ca: u32,
+  cb: MOpnd,
+  bt_u: u32,
+  bf_u: u32,
+  allow_csel_op: bool,
+) -> bool ! Alloc {
+  let bt = bt_u as usize
+  let bf = bf_u as usize
+  let m = match_br_diamond_arms(blocks, vregs, pred_cnt, dead_blk, b, bt, bf)
+  if not m.ok or b >= blocks.len or bt >= blocks.len or bf >= blocks.len {
+    return false
+  }
+  var ds = DefSet.new()
+  ds.collect(blocks[bt].insts, true)
+  ds.collect(blocks[bf].insts, false)
+  if ds.defs.len > 48 {
+    return false
+  }
+  let (safe, used_ext) =
+    ifc_analyze_ext(blocks, dead_blk, idom, b, params, true, bt, true, bf, false, ds)
+  if not safe or count_live_out(used_ext) > 6 {
+    return false
+  }
+  var b_ins = replace(&blocks[b].insts, Vec.new())
+  let cb_eff = materialize_cb_eff(&b_ins, &vregs, ca, cb)
+  let arm_start = b_ins.len
+  let (tmap, fmap) = emit_both_arms_ordered(&b_ins, blocks[bt].insts, blocks[bf].insts, &vregs)
+  let new_ca = select_term_reg(
+    &b_ins,
+    arm_start,
+    &vregs,
+    cond,
+    ca,
+    cb_eff,
+    ds.defs,
+    used_ext,
+    tmap,
+    fmap,
+    tmap.lookup(m.cat),
+    fmap.lookup(m.caf),
+  )
+  let new_cb = select_term_opnd(
+    &b_ins,
+    arm_start,
+    &vregs,
+    cond,
+    ca,
+    cb_eff,
+    m.cat,
+    ds.defs,
+    used_ext,
+    tmap,
+    fmap,
+    tmap.remap_opnd(m.cbt),
+    fmap.remap_opnd(m.cbf),
+  )
+  ifc_emit_selects(
+    &b_ins,
+    arm_start,
+    &vregs,
+    cond,
+    ca,
+    cb_eff,
+    ds.defs,
+    used_ext,
+    tmap,
+    fmap,
+    allow_csel_op,
+  )
+  blocks[b].insts = b_ins
+  blocks[b].term = MtBr(m.ct, new_ca, new_cb, m.ttt, m.fft)
+  kill_both_arms(&pred_cnt, &dead_blk, bt, bf)
+  C.dec_pred_u32(&pred_cnt, m.ttt as usize)
+  C.dec_pred_u32(&pred_cnt, m.fft as usize)
+  true
+}
+
+/// Pure two-arm value-returning diamond (`MtRet` on both single-pred arms, `1..=3` merged values).
+fn ifc_try_ret_diamond(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  mut pred_cnt: Vec<u32>,
+  mut dead_blk: Vec<u8>,
+  b: usize,
+  cond: MCond,
+  ca: u32,
+  cb: MOpnd,
+  bt_u: u32,
+  bf_u: u32,
+  allow_csel_op: bool,
+) -> bool ! Alloc {
+  let bt = bt_u as usize
+  let bf = bf_u as usize
+  if not single_pred_arms_ok(blocks, pred_cnt, dead_blk, b, bt, bf) {
+    return false
+  }
+  let (MtRet(rt), MtRet(rf)) = (blocks[bt].term, blocks[bf].term) else {
+    return false
+  }
+  let nr = rt.len
+  if nr == 0 or nr > 3 or rf.len != nr {
+    return false
+  }
+  for i in 0..nr {
+    if C.vreg_ty(vregs, rt[i]) != C.vreg_ty(vregs, rf[i]) {
+      return false
+    }
+  }
+  let ts = ArmStats.analyze(blocks[bt].insts)
+  let fs = ArmStats.analyze(blocks[bf].insts)
+  if not ts.ok or
+    not fs.ok or
+      ts.total > 6 or
+        fs.total > 6 or
+          ts.work > 4 or
+            fs.work > 4 or
+              ts.work + fs.work > 6 or ts.csels > 4 or fs.csels > 4 or ts.csels + fs.csels > 4 {
+    return false
+  }
+  let rt_c = rt.clone()
+  let rf_c = rf.clone()
+  var b_ins = replace(&blocks[b].insts, Vec.new())
+  let arm_start = b_ins.len
+  let (tmap, fmap) = emit_both_arms_ordered(&b_ins, blocks[bt].insts, blocks[bf].insts, &vregs)
+  var plans: Vec<SelPlan> = Vec.with_capacity(nr)
+  var merged: Vec<u32> = Vec.with_capacity(nr)
+  for i in 0..nr {
+    let vt = tmap.lookup(rt_c[i])
+    let vf = fmap.lookup(rf_c[i])
+    if vt == vf {
+      merged.push(vt)
+    } else {
+      let rd = C.fresh_vreg(&vregs, C.vreg_ty(vregs, rt_c[i]))
+      plans.push(plan_one_select(b_ins, arm_start, vregs, cond, ca, rd, vt, vf, allow_csel_op))
+      merged.push(rd)
+    }
+  }
+  if not plans.is_empty {
+    let cb_eff = materialize_cb_eff_for(&b_ins, arm_start, &vregs, plans, ca, cb)
+    let ordered = order_select_plans(plans, ca, C.NO_VREG)
+    for p in ordered { b_ins.push(p.emit(p.d, ca, cb_eff)) }
+  }
+  blocks[b].insts = b_ins
+  blocks[b].term = MtRet(merged)
+  kill_both_arms(&pred_cnt, &dead_blk, bt, bf)
+  true
+}
+
+fn thread_arm_empty_jmp(
+  mut blocks: Vec<MBlock>,
+  mut pred_cnt: Vec<u32>,
+  mut dead_blk: Vec<u8>,
+  arm_b: usize,
+) {
+  if arm_b >= blocks.len or arm_b >= dead_blk.len or dead_blk[arm_b] != 0 {
+    return ()
+  }
+  let MtJmp(jt) = blocks[arm_b].term else {
+    return ()
+  }
+  let ju = jt as usize
+  if ju == 0 or ju == arm_b or ju >= blocks.len or ju >= dead_blk.len or dead_blk[ju] != 0 {
+    return ()
+  }
+  if not blocks[ju].insts.is_empty {
+    return ()
+  }
+  let MtJmp(jt2) = blocks[ju].term else {
+    return ()
+  }
+  let j2u = jt2 as usize
+  if j2u == ju or j2u == arm_b or j2u >= blocks.len {
+    return ()
+  }
+  blocks[arm_b].term = MtJmp(jt2)
+  if j2u < pred_cnt.len {
+    pred_cnt[j2u] = pred_cnt[j2u] +% 1
+  }
+  C.dec_pred_and_kill(&pred_cnt, &dead_blk, ju, j2u)
+}
+
+struct StoreArm {
+  ok: bool = false
+  has_load: bool = false
+  ld_idx: usize = 0
+  st_idx: usize = 0
+  lk: MLoadKind = MlI64
+  ld_dst: u32 = 0
+  laddr: MAddr
+  sk: MStoreKind = MsI64
+  sv: MOpnd
+  saddr: MAddr
+}
+
+fn inst_defs_vreg(ins: MInst, v: u32) -> bool {
+  var hit = false
+  ins.for_each_def(d => {
+    if d == v {
+      hit = true
+    }
+  })
+  hit
+}
+
+fn inst_defs_addr_reg(ins: MInst, addr: MAddr) -> bool {
+  var hit = false
+  ins.for_each_def(d => {
+    let base_hit = if let MbaseReg(br) = addr.base { d == br } else { false }
+    if base_hit or addr.has_idx and d == addr.idx_reg {
+      hit = true
+    }
+  })
+  hit
+}
+
+fn vreg_redef_in(insns: Slice<MInst>, v: u32) -> bool = insns.any(ins => inst_defs_vreg(ins, v))
+
+fn addr_regs_redef_slice(insns: Slice<MInst>, addr: MAddr) -> bool {
+  insns.any(ins => inst_defs_addr_reg(ins, addr))
+}
+
+impl StoreArm {
+  fn extract(insns: Slice<MInst>) -> StoreArm
+    ensures valid: result.ok ==>
+      result.st_idx < insns.len and (not result.has_load or result.ld_idx < result.st_idx)
+  {
+    let no = StoreArm { laddr: MAddr.reg(0, 0), sv: MoImm(0), saddr: MAddr.reg(0, 0), .. }
+    let n = insns.len
+    if n < 1 or n > 12 {
+      return no
+    }
+    var has_store = false
+    var st_idx: usize = 0
+    var sk = MsI64
+    var sv: MOpnd = MoImm(0)
+    var saddr = MAddr.reg(0, 0)
+    var has_load = false
+    var ld_idx: usize = 0
+    var lk = MlI64
+    var ld_dst: u32 = 0
+    var laddr = MAddr.reg(0, 0)
+    for i in 0..n {
+      match insns[i] {
+        MiStore(k, v, a) => {
+          if has_store {
+            return no
+          }
+          has_store = true
+          st_idx = i
+          sk = k
+          sv = v
+          saddr = a
+        }
+        MiLoad(k, d, a) => {
+          if has_load or has_store {
+            return no
+          }
+          has_load = true
+          ld_idx = i
+          lk = k
+          ld_dst = d
+          laddr = a
+        }
+        ins => {
+          if not C.inst_is_speculable(ins) or C.pure_def(ins) == None {
+            return no
+          }
+        }
+      }
+    }
+    if not has_store or st_idx >= n {
+      return no
+    }
+    if has_load and ld_idx >= st_idx {
+      return no
+    }
+    if has_load {
+      if not L.load_matches_store(lk, sk) or
+        not laddr.same_loc(saddr) or
+          ld_idx > 4 or
+            st_idx - (ld_idx + 1) > 6 or addr_regs_redef_slice(insns[ld_idx..st_idx], laddr) {
+        return no
+      }
+    } else if st_idx > 6 {
+      return no
+    }
+    let tail_len = n - 1 - st_idx
+    if tail_len > 2 {
+      return no
+    }
+    if tail_len > 0 {
+      let ts = ArmStats.analyze(insns[st_idx + 1..n])
+      if not ts.ok or ts.work > 1 or ts.exp > 0 or ts.csels > 0 {
+        return no
+      }
+    }
+    { ok: true, has_load, ld_idx, st_idx, lk, ld_dst, laddr, sk, sv, saddr }
+  }
+}
+
+fn prefix_last_def(pre: Slice<MInst>, r: u32) -> usize {
+  var i = pre.len
+  while i > 0
+      invariant i <= pre.len
+      decreases i {
+    i = i - 1
+    if let Some(d) = C.pure_def(pre[i]) {
+      if d == r {
+        return i
+      }
+    }
+  }
+  pre.len
+}
+
+fn vregs_equiv_in_prefix(
+  vregs: Vec<MTy>,
+  t_pre: Slice<MInst>,
+  f_pre: Slice<MInst>,
+  rt: u32,
+  rf: u32,
+  depth: usize,
+) -> bool
+  decreases depth
+{
+  if C.vreg_ty(vregs, rt) != C.vreg_ty(vregs, rf) {
+    return false
+  }
+  let it = prefix_last_def(t_pre, rt)
+  let ifv = prefix_last_def(f_pre, rf)
+  if it == t_pre.len and ifv == f_pre.len {
+    return rt == rf
+  }
+  if depth == 0 or it >= t_pre.len or ifv >= f_pre.len {
+    return false
+  }
+  let ts = t_pre[0..it]
+  let fs = f_pre[0..ifv]
+  let d1 = depth - 1
+  match (t_pre[it], f_pre[ifv]) {
+    (MiSlotAddr(_, s1, o1), MiSlotAddr(_, s2, o2)) => s1 == s2 and o1 == o2
+    (MiGlobalAddr(_, g1, o1), MiGlobalAddr(_, g2, o2)) => g1 == g2 and o1 == o2
+    (MiCopy(_, MoImm(a)), MiCopy(_, MoImm(b))) => a == b
+    (MiCopy(_, MoReg(a)), MiCopy(_, MoReg(b))) => vregs_equiv_in_prefix(vregs, ts, fs, a, b, d1)
+    (MiUn(op1, _, a1), MiUn(op2, _, a2)) => {
+      op1 == op2 and vregs_equiv_in_prefix(vregs, ts, fs, a1, a2, d1)
+    }
+    (MiBin(op1, _, a1, MoImm(b1)), MiBin(op2, _, a2, MoImm(b2))) => {
+      op1 == op2 and b1 == b2 and vregs_equiv_in_prefix(vregs, ts, fs, a1, a2, d1)
+    }
+    (MiBin(op1, _, a1, MoReg(b1)), MiBin(op2, _, a2, MoReg(b2))) => {
+      op1 == op2 and
+        vregs_equiv_in_prefix(vregs, ts, fs, a1, a2, d1) and
+          vregs_equiv_in_prefix(vregs, ts, fs, b1, b2, d1)
+    }
+    (MiAddSh(_, a1, b1, sk1, sh1), MiAddSh(_, a2, b2, sk2, sh2)) => {
+      sk1 == sk2 and
+        sh1 == sh2 and
+          vregs_equiv_in_prefix(vregs, ts, fs, a1, a2, d1) and
+            vregs_equiv_in_prefix(vregs, ts, fs, b1, b2, d1)
+    }
+    (MiSubSh(_, a1, b1, sk1, sh1), MiSubSh(_, a2, b2, sk2, sh2)) => {
+      sk1 == sk2 and
+        sh1 == sh2 and
+          vregs_equiv_in_prefix(vregs, ts, fs, a1, a2, d1) and
+            vregs_equiv_in_prefix(vregs, ts, fs, b1, b2, d1)
+    }
+    _ => false
+  }
+}
+
+/// True when `at` (evaluated after `t_pre`) and `af` (evaluated after `f_pre`) denote the exact
+/// same physical memory location with identical `MTy` widths, ignoring `alias_cls` provenance.
+fn addrs_equiv_in_prefix(
+  vregs: Vec<MTy>,
+  t_pre: Slice<MInst>,
+  f_pre: Slice<MInst>,
+  at: MAddr,
+  af: MAddr,
+) -> bool {
+  if at.has_idx != af.has_idx or at.off != af.off {
+    return false
+  }
+  if at.has_idx and at.idx_scale != af.idx_scale {
+    return false
+  }
+  let base_ok = match (at.base, af.base) {
+    (MbaseSlot(s1), MbaseSlot(s2)) => s1 == s2
+    (MbaseReg(r1), MbaseReg(r2)) => vregs_equiv_in_prefix(vregs, t_pre, f_pre, r1, r2, 3)
+    _ => false
+  }
+  base_ok and
+    (not at.has_idx or vregs_equiv_in_prefix(vregs, t_pre, f_pre, at.idx_reg, af.idx_reg, 3))
+}
+
+fn store_pair_ty(vregs: Vec<MTy>, sk: MStoreKind, sv_t: MOpnd, sv_f: MOpnd) -> MTy? {
+  match (sv_t, sv_f) {
+    (MoReg(rt), MoReg(rf)) => {
+      let ty = C.vreg_ty(vregs, rt)
+      if ty == C.vreg_ty(vregs, rf) { Some(ty) } else { None }
+    }
+    (MoReg(r), MoImm(_)) | (MoImm(_), MoReg(r)) => {
+      if C.vreg_is_int(vregs, r) { Some(C.vreg_ty(vregs, r)) } else { None }
+    }
+    (MoImm(_), MoImm(_)) => {
+      match sk {
+        MsI64 => Some(MI64)
+        MsF32 | MsF64 => None
+        _ => Some(MI32)
+      }
+    }
+  }
+}
+
+fn mat_store_val(
+  mut dst_insts: Vec<MInst>,
+  mut vregs: Vec<MTy>,
+  op: MOpnd,
+  ty: MTy,
+) -> u32 ! Alloc {
+  match op {
+    MoReg(r) => r
+    MoImm(iv) => {
+      let vr = C.fresh_vreg(&vregs, ty)
+      dst_insts.push(MiCopy(vr, MoImm(iv)))
+      vr
+    }
+  }
+}
+
+fn emit_store_val_select(
+  mut dst_insts: Vec<MInst>,
+  arm_start: usize,
+  mut vregs: Vec<MTy>,
+  cond: MCond,
+  ca: u32,
+  cb_eff: MOpnd,
+  sel_ty: MTy,
+  vt: u32,
+  vf: u32,
+  allow_csel_op: bool,
+) -> u32 ! Alloc {
+  if vt == vf {
+    vt
+  } else {
+    let rv = C.fresh_vreg(&vregs, sel_ty)
+    let plan = plan_one_select(dst_insts, arm_start, vregs, cond, ca, rv, vt, vf, allow_csel_op)
+    dst_insts.push(plan.emit(rv, ca, cb_eff))
+    rv
+  }
+}
+
+fn emit_store_select(
+  mut dst_insts: Vec<MInst>,
+  arm_start: usize,
+  mut vregs: Vec<MTy>,
+  cond: MCond,
+  ca: u32,
+  cb_eff: MOpnd,
+  sel_ty: MTy,
+  vt: u32,
+  vf: u32,
+  sk: MStoreKind,
+  hoisted_addr: MAddr,
+  allow_csel_op: bool,
+) ! Alloc {
+  let sv_sel = emit_store_val_select(
+    &dst_insts,
+    arm_start,
+    &vregs,
+    cond,
+    ca,
+    cb_eff,
+    sel_ty,
+    vt,
+    vf,
+    allow_csel_op,
+  )
+  dst_insts.push(MiStore(sk, MoReg(sv_sel), hoisted_addr))
+}
+
+fn addr_overlaps_live_defs(addr: MAddr, all_defs: Slice<u32>, used_ext: Slice<u8>) -> bool {
+  for k in 0..all_defs.len {
+    if k < used_ext.len and used_ext[k] != 0 {
+      let d = all_defs[k]
+      let base_hit = if let MbaseReg(br) = addr.base { br == d } else { false }
+      if base_hit or addr.has_idx and addr.idx_reg == d {
+        return true
+      }
+    }
+  }
+  false
+}
+
+fn live_defs_have_float(vregs: Vec<MTy>, all_defs: Slice<u32>, used_ext: Slice<u8>) -> bool {
+  for k in 0..all_defs.len {
+    if k < used_ext.len and used_ext[k] != 0 and C.vreg_ty(vregs, all_defs[k]).is_float() {
+      return true
+    }
+  }
+  false
+}
+
+fn collect_store_arm_defs(mut ds: DefSet, insns: Slice<MInst>, arm: StoreArm, is_t: bool) ! Alloc {
+  let split = if arm.has_load { arm.ld_idx } else { arm.st_idx }
+  if split <= insns.len { ds.collect(insns[0..split], is_t) }
+  if arm.has_load and arm.ld_idx < arm.st_idx and arm.st_idx <= insns.len {
+    ds.add(arm.ld_dst, is_t)
+    ds.collect(insns[arm.ld_idx + 1..arm.st_idx], is_t)
+  }
+  if arm.st_idx < insns.len and arm.st_idx + 1 < insns.len {
+    ds.collect(insns[arm.st_idx + 1..insns.len], is_t)
+  }
+}
+
+fn check_br_join_defs(term: MTerm, ds: DefSet, mut used_ext: Vec<u8>) -> bool ! Alloc {
+  var t_uses: Vec<u32> = Vec.with_capacity(4)
+  mterm_uses(term, &t_uses)
+  for t_use in t_uses {
+    for k in 0..ds.defs.len {
+      if ds.defs[k] == t_use {
+        if k >= ds.in_t.len or k >= ds.in_f.len or ds.in_t[k] == 0 or ds.in_f[k] == 0 {
+          return false
+        }
+        if k < used_ext.len {
+          used_ext[k] = 1
+        }
+      }
+    }
+  }
+  true
+}
+
+fn emit_store_diamond_body(
+  mut b_ins: Vec<MInst>,
+  mut vregs: Vec<MTy>,
+  t_ins: Slice<MInst>,
+  f_ins: Slice<MInst>,
+  mt: StoreArm,
+  mf: StoreArm,
+  sel_ty: MTy,
+  all_defs: Slice<u32>,
+  used_ext: Slice<u8>,
+  cond: MCond,
+  ca: u32,
+  cb: MOpnd,
+  allow_csel_op: bool,
+) ! Alloc {
+  let t_split = if mt.has_load { mt.ld_idx } else { mt.st_idx }
+  let f_split = if mf.has_load { mf.ld_idx } else { mf.st_idx }
+  if t_split > t_ins.len or
+    f_split > f_ins.len or mt.st_idx >= t_ins.len or mf.st_idx >= f_ins.len {
+    return ()
+  }
+  let cb_eff = materialize_cb_eff(&b_ins, &vregs, ca, cb)
+  var arm_start = b_ins.len
+  var tmap = ifc_emit_arm(&b_ins, t_ins[0..t_split], &vregs)
+  var fmap = ifc_emit_arm(&b_ins, f_ins[0..f_split], &vregs)
+  let at = if mt.has_load { mt.laddr } else { mt.saddr }
+  let store_alias = if mt.saddr.alias_cls == mf.saddr.alias_cls { mt.saddr.alias_cls } else { 0u8 }
+  let load_alias = if mt.has_load and mt.laddr.alias_cls == mf.laddr.alias_cls {
+    mt.laddr.alias_cls
+  } else {
+    0u8
+  }
+  let shared_alias = if mt.has_load {
+    if store_alias == load_alias { store_alias } else { 0u8 }
+  } else {
+    store_alias
+  }
+  let hoisted_addr = tmap.remap_addr(at).with_alias(shared_alias)
+  if mt.has_load and mt.ld_idx < mt.st_idx and mf.ld_idx < mf.st_idx {
+    let ld_v = C.fresh_vreg(&vregs, C.vreg_ty(vregs, mt.ld_dst))
+    b_ins.push(MiLoad(mt.lk, ld_v, hoisted_addr))
+    arm_start = b_ins.len
+    tmap.set(mt.ld_dst, ld_v)
+    fmap.set(mf.ld_dst, ld_v)
+    ifc_emit_arm_from(&b_ins, t_ins[mt.ld_idx + 1..mt.st_idx], &vregs, &tmap)
+    ifc_emit_arm_from(&b_ins, f_ins[mf.ld_idx + 1..mf.st_idx], &vregs, &fmap)
+  }
+  let vt = mat_store_val(&b_ins, &vregs, tmap.remap_opnd(mt.sv), sel_ty)
+  let vf = mat_store_val(&b_ins, &vregs, fmap.remap_opnd(mf.sv), sel_ty)
+  if mt.st_idx + 1 < t_ins.len {
+    ifc_emit_arm_from(&b_ins, t_ins[mt.st_idx + 1..t_ins.len], &vregs, &tmap)
+  }
+  if mf.st_idx + 1 < f_ins.len {
+    ifc_emit_arm_from(&b_ins, f_ins[mf.st_idx + 1..f_ins.len], &vregs, &fmap)
+  }
+  if addr_overlaps_live_defs(hoisted_addr, all_defs, used_ext) {
+    emit_store_select(
+      &b_ins,
+      arm_start,
+      &vregs,
+      cond,
+      ca,
+      cb_eff,
+      sel_ty,
+      vt,
+      vf,
+      mt.sk,
+      hoisted_addr,
+      allow_csel_op,
+    )
+    ifc_emit_selects(
+      &b_ins,
+      arm_start,
+      &vregs,
+      cond,
+      ca,
+      cb_eff,
+      all_defs,
+      used_ext,
+      tmap,
+      fmap,
+      allow_csel_op,
+    )
+  } else {
+    let sv_sel = emit_store_val_select(
+      &b_ins,
+      arm_start,
+      &vregs,
+      cond,
+      ca,
+      cb_eff,
+      sel_ty,
+      vt,
+      vf,
+      allow_csel_op,
+    )
+    ifc_emit_selects(
+      &b_ins,
+      arm_start,
+      &vregs,
+      cond,
+      ca,
+      cb_eff,
+      all_defs,
+      used_ext,
+      tmap,
+      fmap,
+      allow_csel_op,
+    )
+    b_ins.push(MiStore(mt.sk, MoReg(sv_sel), hoisted_addr))
+  }
+  emit_equal_live_copies(&b_ins, all_defs, used_ext, tmap, fmap)
+}
+
+/// Same-address RMW (`load + pure + store`) or store-only (`pure + store`) diamond if-conversion.
+/// Resolves per-arm address setup prefixes (such as `MiSlotAddr`) and ignores `alias_cls` tags.
+fn ifc_try_store_diamond(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  params: Slice<u32>,
+  mut pred_cnt: Vec<u32>,
+  mut dead_blk: Vec<u8>,
+  idom: Vec<usize>,
+  b: usize,
+  cond: MCond,
+  ca: u32,
+  cb: MOpnd,
+  bt_u: u32,
+  bf_u: u32,
+  allow_csel_op: bool,
+) -> bool ! Alloc {
+  let bt = bt_u as usize
+  let bf = bf_u as usize
+  if not single_pred_arms_ok(blocks, pred_cnt, dead_blk, b, bt, bf) {
+    return false
+  }
+  let (term_ok, is_br_join) = same_idx_terms_match(blocks[bt].term, blocks[bf].term, b, bt, bf)
+  if not term_ok {
+    return false
+  }
+  if let MtJmp(jt) = blocks[bt].term {
+    if is_trap_or_unreach_block(blocks, jt) {
+      return false
+    }
+  }
+  let mt = StoreArm.extract(blocks[bt].insts)
+  let mf = StoreArm.extract(blocks[bf].insts)
+  if not mt.ok or not mf.ok or mt.has_load != mf.has_load or mt.sk != mf.sk {
+    return false
+  }
+  if mt.has_load and
+    (mt.lk != mf.lk or C.vreg_ty(vregs, mt.ld_dst) != C.vreg_ty(vregs, mf.ld_dst)) {
+    return false
+  }
+  let t_split = if mt.has_load { mt.ld_idx } else { mt.st_idx }
+  let f_split = if mf.has_load { mf.ld_idx } else { mf.st_idx }
+  let t_ins = blocks[bt].insts
+  let f_ins = blocks[bf].insts
+  if t_split > t_ins.len or
+    f_split > f_ins.len or mt.st_idx >= t_ins.len or mf.st_idx >= f_ins.len {
+    return false
+  }
+  let at = if mt.has_load { mt.laddr } else { mt.saddr }
+  let af = if mf.has_load { mf.laddr } else { mf.saddr }
+  if not addrs_equiv_in_prefix(vregs, t_ins[0..t_split], f_ins[0..f_split], at, af) {
+    return false
+  }
+  let Some(sel_ty) = store_pair_ty(vregs, mt.sk, mt.sv, mf.sv) else {
+    return false
+  }
+  var ds = DefSet.new()
+  collect_store_arm_defs(&ds, t_ins, mt, true)
+  collect_store_arm_defs(&ds, f_ins, mf, false)
+  if ds.defs.len > 32 {
+    return false
+  }
+  let (safe, used_ext0) =
+    ifc_analyze_ext(blocks, dead_blk, idom, b, params, true, bt, true, bf, false, ds)
+  var used_ext = used_ext0
+  if not safe or is_br_join and not check_br_join_defs(blocks[bt].term, ds, &used_ext) {
+    return false
+  }
+  if count_live_out(used_ext) > 6 {
+    return false
+  }
+  let has_tail = mt.st_idx + 1 < t_ins.len or mf.st_idx + 1 < f_ins.len
+  if has_tail and sel_ty.is_float() and live_defs_have_float(vregs, ds.defs, used_ext) {
+    return false
+  }
+  let new_term = blocks[bt].term.clone()
+  var b_ins = replace(&blocks[b].insts, Vec.new())
+  emit_store_diamond_body(
+    &b_ins,
+    &vregs,
+    blocks[bt].insts,
+    blocks[bf].insts,
+    mt,
+    mf,
+    sel_ty,
+    ds.defs,
+    used_ext,
+    cond,
+    ca,
+    cb,
+    allow_csel_op,
+  )
+  blocks[b].insts = b_ins
+  blocks[b].term = new_term.clone()
+  kill_both_arms(&pred_cnt, &dead_blk, bt, bf)
+  dec_term_succ_preds(&pred_cnt, new_term)
+  true
+}
+
+fn slot_is_unescaped(blocks: Vec<MBlock>, sl: u32) -> bool {
+  not blocks.any(blk => {
+    blk.insts.any(ins => if let MiSlotAddr(_, s, _) = ins { s == sl } else { false })
+  })
+}
+
+fn resolve_copy_in_pre(vregs: Vec<MTy>, pre: Slice<MInst>, r0: u32) -> u32? {
+  var r = r0
+  var end = pre.len
+  for _ in 0..4
+      invariant end <= pre.len {
+    let idx = prefix_last_def(pre[0..end], r)
+    if idx >= end {
+      return Some(r)
+    }
+    let MiCopy(_, MoReg(src)) = pre[idx] else {
+      return None
+    }
+    if C.vreg_ty(vregs, r) != C.vreg_ty(vregs, src) {
+      return None
+    }
+    r = src
+    end = idx
+  }
+  if prefix_last_def(pre[0..end], r) >= end { Some(r) } else { None }
+}
+
+/// Resolve a direct local stack-slot store address through `arm_pre` back to block `b`'s exit.
+fn resolve_slot_addr_in_pre(
+  blocks: Vec<MBlock>,
+  vregs: Vec<MTy>,
+  arm_pre: Slice<MInst>,
+  addr: MAddr,
+) -> MAddr? {
+  let MbaseSlot(sl) = addr.base else {
+    return None
+  }
+  if not slot_is_unescaped(blocks, sl) {
+    return None
+  }
+  if not addr.has_idx {
+    return Some(addr)
+  }
+  let Some(idx_r) = resolve_copy_in_pre(vregs, arm_pre, addr.idx_reg) else {
+    return None
+  }
+  Some({ ...addr, idx_reg: idx_r })
+}
+
+fn find_prior_slot_load(
+  b_ins: Slice<MInst>,
+  sk: MStoreKind,
+  canon_addr: MAddr,
+) -> (bool, MLoadKind, u32, MAddr) {
+  let no = (false, MlI64, 0u32, MAddr.reg(0, 0))
+  let n = b_ins.len
+  if n == 0 {
+    return no
+  }
+  let max_back = if n < 16 { n } else { 16 }
+  for step in 0..max_back {
+    let k = n - 1 - step
+    let ins = b_ins[k]
+    if inst_defs_addr_reg(ins, canon_addr) {
+      return no
+    }
+    match ins {
+      MiLoad(lk, ld_v, laddr) => {
+        if L.load_matches_store(lk, sk) and
+          laddr.same_loc(canon_addr) and not vreg_redef_in(b_ins[k + 1..n], ld_v) {
+          return (true, lk, ld_v, laddr)
+        }
+      }
+      _ => {
+        if not C.is_crossable_alu(ins) {
+          return no
+        }
+      }
+    }
+  }
+  no
+}
+
+fn match_single_arm_tri(
+  blocks: Vec<MBlock>,
+  pred_cnt: Vec<u32>,
+  dead_blk: Vec<u8>,
+  b: usize,
+  bt_u: u32,
+  bf_u: u32,
+) -> (bool, bool, usize, u32) {
+  let nb = blocks.len
+  let bt = bt_u as usize
+  let bf = bf_u as usize
+  if b >= nb or bt == bf or bt == b or bf == b or bt == 0 or bf == 0 or bt >= nb or bf >= nb {
+    return (false, false, 0, 0)
+  }
+  if bt >= dead_blk.len or bf >= dead_blk.len or bt >= pred_cnt.len or bf >= pred_cnt.len {
+    return (false, false, 0, 0)
+  }
+  if dead_blk[bt] != 0 or dead_blk[bf] != 0 {
+    return (false, false, 0, 0)
+  }
+  if pred_cnt[bt] == 1 {
+    if let MtJmp(jt) = blocks[bt].term {
+      if jt == bf_u and not is_trap_or_unreach_block(blocks, bf_u) {
+        return (true, true, bt, bf_u)
+      }
+    }
+  }
+  if pred_cnt[bf] == 1 {
+    if let MtJmp(jf) = blocks[bf].term {
+      if jf == bt_u and not is_trap_or_unreach_block(blocks, bt_u) {
+        return (true, false, bf, bt_u)
+      }
+    }
+  }
+  (false, false, 0, 0)
+}
+
+/// One-sided conditional store triangle (`if cond { *slot = f(*slot) }`) restricted strictly to
+/// thread-private unescaped stack slots (`MbaseSlot`) already unconditionally loaded in `b`.
+fn ifc_try_cond_store_tri(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  params: Slice<u32>,
+  mut pred_cnt: Vec<u32>,
+  mut dead_blk: Vec<u8>,
+  idom: Vec<usize>,
+  b: usize,
+  cond: MCond,
+  ca: u32,
+  cb: MOpnd,
+  bt_u: u32,
+  bf_u: u32,
+  allow_csel_op: bool,
+) -> bool ! Alloc {
+  let (tri_ok, is_t_arm, arm_b, join_u) =
+    match_single_arm_tri(blocks, pred_cnt, dead_blk, b, bt_u, bf_u)
+  if not tri_ok or arm_b >= blocks.len or b >= blocks.len {
+    return false
+  }
+  let arm_ins = blocks[arm_b].insts
+  let arm = StoreArm.extract(arm_ins)
+  if not arm.ok or arm.st_idx >= arm_ins.len {
+    return false
+  }
+  let split = if arm.has_load { arm.ld_idx } else { arm.st_idx }
+  if split > arm_ins.len {
+    return false
+  }
+  let Some(canon_addr) = resolve_slot_addr_in_pre(blocks, vregs, arm_ins[0..split], arm.saddr) else {
+    return false
+  }
+  let (has_prior, prior_lk, old_v, prior_addr) =
+    find_prior_slot_load(blocks[b].insts, arm.sk, canon_addr)
+  if not has_prior or
+    arm.has_load and
+      (arm.lk != prior_lk or C.vreg_ty(vregs, arm.ld_dst) != C.vreg_ty(vregs, old_v)) {
+    return false
+  }
+  let Some(sel_ty) = store_pair_ty(vregs, arm.sk, arm.sv, MoReg(old_v)) else {
+    return false
+  }
+  var ds = DefSet.new()
+  collect_store_arm_defs(&ds, arm_ins, arm, is_t_arm)
+  if ds.defs.len > 24 {
+    return false
+  }
+  let (safe, used_ext) = ifc_analyze_ext(
+    blocks,
+    dead_blk,
+    idom,
+    b,
+    params,
+    is_t_arm,
+    bt_u as usize,
+    not is_t_arm,
+    bf_u as usize,
+    false,
+    ds,
+  )
+  if not safe or count_live_out(used_ext) > 4 {
+    return false
+  }
+  var b_ins = replace(&blocks[b].insts, Vec.new())
+  if arm_b >= blocks.len or
+    split > blocks[arm_b].insts.len or arm.st_idx >= blocks[arm_b].insts.len {
+    if b < blocks.len {
+      blocks[b].insts = b_ins
+    }
+    return false
+  }
+  let cb_eff = materialize_cb_eff(&b_ins, &vregs, ca, cb)
+  let arm_start = b_ins.len
+  var amap = ifc_emit_arm(&b_ins, blocks[arm_b].insts[0..split], &vregs)
+  if arm.has_load and arm.ld_idx < arm.st_idx {
+    amap.set(arm.ld_dst, old_v)
+    ifc_emit_arm_from(&b_ins, blocks[arm_b].insts[arm.ld_idx + 1..arm.st_idx], &vregs, &amap)
+  }
+  let new_v = mat_store_val(&b_ins, &vregs, amap.remap_opnd(arm.sv), sel_ty)
+  if arm.st_idx + 1 < blocks[arm_b].insts.len {
+    ifc_emit_arm_from(
+      &b_ins,
+      blocks[arm_b].insts[arm.st_idx + 1..blocks[arm_b].insts.len],
+      &vregs,
+      &amap,
+    )
+  }
+  let vt = if is_t_arm { new_v } else { old_v }
+  let vf = if is_t_arm { old_v } else { new_v }
+  let a0 = if prior_addr.alias_cls == arm.saddr.alias_cls { prior_addr.alias_cls } else { 0u8 }
+  let shared_alias = if arm.has_load and a0 != arm.laddr.alias_cls { 0u8 } else { a0 }
+  emit_store_select(
+    &b_ins,
+    arm_start,
+    &vregs,
+    cond,
+    ca,
+    cb_eff,
+    sel_ty,
+    vt,
+    vf,
+    arm.sk,
+    prior_addr.with_alias(shared_alias),
+    allow_csel_op,
+  )
+  let (tmap, fmap) = if is_t_arm { (amap, C.VregMap.new()) } else { (C.VregMap.new(), amap) }
+  ifc_emit_selects(
+    &b_ins,
+    arm_start,
+    &vregs,
+    cond,
+    ca,
+    cb_eff,
+    ds.defs,
+    used_ext,
+    tmap,
+    fmap,
+    allow_csel_op,
+  )
+  emit_equal_live_copies(&b_ins, ds.defs, used_ext, tmap, fmap)
+  blocks[b].insts = b_ins
+  blocks[b].term = MtJmp(join_u)
+  C.dec_pred_and_kill(&pred_cnt, &dead_blk, arm_b, join_u as usize)
+  true
+}
+
+struct ShortCircuitShape {
+  ok: bool = false
+  b2: usize = 0
+  enter_c1: MCond = McEq
+  enter_c2: MCond = McEq
+  ca2: u32 = 0
+  cb2: MOpnd = MoImm(0)
+  shared_b: usize = 0
+  other_b: usize = 0
+  join_b: u32 = 0
+  has_shared: bool = false
+  has_other: bool = false
+}
+
+fn ifc_match_short_circuit_dir(
+  blocks: Vec<MBlock>,
+  vregs: Vec<MTy>,
+  pred_cnt: Vec<u32>,
+  dead_blk: Vec<u8>,
+  b: usize,
+  enter_c1: MCond,
+  b2: usize,
+  shared_u: u32,
+) -> ShortCircuitShape
+  ensures valid: result.ok ==> result.shared_b < blocks.len and result.other_b < blocks.len
+{
+  let no = ShortCircuitShape { .. }
+  let su = shared_u as usize
+  if b2 == b or
+    su == b or
+      b2 == su or
+        b2 >= blocks.len or
+          su >= blocks.len or
+            b2 >= pred_cnt.len or
+              su >= pred_cnt.len or
+                b2 >= dead_blk.len or
+                  su >= dead_blk.len or
+                    dead_blk[b2] != 0 or dead_blk[su] != 0 or pred_cnt[b2] != 1 {
+    return no
+  }
+  if not blocks[b2].insts.is_empty {
+    return no
+  }
+  let MtBr(c2, ca2, cb2, t2_u, f2_u) = blocks[b2].term else {
+    return no
+  }
+  if t2_u == f2_u or not C.vreg_is_int(vregs, ca2) {
+    return no
+  }
+  let (enter_c2, other_u): (MCond, u32) = if f2_u == shared_u {
+    (c2, t2_u)
+  } else if t2_u == shared_u {
+    (c2.invert(), f2_u)
+  } else {
+    return no
+  }
+  let ou = other_u as usize
+  if ou == b or
+    ou == b2 or
+      ou == su or
+        ou >= blocks.len or ou >= pred_cnt.len or ou >= dead_blk.len or dead_blk[ou] != 0 {
+    return no
+  }
+  if pred_cnt[su] == 2 {
+    if let MtJmp(sj) = blocks[su].term {
+      if sj == other_u {
+        return {
+          ok: true,
+          b2,
+          enter_c1,
+          enter_c2,
+          ca2,
+          cb2,
+          shared_b: su,
+          other_b: ou,
+          join_b: other_u,
+          has_shared: true,
+          has_other: false,
+        }
+      }
+      if pred_cnt[ou] == 1 {
+        if let MtJmp(oj) = blocks[ou].term {
+          if oj == sj and sj as usize != b {
+            return {
+              ok: true,
+              b2,
+              enter_c1,
+              enter_c2,
+              ca2,
+              cb2,
+              shared_b: su,
+              other_b: ou,
+              join_b: sj,
+              has_shared: true,
+              has_other: true,
+            }
+          }
+        }
+      }
+    }
+  }
+  if pred_cnt[ou] == 1 {
+    if let MtJmp(oj) = blocks[ou].term {
+      if oj == shared_u {
+        return {
+          ok: true,
+          b2,
+          enter_c1,
+          enter_c2,
+          ca2,
+          cb2,
+          shared_b: su,
+          other_b: ou,
+          join_b: shared_u,
+          has_shared: false,
+          has_other: true,
+        }
+      }
+    }
+  }
+  no
+}
+
+/// If-convert a 2-guard short-circuit `AND`/`OR` triangle or diamond into chained `MiCsel`s
+/// so AArch64 codegen folds them into branchless `cmp + ccmp + csel`.
+fn ifc_try_short_circuit_diamond(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  params: Slice<u32>,
+  mut pred_cnt: Vec<u32>,
+  mut dead_blk: Vec<u8>,
+  idom: Vec<usize>,
+  b: usize,
+  cond: MCond,
+  ca1: u32,
+  cb1: MOpnd,
+  bt_u: u32,
+  bf_u: u32,
+) -> bool ! Alloc {
+  if b >= blocks.len or not C.vreg_is_int(vregs, ca1) {
+    return false
+  }
+  let s1 = ifc_match_short_circuit_dir(
+    blocks,
+    vregs,
+    pred_cnt,
+    dead_blk,
+    b,
+    cond,
+    bt_u as usize,
+    bf_u,
+  )
+  let sh = if s1.ok {
+    s1
+  } else {
+    ifc_match_short_circuit_dir(
+      blocks,
+      vregs,
+      pred_cnt,
+      dead_blk,
+      b,
+      cond.invert(),
+      bf_u as usize,
+      bt_u,
+    )
+  }
+  if not sh.ok or sh.shared_b >= blocks.len or sh.other_b >= blocks.len {
+    return false
+  }
+  let sa_s = if sh.has_shared {
+    ArmStats.analyze(blocks[sh.shared_b].insts)
+  } else {
+    ArmStats.empty()
+  }
+  let sa_o = if sh.has_other {
+    ArmStats.analyze(blocks[sh.other_b].insts)
+  } else {
+    ArmStats.empty()
+  }
+  if not sa_s.ok or
+    not sa_o.ok or
+      sa_s.exp +% sa_o.exp > 0 or
+        sa_s.work +% sa_o.work > 4 or sa_s.csels +% sa_o.csels > 1 or sa_s.total +% sa_o.total > 6 {
+    return false
+  }
+  var ds = DefSet.new()
+  if sh.has_other { ds.collect(blocks[sh.other_b].insts, true) }
+  if sh.has_shared { ds.collect(blocks[sh.shared_b].insts, false) }
+  if ds.defs.is_empty or ds.defs.len > 16 {
+    return false
+  }
+  let (safe, used_ext) = ifc_analyze_ext(
+    blocks,
+    dead_blk,
+    idom,
+    b,
+    params,
+    sh.has_other,
+    sh.other_b,
+    sh.has_shared,
+    sh.shared_b,
+    false,
+    ds,
+  )
+  let n_live = count_live_out(used_ext)
+  if not safe or n_live != 1 {
+    return false
+  }
+  if let MoImm(v2) = sh.cb2 {
+    if v2 < -31 or v2 > 31 {
+      return false
+    }
+  }
+  var b_ins = replace(&blocks[b].insts, Vec.new())
+  var omap = C.VregMap.new()
+  var smap = C.VregMap.new()
+  if sh.has_other and sh.has_shared {
+    let (om, sm) =
+      emit_both_arms_ordered(&b_ins, blocks[sh.other_b].insts, blocks[sh.shared_b].insts, &vregs)
+    omap = om
+    smap = sm
+  } else if sh.has_other {
+    omap = ifc_emit_arm(&b_ins, blocks[sh.other_b].insts, &vregs)
+  } else if sh.has_shared {
+    smap = ifc_emit_arm(&b_ins, blocks[sh.shared_b].insts, &vregs)
+  }
+  for k in 0..ds.defs.len {
+    if k < used_ext.len and used_ext[k] != 0 {
+      let v = ds.defs[k]
+      let vo = omap.lookup(v)
+      let vs = smap.lookup(v)
+      if vo == vs {
+        if vo != v { b_ins.push(MiCopy(v, MoReg(vo))) }
+      } else {
+        let tmp = vregs.len as u32
+        vregs.push(C.vreg_ty(vregs, v))
+        b_ins.push(MiCsel(sh.enter_c1, tmp, ca1, cb1, vo, vs))
+        b_ins.push(MiCsel(sh.enter_c2, v, sh.ca2, sh.cb2, tmp, vs))
+      }
+    }
+  }
+  blocks[b].insts = b_ins
+  blocks[b].term = MtJmp(sh.join_b)
+  if sh.b2 < pred_cnt.len {
+    pred_cnt[sh.b2] = 0
+  }
+  if sh.b2 < dead_blk.len {
+    dead_blk[sh.b2] = 1
+  }
+  if sh.has_shared {
+    if sh.shared_b < pred_cnt.len {
+      pred_cnt[sh.shared_b] = 0
+    }
+    if sh.shared_b < dead_blk.len {
+      dead_blk[sh.shared_b] = 1
+    }
+  }
+  if sh.has_other {
+    if sh.other_b < pred_cnt.len {
+      pred_cnt[sh.other_b] = 0
+    }
+    if sh.other_b < dead_blk.len {
+      dead_blk[sh.other_b] = 1
+    }
+  }
+  let ju = sh.join_b as usize
+  if ju < pred_cnt.len {
+    let dec: u32 = if not sh.has_shared and sh.has_other { 2 } else { 1 }
+    if pred_cnt[ju] >= dec {
+      pred_cnt[ju] = pred_cnt[ju] -% dec
+    }
+  }
+  true
+}
+
+fn ifc_try_special_diamond(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  params: Slice<u32>,
+  mut pred_cnt: Vec<u32>,
+  mut dead_blk: Vec<u8>,
+  idom: Vec<usize>,
+  b: usize,
+  cond: MCond,
+  ca: u32,
+  cb: MOpnd,
+  bt_u: u32,
+  bf_u: u32,
+  allow_csel_op: bool,
+) -> bool ! Alloc {
+  if ifc_try_short_circuit_diamond(
+    &blocks,
+    &vregs,
+    params,
+    &pred_cnt,
+    &dead_blk,
+    idom,
+    b,
+    cond,
+    ca,
+    cb,
+    bt_u,
+    bf_u,
+  ) {
+    return true
+  }
+  if ifc_try_ret_diamond(
+    &blocks,
+    &vregs,
+    &pred_cnt,
+    &dead_blk,
+    b,
+    cond,
+    ca,
+    cb,
+    bt_u,
+    bf_u,
+    allow_csel_op,
+  ) {
+    return true
+  }
+  if ifc_try_br_diamond(
+    &blocks,
+    &vregs,
+    params,
+    &pred_cnt,
+    &dead_blk,
+    idom,
+    b,
+    cond,
+    ca,
+    cb,
+    bt_u,
+    bf_u,
+    allow_csel_op,
+  ) {
+    return true
+  }
+  if ifc_try_store_diamond(
+    &blocks,
+    &vregs,
+    params,
+    &pred_cnt,
+    &dead_blk,
+    idom,
+    b,
+    cond,
+    ca,
+    cb,
+    bt_u,
+    bf_u,
+    allow_csel_op,
+  ) {
+    return true
+  }
+  if ifc_try_cond_store_tri(
+    &blocks,
+    &vregs,
+    params,
+    &pred_cnt,
+    &dead_blk,
+    idom,
+    b,
+    cond,
+    ca,
+    cb,
+    bt_u,
+    bf_u,
+    allow_csel_op,
+  ) {
+    return true
+  }
+  if ifc_try_same_idx_load(
+    &blocks,
+    &vregs,
+    params,
+    &pred_cnt,
+    &dead_blk,
+    idom,
+    b,
+    cond,
+    ca,
+    cb,
+    bt_u,
+    bf_u,
+    allow_csel_op,
+  ) {
+    return true
+  }
+  ifc_try_load_addr_csel(
+    &blocks,
+    &vregs,
+    params,
+    &pred_cnt,
+    &dead_blk,
+    idom,
+    b,
+    cond,
+    ca,
+    cb,
+    bt_u,
+    bf_u,
+    allow_csel_op,
+  )
+}
+
+fn count_arm_csels(insns: Slice<MInst>) -> usize {
+  var cnt: usize = 0
+  for ins in insns {
+    if C.is_csel(ins) or ins is MiSelect(_, _, _, _) {
+      cnt = cnt +% 1
+    }
+  }
+  cnt
+}
+
+fn csel_cmp_info(ins: MInst) -> (bool, u32, u32, MOpnd, u32, u32) {
+  match ins {
+    MiCsel(_, d, ca, cb, vt, vf) => (true, d, ca, cb, vt, vf)
+    MiCselOp(_, _, d, ca, cb, vt, vf) => (true, d, ca, cb, vt, vf)
+    _ => (false, 0, 0, MoImm(0), 0, 0)
+  }
+}
+
+fn csel_clobbers_cmp(d: u32, ca: u32, cb: MOpnd) -> bool {
+  let clob_b = if let MoReg(rb) = cb { d == rb } else { false }
+  d == ca or clob_b
+}
+
+fn copy_indep_of_csel(
+  cd: u32,
+  csrc: MOpnd,
+  d2: u32,
+  ca2: u32,
+  cb2: MOpnd,
+  vt2: u32,
+  vf2: u32,
+) -> bool {
+  let writes_cb = if let MoReg(rb) = cb2 { cd == rb } else { false }
+  let reads_d2 = if let MoReg(sr) = csrc { sr == d2 } else { false }
+  cd != d2 and cd != ca2 and not writes_cb and cd != vt2 and cd != vf2 and not reads_d2
+}
+
+fn csel_cmps_compat(vregs: Vec<MTy>, ca1: u32, cb1: MOpnd, ca2: u32, cb2: MOpnd) -> bool {
+  if ca1 == ca2 and cb1 == cb2 {
+    return true
+  }
+  if let (MoReg(r1), MoReg(r2)) = (cb1, cb2) {
+    C.vreg_is_int(vregs, ca1) and ca1 == r2 and r1 == ca2
+  } else {
+    false
+  }
+}
+
+/// Sink independent `MiCopy`s out from between matching `MiCsel`/`MiCselOp` instructions and
+/// canonicalize swapped integer `(ca, cb)` operand pairs so codegen reuses a single `cmp`.
+fn opt_csel_dedup_cmp(mut blocks: Vec<MBlock>, vregs: Vec<MTy>) -> bool ! Alloc {
+  var changed = false
+  for b in 0..blocks.len {
+    var insns = replace(&blocks[b].insts, Vec.new())
+    let n = insns.len
+    if n >= 3 {
+      for i in 1..n - 1
+          invariant insns.len == n {
+        if let MiCopy(cd, csrc) = insns[i] {
+          let (ok1, d1, ca1, cb1, _, _) = csel_cmp_info(insns[i - 1])
+          let (ok2, d2, ca2, cb2, vt2, vf2) = csel_cmp_info(insns[i + 1])
+          if ok1 and
+            ok2 and
+              not csel_clobbers_cmp(d1, ca1, cb1) and
+                csel_cmps_compat(vregs, ca1, cb1, ca2, cb2) and
+                  copy_indep_of_csel(cd, csrc, d2, ca2, cb2, vt2, vf2) {
+            insns.swap(i, i + 1)
+            changed = true
+          }
+        }
+      }
+    }
+    var has_prev = false
+    var prev_ca: u32 = 0
+    var prev_cb: u32 = 0
+    for i in 0..n
+        invariant insns.len == n {
+      match insns[i] {
+        MiCsel(cond, d, ca, MoReg(rb), vt, vf) => {
+          var eff_ca = ca
+          var eff_rb = rb
+          if has_prev and C.vreg_is_int(vregs, ca) and ca == prev_cb and rb == prev_ca {
+            insns[i] = MiCsel(cond.swap(), d, prev_ca, MoReg(prev_cb), vt, vf)
+            eff_ca = prev_ca
+            eff_rb = prev_cb
+            changed = true
+          }
+          if C.vreg_is_int(vregs, eff_ca) and d != eff_ca and d != eff_rb {
+            has_prev = true
+            prev_ca = eff_ca
+            prev_cb = eff_rb
+          } else {
+            has_prev = false
+          }
+        }
+        MiCselOp(op, cond, d, ca, MoReg(rb), vt, vf) => {
+          var eff_ca = ca
+          var eff_rb = rb
+          if has_prev and C.vreg_is_int(vregs, ca) and ca == prev_cb and rb == prev_ca {
+            insns[i] = MiCselOp(op, cond.swap(), d, prev_ca, MoReg(prev_cb), vt, vf)
+            eff_ca = prev_ca
+            eff_rb = prev_cb
+            changed = true
+          }
+          if C.vreg_is_int(vregs, eff_ca) and d != eff_ca and d != eff_rb {
+            has_prev = true
+            prev_ca = eff_ca
+            prev_cb = eff_rb
+          } else {
+            has_prev = false
+          }
+        }
+        _ => {
+          has_prev = false
+        }
+      }
+    }
+    blocks[b].insts = insns
+  }
+  changed
+}
+
+fn arm_csels_same_cmp(insns: Slice<MInst>, ca: u32, cb: MOpnd) -> bool {
+  for ins in insns {
+    match ins {
+      MiCsel(_, _, ica, icb, _, _) | MiCselOp(_, _, _, ica, icb, _, _) => {
+        let same = ica == ca and icb == cb
+        let swapped = if let (MoReg(r1), MoReg(r2)) = (cb, icb) {
+          ica == r1 and r2 == ca
+        } else {
+          false
+        }
+        if not same and not swapped {
+          return false
+        }
+      }
+      MiSelect(_, _, _, _) => {
+        return false
+      }
+      _ => ()
+    }
+  }
+  true
+}
+
+fn store_fwd_compat(vregs: Vec<MTy>, lk: MLoadKind, sk: MStoreKind, dst: u32, sv_r: u32) -> bool {
+  let td = C.vreg_ty(vregs, dst)
+  if td != C.vreg_ty(vregs, sv_r) {
+    return false
+  }
+  match (lk, sk) {
+    (MlI64, MsI64) | (MlF64, MsF64) | (MlF32, MsF32) => true
+    (MlS32, MsI32) | (MlU32, MsI32) => td == MI32
+    _ => false
+  }
+}
+
+fn find_dom_load_fwd_val(
+  b_ins: Slice<MInst>,
+  arm_pre: Slice<MInst>,
+  vregs: Vec<MTy>,
+  lk: MLoadKind,
+  dst: u32,
+  addr: MAddr,
+) -> u32? {
+  if addr_regs_redef_slice(arm_pre, addr) {
+    return None
+  }
+  let n = b_ins.len
+  let max_back = if n < 32 { n } else { 32 }
+  for step in 0..max_back {
+    let k = n - 1 - step
+    let ins = b_ins[k]
+    if inst_defs_addr_reg(ins, addr) {
+      return None
+    }
+    match ins {
+      MiCall(_, _, _) | MiMemcpyConst(_, _, _) => {
+        return None
+      }
+      MiStore(sk, sv, saddr) => {
+        if saddr.same_loc(addr) {
+          if let MoReg(sv_r) = sv {
+            if store_fwd_compat(vregs, lk, sk, dst, sv_r) and
+              not vreg_redef_in(b_ins[k + 1..n], sv_r) and not vreg_redef_in(arm_pre, sv_r) {
+              return Some(sv_r)
+            }
+          }
+          return None
+        }
+        if not addr.disjoint_alias(saddr) and
+          not L.addrs_disjoint(addr, lk.bytes() as i64, saddr, sk.bytes() as i64) {
+          return None
+        }
+      }
+      MiLoad(lk2, prev_d, laddr) => {
+        if lk2 == lk and
+          laddr.same_loc(addr) and
+            C.vreg_ty(vregs, dst) == C.vreg_ty(vregs, prev_d) and
+              not vreg_redef_in(b_ins[k + 1..n], prev_d) and not vreg_redef_in(arm_pre, prev_d) {
+          return Some(prev_d)
+        }
+      }
+      _ => ()
+    }
+  }
+  None
+}
+
+/// Forward redundant loads in a single-predecessor branch arm from identical dominating loads or
+/// full-width stores in `blocks[b]`, turning argmin/argmax load arms into pure copy arms.
+fn forward_dom_loads_into_arm(
+  mut blocks: Vec<MBlock>,
+  vregs: Vec<MTy>,
+  pred_cnt: Vec<u32>,
+  dead_blk: Vec<u8>,
+  b: usize,
+  arm_b: usize,
+) ! Alloc {
+  let nb = blocks.len
+  if b >= nb or
+    arm_b >= nb or
+      arm_b == 0 or
+        arm_b == b or
+          arm_b >= pred_cnt.len or
+            arm_b >= dead_blk.len or
+              dead_blk[arm_b] != 0 or pred_cnt[arm_b] != 1 or blocks[b].insts.is_empty {
+    return ()
+  }
+  if blocks[arm_b].insts.is_empty or
+    blocks[arm_b].insts.len > 16 or not blocks[arm_b].insts.any(ins => ins is MiLoad(_, _, _)) {
+    return ()
+  }
+  var arm_ins = replace(&blocks[arm_b].insts, Vec.new())
+  let n_arm = arm_ins.len
+  let b_ins = blocks[b].insts[..]
+  for i in 0..n_arm
+      invariant arm_ins.len == n_arm {
+    match arm_ins[i] {
+      MiStore(_, _, _) | MiCall(_, _, _) | MiMemcpyConst(_, _, _) | MiTrapIf(_, _, _, _) |
+      MiBintrap(_, _, _, _, _) => {
+        blocks[arm_b].insts = arm_ins
+        return ()
+      }
+      MiLoad(lk, dst, addr) => {
+        if let Some(prev_v) = find_dom_load_fwd_val(b_ins, arm_ins[0..i], vregs, lk, dst, addr) {
+          arm_ins[i] = MiCopy(dst, MoReg(prev_v))
+        }
+      }
+      _ => ()
+    }
+  }
+  blocks[arm_b].insts = arm_ins
+}
+
+fn arm_csels_cmp_live_out(insns: Slice<MInst>, all_defs: Slice<u32>, used_ext: Slice<u8>) -> bool {
+  for ins in insns {
+    match ins {
+      MiCsel(_, _, ica, icb, _, _) | MiCselOp(_, _, _, ica, icb, _, _) => {
+        let icb_r = if let MoReg(r) = icb { r } else { C.NO_VREG }
+        for k in 0..all_defs.len {
+          if k < used_ext.len and used_ext[k] != 0 {
+            let d = all_defs[k]
+            if ica == d or icb_r == d {
+              return true
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+fn ifc_try_block(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  params: Slice<u32>,
+  mut pred_cnt: Vec<u32>,
+  mut dead_blk: Vec<u8>,
+  idom: Vec<usize>,
+  b: usize,
+  allow_csel_op: bool,
+) -> bool ! Alloc {
+  if b >= blocks.len or b >= dead_blk.len or dead_blk[b] != 0 {
+    return false
+  }
+  let MtBr(cond, ca, cb, bt_u, bf_u) = blocks[b].term else {
+    return false
+  }
+  let bt = bt_u as usize
+  let bf = bf_u as usize
+  thread_arm_empty_jmp(&blocks, &pred_cnt, &dead_blk, bt)
+  thread_arm_empty_jmp(&blocks, &pred_cnt, &dead_blk, bf)
+  if bt != bf {
+    forward_dom_loads_into_arm(&blocks, vregs, pred_cnt, dead_blk, b, bt)
+    forward_dom_loads_into_arm(&blocks, vregs, pred_cnt, dead_blk, b, bf)
+  }
+  let sh = ifc_match_shape(blocks, pred_cnt, dead_blk, b, bt_u, bf_u)
+  if not sh.ok or bt >= blocks.len or bf >= blocks.len {
+    return ifc_try_special_diamond(
+      &blocks,
+      &vregs,
+      params,
+      &pred_cnt,
+      &dead_blk,
+      idom,
+      b,
+      cond,
+      ca,
+      cb,
+      bt_u,
+      bf_u,
+      allow_csel_op,
+    )
+  }
+  var ds = DefSet.new()
+  if sh.has_t { ds.collect(blocks[bt].insts, true) }
+  if sh.has_f { ds.collect(blocks[bf].insts, false) }
+  if ds.defs.len > 48 {
+    return false
+  }
+  let (safe, used_ext) =
+    ifc_analyze_ext(blocks, dead_blk, idom, b, params, sh.has_t, bt, sh.has_f, bf, sh.shared, ds)
+  let n_live = count_live_out(used_ext)
+  let live_cap: usize = if sh.shared { 4 } else { 6 }
+  if not safe or n_live > live_cap {
+    return false
+  }
+  let has_live_fp = live_defs_have_float(vregs, ds.defs, used_ext)
+  if sh.has_spec_load and has_live_fp and n_live > 1 {
+    return false
+  }
+  let arm_csels = (if sh.has_t { count_arm_csels(blocks[bt].insts) } else { 0 }) +%
+    (if sh.has_f { count_arm_csels(blocks[bf].insts) } else { 0 })
+  if n_live >= 2 and arm_csels >= 1 {
+    let same_cmp = (not sh.has_t or arm_csels_same_cmp(blocks[bt].insts, ca, cb)) and
+      (not sh.has_f or arm_csels_same_cmp(blocks[bf].insts, ca, cb))
+    let ts = if sh.has_t { ArmStats.analyze(blocks[bt].insts) } else { ArmStats.empty() }
+    let fs = if sh.has_f { ArmStats.analyze(blocks[bf].insts) } else { ArmStats.empty() }
+    let arm_work = ts.work +% fs.work
+    let arm_exp = ts.exp +% fs.exp
+    let compact_top2 = arm_csels == 1 and arm_csels +% n_live <= 5 and arm_work <= 2
+    let inner_cmp_live = sh.has_t and
+      arm_csels_cmp_live_out(blocks[bt].insts, ds.defs, used_ext) or
+      sh.has_f and arm_csels_cmp_live_out(blocks[bf].insts, ds.defs, used_ext)
+    let compact_int = not sh.shared and
+      C.vreg_is_int(vregs, ca) and
+        cb is MoImm(_) and
+          not has_live_fp and
+            not inner_cmp_live and
+              arm_exp == 0 and
+                arm_work >= 1 and arm_work <= 4 and arm_csels <= 2 and arm_csels +% n_live <= 5
+    let compact_fp_quad =
+      not C.vreg_is_int(vregs, ca) and arm_csels <= 4 and n_live <= 4 and arm_work <= 6
+    if not compact_top2 and
+      not compact_int and not compact_fp_quad and (not same_cmp or arm_csels +% n_live > 5) {
+      return false
+    }
+  }
+  if sh.shared and
+    n_live >= 2 and blocks[b].insts.is_empty and b < pred_cnt.len and pred_cnt[b] == 1 {
+    return false
+  }
+  var b_ins = replace(&blocks[b].insts, Vec.new())
+  let arm_start = b_ins.len
+  var tmap = C.VregMap.new()
+  var fmap = C.VregMap.new()
+  if sh.has_t and sh.has_f {
+    let (tm, fm) = emit_both_arms_ordered(&b_ins, blocks[bt].insts, blocks[bf].insts, &vregs)
+    tmap = tm
+    fmap = fm
+  } else if sh.has_t {
+    tmap = ifc_emit_arm(&b_ins, blocks[bt].insts, &vregs)
+  } else if sh.has_f {
+    fmap = ifc_emit_arm(&b_ins, blocks[bf].insts, &vregs)
+  }
+  ifc_emit_selects(
+    &b_ins,
+    arm_start,
+    &vregs,
+    cond,
+    ca,
+    cb,
+    ds.defs,
+    used_ext,
+    tmap,
+    fmap,
+    allow_csel_op,
+  )
+  blocks[b].insts = b_ins
+  blocks[b].term = MtJmp(sh.join_b)
+  let ju = sh.join_b as usize
+  if sh.has_t and sh.has_f {
+    if ju < pred_cnt.len {
+      pred_cnt[ju] = pred_cnt[ju] +% 1
+    }
+    C.dec_pred_and_kill(&pred_cnt, &dead_blk, bt, ju)
+    C.dec_pred_and_kill(&pred_cnt, &dead_blk, bf, ju)
+  } else if sh.has_t {
+    C.dec_pred_and_kill(&pred_cnt, &dead_blk, bt, ju)
+  } else if sh.has_f {
+    C.dec_pred_and_kill(&pred_cnt, &dead_blk, bf, ju)
+  }
+  true
+}
+
+fn run_csel_postpasses(
+  mut blocks: Vec<MBlock>,
+  vregs: Vec<MTy>,
+  allow_csel_op: bool,
+) -> bool ! Alloc {
+  let cc = L.opt_csel_cse(&blocks, vregs)
+  let cp = allow_csel_op and L.opt_csel_const_pairs(&blocks, vregs)
+  let cd = opt_csel_dedup_cmp(&blocks, vregs)
+  cc or cp or cd
+}
+
+fn opt_if_convert_with(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  params: Vec<u32>,
+  allow_csel_op: bool,
+) -> bool ! Alloc {
+  let nb = blocks.len
+  if nb < 3 or nb > 1024 {
+    let cc = L.opt_csel_cse(&blocks, vregs)
+    let cp = allow_csel_op and L.opt_csel_const_pairs(&blocks, vregs)
+    return cc or cp
+  }
+  var pred_cnt = C.count_preds(blocks)
+  var dead_blk: Vec<u8> = Vec.filled(nb, 0)
+  var idom = C.compute_idom(blocks, dead_blk)
+  var any_changed = false
+  for _ in 0..12 {
+    var round_changed = false
+    for step in 0..nb {
+      let b = nb - 1 - step
+      if ifc_try_block(&blocks, &vregs, params, &pred_cnt, &dead_blk, idom, b, allow_csel_op) {
+        round_changed = true
+        any_changed = true
+        idom = C.compute_idom(blocks, dead_blk)
+      }
+    }
+    if not round_changed {
+      let post = run_csel_postpasses(&blocks, vregs, allow_csel_op)
+      return any_changed or post
+    }
+  }
+  let post = run_csel_postpasses(&blocks, vregs, allow_csel_op)
+  any_changed or post
+}
+
+/// Schedule intra-block loads & long-latency FP operations, un-if-convert conditional heap
+/// stores, eliminate trampoline jumps, and place blocks in loop-contiguous trace order.
+pub fn opt_f4_sched_loads(mut blocks: Vec<MBlock>, vregs: Vec<MTy>) ! Alloc {
+  L.sched_loads(&blocks, vregs)
+  EG.egraph_superopt(&blocks, vregs)
+  LS.dag_list_sched(&blocks, vregs)
+  C.opt_block_layout(&blocks)
+}
+
+/// Early bottom-up multi-instruction if-conversion, constant jump threading, and switch
+/// consolidation.
+pub fn opt_f4_ifconv_swar(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  params: Vec<u32>,
+) -> bool ! Alloc {
+  let c0 = C.opt_jump_thread_const(&blocks, vregs)
+  let c1 = C.opt_consolidate_switches(&blocks, vregs)
+  let c2 = opt_if_convert_with(&blocks, &vregs, params, false)
+  c0 or c1 or c2
+}
+
+/// Late post-BCE/post-TMB if-conversion with guarded-equality coalescing and
+/// `csinc`/`csinv`/`csneg` emission.
+pub fn opt_f4_ifconv_late(
+  mut blocks: Vec<MBlock>,
+  mut vregs: Vec<MTy>,
+  params: Vec<u32>,
+) -> bool ! Alloc {
+  let c0 = C.opt_jump_thread_const(&blocks, vregs)
+  let c1 = C.coalesce_guarded_eq(&blocks, vregs, params)
+  let c2 = C.opt_consolidate_switches(&blocks, vregs)
+  let c3 = opt_if_convert_with(&blocks, &vregs, params, true)
+  c0 or c1 or c2 or c3
+}
+
+fn test_diamond_blocks(
+  cond: MCond,
+  b0_ins: Vec<MInst>,
+  own b1_ins: Vec<MInst>,
+  own b2_ins: Vec<MInst>,
+  own join_ins: Vec<MInst>,
+  ret_v: u32,
+) -> Vec<MBlock> ! Alloc {
+  var ret_vs: Vec<u32> = Vec.with_capacity(1)
+  ret_vs.push(ret_v)
+  var blocks: Vec<MBlock> = Vec.with_capacity(4)
+  blocks.push({ insts: b0_ins.clone(), term: MtBr(cond, 0, MoImm(0), 1, 2) })
+  blocks.push({ insts: b1_ins, term: MtJmp(3) })
+  blocks.push({ insts: b2_ins, term: MtJmp(3) })
+  blocks.push({ insts: join_ins, term: MtRet(ret_vs) })
+  blocks
+}
+
+test "opt_f4_ifconv_swar converts pure diamond into MiCsel" {
+  var vregs: Vec<MTy> = Vec.filled(4, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32])
+  var b1: Vec<MInst> = Vec.new()
+  b1.push(MiBin(MbAdd, 2, 1, MoImm(10)))
+  var b2: Vec<MInst> = Vec.new()
+  b2.push(MiBin(MbAdd, 2, 1, MoImm(20)))
+  var blocks = test_diamond_blocks(McEq, Vec.new(), b1, b2, Vec.new(), 2)
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtJmp(3), true)
+  assert_eq(blocks[0].insts.any(ins => ins is MiCsel(_, 2, _, _, _, _)), true)
+}
+
+test "opt_f4_ifconv_late emits MiCselOp csinc for {0, 1} diamond" {
+  var vregs: Vec<MTy> = Vec.filled(3, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32])
+  var b1: Vec<MInst> = Vec.new()
+  b1.push(MiCopy(1, MoImm(0)))
+  var b2: Vec<MInst> = Vec.new()
+  b2.push(MiCopy(1, MoImm(1)))
+  var blocks = test_diamond_blocks(McSlt, Vec.new(), b1, b2, Vec.new(), 1)
+  assert_eq(opt_f4_ifconv_late(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].insts.any(ins => ins is MiCselOp(1, _, 1, _, _, _, _)), true)
+}
+
+test "opt_f4_ifconv_swar runs csel CSE post-pass after converting a diamond" {
+  var vregs: Vec<MTy> = Vec.filled(5, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32])
+  var b1: Vec<MInst> = Vec.new()
+  b1.push(MiBin(MbAdd, 2, 1, MoImm(10)))
+  var b2: Vec<MInst> = Vec.new()
+  b2.push(MiBin(MbAdd, 2, 1, MoImm(20)))
+  var join_ins: Vec<MInst> = Vec.new()
+  join_ins.push(MiCsel(McEq, 3, 0, MoImm(0), 2, 2))
+  var blocks = test_diamond_blocks(McEq, Vec.new(), b1, b2, join_ins, 3)
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtJmp(3), true)
+  assert_eq(blocks[3].insts[0] is MiCopy(3, MoReg(2)), true)
+}
+
+test "opt_f4_ifconv_late runs const-pair folding post-pass after converting a diamond" {
+  var vregs: Vec<MTy> = Vec.filled(6, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32])
+  var b1: Vec<MInst> = Vec.new()
+  b1.push(MiBin(MbAdd, 2, 1, MoImm(10)))
+  var b2: Vec<MInst> = Vec.new()
+  b2.push(MiBin(MbAdd, 2, 1, MoImm(20)))
+  var join_ins: Vec<MInst> = Vec.new()
+  join_ins.push(MiCopy(3, MoImm(0)))
+  join_ins.push(MiCopy(4, MoImm(-1)))
+  join_ins.push(MiCsel(McEq, 5, 2, MoImm(0), 3, 4))
+  var blocks = test_diamond_blocks(McEq, Vec.new(), b1, b2, join_ins, 5)
+  assert_eq(opt_f4_ifconv_late(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtJmp(3), true)
+  assert_eq(blocks[3].insts[2] is MiCselOp(2, McEq, 5, 2, MoImm(0), 3, 3), true)
+}
+
+test "opt_f4_ifconv_swar hoists same-index base-pointer load diamond" {
+  var vregs: Vec<MTy> = Vec.filled(5, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32])
+  var b1: Vec<MInst> = Vec.new()
+  b1.push(MiLoad(MlI64, 3, maddr_reg(1, 0)))
+  var b2: Vec<MInst> = Vec.new()
+  b2.push(MiLoad(MlI64, 3, maddr_reg(2, 0)))
+  var blocks = test_diamond_blocks(McEq, Vec.new(), b1, b2, Vec.new(), 3)
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtJmp(3), true)
+  assert_eq(blocks[0].insts.any(ins => ins is MiLoad(MlI64, _, _)), true)
+}
+
+test "opt_f4_ifconv_swar selects load offset without speculative loads" {
+  var vregs: Vec<MTy> = Vec.filled(4, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32])
+  var b1: Vec<MInst> = Vec.new()
+  b1.push(MiLoad(MlI64, 2, maddr_reg(1, 0)))
+  var b2: Vec<MInst> = Vec.new()
+  b2.push(MiLoad(MlI64, 2, maddr_reg(1, 8)))
+  var blocks = test_diamond_blocks(McNe, Vec.new(), b1, b2, Vec.new(), 2)
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtJmp(3), true)
+  assert_eq(blocks[0].insts.any(ins => ins is MiLoad(MlI64, _, _)), true)
+}
+
+test "opt_f4_ifconv_swar orders argmin two-def triangle without temp copy" {
+  var vregs: Vec<MTy> = Vec.filled(4, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32])
+  var b1: Vec<MInst> = Vec.new()
+  b1.push(MiCopy(1, MoReg(0)))
+  b1.push(MiCopy(3, MoReg(2)))
+  var ret_vs: Vec<u32> = Vec.from_slice([1u32, 3u32])
+  var blocks: Vec<MBlock> = Vec.new()
+  blocks.push({ insts: Vec.new(), term: MtBr(McSlt, 0, MoReg(1), 1, 2) })
+  blocks.push({ insts: b1, term: MtJmp(2) })
+  blocks.push({ insts: Vec.new(), term: MtRet(ret_vs) })
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtJmp(2), true)
+  let n = blocks[0].insts.len
+  assert_eq(n >= 2, true)
+  let last_is_v1 = blocks[0].insts[n - 1] is MiCsel(McSlt, 1, 0, MoReg(1), _, _)
+  let prev_is_v3 = blocks[0].insts[n - 2] is MiCsel(McSlt, 3, 0, MoReg(1), _, _)
+  assert_eq(prev_is_v3, true)
+  assert_eq(last_is_v1, true)
+}
+
+test "opt_f4_ifconv_swar converts pure two-value MtRet diamond into MiCsel" {
+  var vregs: Vec<MTy> = Vec.filled(6, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32])
+  var b1: Vec<MInst> = Vec.new()
+  b1.push(MiBin(MbAdd, 2, 1, MoImm(10)))
+  b1.push(MiCopy(3, MoImm(1)))
+  var b2: Vec<MInst> = Vec.new()
+  b2.push(MiBin(MbAdd, 4, 1, MoImm(20)))
+  b2.push(MiCopy(5, MoImm(2)))
+  var blocks: Vec<MBlock> = Vec.new()
+  blocks.push({ insts: Vec.new(), term: MtBr(McEq, 0, MoImm(0), 1, 2) })
+  blocks.push({ insts: b1, term: MtRet(Vec.from_slice([2u32, 3u32])) })
+  blocks.push({ insts: b2, term: MtRet(Vec.from_slice([4u32, 5u32])) })
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtRet(_), true)
+  let csel_cnt = blocks[0].insts.filter(ins => ins is MiCsel(_, _, _, _, _, _)).count()
+  assert_eq(csel_cnt, 2)
+}
+
+test "opt_f4_ifconv_swar skips trap join blocks" {
+  var vregs: Vec<MTy> = Vec.filled(3, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32])
+  var b1: Vec<MInst> = Vec.new()
+  b1.push(MiBin(MbAdd, 2, 1, MoImm(1)))
+  var b2: Vec<MInst> = Vec.new()
+  b2.push(MiBin(MbAdd, 2, 1, MoImm(2)))
+  var blocks: Vec<MBlock> = Vec.new()
+  blocks.push({ insts: Vec.new(), term: MtBr(McEq, 0, MoImm(0), 1, 2) })
+  blocks.push({ insts: b1, term: MtJmp(3) })
+  blocks.push({ insts: b2, term: MtJmp(3) })
+  blocks.push({ insts: Vec.new(), term: MtTrap(Vec.new()) })
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), false)
+  assert_eq(blocks[0].term is MtBr(_, _, _, _, _), true)
+}
+
+test "opt_f4_ifconv_swar preserves cyclic two-def swap with temp copy" {
+  var vregs: Vec<MTy> = Vec.filled(4, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32])
+  var b1: Vec<MInst> = Vec.new()
+  b1.push(MiBin(MbAdd, 3, 2, MoImm(1)))
+  b1.push(MiBin(MbAdd, 2, 1, MoImm(1)))
+  b1.push(MiCopy(1, MoReg(3)))
+  var blocks: Vec<MBlock> = Vec.new()
+  blocks.push({ insts: Vec.new(), term: MtBr(McEq, 0, MoImm(0), 1, 2) })
+  blocks.push({ insts: b1, term: MtJmp(2) })
+  blocks.push({ insts: Vec.new(), term: MtRet(Vec.from_slice([1u32, 2u32])) })
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtJmp(2), true)
+  let insns = blocks[0].insts
+  let csel_cnt = insns.filter(ins => ins is MiCsel(_, _, _, _, _, _)).count()
+  assert_eq(csel_cnt, 2)
+  assert_eq(insns.any(ins => ins is MiCsel(McEq, 1, 0, MoImm(0), _, 1)), true)
+  assert_eq(insns.any(ins => ins is MiCsel(McEq, 2, 0, MoImm(0), _, 2)), true)
+  var vregs_c: Vec<MTy> = Vec.filled(3, MI64)
+  var dst: Vec<MInst> = Vec.new()
+  var tmap = C.VregMap.new()
+  tmap.set(1, 2)
+  tmap.set(2, 1)
+  let fmap = C.VregMap.new()
+  let defs: Vec<u32> = Vec.from_slice([1u32, 2u32])
+  let used: Vec<u8> = Vec.from_slice([1u8, 1u8])
+  ifc_emit_selects(&dst, 0, &vregs_c, McEq, 0, MoImm(0), defs, used, tmap, fmap, false)
+  assert_eq(dst.len, 3)
+  assert_eq(dst[0] is MiCsel(McEq, 3, 0, MoImm(0), 2, 1), true)
+  assert_eq(dst[1] is MiCsel(McEq, 2, 0, MoImm(0), 1, 2), true)
+  assert_eq(dst[2] is MiCopy(1, MoReg(3)), true)
+}
+
+test "opt_f4_ifconv_swar rejects impure MtRet diamonds with trap, load, or sdiv" {
+  var vregs1: Vec<MTy> = Vec.filled(4, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32])
+  var t_trap: Vec<MInst> = Vec.new()
+  t_trap.push(MiTrapIf(McEq, 1, MoImm(0), Vec.new()))
+  t_trap.push(MiBin(MbAdd, 2, 1, MoImm(1)))
+  var f_ok1: Vec<MInst> = Vec.new()
+  f_ok1.push(MiBin(MbAdd, 3, 1, MoImm(2)))
+  var b_trap: Vec<MBlock> = Vec.new()
+  b_trap.push({ insts: Vec.new(), term: MtBr(McEq, 0, MoImm(0), 1, 2) })
+  b_trap.push({ insts: t_trap, term: MtRet(Vec.from_slice([2u32])) })
+  b_trap.push({ insts: f_ok1, term: MtRet(Vec.from_slice([3u32])) })
+  assert_eq(opt_f4_ifconv_swar(&b_trap, &vregs1, params), false)
+  assert_eq(b_trap[0].term is MtBr(_, _, _, _, _), true)
+  var vregs2: Vec<MTy> = Vec.filled(4, MI64)
+  var t_ld: Vec<MInst> = Vec.new()
+  t_ld.push(MiLoad(MlI64, 2, maddr_reg(1, 0)))
+  var f_ok2: Vec<MInst> = Vec.new()
+  f_ok2.push(MiCopy(3, MoImm(0)))
+  var b_ld: Vec<MBlock> = Vec.new()
+  b_ld.push({ insts: Vec.new(), term: MtBr(McEq, 0, MoImm(0), 1, 2) })
+  b_ld.push({ insts: t_ld, term: MtRet(Vec.from_slice([2u32])) })
+  b_ld.push({ insts: f_ok2, term: MtRet(Vec.from_slice([3u32])) })
+  assert_eq(opt_f4_ifconv_swar(&b_ld, &vregs2, params), false)
+  assert_eq(b_ld[0].term is MtBr(_, _, _, _, _), true)
+  var vregs3: Vec<MTy> = Vec.filled(4, MI64)
+  var t_div: Vec<MInst> = Vec.new()
+  t_div.push(MiBin(MbSdiv, 2, 1, MoReg(0)))
+  var f_ok3: Vec<MInst> = Vec.new()
+  f_ok3.push(MiCopy(3, MoImm(0)))
+  var b_div: Vec<MBlock> = Vec.new()
+  b_div.push({ insts: Vec.new(), term: MtBr(McEq, 0, MoImm(0), 1, 2) })
+  b_div.push({ insts: t_div, term: MtRet(Vec.from_slice([2u32])) })
+  b_div.push({ insts: f_ok3, term: MtRet(Vec.from_slice([3u32])) })
+  assert_eq(opt_f4_ifconv_swar(&b_div, &vregs3, params), false)
+  assert_eq(b_div[0].term is MtBr(_, _, _, _, _), true)
+}
+
+test "opt_f4_ifconv_swar converts MiSlotAddr RMW diamond and differing alias_cls RMW diamond" {
+  var vregs: Vec<MTy> = Vec.from_slice([MI64, MI64, MI32, MI64, MI32, MI32, MI64, MI32, MI32])
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32])
+  var b1: Vec<MInst> = Vec.new()
+  b1.push(MiSlotAddr(3, 0, 0))
+  b1.push(MiLoad(MlS32, 4, maddr_reg_idx(3, 1, 2, 0).with_alias(MALIAS_SLOT_HDR)))
+  b1.push(MiBin(MbAdd, 5, 4, MoReg(2)))
+  b1.push(MiStore(MsI32, MoReg(5), maddr_reg_idx(3, 1, 2, 0)))
+  var b2: Vec<MInst> = Vec.new()
+  b2.push(MiSlotAddr(6, 0, 0))
+  b2.push(MiLoad(MlS32, 7, maddr_reg_idx(6, 1, 2, 0).with_alias(MALIAS_HEAP_FLAT)))
+  b2.push(MiBin(MbSub, 8, 7, MoReg(2)))
+  b2.push(MiStore(MsI32, MoReg(8), maddr_reg_idx(6, 1, 2, 0)))
+  var blocks = test_diamond_blocks(McNe, Vec.new(), b1, b2, Vec.new(), 0)
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtJmp(3), true)
+  assert_eq(blocks[0].insts.any(ins => ins is MiLoad(MlS32, _, _)), true)
+  assert_eq(blocks[0].insts.any(ins => ins is MiCsel(McNe, _, 0, MoImm(0), _, _)), true)
+  assert_eq(blocks[0].insts.any(ins => ins is MiStore(MsI32, _, _)), true)
+}
+
+test "opt_f4_ifconv_swar converts store-only diamond with immediates and rejects mismatched addrs" {
+  var vregs: Vec<MTy> = Vec.filled(4, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32])
+  var b1: Vec<MInst> = Vec.new()
+  b1.push(MiStore(MsI64, MoImm(1), maddr_reg(1, 0)))
+  var b2: Vec<MInst> = Vec.new()
+  b2.push(MiStore(MsI64, MoImm(2), maddr_reg(1, 0)))
+  var blocks = test_diamond_blocks(McEq, Vec.new(), b1, b2, Vec.new(), 0)
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtJmp(3), true)
+  assert_eq(blocks[0].insts.any(ins => ins is MiStore(MsI64, _, _)), true)
+  var vregs2: Vec<MTy> = Vec.filled(4, MI64)
+  var d1: Vec<MInst> = Vec.new()
+  d1.push(MiStore(MsI64, MoImm(1), maddr_reg(1, 0)))
+  var d2: Vec<MInst> = Vec.new()
+  d2.push(MiStore(MsI64, MoImm(2), maddr_reg(2, 0)))
+  var bad = test_diamond_blocks(McEq, Vec.new(), d1, d2, Vec.new(), 0)
+  assert_eq(opt_f4_ifconv_swar(&bad, &vregs2, params), false)
+  assert_eq(bad[0].term is MtBr(_, _, _, _, _), true)
+}
+
+test "opt_f4_ifconv_swar converts one-sided FP conditional store triangle with prior load" {
+  var vregs: Vec<MTy> = Vec.from_slice([MF64, MF64, MF64, MF64, MF64])
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32])
+  var b0_ins: Vec<MInst> = Vec.new()
+  b0_ins.push(MiLoad(MlF64, 3, MAddr.slot(0, 0)))
+  var b1_ins: Vec<MInst> = Vec.new()
+  b1_ins.push(MiBin(MbFadd, 4, 3, MoReg(2)))
+  b1_ins.push(MiStore(MsF64, MoReg(4), MAddr.slot(0, 0)))
+  var blocks: Vec<MBlock> = Vec.new()
+  blocks.push({ insts: b0_ins, term: MtBr(McSgt, 0, MoReg(1), 1, 2) })
+  blocks.push({ insts: b1_ins, term: MtJmp(2) })
+  blocks.push({ insts: Vec.new(), term: MtRet(Vec.from_slice([0u32])) })
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtJmp(2), true)
+  assert_eq(blocks[0].insts.any(ins => ins is MiCsel(McSgt, _, 0, MoReg(1), _, 3)), true)
+  assert_eq(blocks[0].insts.any(ins => ins is MiStore(MsF64, _, _)), true)
+}
+
+test "opt_f4_ifconv_swar folds nested 3-way hex ladder triangle via unified ArmStats" {
+  var vregs: Vec<MTy> = Vec.filled(8, MI32)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32])
+  var arm: Vec<MInst> = Vec.new()
+  arm.push(MiBin(MbSub, 3, 0, MoImm(97)))
+  arm.push(MiUn(MuZext8, 3, 3))
+  arm.push(MiBin(MbSub, 4, 0, MoImm(65)))
+  arm.push(MiUn(MuZext8, 4, 4))
+  arm.push(MiBin(MbAdd, 5, 4, MoImm(10)))
+  arm.push(MiUn(MuZext8, 5, 5))
+  arm.push(MiCsel(McUle, 5, 4, MoImm(5), 5, 2))
+  arm.push(MiBin(MbAdd, 6, 3, MoImm(10)))
+  arm.push(MiUn(MuZext8, 6, 6))
+  arm.push(MiCsel(McUle, 1, 3, MoImm(5), 6, 5))
+  var blocks: Vec<MBlock> = Vec.new()
+  blocks.push({ insts: Vec.new(), term: MtBr(McUle, 1, MoImm(9), 2, 1) })
+  blocks.push({ insts: arm, term: MtJmp(2) })
+  blocks.push({ insts: Vec.new(), term: MtRet(Vec.from_slice([1u32])) })
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtJmp(2), true)
+}
+
+test "opt_f4_ifconv_swar rejects self-clobbering RMW load and MI32 vs MI64 prefix mismatch" {
+  var vregs1: Vec<MTy> = Vec.filled(5, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32])
+  var t1: Vec<MInst> = Vec.new()
+  t1.push(MiLoad(MlI64, 1, MAddr.reg(1, 0)))
+  t1.push(MiBin(MbAdd, 3, 1, MoImm(1)))
+  t1.push(MiStore(MsI64, MoReg(3), MAddr.reg(1, 0)))
+  var f1: Vec<MInst> = Vec.new()
+  f1.push(MiLoad(MlI64, 1, MAddr.reg(1, 0)))
+  f1.push(MiBin(MbSub, 4, 1, MoImm(1)))
+  f1.push(MiStore(MsI64, MoReg(4), MAddr.reg(1, 0)))
+  var b1 = test_diamond_blocks(McEq, Vec.new(), t1, f1, Vec.new(), 0)
+  assert_eq(opt_f4_ifconv_swar(&b1, &vregs1, params), false)
+  assert_eq(b1[0].term is MtBr(_, _, _, _, _), true)
+  var vregs2: Vec<MTy> = Vec.from_slice([MI64, MI64, MI32, MI64, MI32, MI64])
+  var t2: Vec<MInst> = Vec.new()
+  t2.push(MiBin(MbAdd, 4, 2, MoImm(1)))
+  t2.push(MiStore(MsI64, MoImm(1), MAddr.reg_idx(1, 4, 3, 0)))
+  var f2: Vec<MInst> = Vec.new()
+  f2.push(MiBin(MbAdd, 5, 3, MoImm(1)))
+  f2.push(MiStore(MsI64, MoImm(2), MAddr.reg_idx(1, 5, 3, 0)))
+  var b2 = test_diamond_blocks(McEq, Vec.new(), t2, f2, Vec.new(), 0)
+  assert_eq(opt_f4_ifconv_swar(&b2, &vregs2, Vec.from_slice([0u32, 1u32, 2u32, 3u32])), false)
+  assert_eq(b2[0].term is MtBr(_, _, _, _, _), true)
+}
+
+test "opt_f4_ifconv_swar preserves live-out side defs across store diamond" {
+  var vregs: Vec<MTy> = Vec.filled(6, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32])
+  var t1: Vec<MInst> = Vec.new()
+  t1.push(MiBin(MbAdd, 3, 2, MoImm(10)))
+  t1.push(MiBin(MbAdd, 4, 2, MoImm(100)))
+  t1.push(MiStore(MsI64, MoReg(3), MAddr.reg(1, 0)))
+  var f1: Vec<MInst> = Vec.new()
+  f1.push(MiBin(MbAdd, 3, 2, MoImm(20)))
+  f1.push(MiBin(MbAdd, 4, 2, MoImm(200)))
+  f1.push(MiStore(MsI64, MoReg(3), MAddr.reg(1, 0)))
+  var blocks = test_diamond_blocks(McEq, Vec.new(), t1, f1, Vec.new(), 4)
+  assert_eq(opt_f4_ifconv_swar(&blocks, &vregs, params), true)
+  assert_eq(blocks[0].term is MtJmp(3), true)
+  assert_eq(blocks[0].insts.any(ins => ins is MiStore(MsI64, _, _)), true)
+  assert_eq(blocks[0].insts.any(ins => ins is MiCsel(McEq, 4, 0, MoImm(0), _, _)), true)
+}
+
+test "opt_f4_ifconv_swar rejects MbaseReg, escaped slot, and post-load clobber in cond store tri" {
+  var vregs1: Vec<MTy> = Vec.filled(5, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32])
+  var h0: Vec<MInst> = Vec.new()
+  h0.push(MiLoad(MlI64, 3, MAddr.reg(1, 0)))
+  var h1: Vec<MInst> = Vec.new()
+  h1.push(MiBin(MbAdd, 4, 3, MoImm(1)))
+  h1.push(MiStore(MsI64, MoReg(4), MAddr.reg(1, 0)))
+  var bh: Vec<MBlock> = Vec.new()
+  bh.push({ insts: h0, term: MtBr(McNe, 0, MoImm(0), 1, 2) })
+  bh.push({ insts: h1, term: MtJmp(2) })
+  bh.push({ insts: Vec.new(), term: MtRet(Vec.from_slice([0u32])) })
+  assert_eq(opt_f4_ifconv_swar(&bh, &vregs1, params), false)
+  assert_eq(bh[0].term is MtBr(_, _, _, _, _), true)
+  var vregs2: Vec<MTy> = Vec.filled(6, MI64)
+  var e0: Vec<MInst> = Vec.new()
+  e0.push(MiSlotAddr(5, 0, 0))
+  e0.push(MiLoad(MlI64, 3, MAddr.slot(0, 0)))
+  var e1: Vec<MInst> = Vec.new()
+  e1.push(MiBin(MbAdd, 4, 3, MoImm(1)))
+  e1.push(MiStore(MsI64, MoReg(4), MAddr.slot(0, 0)))
+  var be: Vec<MBlock> = Vec.new()
+  be.push({ insts: e0, term: MtBr(McNe, 0, MoImm(0), 1, 2) })
+  be.push({ insts: e1, term: MtJmp(2) })
+  be.push({ insts: Vec.new(), term: MtRet(Vec.from_slice([5u32])) })
+  assert_eq(opt_f4_ifconv_swar(&be, &vregs2, params), false)
+  assert_eq(be[0].term is MtBr(_, _, _, _, _), true)
+  var vregs3: Vec<MTy> = Vec.filled(5, MI64)
+  var c0: Vec<MInst> = Vec.new()
+  c0.push(MiLoad(MlI64, 3, MAddr.slot_idx(0, 1, 3, 0)))
+  c0.push(MiBin(MbAdd, 1, 1, MoImm(1)))
+  var c1: Vec<MInst> = Vec.new()
+  c1.push(MiBin(MbAdd, 4, 3, MoImm(1)))
+  c1.push(MiStore(MsI64, MoReg(4), MAddr.slot_idx(0, 1, 3, 0)))
+  var bc: Vec<MBlock> = Vec.new()
+  bc.push({ insts: c0, term: MtBr(McNe, 0, MoImm(0), 1, 2) })
+  bc.push({ insts: c1, term: MtJmp(2) })
+  bc.push({ insts: Vec.new(), term: MtRet(Vec.from_slice([0u32])) })
+  assert_eq(opt_f4_ifconv_swar(&bc, &vregs3, params), false)
+  assert_eq(bc[0].term is MtBr(_, _, _, _, _), true)
+}
+
+test "opt_csel_dedup_cmp merges separated matching csels and canonicalizes swapped operands" {
+  var vregs: Vec<MTy> = Vec.filled(7, MI64)
+  var insns: Vec<MInst> = Vec.new()
+  insns.push(MiCsel(McSlt, 2, 0, MoReg(1), 3, 4))
+  insns.push(MiCopy(6, MoReg(5)))
+  insns.push(MiCsel(McSgt, 3, 1, MoReg(0), 4, 5))
+  var blocks: Vec<MBlock> = Vec.new()
+  blocks.push({ insts: insns, term: MtRet(Vec.from_slice([2u32, 3u32, 6u32])) })
+  assert_eq(opt_csel_dedup_cmp(&blocks, vregs), true)
+  assert_eq(blocks[0].insts[0] is MiCsel(McSlt, 2, 0, MoReg(1), 3, 4), true)
+  assert_eq(blocks[0].insts[1] is MiCsel(McSlt, 3, 0, MoReg(1), 4, 5), true)
+  assert_eq(blocks[0].insts[2] is MiCopy(6, MoReg(5)), true)
+}
+
+test "opt_f4_ifconv_late caps nested multi-value chain with distinct cmps while preserving 3-way trichotomy" {
+  var vregs1: Vec<MTy> = Vec.filled(4, MI32)
+  var params1: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32])
+  var upd_ins: Vec<MInst> = Vec.new()
+  upd_ins.push(MiCopy(1, MoReg(0)))
+  upd_ins.push(MiCopy(3, MoReg(2)))
+  var b_skew: Vec<MBlock> = Vec.new()
+  b_skew.push({ insts: Vec.new(), term: MtBr(McSgt, 0, MoReg(1), 3, 1) })
+  b_skew.push({ insts: Vec.new(), term: MtBr(McEq, 0, MoReg(1), 2, 4) })
+  b_skew.push({ insts: Vec.new(), term: MtBr(McSlt, 2, MoReg(3), 3, 4) })
+  b_skew.push({ insts: upd_ins, term: MtJmp(4) })
+  b_skew.push({ insts: Vec.new(), term: MtRet(Vec.from_slice([1u32, 3u32])) })
+  let _ = opt_f4_ifconv_late(&b_skew, &vregs1, params1)
+  assert_eq(b_skew[0].term is MtBr(McSgt, 0, MoReg(1), _, _), true)
+  var vregs2: Vec<MTy> = Vec.filled(5, MI64)
+  var params2: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32, 4u32])
+  var eq_ins: Vec<MInst> = Vec.new()
+  eq_ins.push(MiBin(MbAdd, 2, 2, MoImm(1)))
+  eq_ins.push(MiBin(MbAdd, 3, 3, MoImm(1)))
+  eq_ins.push(MiBin(MbAdd, 4, 4, MoImm(1)))
+  var lt_ins: Vec<MInst> = Vec.new()
+  lt_ins.push(MiBin(MbAdd, 3, 3, MoImm(1)))
+  var gt_ins: Vec<MInst> = Vec.new()
+  gt_ins.push(MiBin(MbAdd, 4, 4, MoImm(1)))
+  var b_tri: Vec<MBlock> = Vec.new()
+  b_tri.push({ insts: Vec.new(), term: MtBr(McEq, 0, MoReg(1), 1, 2) })
+  b_tri.push({ insts: eq_ins, term: MtJmp(5) })
+  b_tri.push({ insts: Vec.new(), term: MtBr(McSlt, 0, MoReg(1), 3, 4) })
+  b_tri.push({ insts: lt_ins, term: MtJmp(5) })
+  b_tri.push({ insts: gt_ins, term: MtJmp(5) })
+  b_tri.push({ insts: Vec.new(), term: MtRet(Vec.from_slice([2u32, 3u32, 4u32])) })
+  assert_eq(opt_f4_ifconv_late(&b_tri, &vregs2, params2), true)
+  assert_eq(b_tri[0].term is MtJmp(5), true)
+}
+
+test "opt_f4_ifconv_late converts compact top-2 min/max and folds identical pure arm defs" {
+  var vregs: Vec<MTy> = Vec.filled(5, MI64)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32, 4u32])
+  var t_ins: Vec<MInst> = [MiCopy(2, MoReg(1)), MiCopy(1, MoReg(0)), MiCopy(3, MoReg(4))]
+  var f_ins: Vec<MInst> = [MiCsel(McUlt, 2, 0, MoReg(2), 0, 2)]
+  var blks: Vec<MBlock> = [
+    { insts: Vec.new(), term: MtBr(McUlt, 0, MoReg(1), 1, 2) },
+    { insts: t_ins, term: MtJmp(3) },
+    { insts: f_ins, term: MtJmp(3) },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([1u32, 2u32, 3u32])) },
+  ]
+  assert_eq(opt_f4_ifconv_late(&blks, &vregs, params), true)
+  assert_eq(blks[0].term is MtJmp(3), true)
+  var vr2: Vec<MTy> = Vec.filled(4, MI64)
+  var p2: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32])
+  var b2: Vec<MBlock> = [
+    { insts: Vec.new(), term: MtBr(McSlt, 0, MoReg(1), 1, 2) },
+    { insts: [MiCopy(2, MoReg(0)), MiBin(MbAdd, 3, 3, MoImm(1))], term: MtJmp(3) },
+    { insts: [MiBin(MbAdd, 3, 3, MoImm(1))], term: MtJmp(3) },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([2u32, 3u32])) },
+  ]
+  assert_eq(opt_f4_ifconv_late(&b2, &vr2, p2), true)
+  assert_eq(b2[0].term is MtJmp(3), true)
+  let csel_on_3 =
+    b2[0].insts.any(ins => ins is MiCsel(_, 3, _, _, _, _) or ins is MiCselOp(_, _, 3, _, _, _, _))
+  assert_eq(csel_on_3, false)
+}
+
+test "opt_f4_ifconv_late converts 1-live short-circuit AND triangle into chained MiCsel pair" {
+  var vregs: Vec<MTy> = Vec.filled(6, MI32)
+  var params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32, 4u32, 5u32])
+  var blks: Vec<MBlock> = [
+    { insts: Vec.new(), term: MtBr(McSle, 0, MoReg(1), 1, 2) },
+    { insts: Vec.new(), term: MtBr(McSle, 0, MoReg(2), 3, 2) },
+    { insts: [MiCsel(McSle, 3, 1, MoReg(2), 4, 5)], term: MtJmp(3) },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([3u32])) },
+  ]
+  assert_eq(opt_f4_ifconv_late(&blks, &vregs, params), true)
+  assert_eq(blks[0].term is MtJmp(3), true)
+  let csel_cnt = blks[0].insts.filter(ins => ins is MiCsel(_, _, _, _, _, _)).count()
+  assert_eq(csel_cnt, 3usize)
+}
+
+test "opt_f4_ifconv_late skips 2-live and imm>31 short-circuit triangles" {
+  var vr1: Vec<MTy> = Vec.filled(4, MI64)
+  var p1: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32])
+  var b1: Vec<MBlock> = [
+    { insts: Vec.new(), term: MtBr(McEq, 0, MoReg(2), 1, 2) },
+    { insts: Vec.new(), term: MtBr(McEq, 1, MoImm(1), 3, 2) },
+    { insts: [MiCopy(0, MoImm(0)), MiCopy(1, MoImm(0))], term: MtJmp(3) },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([0u32, 1u32])) },
+  ]
+  assert_eq(opt_f4_ifconv_late(&b1, &vr1, p1), false)
+  assert_eq(b1[0].term is MtBr(_, _, _, _, _), true)
+  var vr2: Vec<MTy> = Vec.filled(6, MI32)
+  var p2: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32, 4u32, 5u32])
+  var b2: Vec<MBlock> = [
+    { insts: Vec.new(), term: MtBr(McNe, 0, MoImm(33), 1, 2) },
+    { insts: Vec.new(), term: MtBr(McNe, 0, MoImm(94), 3, 2) },
+    { insts: [MiCsel(McSle, 3, 1, MoReg(2), 4, 5)], term: MtJmp(3) },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([3u32])) },
+  ]
+  assert_eq(opt_f4_ifconv_late(&b2, &vr2, p2), false)
+  assert_eq(b2[0].term is MtBr(_, _, _, _, _), true)
+}
+
+test "opt_f4_ifconv_late converts binary-search 2-var (lo, hi) diamond into csinc + csel" {
+  var vregs: Vec<MTy> = Vec.filled(6, MI64)
+  let params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32, 4u32])
+  var blks: Vec<MBlock> = [
+    { insts: Vec.new(), term: MtBr(McUlt, 3, MoReg(4), 1, 2) },
+    { insts: [MiBin(MbAdd, 5, 2, MoImm(1)), MiCopy(0, MoReg(5))], term: MtJmp(3) },
+    { insts: [MiCopy(1, MoReg(2))], term: MtJmp(3) },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([0u32, 1u32])) },
+  ]
+  assert opt_f4_ifconv_late(&blks, &vregs, params)
+  assert blks[0].term is MtJmp(3)
+  assert blks[0].insts.any(ins => ins is MiCselOp(1, _, 0, 3, MoReg(4), _, 2))
+  assert blks[0].insts.any(ins => ins is MiCsel(McUlt, 1, 3, MoReg(4), 1, 2))
+}
+
+test "opt_f4_ifconv_late converts nested 2-var integer Hilbert-style triangle into MiCsel" {
+  var vregs: Vec<MTy> = Vec.filled(7, MI32)
+  let params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32])
+  var arm: Vec<MInst> = [
+    MiCopy(4, MoImm(65535)),
+    MiBin(MbSub, 5, 4, MoReg(2)),
+    MiBin(MbSub, 6, 4, MoReg(3)),
+    MiCsel(McEq, 5, 1, MoImm(1), 5, 2),
+    MiCsel(McEq, 6, 1, MoImm(1), 6, 3),
+    MiCopy(2, MoReg(6)),
+    MiCopy(3, MoReg(5)),
+  ]
+  var blks: Vec<MBlock> = [
+    { insts: [MiBin(MbAdd, 4, 0, MoImm(1))], term: MtBr(McEq, 0, MoImm(0), 1, 2) },
+    { insts: arm, term: MtJmp(2) },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([2u32, 3u32])) },
+  ]
+  assert opt_f4_ifconv_late(&blks, &vregs, params)
+  assert blks[0].term is MtJmp(2)
+  assert blks[0].insts.any(ins => ins is MiCsel(McEq, 2, 0, MoImm(0), _, 2))
+  assert blks[0].insts.any(ins => ins is MiCsel(McEq, 3, 0, MoImm(0), _, 3))
+}
+
+test "opt_f4_ifconv_swar converts store diamond with compact pure tail def" {
+  var vregs: Vec<MTy> = [MI64, MI64, MI32, MI32, MI64]
+  let params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32, 4u32])
+  var t_ins: Vec<MInst> =
+    [MiStore(MsI16, MoReg(3), maddr_reg_idx(0, 1, 1, 0)), MiBin(MbAdd, 4, 4, MoImm(1))]
+  var f_ins: Vec<MInst> = [MiStore(MsI16, MoReg(2), maddr_reg_idx(0, 1, 1, 0))]
+  var blks: Vec<MBlock> = [
+    { insts: Vec.new(), term: MtBr(McUlt, 3, MoReg(2), 1, 2) },
+    { insts: t_ins, term: MtJmp(3) },
+    { insts: f_ins, term: MtJmp(3) },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([4u32])) },
+  ]
+  assert opt_f4_ifconv_swar(&blks, &vregs, params)
+  assert blks[0].term is MtJmp(3)
+  assert blks[0].insts.any(ins => ins is MiStore(MsI16, _, _))
+  assert blks[0].insts.any(ins => ins is MiCsel(McUlt, 4, 3, MoReg(2), _, 4))
+}
+
+test "opt_f4_ifconv_swar selects scaled-index array load diamond without speculative loads" {
+  var vregs: Vec<MTy> = Vec.filled(6, MI64)
+  let params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32])
+  var t_ins: Vec<MInst> = [MiLoad(MlI64, 4, maddr_reg_idx(1, 2, 3, 0))]
+  var f_ins: Vec<MInst> = [MiLoad(MlI64, 4, maddr_reg_idx(1, 3, 3, 0))]
+  var blks = test_diamond_blocks(McSlt, Vec.new(), t_ins, f_ins, Vec.new(), 4)
+  assert opt_f4_ifconv_swar(&blks, &vregs, params)
+  assert blks[0].term is MtJmp(3)
+  assert blks[0].insts.any(ins => ins is MiCsel(McSlt, _, 0, MoImm(0), 2, 3))
+  assert_eq(blks[0].insts.filter(ins => ins is MiLoad(MlI64, _, _)).count(), 1usize)
+}
+
+test "opt_f4_ifconv_swar forwards dominated load into argmin triangle and hoists safe MbaseSlot load" {
+  var vregs1: Vec<MTy> = [MI64, MI64, MI64, MI64, MI64, MI64]
+  let p1: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32])
+  var b1: Vec<MBlock> = [
+    { insts: [MiLoad(MlI64, 4, maddr_reg_idx(0, 1, 3, 0))], term: MtBr(McUlt, 4, MoReg(2), 1, 2) },
+    { insts: [MiLoad(MlI64, 2, maddr_reg_idx(0, 1, 3, 0)), MiCopy(3, MoReg(1))], term: MtJmp(2) },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([2u32, 3u32])) },
+  ]
+  assert opt_f4_ifconv_swar(&b1, &vregs1, p1)
+  assert b1[0].term is MtJmp(2)
+  assert_eq(b1[0].insts.filter(ins => ins is MiLoad(MlI64, _, _)).count(), 1usize)
+  var vregs2: Vec<MTy> = Vec.filled(4, MI64)
+  let p2: Vec<u32> = Vec.from_slice([0u32, 1u32])
+  var b2: Vec<MBlock> = [
+    { insts: Vec.new(), term: MtBr(McEq, 0, MoImm(0), 1, 2) },
+    { insts: [MiLoad(MlI64, 2, MAddr.slot(0, 0))], term: MtJmp(3) },
+    { insts: [MiCopy(2, MoReg(1))], term: MtJmp(3) },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([2u32])) },
+  ]
+  assert opt_f4_ifconv_swar(&b2, &vregs2, p2)
+  assert b2[0].term is MtJmp(3)
+  assert b2[0].insts.any(ins => ins is MiLoad(MlI64, _, _))
+  assert b2[0].insts.any(ins => ins is MiCsel(McEq, 2, 0, MoImm(0), _, 1))
+}
+
+test "opt_f4_ifconv_late preserves predictable reg-eq filter over live-out csel chain" {
+  var vregs: Vec<MTy> = Vec.filled(6, MI64)
+  let params: Vec<u32> = Vec.from_slice([0u32, 1u32, 2u32, 3u32, 4u32, 5u32])
+  var arm: Vec<MInst> = [MiCsel(McSgt, 3, 2, MoReg(3), 2, 3), MiCsel(McSgt, 5, 2, MoReg(3), 4, 5)]
+  var blks: Vec<MBlock> = [
+    { insts: Vec.new(), term: MtBr(McEq, 0, MoReg(1), 1, 2) },
+    { insts: arm, term: MtJmp(2) },
+    { insts: Vec.new(), term: MtRet(Vec.from_slice([3u32, 5u32])) },
+  ]
+  assert not opt_f4_ifconv_late(&blks, &vregs, params)
+  assert blks[0].term is MtBr(McEq, 0, MoReg(1), 1, 2)
+}

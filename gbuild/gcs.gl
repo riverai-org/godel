@@ -1,0 +1,673 @@
+//! Jump Consistent Hashing and native GCS durability client and local HTTP/1.1 emulator.
+//!
+//! Runs inside zero-OS `FROM scratch` containers via `std.https_client` and
+//! `TrustStore.system_or_embedded()`, loading OAuth2 Bearer tokens from
+//! `$GCS_BEARER_TOKEN`, `$GOOGLE_OAUTH_ACCESS_TOKEN`, or the GCE/GKE Workload
+//! Identity metadata server.
+module gbuild.gcs
+import std.env.{Env}
+import std.format.{eprintln, format}
+import std.fs.{Fs}
+import std.https_client.{HttpsClient, HttpsError, HttpsResponse, TlsVerifyPolicy}
+import std.io.{IO}
+import std.json.{JObj, JStr, Json}
+import std.path.{Path}
+import std.sandbox.{Sandbox}
+import std.seq
+import std.slice.*
+import std.string.*
+import std.text.*
+import std.url.{QueryIter, Url}
+import std.vec.*
+import std.x509.{TrustSource, TrustStore}
+
+/// Extract the first 8 bytes of a 32-byte BLAKE3 digest as a little-endian 64-bit routing key.
+pub fn bzl_digest_key64(d: [u8; 32]) -> u64 {
+  d[0] as u64 | ((d[1] as u64) << 8) | ((d[2] as u64) << 16) | ((d[3] as u64) << 24) |
+    ((d[4] as u64) << 32) | ((d[5] as u64) << 40) | ((d[6] as u64) << 48) | ((d[7] as u64) << 56)
+}
+
+/// Map 64-bit `key0` into `0..num_buckets` via Lamping & Veach's Jump Consistent Hash.
+pub fn bzl_jump_hash(key0: u64, num_buckets: usize) -> usize
+  requires non_empty: num_buckets >= 1
+  ensures in_range: result < num_buckets
+  ensures single: num_buckets == 1 ==> result == 0
+{
+  if num_buckets <= 1 {
+    return 0
+  }
+  let limit = if num_buckets > 65536 { 65536 } else { num_buckets }
+  var key = key0
+  var b: usize = 0
+  for j in 1..limit {
+    key = key *% 2862933555777941757 +% 1
+    let denom = (key >> 33) +% 1 as usize
+    let lhs = (b +% 1) *% 2147483648
+    let cand = if denom > 0 { lhs / denom } else { limit }
+    if cand <= j {
+      b = j
+    }
+  }
+  b
+}
+
+/// Compute primary and secondary (`R=2`) shard indices for digest `d` across `n_shards`.
+pub fn bzl_shard_pair(d: [u8; 32], n_shards: usize) -> (usize, usize)
+  requires non_empty: n_shards >= 1
+  ensures p_ok: result.0 < n_shards
+  ensures r_ok: result.1 < n_shards
+  ensures distinct_when_multi: n_shards >= 2 ==> result.0 != result.1
+{
+  let p = bzl_jump_hash(bzl_digest_key64(d), n_shards)
+  if n_shards == 1 {
+    (p, p)
+  } else {
+    let r = if p + 1 < n_shards { p + 1 } else { 0 }
+    (p, r)
+  }
+}
+
+/// Configuration and cached OAuth2 Bearer token for the native GCS durability tier.
+pub struct BzlGcsConfig {
+  bucket: String
+  endpoint: String
+  prefix: String
+  cached_token: String
+} deriving(Eq, Clone, Show)
+
+fn parse_access_token(body: Slice<u8>) -> String? ! Alloc {
+  let Ok(JObj(kvs)) = Json.parse(body) else {
+    return None
+  }
+  if let Some(idx) = kvs.position_by(kv => kv.0.eq("access_token".as_bytes)) {
+    if idx < kvs.len {
+      if let JStr(tok) = kvs[idx].1 {
+        return Some(String.from_bytes(tok))
+      }
+    }
+  }
+  None
+}
+
+fn fetch_gce_metadata_token() -> String ! {IO, Alloc} {
+  let url = "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token"
+  let hdr = "Metadata-Flavor: Google\r\n"
+  let store = TrustStore.empty(TrustSource.CustomPem)
+  let Ok(resp) = HttpsClient.request(
+    "GET".as_bytes,
+    url.as_bytes,
+    hdr.as_bytes,
+    "".as_bytes,
+    store,
+    TlsVerifyPolicy.WebPki,
+  ) else {
+    return String.new()
+  }
+  if resp.status == 200 {
+    parse_access_token(resp.body) ?: String.new()
+  } else {
+    String.new()
+  }
+}
+
+impl BzlGcsConfig {
+  /// Create a GCS backing configuration with default endpoint and env bearer token lookup.
+  pub fn new(bucket: String, endpoint: String, prefix: String) -> BzlGcsConfig ! {IO, Alloc} {
+    let ep = if not endpoint.is_empty {
+      if let Some(trimmed) = endpoint.strip_suffix("/") {
+        String.from_bytes(trimmed)
+      } else {
+        endpoint.clone()
+      }
+    } else {
+      "https://storage.googleapis.com".to_string()
+    }
+    let tok_bytes = Env.get_var("GCS_BEARER_TOKEN") ?:
+      Env.get_var("GOOGLE_OAUTH_ACCESS_TOKEN") ?: Vec.new()
+    BzlGcsConfig {
+      bucket: bucket.clone(),
+      endpoint: ep,
+      prefix: prefix.clone(),
+      cached_token: String { bytes: tok_bytes },
+    }
+  }
+
+  fn is_enabled(self) -> bool = not self.bucket.is_empty
+
+  fn object_key(self, kind_dir: str, name_hex: String) -> String ! Alloc {
+    if self.prefix.is_empty {
+      return String { bytes: format(f"{kind_dir}/{name_hex}") }
+    }
+    let pfx = self.prefix.strip_suffix("/") ?: self.prefix.as_bytes
+    String { bytes: format(f"{pfx}/{kind_dir}/{name_hex}") }
+  }
+
+  fn auth_headers(mut self, extra: str) -> String ! {IO, Alloc} {
+    if self.cached_token.is_empty and self.endpoint.starts_with("https://") {
+      self.cached_token = fetch_gce_metadata_token()
+    }
+    if not self.cached_token.is_empty {
+      String { bytes: format(f"Authorization: Bearer {self.cached_token}\r\n{extra}") }
+    } else {
+      extra.to_string()
+    }
+  }
+
+  fn request_with_retry(
+    mut self,
+    method: str,
+    url: String,
+    extra_hdr: str,
+    payload: Slice<u8>,
+  ) -> Result<HttpsResponse, HttpsError> ! {IO, Alloc} {
+    let hdrs1 = self.auth_headers(extra_hdr)
+    let resp = HttpsClient.request(
+      method.as_bytes,
+      url.as_bytes,
+      hdrs1.as_bytes,
+      payload,
+      TrustStore.system_or_embedded(),
+      TlsVerifyPolicy.WebPki,
+    )?
+    if resp.status == 401 or resp.status == 403 {
+      self.cached_token = String.new()
+      let hdrs2 = self.auth_headers(extra_hdr)
+      return HttpsClient.request(
+        method.as_bytes,
+        url.as_bytes,
+        hdrs2.as_bytes,
+        payload,
+        TrustStore.system_or_embedded(),
+        TlsVerifyPolicy.WebPki,
+      )
+    }
+    Ok(resp)
+  }
+
+  /// Upload `payload` to `<prefix>/<kind_dir>/<name_hex>` in the configured GCS bucket.
+  pub fn put(mut self, kind_dir: str, name_hex: String, payload: Slice<u8>) -> bool ! {IO, Alloc} {
+    if not self.is_enabled {
+      return false
+    }
+    let obj_key = self.object_key(kind_dir, name_hex)
+    let enc_key = Url.percent_encode(obj_key.as_bytes)
+    let url = String {
+      bytes: format(
+        f"{self.endpoint}/upload/storage/v1/b/{self.bucket}/o?uploadType=media&name={enc_key}",
+      ),
+    }
+    match self.request_with_retry(
+      "POST",
+      url,
+      "Content-Type: application/octet-stream\r\n",
+      payload,
+    ) {
+      Ok(resp) => {
+        if resp.status == 200 or resp.status == 201 {
+          return true
+        }
+        eprintln(f"[gbuild-objfs] warn: GCS PUT failed for {obj_key}")
+        false
+      }
+      Err(_) => {
+        eprintln(f"[gbuild-objfs] warn: GCS PUT network error for {obj_key}")
+        false
+      }
+    }
+  }
+
+  /// Download `<prefix>/<kind_dir>/<name_hex>` from the configured GCS bucket.
+  pub fn get(mut self, kind_dir: str, name_hex: String) -> Vec<u8>? ! {IO, Alloc} {
+    if not self.is_enabled {
+      return None
+    }
+    let obj_key = self.object_key(kind_dir, name_hex)
+    let enc_key = Url.percent_encode(obj_key.as_bytes)
+    let url = String {
+      bytes: format(f"{self.endpoint}/storage/v1/b/{self.bucket}/o/{enc_key}?alt=media"),
+    }
+    let Ok(resp) = self.request_with_retry("GET", url, "", "".as_bytes) else {
+      return None
+    }
+    if resp.status == 200 { Some(resp.body) } else { None }
+  }
+}
+
+/// Construct a `BzlGcsConfig` from bucket, endpoint, and prefix strings.
+pub fn bzl_gcs_config_new(
+  bucket: String,
+  endpoint: String,
+  prefix: String,
+) -> BzlGcsConfig ! {IO, Alloc} = BzlGcsConfig.new(bucket, endpoint, prefix)
+
+/// Return `true` when `cfg` targets a non-empty GCS bucket.
+pub fn bzl_gcs_enabled(cfg: BzlGcsConfig) -> bool = cfg.is_enabled
+
+/// Upload an immutable object (`cas/<64hex>` or `ac/<64hex>.gac`) to GCS via JSON Media Upload.
+pub fn bzl_gcs_put(
+  mut cfg: BzlGcsConfig,
+  kind_dir: str,
+  name_hex: String,
+  payload: Slice<u8>,
+) -> bool ! {IO, Alloc} = cfg.put(kind_dir, name_hex, payload)
+
+/// Download an object (`?alt=media`) from GCS, refreshing the OAuth token on HTTP 401/403.
+pub fn bzl_gcs_get(
+  mut cfg: BzlGcsConfig,
+  kind_dir: str,
+  name_hex: String,
+) -> Vec<u8>? ! {IO, Alloc} = cfg.get(kind_dir, name_hex)
+
+struct HttpReq {
+  method: String
+  path: String
+  body: Vec<u8>
+} deriving(Eq, Clone)
+
+fn extract_content_length(hdr_slice: Slice<u8>) -> usize {
+  hdr_slice
+    .lines
+    .fold(
+      0usize,
+      (acc, line) => {
+        if let Some(colon) = line.find(":".as_bytes) {
+          if line[0..colon].trim_ascii.eq_ignore_ascii_case("content-length".as_bytes) {
+            if let Some(n) = line[colon + 1..line.len].trim_ascii.parse_u64 {
+              n as usize
+            } else {
+              acc
+            }
+          } else {
+            acc
+          }
+        } else {
+          acc
+        }
+      },
+    )
+}
+
+fn is_safe_key_byte(c: u8) -> bool {
+  b'a' <= c and c <= b'z' or
+    b'A' <= c and c <= b'Z' or
+      b'0' <= c and c <= b'9' or c == b'/' or c == b'-' or c == b'_' or c == b'.'
+}
+
+// Keep only path-safe ASCII bytes, drop any '.' before '.', and strip leading '/'.
+fn sanitize_rel_key(raw_key: Slice<u8>) -> String ! Alloc
+  ensures not_abs: result.bytes.len == 0 or result.bytes[0] != b'/'
+{
+  let cleaned = raw_key
+    .enumerate()
+    .filter_map(pair => {
+      let (i, c) = pair
+      if is_safe_key_byte(c) and
+        not (c == b'.' and i + 1 < raw_key.len and raw_key[i + 1] == b'.') {
+        Some(c)
+      } else {
+        None
+      }
+    })
+    .to_vec()
+  var start: usize = 0
+  while start < cleaned.len and cleaned[start] == b'/'
+      invariant hstart: start <= cleaned.len
+      decreases cleaned.len - start {
+    start += 1
+  }
+  let res = String { bytes: Vec.from_slice(cleaned[start..cleaned.len]) }
+  if res.bytes.len > 0 and res.bytes[0] == b'/' {
+    let empty: Vec<u8> = Vec.new()
+    return String { bytes: empty }
+  }
+  res
+}
+
+fn decode_safe_key(enc: Slice<u8>) -> String ! Alloc
+  ensures not_abs: result.bytes.len == 0 or result.bytes[0] != b'/'
+{
+  let raw = if let Ok(dec) = Url.percent_decode(enc) { dec } else { Vec.from_slice(enc) }
+  sanitize_rel_key(raw)
+}
+
+fn extract_upload_name(path: String) -> String? ! Alloc {
+  if not path.starts_with("/") {
+    return None
+  }
+  let full = format(f"http://localhost{path}")
+  let Ok(view) = Url.parse_view(full) else {
+    return None
+  }
+  if not view.has_query {
+    return None
+  }
+  let q_bytes = Url.copy_span(full, view.query)
+  var it = QueryIter.from_slice(q_bytes)
+  var fuel = q_bytes.len +% 1
+  while fuel > 0
+      decreases fuel {
+    fuel -= 1
+    if it.pos > it.end_pos or it.end_pos > q_bytes.len {
+      return None
+    }
+    let Some(param) = it.next(q_bytes) else {
+      return None
+    }
+    if param.has_eq and Url.copy_span(q_bytes, param.key).eq("name".as_bytes) {
+      let raw_val = Url.copy_span(q_bytes, param.val)
+      let key = decode_safe_key(raw_val)
+      return if not key.is_empty { Some(key) } else { None }
+    }
+  }
+  None
+}
+
+fn extract_download_name(path: String) -> String? ! Alloc {
+  if not path.starts_with("/") {
+    return None
+  }
+  let full = format(f"http://localhost{path}")
+  let Ok(view) = Url.parse_view(full) else {
+    return None
+  }
+  let req_path = String { bytes: Url.copy_span(full, view.path) }
+  let Some((_, after_o)) = req_path.split_once("/o/") else {
+    return None
+  }
+  let key = decode_safe_key(after_o)
+  if not key.is_empty { Some(key) } else { None }
+}
+
+impl HttpReq {
+  fn parse_head(hdr_slice: Slice<u8>) -> (String, String, usize)? ! Alloc {
+    let content_len = extract_content_length(hdr_slice)
+    let line_end = if let Some(le) = hdr_slice.find("\r\n".as_bytes) { le } else { hdr_slice.len }
+    let req_line = String.from_bytes(hdr_slice[0..line_end])
+    let Some((method, rest)) = req_line.split_once(" ") else {
+      return None
+    }
+    let sp2 = if let Some(i) = rest.find(" ".as_bytes) { i } else { rest.len }
+    Some((String.from_bytes(method), String.from_bytes(rest[0..sp2]), content_len))
+  }
+
+  fn read_from_fd(cfd: i32) -> HttpReq? ! {IO, Alloc} {
+    var raw: Vec<u8> = Vec.new()
+    var hdr_end: usize? = None
+    let max_hdr_bytes: usize = 65536
+    while hdr_end is None and raw.len < max_hdr_bytes
+        decreases max_hdr_bytes - raw.len {
+      var tmp: Vec<u8> = Vec.filled(4096, 0)
+      let got = Sandbox.http_recv_some(cfd, &tmp)
+      if got <= 0 {
+        return None
+      }
+      let n = if got as usize > 4096 { 4096 } else { got as usize }
+      raw.extend_from_slice(tmp[0..n])
+      hdr_end = raw.find("\r\n\r\n".as_bytes)
+    }
+    let Some(he) = hdr_end else {
+      return None
+    }
+    if he > raw.len or raw.len - he < 4 {
+      return None
+    }
+    let (method, path, content_len) = HttpReq.parse_head(raw[0..he])?
+    let body_start = he + 4
+    let want_total = body_start +% content_len
+    while raw.len < want_total
+        decreases want_total - raw.len {
+      var tmp: Vec<u8> = Vec.filled(16384, 0)
+      let got = Sandbox.http_recv_some(cfd, &tmp)
+      if got <= 0 {
+        return None
+      }
+      let n = if got as usize > 16384 { 16384 } else { got as usize }
+      raw.extend_from_slice(tmp[0..n])
+    }
+    if raw.len < want_total or want_total < body_start {
+      return None
+    }
+    let body = Vec.from_slice(raw[body_start..want_total])
+    Some(HttpReq { method, path, body })
+  }
+}
+
+fn handle_emulator_req(cfd: i32, store_dir: String) -> bool ! {IO, Alloc} {
+  defer Sandbox.sock_close(cfd)
+  let Some(req) = HttpReq.read_from_fd(cfd) else {
+    return false
+  }
+  if req.path.eq_str("/__shutdown") {
+    let _ = Sandbox.http_send_all(
+      cfd,
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".as_bytes,
+    )
+    return true
+  }
+  if req.method.eq_str("POST") {
+    let Some(dec_nm) = extract_upload_name(req.path) else {
+      let _ = Sandbox.http_send_all(
+        cfd,
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes,
+      )
+      return false
+    }
+    let Ok(dst) = Path.join_rel(store_dir.as_bytes, dec_nm.as_bytes) else {
+      let _ = Sandbox.http_send_all(
+        cfd,
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes,
+      )
+      return false
+    }
+    if Fs.write_atomic(dst, req.body) is Ok(()) {
+      let _ = Sandbox.http_send_all(
+        cfd,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".as_bytes,
+      )
+    } else {
+      let _ = Sandbox.http_send_all(
+        cfd,
+        "HTTP/1.1 500 Internal Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes,
+      )
+    }
+    return false
+  }
+  if req.method.eq_str("GET") {
+    let Some(dec_nm) = extract_download_name(req.path) else {
+      let _ = Sandbox.http_send_all(
+        cfd,
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes,
+      )
+      return false
+    }
+    let Ok(src_p) = Path.join_rel(store_dir.as_bytes, dec_nm.as_bytes) else {
+      let _ = Sandbox.http_send_all(
+        cfd,
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes,
+      )
+      return false
+    }
+    let Ok(payload) = Fs.read_bytes(src_p) else {
+      let _ = Sandbox.http_send_all(
+        cfd,
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_bytes,
+      )
+      return false
+    }
+    let resp = format(
+      f"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {payload.len}\r\nConnection: close\r\n\r\n",
+    )
+    let _ = Sandbox.http_send_all(cfd, resp)
+    if payload.len > 0 {
+      let _ = Sandbox.http_send_all(cfd, payload)
+    }
+  }
+  false
+}
+
+/// Serve a minimal GCS JSON/Media HTTP/1.1 emulator
+/// (`POST /upload/storage/v1/b/<bkt>/o?uploadType=media&name=...`
+/// and `GET /storage/v1/b/<bkt>/o/<name>?alt=media`), stopping on `/__shutdown` or after `max_reqs`
+/// requests.
+pub fn bzl_serve_gcs_emulator(
+  ip_be: u32,
+  port: u16,
+  store_dir: String,
+  port_file: String,
+  max_reqs: usize,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  let _ = Sandbox.mkdir_p(store_dir.as_bytes)
+  let (lfd, bound_port) = Sandbox.tcp_listen(ip_be, port)
+  if lfd < 0 {
+    return Err("gcs-emulator: failed to bind TCP port".to_string())
+  }
+  defer Sandbox.sock_close(lfd)
+  if not port_file.is_empty {
+    let pf = format(f"http://127.0.0.1:{bound_port}")
+    Fs.write_atomic(port_file.as_bytes, pf).ignore
+  }
+  let lim = if max_reqs == 0 { 10000000 } else { max_reqs }
+  var handled: usize = 0
+  var stop = false
+  var consec_errs: usize = 0
+  var epochs: usize = lim *% 8 +% 100000
+  while not stop and handled < lim and epochs > 0
+      decreases epochs {
+    epochs -= 1
+    let cfd = Sandbox.sock_accept(lfd, 500)
+    if cfd >= 0 {
+      consec_errs = 0
+      handled = handled +% 1
+      stop = handle_emulator_req(cfd, store_dir)
+    } else if cfd == -1 {
+      consec_errs = consec_errs +% 1
+      if consec_errs >= 64 {
+        stop = true
+      }
+    } else {
+      consec_errs = 0
+    }
+  }
+  Ok()
+}
+
+test "jump hash and shard pair cover bounds, determinism, and distinct replicas" {
+  var d: [u8; 32] = [0; 32]
+  d[0] = 0x78
+  d[1] = 0x56
+  d[2] = 0x34
+  d[3] = 0x12
+  assert_eq(bzl_digest_key64(d), 0x12345678u64)
+  assert_eq(bzl_jump_hash(0, 1), 0)
+  assert_eq(bzl_jump_hash(0xdeadbeefcafebabeu64, 1), 0)
+  let h8 = bzl_jump_hash(0x12345678u64, 8)
+  assert_eq(h8, bzl_jump_hash(0x12345678u64, 8))
+  assert_eq(h8 < 8, true)
+  assert_eq(bzl_jump_hash(0x12345678u64, 100000) < 65536, true)
+  assert_eq(bzl_shard_pair(d, 1), (0, 0))
+  let (p2, r2) = bzl_shard_pair(d, 2)
+  assert_ne(p2, r2)
+  let (p5, r5) = bzl_shard_pair(d, 5)
+  assert_ne(p5, r5)
+  assert_eq(r5, (p5 + 1) % 5)
+}
+
+test "BzlGcsConfig normalization, object keys, and auth headers" {
+  var cfg = BzlGcsConfig {
+    bucket: "my-bkt".to_string(),
+    endpoint: "http://127.0.0.1:9099".to_string(),
+    prefix: "team/cache/".to_string(),
+    cached_token: "tok123".to_string(),
+  }
+  assert_eq(cfg.is_enabled, true)
+  assert_eq(bzl_gcs_enabled(cfg), true)
+  assert_eq(cfg.clone(), cfg)
+  assert_eq(cfg.object_key("cas", "ab12".to_string()), "team/cache/cas/ab12".to_string())
+  assert_eq(
+    cfg.auth_headers("X-Test: 1\r\n"),
+    "Authorization: Bearer tok123\r\nX-Test: 1\r\n".to_string(),
+  )
+  var no_pfx = BzlGcsConfig { ...cfg.clone(), prefix: String.new(), cached_token: String.new() }
+  assert_eq(no_pfx.object_key("ac", "ff.gac".to_string()), "ac/ff.gac".to_string())
+  assert_eq(
+    no_pfx.auth_headers("Content-Type: application/octet-stream\r\n"),
+    "Content-Type: application/octet-stream\r\n".to_string(),
+  )
+  var disabled = BzlGcsConfig { ...no_pfx.clone(), bucket: String.new() }
+  assert_eq(disabled.is_enabled, false)
+  assert_eq(bzl_gcs_put(&disabled, "cas", "00".to_string(), "data".as_bytes), false)
+  assert_none(bzl_gcs_get(&disabled, "cas", "00".to_string()))
+  let slash_ep =
+    BzlGcsConfig.new("bkt".to_string(), "http://127.0.0.1:8080/".to_string(), "pfx".to_string())
+  assert_eq(slash_ep.endpoint, "http://127.0.0.1:8080".to_string())
+  assert_eq(slash_ep.object_key("cas", "00".to_string()), "pfx/cas/00".to_string())
+  let def_ep = BzlGcsConfig.new("bkt".to_string(), String.new(), String.new())
+  assert_eq(def_ep.endpoint, "https://storage.googleapis.com".to_string())
+}
+
+test "parse_access_token extracts OAuth tokens via std.json and rejects invalid JSON" {
+  let ok_body = "{\"access_token\":\"ya29.abc-123\",\"expires_in\":3599,\"token_type\":\"Bearer\"}"
+  assert_eq(parse_access_token(ok_body.as_bytes), Some("ya29.abc-123".to_string()))
+  let esc_body = "{\"token_type\":\"Bearer\",\"access_token\":\"tok\\/1\\\"2\"}"
+  assert_eq(parse_access_token(esc_body.as_bytes), Some("tok/1\"2".to_string()))
+  assert_none(parse_access_token("{\"token_type\":\"Bearer\"}".as_bytes))
+  assert_none(parse_access_token("{\"access_token\":42}".as_bytes))
+  assert_none(parse_access_token("[\"access_token\"]".as_bytes))
+  assert_none(parse_access_token("".as_bytes))
+  assert_none(parse_access_token("{broken".as_bytes))
+}
+
+test "HTTP header parsing, route extraction, and key sanitization" {
+  assert_eq(
+    extract_content_length("POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 42\r\n".as_bytes),
+    42,
+  )
+  assert_eq(extract_content_length("GET /x HTTP/1.1\r\ncontent-length:  1024 \r\n".as_bytes), 1024)
+  assert_eq(extract_content_length("GET /x HTTP/1.1\r\nHost: x\r\n".as_bytes), 0)
+  assert_eq(
+    HttpReq.parse_head(
+      "POST /upload/storage/v1/b/bkt/o?name=cas%2F01 HTTP/1.1\r\nContent-Length: 7".as_bytes,
+    ),
+    Some(("POST".to_string(), "/upload/storage/v1/b/bkt/o?name=cas%2F01".to_string(), 7)),
+  )
+  assert_none(HttpReq.parse_head("BADLINE".as_bytes))
+  assert_eq(
+    extract_upload_name(
+      "/upload/storage/v1/b/bkt/o?uploadType=media&name=cas%2Fdeadbeef&x=1".to_string(),
+    ),
+    Some("cas/deadbeef".to_string()),
+  )
+  assert_eq(
+    extract_upload_name("/upload/storage/v1/b/bkt/o?xname=foo&name=bar".to_string()),
+    Some("bar".to_string()),
+  )
+  assert_none(extract_upload_name("/upload/storage/v1/b/bkt/o?xname=foo".to_string()))
+  assert_none(extract_upload_name("/upload/name=in_path/o?uploadType=media".to_string()))
+  assert_none(extract_upload_name("/upload/storage/v1/b/bkt/o?uploadType=media".to_string()))
+  assert_eq(
+    extract_download_name("/storage/v1/b/bkt/o/ac%2F00ff.gac?alt=media".to_string()),
+    Some("ac/00ff.gac".to_string()),
+  )
+  assert_none(extract_download_name("/storage/v1/b/bkt/x".to_string()))
+  assert_eq(sanitize_rel_key("../cas/../a b$c_1.gac".as_bytes), "./cas/./abc_1.gac".to_string())
+  assert_eq(sanitize_rel_key("/etc/passwd".as_bytes), "etc/passwd".to_string())
+  assert_eq(sanitize_rel_key("///etc/passwd".as_bytes), "etc/passwd".to_string())
+  assert_eq(
+    extract_upload_name("/upload/storage/v1/b/bkt/o?name=%2Fetc%2Fpasswd".to_string()),
+    Some("etc/passwd".to_string()),
+  )
+  assert_eq(
+    extract_download_name("/storage/v1/b/bkt/o/%2Fetc%2Fpasswd?alt=media".to_string()),
+    Some("etc/passwd".to_string()),
+  )
+  let j1 = Path.join_rel("/store".as_bytes, sanitize_rel_key("/etc/passwd".as_bytes).as_bytes)
+  assert_ok(j1)
+  if let Ok(p1) = j1 {
+    assert_eq(String.from_bytes(p1), "/store/etc/passwd".to_string())
+  }
+  let j2 = Path.join_rel("/store".as_bytes, decode_safe_key("%2Fetc%2Fpasswd".as_bytes).as_bytes)
+  assert_ok(j2)
+  if let Ok(p2) = j2 {
+    assert_eq(String.from_bytes(p2), "/store/etc/passwd".to_string())
+  }
+}

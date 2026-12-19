@@ -1,0 +1,595 @@
+//! Direct static Linux AArch64 ELF64 (`ET_EXEC`, `EM_AARCH64 = 183`) writer
+//!
+//! and internal symbol-relocation patcher. Zero external assembler or linker.
+//!
+//! Memory & file layout:
+//! - `[0x00 .. 0x40)`: ELF64 header (64 bytes)
+//! - `[0x40 .. 0xb0)`: 2 PT_LOAD program headers (56 bytes each)
+//! Segment 0 (R+X, p_align = 0x10000): ELF headers + `.text` + `.rodata`
+//! Segment 1 (R+W, p_align = 0x10000): `.data` + `.bss`
+//! - `.text` starts at file offset `0xb0`, virtual address `0x4000b0`
+//! - `.rodata` follows `.text`, 16-byte aligned, inside Segment 0
+//! - `.data` starts at `data_off = align16(rodata_end)` in the file and
+//! `data_vaddr = 0x400000 + data_off + 0x10000` in virtual memory, so
+//! `p_vaddr % 0x10000 = p_offset % 0x10000` and RW never shares a 64 KiB
+//! page with RX on either 4 KiB or 64 KiB Linux kernels.
+//! - `.bss` follows `.data` in virtual memory (NOBITS, zero file bytes).
+//! - `.shstrtab` and 6 section headers (`NULL`, `.text`, `.rodata`, `.data`,
+//! `.bss`, `.shstrtab`) follow `.data` so `a64check elf`, `readelf`, and
+//! `objdump` inspect `.text` cleanly.
+module godelc.codegen.elf64
+import std.slice.*
+import std.sync.{clock_ns, slice_ptr, vec_from_raw, vec_into_raw}
+
+/// Default base virtual address (`0x400000`) for static Linux ELF64 executables.
+pub const ELF_VADDR_BASE: u64 = 4194304
+
+/// Segment page alignment (`64 KiB`) guaranteeing W^X separation across 4K, 16K, and 64K kernels.
+pub const ELF_PAGE_ALIGN: u64 = 65536
+
+/// Size in bytes of an ELF64 file header (`Elf64_Ehdr`, `64`).
+pub const ELF_EHDR_SIZE: u64 = 64
+
+/// Size in bytes of an ELF64 section header (`Elf64_Shdr`, `64`).
+pub const ELF_SHDR_SIZE: u64 = 64
+
+/// File offset (`176`) where `.text` begins immediately after the ELF header and two `PT_LOAD`
+/// program headers.
+pub const ELF_TEXT_OFF: u64 = 176
+
+/// Virtual address (`0x4000b0`) of the first instruction word in `.text`.
+pub const ELF_TEXT_VADDR: u64 = 4194480
+
+/// Word index (`ELF_TEXT_VADDR / 4`) corresponding to `.text` start for AArch64 PC-relative math.
+pub const ELF_TEXT_VADDR_WORD_BASE: usize = 1048620
+
+/// Strict W^X predicate on ELF64 program header `p_flags`: zero RWX segments.
+spec fn elf_wx_safe(p_flags: u32) -> bool = (p_flags & 2) == 0 or (p_flags & 1) == 0
+
+/// Strict W^X predicate on ELF64 section `sh_flags`: zero `SHF_WRITE | SHF_EXECINSTR` sections.
+spec fn elf_shdr_wx_safe(sh_flags: u64) -> bool = (sh_flags & 1) == 0 or (sh_flags & 4) == 0
+
+/// ELF64 64 KiB page-congruence predicate: `p_offset % 65536 == p_vaddr % 65536`.
+spec fn elf_page_congruent(p_offset: u64, p_vaddr: u64) -> bool {
+  p_offset % 65536 == p_vaddr % 65536
+}
+
+/// Target ELF section tag (`EsText`, `EsRodata`, `EsData`, `EsBss`) for internal relocations.
+pub enum ElfSec {
+  EsText
+  EsRodata
+  EsData
+  EsBss
+} deriving(Eq, Clone)
+
+/// Internal AArch64 relocation kind (`ErBranch26`, `ErAdrpAdd`, `ErRodataRel32`).
+pub enum ElfRelocKind {
+  ErBranch26
+  ErAdrpAdd
+  ErRodataRel32
+} deriving(Eq, Clone)
+
+/// A single internal relocation to patch once section virtual addresses are fixed.
+/// - `er_branch26`: `site` is a `.text` word index (`B`/`BL`); target is `(target_sec, target_off)`.
+/// - `er_adrp_add`: `site` is a `.text` word index (`ADRP` at `site`, `ADD` at `site + 1`);
+/// target is `(target_sec, target_off)`.
+/// - `er_rodata_rel32`: `site` is a byte offset in `.rodata`; writes signed 32-bit
+/// `(target_vaddr - base_vaddr)` where `base_vaddr = text_vaddr + base_off`.
+pub struct ElfReloc {
+  kind: ElfRelocKind
+  site: usize
+  target_sec: ElfSec
+  target_off: u64
+  base_off: u64
+}
+
+/// Assembled sections, entry word, and internal relocations fed into the static ELF64 builder.
+pub struct ElfInput {
+  entry_word: usize
+  text_words: Vec<u32>
+  rodata: Vec<u8>
+  data: Vec<u8>
+  bss_size: u64
+  relocs: Vec<ElfReloc>
+}
+
+/// Computed file offsets, virtual addresses, and padding sizes for every section in a static ELF64
+/// image.
+@[large_copy]
+pub struct Elf64Layout {
+  text_off: u64
+  text_va: u64
+  text_size: u64
+  ro_off: u64
+  ro_pad: usize
+  ro_va: u64
+  ro_size: u64
+  rx_end: u64
+  data_off: u64
+  data_pad: usize
+  data_va: u64
+  data_size: u64
+  bss_va: u64
+  bss_size: u64
+  rw_memsz: u64
+}
+
+/// Round `x` upward to the next multiple of alignment `a`.
+pub fn elf_align_up(x: u64, a: u64) -> u64
+  ensures ge: result >= x
+  ensures ub: x <= 4611686018427322367 ==> result <= x + 65536
+{
+  if a <= 1 {
+    x
+  } else {
+    let rem = x % a
+    if rem == 0 or rem >= a {
+      x
+    } else {
+      let delta = a - rem
+      if x <= 4611686018427322367 and delta <= 65536 { x + delta } else { x }
+    }
+  }
+}
+
+fn elf_align_up4(x: u64) -> u64
+  requires x <= 4611686018427322367
+  ensures ge: result >= x
+  ensures ub: result <= x + 3
+  ensures aligned: result % 4 == 0
+{
+  let rem = x % 4
+  if rem == 0 { x } else { x + (4 - rem) }
+}
+
+fn elf_align_up8(x: u64) -> u64
+  requires x <= 4611686018427322367
+  ensures ge: result >= x
+  ensures ub: result <= x + 7
+  ensures aligned: result % 8 == 0
+{
+  let rem = x % 8
+  if rem == 0 { x } else { x + (8 - rem) }
+}
+
+fn elf_align_up16(x: u64) -> u64
+  requires x <= 4611686018427322367
+  ensures ge: result >= x
+  ensures ub: result <= x + 15
+  ensures aligned: result % 16 == 0
+{
+  let rem = x % 16
+  if rem == 0 { x } else { x + (16 - rem) }
+}
+
+/// Round `x` upward to a 64 KiB page boundary.
+pub fn elf_align_up64k(x: u64) -> u64
+  requires x <= 4611686018427322367
+  ensures ge: result >= x
+  ensures ub: result <= x + 65535
+  ensures aligned: result % 65536 == 0
+{
+  let rem = x % 65536
+  if rem == 0 { x } else { x + (65536 - rem) }
+}
+
+/// Append a little-endian `u16` to byte buffer `out`.
+pub fn elf_push_u16(mut out: Vec<u8>, v: u16) ! Alloc {
+  out.push(v & 255 as u8)
+  out.push((v >> 8) & 255 as u8)
+}
+
+/// Append a little-endian `u32` to byte buffer `out`.
+pub fn elf_push_u32(mut out: Vec<u8>, v: u32) ! Alloc {
+  out.push(v & 255 as u8)
+  out.push((v >> 8) & 255 as u8)
+  out.push((v >> 16) & 255 as u8)
+  out.push((v >> 24) & 255 as u8)
+}
+
+/// Append a little-endian `u64` to byte buffer `out`.
+pub fn elf_push_u64(mut out: Vec<u8>, v: u64) ! Alloc {
+  elf_push_u32(&out, v & 4294967295 as u32)
+  elf_push_u32(&out, (v >> 32) & 4294967295 as u32)
+}
+
+/// Append `n` zero bytes to `out`.
+pub fn elf_push_zeros(mut out: Vec<u8>, n: usize) ! Alloc {
+  for _ in 0..n { out.push(0) }
+}
+
+fn elf_u32_byte(v: u32, sh: u32) -> u8
+  requires sh < 32
+{ (v >> sh) & 255 as u8 }
+
+/// Overwrite the little-endian `u32` at byte offset `off` in `buf`, preserving `buf.len`.
+pub fn elf_put_u32(mut buf: Vec<u8>, off: usize, v: u32)
+  ensures len_kept: buf.len == old(buf).len
+{
+  if buf.len >= 4 {
+    if off <= buf.len - 4 {
+      buf[off] = elf_u32_byte(v, 0)
+      buf[off + 1] = elf_u32_byte(v, 8)
+      buf[off + 2] = elf_u32_byte(v, 16)
+      buf[off + 3] = elf_u32_byte(v, 24)
+    }
+  }
+}
+
+/// Resolve section tag `sec` to its assigned virtual address.
+pub fn elf_sec_vaddr(sec: ElfSec, text_va: u64, ro_va: u64, data_va: u64, bss_va: u64) -> u64 {
+  match sec {
+    EsText => text_va
+    EsRodata => ro_va
+    EsData => data_va
+    EsBss => bss_va
+  }
+}
+
+/// Owned little-endian binary writer used for ELF64 / object-file serialization.
+struct BinBuf {
+  bytes: Vec<u8>
+}
+
+impl BinBuf {
+  fn new(cap: usize) -> BinBuf ! Alloc = { bytes: Vec.with_capacity(cap) }
+
+  fn len(self) -> usize = self.bytes.len
+
+  fn u8(mut self, v: u8) ! Alloc = self.bytes.push(v)
+
+  fn u16(mut self, v: u16) ! Alloc = elf_push_u16(&self.bytes, v)
+
+  fn u32(mut self, v: u32) ! Alloc = elf_push_u32(&self.bytes, v)
+
+  fn u64(mut self, v: u64) ! Alloc = elf_push_u64(&self.bytes, v)
+
+  fn zeros(mut self, n: usize) ! Alloc = elf_push_zeros(&self.bytes, n)
+
+  fn slice(mut self, bs: Slice<u8>) ! Alloc = self.bytes.extend_from_slice(bs)
+
+  fn cstr(mut self, s: str) ! Alloc {
+    self.bytes.extend_from_slice(s.as_bytes)
+    self.bytes.push(0)
+  }
+}
+
+/// Build the standard `.shstrtab` section-name string table for static ELF64 images.
+pub fn elf_shstrtab() -> Vec<u8> ! Alloc
+  ensures len_ub: result.len <= 64
+{
+  var t = BinBuf.new(40)
+  t.u8(0)
+  t.cstr(".text")
+  t.cstr(".rodata")
+  t.cstr(".data")
+  t.cstr(".bss")
+  t.cstr(".shstrtab")
+  if t.bytes.len <= 64 { t.bytes } else { Vec.new() }
+}
+
+/// Serialize one 56-byte `Elf64_Phdr` program header entry into `out`.
+pub fn elf_write_phdr(
+  mut out: Vec<u8>,
+  p_type: u32,
+  p_flags: u32,
+  p_offset: u64,
+  p_vaddr: u64,
+  p_filesz: u64,
+  p_memsz: u64,
+  p_align: u64,
+) ! Alloc
+  requires wx_safe: p_type != 1 or (p_flags & 2) == 0 or (p_flags & 1) == 0
+  requires page_congruent: p_type != 1 or p_align == 65536 and p_offset % 65536 == p_vaddr % 65536
+  requires memsz_ge_filesz: p_type != 1 or p_memsz >= p_filesz
+{
+  elf_push_u32(&out, p_type)
+  elf_push_u32(&out, p_flags)
+  elf_push_u64(&out, p_offset)
+  elf_push_u64(&out, p_vaddr)
+  elf_push_u64(&out, p_vaddr)
+  elf_push_u64(&out, p_filesz)
+  elf_push_u64(&out, p_memsz)
+  elf_push_u64(&out, p_align)
+}
+
+/// Serialize one 64-byte `Elf64_Shdr` section header entry into `out`.
+pub fn elf_write_shdr(
+  mut out: Vec<u8>,
+  sh_name: u32,
+  sh_type: u32,
+  sh_flags: u64,
+  sh_addr: u64,
+  sh_offset: u64,
+  sh_size: u64,
+  sh_align: u64,
+) ! Alloc
+  requires wx_safe: (sh_flags & 1) == 0 or (sh_flags & 4) == 0
+{
+  elf_push_u32(&out, sh_name)
+  elf_push_u32(&out, sh_type)
+  elf_push_u64(&out, sh_flags)
+  elf_push_u64(&out, sh_addr)
+  elf_push_u64(&out, sh_offset)
+  elf_push_u64(&out, sh_size)
+  elf_push_u32(&out, 0)
+  elf_push_u32(&out, 0)
+  elf_push_u64(&out, sh_align)
+  elf_push_u64(&out, 0)
+}
+
+fn elf_plan_rw_memsz(data_va: u64, data_size: u64, bss_size: u64) -> (u64, u64)
+  requires data_va <= 10737418240
+  requires data_size < 2147483648
+  requires bss_size < 2147483648
+  ensures bss_ge: result.0 >= data_va + data_size
+  ensures memsz_ge: result.1 >= data_size
+{
+  let bss_va: u64 = elf_align_up16(data_va + data_size)
+  let rw_memsz_raw: u64 = bss_va - data_va + bss_size
+  let rw_memsz: u64 = if rw_memsz_raw > 0 { rw_memsz_raw } else { 16 }
+  (bss_va, rw_memsz)
+}
+
+fn elf_plan_layout_inner(
+  text_words_len: usize,
+  ro_len: usize,
+  data_len: usize,
+  bss_size: u64,
+) -> Elf64Layout
+  requires text_words_len <= 536870911
+  requires ro_len < 2147483648
+  requires data_len < 2147483648
+  requires bss_size < 2147483648
+  ensures offsets_ok: result.text_off == 176 and
+    result.text_va == 4194480 and
+      result.text_off + result.text_size <= result.ro_off and
+        result.ro_off + result.ro_size == result.rx_end and result.rx_end <= result.data_off
+  ensures bounds_ok: result.data_off + result.data_size <= 8589934592 and
+    result.data_va == 4194304 + result.data_off + 65536
+  ensures page_cong_ok: result.data_off % 65536 == result.data_va % 65536
+  ensures vaddr_sep_ok: 4194304 + result.rx_end + 65536 <= result.data_va
+  ensures memsz_ok: result.rw_memsz >= result.data_size
+{
+  let text_size: u64 = (text_words_len as u64) * 4
+  let text_off: u64 = 176
+  let text_va: u64 = 4194480
+  let ro_off: u64 = elf_align_up16(text_off + text_size)
+  let ro_pad: usize = ro_off - (text_off + text_size) as usize
+  let ro_va: u64 = 4194304 + ro_off
+  let ro_size: u64 = ro_len as u64
+  let rx_end: u64 = ro_off + ro_size
+  let data_off: u64 = elf_align_up16(rx_end)
+  let data_pad: usize = data_off - rx_end as usize
+  let data_va: u64 = 4194304 + data_off + 65536
+  let data_size: u64 = data_len as u64
+  let (bss_va, rw_memsz) = elf_plan_rw_memsz(data_va, data_size, bss_size)
+  {
+    text_off,
+    text_va,
+    text_size,
+    ro_off,
+    ro_pad,
+    ro_va,
+    ro_size,
+    rx_end,
+    data_off,
+    data_pad,
+    data_va,
+    data_size,
+    bss_va,
+    bss_size,
+    rw_memsz,
+  }
+}
+
+/// Verified static ELF64 layout planner: guards all section sizes `< 2 GiB`,
+/// guarantees zero offset/virtual-address wraparound, strict file-offset
+/// monotonicity, 64 KiB page congruence, and full 64 KiB W^X page separation
+/// between the `RX` (`.text`/`.rodata`) and `RW` (`.data`/`.bss`) segments.
+pub fn elf_plan_layout(
+  text_words_len: usize,
+  ro_len: usize,
+  data_len: usize,
+  bss_size: u64,
+) -> Result<Elf64Layout, Vec<u8>> ! Alloc
+  ensures offsets_ok: match result {
+    Ok(l) => {
+      l.text_off == 176 and
+        l.text_va == 4194480 and
+          l.text_off + l.text_size <= l.ro_off and
+            l.ro_off + l.ro_size == l.rx_end and l.rx_end <= l.data_off
+    }
+    Err(_) => true
+  }
+  ensures bounds_ok: match result {
+    Ok(l) => {
+      l.data_off + l.data_size <= 8589934592 and l.data_va == 4194304 + l.data_off + 65536
+    }
+    Err(_) => true
+  }
+  ensures page_cong_ok: match result {
+    Ok(l) => {
+      l.data_off % 65536 == l.data_va % 65536 and 4194304 + l.rx_end + 65536 <= l.data_va
+    }
+    Err(_) => true
+  }
+  ensures memsz_ok: match result {
+    Ok(l) => l.rw_memsz >= l.data_size and text_words_len <= 536870911
+    Err(_) => true
+  }
+{
+  if text_words_len > 536870911 or
+    ro_len as u64 >= 2147483648 or data_len as u64 >= 2147483648 or bss_size >= 2147483648 {
+    return Err(Vec.from_slice("elf64: section size exceeds 2 GiB limit".as_bytes))
+  }
+  Ok(elf_plan_layout_inner(text_words_len, ro_len, data_len, bss_size))
+}
+
+/// Theorem T6d (Static ELF64): Strict W^X separation, 64 KiB page congruence,
+/// and non-overlapping RX/RW file and virtual ranges for all inputs `< 2 GiB`.
+theorem elf64_wx_page_separation(rx_end: u64, data_off: u64)
+  requires rx_end <= 4294967296
+  requires data_off >= rx_end and data_off <= rx_end + 16
+  ensures wx_rx: elf_wx_safe(5)
+  ensures wx_rw: elf_wx_safe(6)
+  ensures file_disjoint: rx_end <= data_off
+  ensures vaddr_disjoint: 4194304 + rx_end + 65536 <= 4194304 + data_off + 65536
+  ensures page_cong_rx: elf_page_congruent(0, 4194304)
+  ensures page_cong_rw: data_off % 65536 == (4194304 + data_off + 65536) % 65536
+{
+  reveal elf_wx_safe
+  reveal elf_page_congruent
+  ()
+}
+
+fn elf_patch_one_reloc(
+  mut text: Vec<u32>,
+  mut rodata: Vec<u8>,
+  r: ElfReloc,
+  lay: Elf64Layout,
+) -> Result<(), Vec<u8>> ! Alloc
+  ensures text_len_kept: text.len == old(text).len
+  ensures ro_len_kept: rodata.len == old(rodata).len
+{
+  let tgt_va: u64 =
+    elf_sec_vaddr(r.target_sec, lay.text_va, lay.ro_va, lay.data_va, lay.bss_va) +% r.target_off
+  match r.kind {
+    ErBranch26 => {
+      if not (0 <= r.site and r.site < text.len) {
+        return Err(Vec.from_slice("elf64: branch26 relocation out of range".as_bytes))
+      }
+      let pc_va: u64 = lay.text_va +% (r.site as u64) *% 4
+      let diff_bytes: i64 = tgt_va -% pc_va as% i64
+      let diff_words: i64 = diff_bytes >> 2
+      if diff_words < -33554432 or diff_words > 33554431 {
+        return Err(Vec.from_slice("elf64: branch26 target out of +/-128 MiB range".as_bytes))
+      }
+      let imm26: u32 = (diff_words as% u32) & 0x03ffffff
+      let old_w: u32 = text[r.site]
+      text[r.site] = (old_w & 0xfc000000) | imm26
+      Ok()
+    }
+    ErAdrpAdd => {
+      if not (r.site < text.len and text.len - r.site > 1) {
+        return Err(Vec.from_slice("elf64: adrp_add relocation out of range".as_bytes))
+      }
+      let pc_va: u64 = lay.text_va +% (r.site as u64) *% 4
+      let pc_page: u64 = pc_va & (0 -% 4096)
+      let tgt_page: u64 = tgt_va & (0 -% 4096)
+      let delta_pages: i64 = (tgt_page -% pc_page as% i64) >> 12
+      if delta_pages < -1048576 or delta_pages > 1048575 {
+        return Err(Vec.from_slice("elf64: adrp target out of +/-4 GiB range".as_bytes))
+      }
+      let dp_u: u32 = delta_pages as% u32
+      let immlo: u32 = dp_u & 3
+      let immhi: u32 = (dp_u >> 2) & 0x7ffff
+      let old_adrp: u32 = text[r.site]
+      text[r.site] = (old_adrp & 0x9f00001f) | (immlo << 29) | (immhi << 5)
+      let lo12: u32 = tgt_va & 0xfff as% u32
+      let old_add: u32 = text[r.site + 1]
+      text[r.site + 1] = (old_add & 0xffc003ff) | (lo12 << 10)
+      Ok()
+    }
+    ErRodataRel32 => {
+      if not (r.site <= rodata.len and rodata.len - r.site >= 4) {
+        return Err(Vec.from_slice("elf64: rodata_rel32 relocation out of range".as_bytes))
+      }
+      let base_va: u64 = lay.text_va +% r.base_off
+      let diff: i64 = tgt_va -% base_va as% i64
+      elf_put_u32(&rodata, r.site, diff as% u32)
+      Ok()
+    }
+  }
+}
+
+/// Append little-endian `u32` words in bulk via zero-copy byte view on native LE hosts.
+pub fn elf_push_u32_slice(mut out: Vec<u8>, ws: Slice<u32>) ! Alloc {
+  if clock_ns() != 0 and not ws.is_empty {
+    let wbytes = (ws.len as u64) *% 4
+    let wptr = slice_ptr(ws)
+    let tmp_ro: Vec<u8> = vec_from_raw(wptr, wbytes, wbytes)
+    out.extend_from_slice(tmp_ro)
+    let _ = vec_into_raw(tmp_ro)
+  } else {
+    for elem in ws { elf_push_u32(&out, elem) }
+  }
+}
+
+/// Patch relocations and serialize a complete static Linux AArch64 ELF64 executable.
+pub fn build_elf64(own inp: ElfInput) -> Result<Vec<u8>, Vec<u8>> ! Alloc {
+  var inp0 = inp
+  if inp0.entry_word > inp0.text_words.len {
+    return Err(b"elf64: entry_word out of range".to_vec())
+  }
+  let lay = elf_plan_layout(inp0.text_words.len, inp0.rodata.len, inp0.data.len, inp0.bss_size)?
+  let entry_va: u64 = lay.text_va + (inp0.entry_word as u64) * 4
+  for i in 0..inp0.relocs.len {
+    let r = inp0.relocs[i]
+    elf_patch_one_reloc(&inp0.text_words, &inp0.rodata, r, lay)?
+  }
+  let shstr = elf_shstrtab()
+  let shstr_off: u64 = lay.data_off + lay.data_size
+  let shdr_off: u64 = elf_align_up8(shstr_off + (shstr.len as u64))
+  let shdr_pad: usize = shdr_off - (shstr_off + (shstr.len as u64)) as usize
+  let total_size: usize = shdr_off + 6 * 64 as usize
+  var out: Vec<u8> = Vec.with_capacity(total_size)
+  out.push(0x7f)
+  out.push(b'E')
+  out.push(b'L')
+  out.push(b'F')
+  out.push(2)
+  out.push(1)
+  out.push(1)
+  out.push(0)
+  elf_push_zeros(&out, 8)
+  elf_push_u16(&out, 2)
+  elf_push_u16(&out, 183)
+  elf_push_u32(&out, 1)
+  elf_push_u64(&out, entry_va)
+  elf_push_u64(&out, 64)
+  elf_push_u64(&out, shdr_off)
+  elf_push_u32(&out, 0)
+  elf_push_u16(&out, 64)
+  elf_push_u16(&out, 56)
+  elf_push_u16(&out, 2)
+  elf_push_u16(&out, 64)
+  elf_push_u16(&out, 6)
+  elf_push_u16(&out, 5)
+  elf_write_phdr(&out, 1, 5, 0, 4194304, lay.rx_end, lay.rx_end, 65536)
+  elf_write_phdr(&out, 1, 6, lay.data_off, lay.data_va, lay.data_size, lay.rw_memsz, 65536)
+  elf_push_u32_slice(&out, inp0.text_words)
+  elf_push_zeros(&out, lay.ro_pad)
+  out.extend_from_slice(inp0.rodata)
+  elf_push_zeros(&out, lay.data_pad)
+  out.extend_from_slice(inp0.data)
+  out.extend_from_slice(shstr)
+  elf_push_zeros(&out, shdr_pad)
+  elf_write_shdr(&out, 0, 0, 0, 0, 0, 0, 0)
+  elf_write_shdr(&out, 1, 1, 6, lay.text_va, lay.text_off, lay.text_size, 4)
+  elf_write_shdr(&out, 7, 1, 2, lay.ro_va, lay.ro_off, lay.ro_size, 16)
+  elf_write_shdr(&out, 15, 1, 3, lay.data_va, lay.data_off, lay.data_size, 16)
+  elf_write_shdr(&out, 21, 8, 3, lay.bss_va, lay.data_off + lay.data_size, lay.bss_size, 16)
+  elf_write_shdr(&out, 26, 3, 0, 0, shstr_off, shstr.len as u64, 1)
+  Ok(out)
+}
+
+test "BinBuf little-endian encoding, cstr, and ELF64 alignment" {
+  var b = BinBuf.new(32)
+  b.u8(0x7f)
+  b.u16(0x0201)
+  b.u32(0x04030201)
+  b.cstr("elf")
+  assert_eq(b.len(), 11usize)
+  assert_eq(b.bytes[0], 0x7fu8)
+  assert_eq(b.bytes[1], 0x01u8)
+  assert_eq(b.bytes[2], 0x02u8)
+  assert_eq(b.bytes[3], 0x01u8)
+  assert_eq(b.bytes[6], 0x04u8)
+  assert_eq(b.bytes[10], 0u8)
+  assert_eq(elf_align_up(0, 16), 0u64)
+  assert_eq(elf_align_up(1, 16), 16u64)
+  assert_eq(elf_align_up(16, 16), 16u64)
+  assert_eq(elf_align_up4(5), 8u64)
+  assert_eq(elf_shstrtab().len <= 64usize, true)
+}

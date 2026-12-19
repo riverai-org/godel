@@ -1,0 +1,3949 @@
+//! Mid-end general recursion, CFG store-sinking, and escape-free local `Vec`
+//! stack-buffer / loop-reuse optimizations.
+//!
+//! Runs four passes over `Lin` IR functions:
+//! 1. Associative dual-recursion right-spine tail-loop elimination: turns
+//!    right-recursive associative accumulators (`f(x) = g(x) op f(next(x))`)
+//!    into a `TLoop` carrying an accumulator.
+//! 2. Common-target diamond store sinking: factors identical-target
+//!    `sl[i] = v0` / `sl[i] = v1` stores out of 2-arm boolean diamonds into a
+//!    shared `SJoin` store, halving bounds checks and exposing `csel`.
+//! 3. Escape-free local `Vec` stack-buffer promotion:
+//!    - Constant-bounded non-growing `Vec.filled(N, v)` (`N * elem_bytes <= 4096`)
+//!      promotes to a fixed per-function `[T; N]` stack buffer.
+//!    - Non-escaping push/pop stack `Vec`s (`Vec.with_capacity(C)` / `Vec.new()`)
+//!      receive a fixed per-function inline stack buffer (`<= 2048 B`) with a
+//!      cold heap-spill fallback on overflow, eliminating `rt.alloc`/`rt.free`.
+//! 4. Loop-local non-escaping `Vec` hoisting: hoists `Vec.new()` /
+//!    `Vec.with_capacity` out of `TLoop` bodies and clears via `OpVecTruncate(0)`
+//!    across iterations, dropping once on every loop exit.
+module godelc.lin.mem.escape_limb_tail
+import std.bitset.{BitSet}
+import std.idx.{Id, IndexVec}
+import std.seq
+import std.slice.*
+import std.vec.*
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.linir.{
+  ALit,
+  AVar,
+  ArgMut,
+  ArgOwn,
+  ArgRead,
+  LitBool,
+  LitFloat,
+  LitInt,
+  LitUnit,
+  MMut,
+  MOwn,
+  MRead,
+  OAtom,
+  OMut,
+  OpAdd,
+  OpAddWrap,
+  OpAnd,
+  OpBitcast,
+  OpConv,
+  OpEq,
+  OpGe,
+  OpGt,
+  OpLe,
+  OpLen,
+  OpLt,
+  OpMulWrap,
+  OpNe,
+  OpNegWrap,
+  OpNot,
+  OpOr,
+  OpShl,
+  OpShr,
+  OpSubWrap,
+  OpTrunc,
+  OpVecExtend,
+  OpVecNew,
+  OpVecPop,
+  OpVecPush,
+  OpVecTruncate,
+  OpVecWithCapacity,
+  OpXor,
+  PDeref,
+  PField,
+  PIndex,
+  PRange,
+  PatBool,
+  PatCtor,
+  RArray,
+  RCall,
+  RCtor,
+  RExt,
+  RLit,
+  RMove,
+  RPrim,
+  RRead,
+  RRepeat,
+  RStatic,
+  RStruct,
+  RTuple,
+  SDrop,
+  SFor,
+  SJoin,
+  SLet,
+  SStore,
+  SVar,
+  TCase,
+  TContinue,
+  TF32,
+  TI16,
+  TI32,
+  TI64,
+  TI8,
+  TIsize,
+  TJump,
+  TLoop,
+  TRet,
+  TTrap,
+  TU16,
+  TU32,
+  TU64,
+  TU8,
+  TUsize,
+  TYield,
+  TkStruct,
+  TyArray,
+  TyBool,
+  TyFloat,
+  TyInt,
+  TyNamed,
+  TySlice,
+  TyTuple,
+  TyUnit,
+  TyVec,
+}
+import godelc.lin.ir.util as U
+import godelc.lin.mem.sroa_cf as CF
+
+const EL_DSF_MAX_VARS: usize = 1536
+
+struct AssocCfg {
+  self_fid: L.FnId
+  ret_it: L.IntTy
+  allow_chk: bool
+  allow_deref: bool
+} deriving(Copy, Eq)
+
+struct AssocLoopTarget {
+  op: L.PrimOp
+  loop_lbl: L.LabelId
+  acc_v: L.VarId
+  n_changed: usize
+} deriving(Copy, Eq)
+
+struct CombineRef {
+  stmt_idx: usize
+  opnd_idx: u8
+} deriving(Copy, Eq)
+
+struct AssocTailMatch {
+  call_idx: usize
+  has_op: bool = false
+  op: L.PrimOp = .OpAddWrap
+  combines: Vec<CombineRef>
+  hoist_idxs: Vec<usize>
+}
+
+struct AssocScan {
+  n_sites: usize = 0
+  has_op: bool = false
+  op: L.PrimOp = .OpAddWrap
+  conflict: bool = false
+  changed: BitSet
+}
+
+impl AssocScan {
+  fn new(np: usize) -> AssocScan ! Alloc
+    requires np <= usize.max - 63
+  { AssocScan { changed: BitSet.new(np), .. } }
+
+  fn record_match(mut self, f: L.Function, call_args: Vec<L.Arg>, m: AssocTailMatch) {
+    if m.has_op {
+      if self.has_op and self.op != m.op {
+        self.conflict = true
+        return ()
+      }
+      self.has_op = true
+      self.op = m.op
+    }
+    self.n_sites = self.n_sites +% 1
+    for j in 0..f.params.len {
+      if j < call_args.len and j < self.changed.limit {
+        match call_args[j] {
+          ArgRead(a) | ArgOwn(a) if a != .AVar(f.params[j].v) => {
+            let _ = self.changed.insert(j)
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+}
+
+struct ElArmStoreInfo {
+  store_idx: usize
+  sl_root: L.VarId
+  idx_atom: L.Atom
+  idx_var_root: L.VarId?
+  val_atom: L.Atom
+  pos: L.Pos?
+  mut_locals: Vec<L.VarId>
+}
+
+fn el_is_copy_ty(ty: L.Ty) -> bool {
+  match ty {
+    TyInt(_) | TyFloat(_) | TyBool | TyUnit => true
+    _ => false
+  }
+}
+
+fn el_is_word_scalar_ty(ty: L.Ty) -> bool {
+  match ty {
+    TyInt(TU32) | TyInt(TI32) | TyInt(TU64) | TyInt(TI64) | TyInt(TUsize) | TyInt(TIsize) |
+    TyFloat(_) => true
+    _ => false
+  }
+}
+
+fn el_pat_is_bool(pat: L.Pat, want: bool) -> bool {
+  match pat {
+    PatBool(b) => b == want
+    _ => false
+  }
+}
+
+fn el_mk_usize_lit(n: u64) -> L.Atom = .ALit(.LitInt(.TUsize, L.Z.of(n)))
+
+fn el_bs_set_var(mut bs: BitSet, v: L.VarId)
+  ensures lim_eq: bs.limit == old(bs).limit
+{
+  let vi = U.lin_var_idx(v)
+  if vi < bs.limit {
+    let _ = bs.insert(vi)
+  }
+}
+
+fn el_int_all_ones(it: L.IntTy) -> L.Z {
+  match it {
+    TU8 => L.Z.of(255u64)
+    TU16 => L.Z.of(65535u64)
+    TU32 => L.Z.of(4294967295u64)
+    TU64 | TUsize => L.Z.of(0u64 -% 1u64)
+    TI8 | TI16 | TI32 | TI64 | TIsize => L.Z.neg_of(1u64)
+  }
+}
+
+fn el_assoc_op_ok(op: L.PrimOp, ret_it: L.IntTy, allow_chk: bool) -> bool {
+  match op {
+    OpAddWrap | OpMulWrap | OpXor | OpOr | OpAnd => true
+    OpAdd => not ret_it.signed() or allow_chk
+    _ => false
+  }
+}
+
+fn el_assoc_identity(op: L.PrimOp, ret_it: L.IntTy) -> L.Lit {
+  match op {
+    OpMulWrap => .LitInt(ret_it, L.Z.of(1u64))
+    OpAnd => .LitInt(ret_it, el_int_all_ones(ret_it))
+    _ => .LitInt(ret_it, L.Z.zero())
+  }
+}
+
+fn el_atom_is_identity(a: L.Atom, op: L.PrimOp, ret_it: L.IntTy) -> bool {
+  let ALit(LitInt(it, z)) = a else {
+    return false
+  }
+  if it != ret_it {
+    return false
+  }
+  match op {
+    OpMulWrap => not z.neg and z.mag == 1u64
+    OpAnd => z == el_int_all_ones(ret_it)
+    _ => not z.neg and z.mag == 0u64
+  }
+}
+
+// Fast 0-alloc pre-check for direct self-calls outside `SFor`/`TLoop` bodies.
+fn el_has_self_call(b: L.Block, self_fid: L.FnId) -> bool
+  decreases b.size
+{
+  for i in 0..b.stmts.len {
+    match b.stmts[i] {
+      SLet(Some(_), RCall(fid, _), _) if fid == self_fid => {
+        return true
+      }
+      SJoin(_, _, jb) => {
+        if el_has_self_call(jb, self_fid) {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  match b.term {
+    TCase(_, arms, def_opt) => {
+      for k in 0..arms.len {
+        if el_has_self_call(arms[k].body, self_fid) {
+          return true
+        }
+      }
+      if let Some(db) = def_opt {
+        let r = el_has_self_call(db, self_fid)
+        r
+      } else {
+        false
+      }
+    }
+    _ => false
+  }
+}
+
+fn el_is_ret_join_body(ps: Vec<L.JoinParam>, jb: L.Block, is_ret: BitSet) -> bool {
+  if ps.len != 1 or jb.stmts.len != 0 {
+    return false
+  }
+  let pv = ps[0].v
+  match jb.term {
+    TRet(AVar(rv)) => rv == pv
+    TJump(l2, args) => {
+      let li2 = U.lin_lbl_idx(l2)
+      args.len == 1 and args[0] == .AVar(pv) and li2 < is_ret.limit and is_ret.test(li2)
+    }
+    _ => false
+  }
+}
+
+// Collect pure 1-parameter return joins (`join L(r) { ret r }` or chains to one).
+fn el_scan_ret_joins(b: L.Block, mut is_ret: BitSet) -> bool
+  ensures lim_eq: is_ret.limit == old(is_ret).limit
+  decreases b.size
+{
+  let nl = is_ret.limit
+  var changed = false
+  for i in 0..b.stmts.len
+      invariant is_ret.limit == nl {
+    match b.stmts[i] {
+      SJoin(lbl, ps, jb) => {
+        if el_scan_ret_joins(jb, &is_ret) {
+          changed = true
+        }
+        let li = U.lin_lbl_idx(lbl)
+        if li < nl and not is_ret.test(li) and el_is_ret_join_body(ps, jb, is_ret) {
+          let _ = is_ret.insert(li)
+          changed = true
+        }
+      }
+      SFor(_, _, _, _, _, fb) => {
+        if el_scan_ret_joins(fb, &is_ret) {
+          changed = true
+        }
+      }
+      _ => ()
+    }
+  }
+  match b.term {
+    TCase(_, arms, def_opt) => {
+      for i in 0..arms.len
+          invariant is_ret.limit == nl {
+        if el_scan_ret_joins(arms[i].body, &is_ret) {
+          changed = true
+        }
+      }
+      if let Some(db) = def_opt {
+        if el_scan_ret_joins(db, &is_ret) {
+          changed = true
+        }
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      if el_scan_ret_joins(lb, &is_ret) {
+        changed = true
+      }
+    }
+    _ => ()
+  }
+  changed
+}
+
+fn el_collect_ret_joins(f: L.Function) -> BitSet ! Alloc {
+  let nl = if f.labels.len <= usize.max - 63 { f.labels.len } else { 0 }
+  var is_ret = BitSet.new(nl)
+  for _ in 0..4 {
+    if not el_scan_ret_joins(f.body, &is_ret) {
+      return is_ret
+    }
+  }
+  is_ret
+}
+
+fn el_term_ret_var(t: L.Term, ret_joins: BitSet) -> L.VarId? {
+  match t {
+    TRet(AVar(v)) => Some(v)
+    TJump(lbl, args) if args.len == 1 and ret_joins.test(U.lin_lbl_idx(lbl)) => {
+      if let AVar(v) = args[0] { Some(v) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn el_proj_is_pure_field(ps: Vec<L.Proj>, allow_deref: bool) -> bool {
+  ps.all(p => {
+    match p {
+      PField(_) => true
+      PDeref => allow_deref
+      _ => false
+    }
+  })
+}
+
+fn el_atom_uses_any(a: L.Atom, xs: Vec<L.VarId>) -> bool {
+  if let AVar(v) = a { U.lin_has_var(xs, v) } else { false }
+}
+
+fn el_check_self_args(f: L.Function, args: Vec<L.Arg>) -> bool {
+  if args.len != f.params.len {
+    return false
+  }
+  for j in 0..f.params.len {
+    let pm = f.params[j].mode
+    let pv = f.params[j].v
+    match (pm, args[j]) {
+      (MMut, ArgMut(pl)) => {
+        if pl.root != pv or pl.projs.len != 0 {
+          return false
+        }
+      }
+      (MRead, ArgRead(_)) => ()
+      (MOwn, ArgOwn(_)) => {
+        let vi = U.lin_var_idx(pv)
+        if vi < f.vars.elems.len and not el_is_copy_ty(f.vars.elems[vi].ty) {
+          return false
+        }
+      }
+      _ => {
+        return false
+      }
+    }
+  }
+  true
+}
+
+fn el_var_is_mut(v: L.VarId, mut_vars: BitSet) -> bool {
+  let vi = U.lin_var_idx(v)
+  vi >= mut_vars.limit or mut_vars.test(vi)
+}
+
+fn el_atom_is_mut(a: L.Atom, mut_vars: BitSet) -> bool {
+  if let AVar(v) = a { el_var_is_mut(v, mut_vars) } else { false }
+}
+
+fn el_mark_mut_rhs(r: L.Rhs, mut mut_vars: BitSet, mut has_heap_mut: bool)
+  ensures lim_eq: mut_vars.limit == old(mut_vars).limit
+{
+  let nv = mut_vars.limit
+  match r {
+    RMove(pl) => el_bs_set_var(&mut_vars, pl.root)
+    RPrim(_, xs) => {
+      for i in 0..xs.len
+          invariant mut_vars.limit == nv {
+        if let OMut(pl) = xs[i] {
+          el_bs_set_var(&mut_vars, pl.root)
+          has_heap_mut = true
+        }
+      }
+    }
+    RCall(_, args) => {
+      for i in 0..args.len
+          invariant mut_vars.limit == nv {
+        if let ArgMut(pl) = args[i] {
+          el_bs_set_var(&mut_vars, pl.root)
+          has_heap_mut = true
+        }
+      }
+    }
+    RExt(_, args) => {
+      has_heap_mut = true
+      for i in 0..args.len
+          invariant mut_vars.limit == nv {
+        if let ArgMut(pl) = args[i] { el_bs_set_var(&mut_vars, pl.root) }
+      }
+    }
+    _ => ()
+  }
+}
+
+// Soundly mark every variable mutated or bound by `SVar`/`SStore`/`SDrop`/`OMut`/`ArgMut`/`SFor`
+// and track whether any heap/external mutation exists.
+fn el_mark_mut_vars_block(b: L.Block, mut mut_vars: BitSet, mut has_heap_mut: bool)
+  ensures lim_eq: mut_vars.limit == old(mut_vars).limit
+  decreases b.size
+{
+  let nv = mut_vars.limit
+  for i in 0..b.stmts.len
+      invariant mut_vars.limit == nv {
+    match b.stmts[i] {
+      SVar(v, r, _) => {
+        el_bs_set_var(&mut_vars, v)
+        el_mark_mut_rhs(r, &mut_vars, &has_heap_mut)
+      }
+      SLet(_, r, _) => el_mark_mut_rhs(r, &mut_vars, &has_heap_mut)
+      SStore(pl, _, _) => {
+        el_bs_set_var(&mut_vars, pl.root)
+        if pl.projs.len > 0 {
+          has_heap_mut = true
+        }
+      }
+      SDrop(pl) => el_bs_set_var(&mut_vars, pl.root)
+      SJoin(_, _, jb) => {
+        let _ = el_mark_mut_vars_block(jb, &mut_vars, &has_heap_mut)
+      }
+      SFor(iv, _, _, _, args, fb) => {
+        el_bs_set_var(&mut_vars, iv)
+        for k in 0..args.len
+            invariant mut_vars.limit == nv {
+          el_bs_set_var(&mut_vars, args[k].param.v)
+          el_bs_set_var(&mut_vars, args[k].out)
+        }
+        let _ = el_mark_mut_vars_block(fb, &mut_vars, &has_heap_mut)
+      }
+    }
+  }
+  match b.term {
+    TCase(_, arms, def_opt) => {
+      for i in 0..arms.len
+          invariant mut_vars.limit == nv {
+        let _ = el_mark_mut_vars_block(arms[i].body, &mut_vars, &has_heap_mut)
+      }
+      if let Some(db) = def_opt {
+        let _ = el_mark_mut_vars_block(db, &mut_vars, &has_heap_mut)
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let _ = el_mark_mut_vars_block(lb, &mut_vars, &has_heap_mut)
+    }
+    _ => ()
+  }
+}
+
+fn el_collect_mut_vars(f: L.Function) -> (BitSet, bool) ! Alloc {
+  let nv = if f.vars.elems.len <= usize.max - 63 { f.vars.elems.len } else { 0 }
+  var mv = BitSet.new(nv)
+  var has_heap_mut = false
+  for p in f.params {
+    if p.mode == .MMut {
+      el_bs_set_var(&mv, p.v)
+      has_heap_mut = true
+    }
+  }
+  el_mark_mut_vars_block(f.body, &mv, &has_heap_mut)
+  (mv, has_heap_mut)
+}
+
+fn el_find_last_self_call(stmts: Vec<L.Stmt>, self_fid: L.FnId) -> usize? {
+  var found: usize? = None
+  for i in 0..stmts.len {
+    if let SLet(Some(_), RCall(fid, _), _) = stmts[i] {
+      if fid == self_fid {
+        found = Some(i)
+      }
+    }
+  }
+  found
+}
+
+fn el_match_combine_side(
+  xs: Vec<L.Operand>,
+  cur: L.VarId,
+  post_defs: Vec<L.VarId>,
+  mut_vars: BitSet,
+) -> u8? {
+  if xs.len != 2 {
+    return None
+  }
+  let (OAtom(a0), OAtom(a1)) = (xs[0], xs[1]) else {
+    return None
+  }
+  if a0 == .AVar(cur) and
+    a1 != .AVar(cur) and not el_atom_uses_any(a1, post_defs) and not el_atom_is_mut(a1, mut_vars) {
+    Some(1u8)
+  } else if a1 == .AVar(cur) and
+    a0 != .AVar(cur) and not el_atom_uses_any(a0, post_defs) and not el_atom_is_mut(a0, mut_vars) {
+    Some(0u8)
+  } else {
+    None
+  }
+}
+
+// Match the tail of a leaf block as a direct self-call followed by a linear
+// chain of associative `op` combines and pure hoistable bindings.
+fn el_match_assoc_tail_block(
+  f: L.Function,
+  cfg: AssocCfg,
+  ret_joins: BitSet,
+  mut_vars: BitSet,
+  b: L.Block,
+) -> AssocTailMatch? ! Alloc {
+  let Some(res_v) = el_term_ret_var(b.term, ret_joins) else {
+    return None
+  }
+  let Some(call_idx) = el_find_last_self_call(b.stmts, cfg.self_fid) else {
+    return None
+  }
+  if call_idx >= b.stmts.len {
+    return None
+  }
+  let SLet(Some(call_v), RCall(_, xs), _) = b.stmts[call_idx] else {
+    return None
+  }
+  if not el_check_self_args(f, xs) {
+    return None
+  }
+  var cur = call_v
+  var has_op = false
+  var chosen_op: L.PrimOp = .OpAddWrap
+  var combines: Vec<CombineRef> = Vec.new()
+  var hoist_idxs: Vec<usize> = Vec.new()
+  var post_defs: Vec<L.VarId> = Vec.new()
+  post_defs.push(call_v)
+  var k: usize = call_idx + 1
+  while k < b.stmts.len
+      invariant k <= b.stmts.len
+      decreases b.stmts.len - k {
+    match b.stmts[k] {
+      SLet(Some(dv), RPrim(op, xs), _) => {
+        if not el_assoc_op_ok(op, cfg.ret_it, cfg.allow_chk) or has_op and op != chosen_op {
+          return None
+        }
+        let Some(side) = el_match_combine_side(xs, cur, post_defs, mut_vars) else {
+          return None
+        }
+        has_op = true
+        chosen_op = op
+        combines.push(CombineRef { stmt_idx: k, opnd_idx: side })
+        cur = dv
+        post_defs.push(dv)
+      }
+      SLet(Some(dv), RRead(pl), _) => {
+        if pl.root == cur and pl.projs.len == 0 {
+          cur = dv
+          post_defs.push(dv)
+        } else if not U.lin_has_var(post_defs, pl.root) and
+          not el_var_is_mut(pl.root, mut_vars) and
+            el_proj_is_pure_field(pl.projs, cfg.allow_deref) {
+          hoist_idxs.push(k)
+        } else {
+          return None
+        }
+      }
+      SLet(Some(_), RLit(_), _) => hoist_idxs.push(k)
+      _ => {
+        return None
+      }
+    }
+    k = k + 1
+  }
+  if cur != res_v {
+    return None
+  }
+  Some(AssocTailMatch { call_idx, has_op, op: chosen_op, combines, hoist_idxs })
+}
+
+fn el_scan_assoc_sites(
+  f: L.Function,
+  cfg: AssocCfg,
+  ret_joins: BitSet,
+  mut_vars: BitSet,
+  b: L.Block,
+  mut st: AssocScan,
+) ! Alloc
+  decreases b.size
+{
+  if st.conflict {
+    return ()
+  }
+  for i in 0..b.stmts.len {
+    if let SJoin(_, _, jb) = b.stmts[i] {
+      let _ = el_scan_assoc_sites(f, cfg, ret_joins, mut_vars, jb, &st)
+    }
+  }
+  if let Some(m) = el_match_assoc_tail_block(f, cfg, ret_joins, mut_vars, b) {
+    if m.call_idx < b.stmts.len {
+      if let SLet(_, RCall(_, xs), _) = b.stmts[m.call_idx] { st.record_match(f, xs, m) }
+    }
+  }
+  if let TCase(_, arms, def_opt) = b.term {
+    for k in 0..arms.len {
+      let _ = el_scan_assoc_sites(f, cfg, ret_joins, mut_vars, arms[k].body, &st)
+    }
+    if let Some(db) = def_opt {
+      let _ = el_scan_assoc_sites(f, cfg, ret_joins, mut_vars, db, &st)
+    }
+  }
+}
+
+fn el_subst_for_args(args: Vec<L.ForArg>, rh: Vec<u8>, ra: Vec<L.Atom>) -> Vec<L.ForArg> ! Alloc {
+  var nargs: Vec<L.ForArg> = Vec.with_capacity(args.len)
+  for a in args {
+    nargs.push({
+      param: { v: a.param.v, read: a.param.read },
+      init: U.subst_atom_tab(a.init, rh, ra),
+      out: a.out,
+    })
+  }
+  nargs
+}
+
+fn el_subst_stmt_tab(s: L.Stmt, rh: Vec<u8>, ra: Vec<L.Atom>) -> L.Stmt ! Alloc {
+  match s {
+    SLet(d, r, p) => .SLet(d, U.subst_rhs_tab(r, rh, ra, true), p)
+    SVar(v, r, p) => .SVar(v, U.subst_rhs_tab(r, rh, ra, true), p)
+    SStore(pl, a, p) => .SStore(U.subst_place_tab(pl, rh, ra, true), U.subst_atom_tab(a, rh, ra), p)
+    SDrop(pl) => .SDrop(U.subst_place_tab(pl, rh, ra, true))
+    SJoin(l, ps, jb) => .SJoin(l, ps.clone(), U.subst_block_tab(jb, rh, ra, true, None, None))
+    SFor(iv, lo, hi, step, args, fb) => {
+      .SFor(
+        iv,
+        U.subst_atom_tab(lo, rh, ra),
+        U.subst_atom_tab(hi, rh, ra),
+        U.subst_atom_tab(step, rh, ra),
+        el_subst_for_args(args, rh, ra),
+        U.subst_block_tab(fb, rh, ra, true, None, None),
+      )
+    }
+  }
+}
+
+struct AssocRwCtx {
+  f: L.Function
+  cfg: AssocCfg
+  ret_joins: BitSet
+  mut_vars: BitSet
+  tgt: AssocLoopTarget
+  changed: BitSet
+  rh: Vec<u8>
+  ra: Vec<L.Atom>
+}
+
+@[allow(loop_clone)]
+fn el_rewrite_assoc_tail_site(
+  rcx: AssocRwCtx,
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  b: L.Block,
+  m: AssocTailMatch,
+) -> L.Block ! Alloc
+  decreases (b.size, 0)
+{
+  var out_ss: Vec<L.Stmt> = Vec.with_capacity(m.call_idx +% m.hoist_idxs.len +% m.combines.len +% 1)
+  for i in 0..m.call_idx {
+    if i < b.stmts.len {
+      let ns: L.Stmt = match b.stmts[i] {
+        SJoin(l, ps, jb) => .SJoin(l, ps.clone(), el_rewrite_assoc_block(rcx, &vars, false, jb))
+        SFor(iv, lo, hi, step, args, fb) => {
+          let nfb = el_rewrite_assoc_block(rcx, &vars, true, fb)
+          .SFor(
+            iv,
+            U.subst_atom_tab(lo, rcx.rh, rcx.ra),
+            U.subst_atom_tab(hi, rcx.rh, rcx.ra),
+            U.subst_atom_tab(step, rcx.rh, rcx.ra),
+            el_subst_for_args(args, rcx.rh, rcx.ra),
+            nfb,
+          )
+        }
+        other => el_subst_stmt_tab(other, rcx.rh, rcx.ra)
+      }
+      out_ss.push(ns)
+    }
+  }
+  for hi in m.hoist_idxs {
+    if hi < b.stmts.len {
+      out_ss.push(el_subst_stmt_tab(b.stmts[hi], rcx.rh, rcx.ra))
+    }
+  }
+  var cur_acc = rcx.tgt.acc_v
+  for cr in m.combines {
+    if cr.stmt_idx < b.stmts.len {
+      if let SLet(_, RPrim(_, xs), _) = b.stmts[cr.stmt_idx] {
+        let oi = cr.opnd_idx as usize
+        if oi < xs.len {
+          if let OAtom(raw_a) = xs[oi] {
+            let ca = U.subst_atom_tab(raw_a, rcx.rh, rcx.ra)
+            let nxt_acc = U.lin_fresh_var(&vars, .TyInt(rcx.cfg.ret_it))
+            out_ss.push(.SLet(Some(nxt_acc), U.lin_mk_bin(rcx.tgt.op, .AVar(cur_acc), ca), None))
+            cur_acc = nxt_acc
+          }
+        }
+      }
+    }
+  }
+  var cont_args: Vec<L.Atom> = Vec.with_capacity(rcx.tgt.n_changed +% 1)
+  if m.call_idx < b.stmts.len {
+    if let SLet(_, RCall(_, xs), _) = b.stmts[m.call_idx] {
+      for j in 0..rcx.f.params.len {
+        if rcx.changed.test(j) and j < xs.len {
+          match xs[j] {
+            ArgRead(a) | ArgOwn(a) => cont_args.push(U.subst_atom_tab(a, rcx.rh, rcx.ra))
+            ArgMut(_) => ()
+          }
+        }
+      }
+    }
+  }
+  cont_args.push(.AVar(cur_acc))
+  { stmts: out_ss, term: .TContinue(rcx.tgt.loop_lbl, cont_args) }
+}
+
+// Rewrite every `TRet` (including inside inner loops) and every matching tail site
+// (outside inner loops) into `TContinue(tgt.loop_lbl, ...)`.
+@[allow(loop_clone)]
+fn el_rewrite_assoc_block(
+  rcx: AssocRwCtx,
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  in_inner_loop: bool,
+  b: L.Block,
+) -> L.Block ! Alloc
+  decreases (b.size, 1)
+{
+  if not in_inner_loop {
+    if let Some(m) = el_match_assoc_tail_block(rcx.f, rcx.cfg, rcx.ret_joins, rcx.mut_vars, b) {
+      if not m.has_op or m.op == rcx.tgt.op {
+        let r = el_rewrite_assoc_tail_site(rcx, &vars, b, m)
+        return r
+      }
+    }
+  }
+  var ss: Vec<L.Stmt> = Vec.with_capacity(b.stmts.len + 1)
+  for i in 0..b.stmts.len {
+    let ns: L.Stmt = match b.stmts[i] {
+      SJoin(l, ps, jb) => {
+        .SJoin(l, ps.clone(), el_rewrite_assoc_block(rcx, &vars, in_inner_loop, jb))
+      }
+      SFor(iv, lo, hi, step, args, fb) => {
+        let nfb = el_rewrite_assoc_block(rcx, &vars, true, fb)
+        .SFor(
+          iv,
+          U.subst_atom_tab(lo, rcx.rh, rcx.ra),
+          U.subst_atom_tab(hi, rcx.rh, rcx.ra),
+          U.subst_atom_tab(step, rcx.rh, rcx.ra),
+          el_subst_for_args(args, rcx.rh, rcx.ra),
+          nfb,
+        )
+      }
+      other => el_subst_stmt_tab(other, rcx.rh, rcx.ra)
+    }
+    ss.push(ns)
+  }
+  let nt: L.Term = match b.term {
+    TRet(ra0) => {
+      let sra = U.subst_atom_tab(ra0, rcx.rh, rcx.ra)
+      if el_atom_is_identity(sra, rcx.tgt.op, rcx.cfg.ret_it) {
+        .TRet(.AVar(rcx.tgt.acc_v))
+      } else {
+        let fin = U.lin_fresh_var(&vars, .TyInt(rcx.cfg.ret_it))
+        ss.push(.SLet(Some(fin), U.lin_mk_bin(rcx.tgt.op, .AVar(rcx.tgt.acc_v), sra), None))
+        .TRet(.AVar(fin))
+      }
+    }
+    TJump(l, xs) => .TJump(l, U.subst_atoms_tab(xs, rcx.rh, rcx.ra))
+    TContinue(l, xs) => .TContinue(l, U.subst_atoms_tab(xs, rcx.rh, rcx.ra))
+    TCase(sc, arms, def_opt) => {
+      var na: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for k in 0..arms.len {
+        na.push({
+          pat: arms[k].pat.clone(),
+          body: el_rewrite_assoc_block(rcx, &vars, in_inner_loop, arms[k].body),
+        })
+      }
+      let nd: L.Block? = if let Some(db) = def_opt {
+        Some(el_rewrite_assoc_block(rcx, &vars, in_inner_loop, db))
+      } else {
+        None
+      }
+      .TCase(U.subst_atom_tab(sc, rcx.rh, rcx.ra), na, nd)
+    }
+    TLoop(l, ps, inits, lb) => {
+      let nlb = el_rewrite_assoc_block(rcx, &vars, true, lb)
+      .TLoop(l, ps.clone(), U.subst_atoms_tab(inits, rcx.rh, rcx.ra), nlb)
+    }
+    TTrap(msg, p) => .TTrap(msg.clone(), p)
+    TYield(xs) => .TYield(U.subst_atoms_tab(xs, rcx.rh, rcx.ra))
+  }
+  { stmts: ss, term: nt }
+}
+
+fn el_opt_assoc_tail_one(
+  prog: L.Program,
+  f: L.Function,
+  fi: usize,
+  checked: bool,
+) -> (bool, IndexVec<L.VarTag, L.VarDecl>, Vec<Vec<u8>>, L.Block) ! Alloc {
+  let empty_b: L.Block = { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) }
+  if U.lin_is_special_fn_basic(f) {
+    return (false, { elems: Vec.new() }, Vec.new(), empty_b)
+  }
+  let TyInt(ret_it) = f.ret else {
+    return (false, { elems: Vec.new() }, Vec.new(), empty_b)
+  }
+  let self_fid: L.FnId = Id.of(fi)
+  if not el_has_self_call(f.body, self_fid) {
+    return (false, { elems: Vec.new() }, Vec.new(), empty_b)
+  }
+  let allow_chk = not checked
+  let ret_joins = el_collect_ret_joins(f)
+  let (mut_vars, has_heap_mut) = el_collect_mut_vars(f)
+  let cfg = AssocCfg { self_fid, ret_it, allow_chk, allow_deref: not has_heap_mut }
+  let np = if f.params.len <= usize.max - 63 { f.params.len } else { 0 }
+  var scan = AssocScan.new(np)
+  el_scan_assoc_sites(f, cfg, ret_joins, mut_vars, f.body, &scan)
+  if scan.n_sites == 0 or not scan.has_op or scan.conflict {
+    return (false, { elems: Vec.new() }, Vec.new(), empty_b)
+  }
+  let n_changed = scan.changed.count_ones()
+  if n_changed == 0 {
+    return (false, { elems: Vec.new() }, Vec.new(), empty_b)
+  }
+  var vars: IndexVec<L.VarTag, L.VarDecl> = { elems: f.vars.elems.clone() }
+  var labels = f.labels.clone()
+  let nv0 = vars.elems.len
+  var rh: Vec<u8> = Vec.filled(nv0, 0u8)
+  var ra: Vec<L.Atom> = Vec.with_capacity(nv0)
+  for _ in 0..nv0 { ra.push(.ALit(.LitUnit)) }
+  var lps: Vec<L.JoinParam> = Vec.with_capacity(n_changed +% 1)
+  var inits: Vec<L.Atom> = Vec.with_capacity(n_changed +% 1)
+  for j in 0..f.params.len {
+    if scan.changed.test(j) {
+      let pv = f.params[j].v
+      let nv = U.lin_fresh_var(&vars, U.lin_var_ty(vars, pv))
+      let pi = U.lin_var_idx(pv)
+      if pi < rh.len and pi < ra.len {
+        rh[pi] = 1u8
+        ra[pi] = .AVar(nv)
+      }
+      lps.push({ v: nv, read: f.params[j].mode == .MRead })
+      inits.push(.AVar(pv))
+    }
+  }
+  let acc_v = U.lin_fresh_var(&vars, .TyInt(ret_it))
+  lps.push({ v: acc_v, read: false })
+  inits.push(.ALit(el_assoc_identity(scan.op, ret_it)))
+  let loop_lbl = U.lin_fresh_label(&labels)
+  let tgt = AssocLoopTarget { op: scan.op, loop_lbl, acc_v, n_changed }
+  let rcx: AssocRwCtx =
+    { f: f.clone(), cfg, ret_joins, mut_vars, tgt, changed: scan.changed, rh, ra }
+  let new_body = el_rewrite_assoc_block(rcx, &vars, false, f.body)
+  (true, vars, labels, { stmts: Vec.new(), term: .TLoop(loop_lbl, lps, inits, new_body) })
+}
+
+fn el_opt_assoc_tail_fn(mut prog: L.Program, fi: usize, checked: bool) ! Alloc
+  requires fi < prog.fns.elems.len
+  ensures len_eq: prog.fns.elems.len == old(prog).fns.elems.len
+{
+  let (changed, vars, labels, nb) = el_opt_assoc_tail_one(prog, prog.fns.elems[fi], fi, checked)
+  if changed {
+    prog.fns.elems[fi].vars = vars
+    prog.fns.elems[fi].labels = labels
+    prog.fns.elems[fi].body = nb
+  }
+}
+
+fn el_dsf_pure_prim(op: L.PrimOp) -> bool {
+  match op {
+    OpAddWrap | OpSubWrap | OpMulWrap | OpNegWrap | OpAnd | OpOr | OpXor | OpNot | OpShl | OpShr |
+    OpBitcast | OpConv | OpTrunc | OpEq | OpNe | OpLt | OpLe | OpGt | OpGe => true
+    _ => false
+  }
+}
+
+fn el_dsf_stmt_is_pure_arm(s: L.Stmt, mut mut_locals: Vec<L.VarId>) -> u8 ! Alloc {
+  match s {
+    SLet(Some(_), RLit(_), _) => 1u8
+    SLet(Some(_), RRead(pl), _) => if pl.projs.len == 0 { 1u8 } else { 0u8 }
+    SLet(Some(_), RMove(pl), _) => {
+      if pl.projs.len == 0 {
+        mut_locals.push(pl.root)
+        1u8
+      } else {
+        0u8
+      }
+    }
+    SLet(Some(_), RPrim(op, xs), _) => {
+      if not el_dsf_pure_prim(op) {
+        return 0u8
+      }
+      if xs.any(o => o is .OMut(_)) { 0u8 } else { 1u8 }
+    }
+    SStore(pl, _, _) => {
+      if pl.projs.len == 0 {
+        mut_locals.push(pl.root)
+        1u8
+      } else if pl.projs.len == 1 {
+        if pl.projs[0] is .PIndex(_, _) { 2u8 } else { 0u8 }
+      } else {
+        0u8
+      }
+    }
+    _ => 0u8
+  }
+}
+
+fn el_dsf_resolve_local_read(stmts: Vec<L.Stmt>, lim: usize, a: L.Atom) -> L.VarId? {
+  let AVar(v) = a else {
+    return None
+  }
+  for i in 0..lim {
+    if i < stmts.len {
+      match stmts[i] {
+        SLet(Some(dv), RRead(pl), _) | SLet(Some(dv), RMove(pl), _) if dv == v and pl.projs.len == 0 => {
+          return Some(pl.root)
+        }
+        _ => ()
+      }
+    }
+  }
+  None
+}
+
+fn el_dsf_var_defined_in(stmts: Vec<L.Stmt>, v: L.VarId) -> bool {
+  stmts.any(s => {
+    match s {
+      SLet(Some(dv), _, _) | SVar(dv, _, _) => dv == v
+      _ => false
+    }
+  })
+}
+
+fn el_dsf_analyze_arm(stmts: Vec<L.Stmt>) -> ElArmStoreInfo? ! Alloc {
+  if stmts.is_empty or stmts.len > 16 {
+    return None
+  }
+  var mut_locals: Vec<L.VarId> = Vec.with_capacity(4)
+  var found: usize = 0
+  var sidx: usize = 0
+  for i in 0..stmts.len {
+    let k = el_dsf_stmt_is_pure_arm(stmts[i], &mut_locals)
+    if k == 0u8 {
+      return None
+    }
+    if k == 2u8 {
+      if found >= 1 {
+        return None
+      }
+      found = 1
+      sidx = i
+    }
+  }
+  if found != 1 or sidx >= stmts.len {
+    return None
+  }
+  let SStore(pl, va, pos) = stmts[sidx] else {
+    return None
+  }
+  if pl.projs.len != 1 {
+    return None
+  }
+  let PIndex(ia, _) = pl.projs[0] else {
+    return None
+  }
+  let idx_vr = el_dsf_resolve_local_read(stmts, sidx, ia)
+  Some(ElArmStoreInfo {
+    store_idx: sidx,
+    sl_root: pl.root,
+    idx_atom: ia.clone(),
+    idx_var_root: idx_vr,
+    val_atom: va.clone(),
+    pos,
+    mut_locals,
+  })
+}
+
+fn el_dsf_same_term_target(t1: L.Term, t2: L.Term) -> bool {
+  match (t1, t2) {
+    (TJump(l1, a1), TJump(l2, a2)) => l1 == l2 and a1.len == 0 and a2.len == 0
+    (TContinue(l1, a1), TContinue(l2, a2)) => l1 == l2 and a1.len == 0 and a2.len == 0
+    _ => false
+  }
+}
+
+fn el_stmts_idx_store_root(stmts: Vec<L.Stmt>) -> L.VarId? {
+  if stmts.is_empty or stmts.len > 16 {
+    return None
+  }
+  for st in stmts {
+    if let SStore(pl, _, _) = st {
+      if pl.projs.len == 1 and pl.projs[0] is .PIndex(_, _) {
+        return Some(pl.root)
+      }
+    }
+  }
+  None
+}
+
+// Fast 0-alloc pre-check for 2-arm boolean diamonds with matching targets and slice roots.
+fn el_has_dsf_cand(blk: L.Block) -> bool
+  decreases blk.size
+{
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SJoin(_, _, jb) | SFor(_, _, _, _, _, jb) => {
+        if el_has_dsf_cand(jb) {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TCase(_, arms, def_opt) => {
+      if def_opt == None and arms.len == 2 {
+        let ok_bool = el_pat_is_bool(arms[0].pat, true) and el_pat_is_bool(arms[1].pat, false) or
+          el_pat_is_bool(arms[0].pat, false) and el_pat_is_bool(arms[1].pat, true)
+        if ok_bool and el_dsf_same_term_target(arms[0].body.term, arms[1].body.term) {
+          if let (Some(r0), Some(r1)) = (
+            el_stmts_idx_store_root(arms[0].body.stmts),
+            el_stmts_idx_store_root(arms[1].body.stmts),
+          ) {
+            if r0 == r1 {
+              return true
+            }
+          }
+        }
+      }
+      for k in 0..arms.len {
+        if el_has_dsf_cand(arms[k].body) {
+          return true
+        }
+      }
+      if let Some(db) = def_opt {
+        let r = el_has_dsf_cand(db)
+        r
+      } else {
+        false
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let r = el_has_dsf_cand(lb)
+      r
+    }
+    _ => false
+  }
+}
+
+fn el_drop_stmt_at(own stmts: Vec<L.Stmt>, skip_idx: usize) -> Vec<L.Stmt> {
+  var out = stmts
+  if skip_idx < out.len {
+    let _ = out.remove(skip_idx)
+  }
+  out
+}
+
+fn el_dsf_pick_index(
+  arms: Vec<L.Arm>,
+  info0: ElArmStoreInfo,
+  info1: ElArmStoreInfo,
+) -> (L.VarId?, L.Atom?) ! Alloc
+  requires arms.len == 2
+{
+  if let (Some(r0), Some(r1)) = (info0.idx_var_root, info1.idx_var_root) {
+    if r0 == r1 and
+      not el_dsf_var_defined_in(arms[0].body.stmts, r0) and
+        not el_dsf_var_defined_in(arms[1].body.stmts, r0) and
+          not U.lin_has_var(info0.mut_locals, r0) and not U.lin_has_var(info1.mut_locals, r0) {
+      return (Some(r0), None)
+    }
+  }
+  if info0.idx_atom == info1.idx_atom {
+    let ok_outer = match info0.idx_atom {
+      AVar(iv) => {
+        not el_dsf_var_defined_in(arms[0].body.stmts, iv) and
+          not el_dsf_var_defined_in(arms[1].body.stmts, iv) and
+            not U.lin_has_var(info0.mut_locals, iv) and not U.lin_has_var(info1.mut_locals, iv)
+      }
+      ALit(_) => true
+    }
+    if ok_outer {
+      return (None, Some(info0.idx_atom.clone()))
+    }
+  }
+  (None, None)
+}
+
+fn el_dsf_try_case(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  own sc: L.Atom,
+  own arms: Vec<L.Arm>,
+  mut out_stmts: Vec<L.Stmt>,
+) -> (L.Term, bool) ! Alloc {
+  if arms.len != 2 {
+    return (.TCase(sc, arms, None), false)
+  }
+  let ok_bool = el_pat_is_bool(arms[0].pat, true) and el_pat_is_bool(arms[1].pat, false) or
+    el_pat_is_bool(arms[0].pat, false) and el_pat_is_bool(arms[1].pat, true)
+  if not ok_bool or not el_dsf_same_term_target(arms[0].body.term, arms[1].body.term) {
+    return (.TCase(sc, arms, None), false)
+  }
+  let (Some(info0), Some(info1)) = (
+    el_dsf_analyze_arm(arms[0].body.stmts),
+    el_dsf_analyze_arm(arms[1].body.stmts),
+  ) else {
+    return (.TCase(sc, arms, None), false)
+  }
+  if info0.sl_root != info1.sl_root or
+    el_atom_uses_any(info0.val_atom, info0.mut_locals) or
+      el_atom_uses_any(info1.val_atom, info1.mut_locals) {
+    return (.TCase(sc, arms, None), false)
+  }
+  let sl_root = info0.sl_root
+  let TySlice(elt_ty) = U.lin_var_ty(vars, sl_root) else {
+    return (.TCase(sc, arms, None), false)
+  }
+  if not el_is_word_scalar_ty(elt_ty) or
+    U.lin_has_var(info0.mut_locals, sl_root) or U.lin_has_var(info1.mut_locals, sl_root) {
+    return (.TCase(sc, arms, None), false)
+  }
+  let (use_idx_var, use_idx_atom) = el_dsf_pick_index(arms, info0, info1)
+  if use_idx_var == None and use_idx_atom == None {
+    return (.TCase(sc, arms, None), false)
+  }
+  let store_lbl = U.lin_fresh_label(&labels)
+  let val_v = U.lin_fresh_var(&vars, elt_ty)
+  let jps: Vec<L.JoinParam> = Vec.new().push({ v: val_v, read: false })
+  var jstmts: Vec<L.Stmt> = Vec.with_capacity(2)
+  let idx_a_final: L.Atom = if let Some(rv) = use_idx_var {
+    let iv_rd = U.lin_fresh_var(&vars, U.lin_var_ty(vars, rv))
+    jstmts.push(.SLet(Some(iv_rd), U.mk_read(rv), None))
+    .AVar(iv_rd)
+  } else {
+    use_idx_atom ?: el_mk_usize_lit(0u64)
+  }
+  jstmts.push(
+    .SStore(
+      { root: sl_root, projs: Vec.new().push(L.Proj.PIndex(idx_a_final, false)) },
+      .AVar(val_v),
+      info0.pos,
+    ),
+  )
+  var src_arms = arms
+  let Some(arm1) = src_arms.pop() else {
+    return (.TCase(sc, src_arms, None), false)
+  }
+  let Some(arm0) = src_arms.pop() else {
+    return (.TCase(sc, src_arms, None), false)
+  }
+  let { pat: pat0, body: body0 } = arm0
+  let { stmts: stmts0, term: term0 } = body0
+  let { pat: pat1, body: body1 } = arm1
+  let { stmts: stmts1, term: _ } = body1
+  out_stmts.push(.SJoin(store_lbl, jps, { stmts: jstmts, term: term0 }))
+  let s0 = el_drop_stmt_at(stmts0, info0.store_idx)
+  let s1 = el_drop_stmt_at(stmts1, info1.store_idx)
+  let narms: Vec<L.Arm> = Vec.new()
+    .push({
+      pat: pat0,
+      body: { stmts: s0, term: .TJump(store_lbl, Vec.new().push(info0.val_atom)) },
+    })
+    .push({
+      pat: pat1,
+      body: { stmts: s1, term: .TJump(store_lbl, Vec.new().push(info1.val_atom)) },
+    })
+  (.TCase(sc, narms, None), true)
+}
+
+fn el_dsf_block(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  own blk: L.Block,
+  mut changed: bool,
+) -> L.Block ! Alloc
+  decreases blk.size
+{
+  var src_stmts = blk.stmts
+  var out_stmts: Vec<L.Stmt> = Vec.with_capacity(src_stmts.len +% 1)
+  var k: usize = 0
+  while k < src_stmts.len
+      invariant k <= src_stmts.len
+      invariant src_stmts.len == blk.stmts.len
+      invariant forall (j: usize) => k <= j and j < src_stmts.len ==> src_stmts[j] == blk.stmts[j]
+      decreases src_stmts.len - k {
+    let st = replace(&src_stmts[k], .SDrop({ root: Id.of(0), projs: Vec.new() }))
+    match st {
+      SJoin(l, ps, jb) => out_stmts.push(.SJoin(l, ps, el_dsf_block(&vars, &labels, jb, &changed)))
+      SFor(iv, lo, hi, step, args, fb) => {
+        out_stmts.push(.SFor(iv, lo, hi, step, args, el_dsf_block(&vars, &labels, fb, &changed)))
+      }
+      other => out_stmts.push(other)
+    }
+    k = k + 1
+  }
+  let nterm: L.Term = match blk.term {
+    TCase(sc, arms, def_opt) => {
+      var asrc = arms
+      var narms: Vec<L.Arm> = Vec.with_capacity(asrc.len)
+      var ai: usize = 0
+      while ai < asrc.len
+          invariant ai <= asrc.len
+          invariant asrc.len == arms.len
+          invariant forall (j: usize) => ai <= j and j < asrc.len ==> asrc[j] == arms[j]
+          decreases asrc.len - ai {
+        let arm = replace(
+          &asrc[ai],
+          { pat: .PatBool(false), body: { stmts: Vec.new(), term: .TTrap(Vec.new(), None) } },
+        )
+        let { pat, body } = arm
+        narms.push({ pat, body: el_dsf_block(&vars, &labels, body, &changed) })
+        ai = ai + 1
+      }
+      if let Some(db) = def_opt {
+        .TCase(sc, narms, Some(el_dsf_block(&vars, &labels, db, &changed)))
+      } else {
+        let (t, hit) = el_dsf_try_case(&vars, &labels, sc, narms, &out_stmts)
+        if hit {
+          changed = true
+        }
+        t
+      }
+    }
+    TLoop(l, ps, inits, lb) => .TLoop(l, ps, inits, el_dsf_block(&vars, &labels, lb, &changed))
+    other => other
+  }
+  { stmts: out_stmts, term: nterm }
+}
+
+const EL_VEC_MAX_VARS: usize = 2048
+const EL_STACK_VEC_MAX_BYTES: u64 = 2048u64
+const EL_FILLED_STACK_MAX_BYTES: u64 = 1024u64
+const EL_FILLED_STACK_MAX_ELEMS: u64 = 256u64
+
+fn el_scalar_bytes(ty: L.Ty) -> u64 {
+  match ty {
+    TyInt(TU8) | TyInt(TI8) | TyBool => 1u64
+    TyInt(TU16) | TyInt(TI16) => 2u64
+    TyInt(TU32) | TyInt(TI32) | TyFloat(TF32) => 4u64
+    TyInt(TU64) | TyInt(TI64) | TyInt(TUsize) | TyInt(TIsize) | TyFloat(_) => 8u64
+    TyUnit => 0u64
+    _ => 0u64
+  }
+}
+
+fn el_is_scalar_ty(ty: L.Ty) -> bool {
+  match ty {
+    TyInt(_) | TyFloat(_) | TyBool => true
+    _ => false
+  }
+}
+
+fn el_scalar_zero_lit(ty: L.Ty) -> L.Lit {
+  match ty {
+    TyInt(it) => .LitInt(it, L.Z.zero())
+    TyFloat(ft) => .LitFloat(ft, 0u64)
+    TyBool => .LitBool(false)
+    _ => .LitUnit
+  }
+}
+
+// Compute conservative byte size (<= 64 B) for a flat POD element type (scalar,
+// flat tuple of scalars, or flat TkStruct of scalars). Returns 0 if non-POD.
+fn el_pod_elem_bytes(types: IndexVec<L.TypeTag, L.TypeDef>, ty: L.Ty) -> u64 {
+  if el_is_scalar_ty(ty) {
+    return el_scalar_bytes(ty)
+  }
+  match ty {
+    TyTuple(ts) => {
+      if ts.is_empty or ts.len > 8 {
+        return 0u64
+      }
+      var sum: u64 = 0u64
+      for t in ts {
+        if not el_is_scalar_ty(t) {
+          return 0u64
+        }
+        let b = el_scalar_bytes(t)
+        let ab = if b < 8u64 { 8u64 } else { b }
+        sum = sum +% ab
+      }
+      if sum <= 64u64 { sum } else { 0u64 }
+    }
+    TyNamed(tid) => {
+      let ti = tid.raw as usize
+      if ti >= types.elems.len {
+        return 0u64
+      }
+      let TkStruct(fs) = types.elems[ti].kind else {
+        return 0u64
+      }
+      if fs.is_empty or fs.len > 8 {
+        return 0u64
+      }
+      var sum: u64 = 0u64
+      for fd in fs {
+        if not el_is_scalar_ty(fd.ty) {
+          return 0u64
+        }
+        let b = el_scalar_bytes(fd.ty)
+        let ab = if b < 8u64 { 8u64 } else { b }
+        sum = sum +% ab
+      }
+      if sum <= 64u64 { sum } else { 0u64 }
+    }
+    _ => 0u64
+  }
+}
+
+fn el_emit_pod_zero(
+  types: IndexVec<L.TypeTag, L.TypeDef>,
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  ty: L.Ty,
+  pos: L.Pos?,
+  mut out: Vec<L.Stmt>,
+) -> L.Atom ! Alloc {
+  if el_is_scalar_ty(ty) {
+    return .ALit(el_scalar_zero_lit(ty))
+  }
+  match ty {
+    TyTuple(ts) => {
+      let xs = ts.map(t => L.Atom.ALit(el_scalar_zero_lit(t))).to_vec()
+      let zv = U.lin_fresh_var(&vars, ty.clone())
+      out.push(.SLet(Some(zv), .RTuple(xs), pos))
+      .AVar(zv)
+    }
+    TyNamed(tid) => {
+      let ti = tid.raw as usize
+      if ti < types.elems.len {
+        if let TkStruct(fs) = types.elems[ti].kind {
+          let xs = fs.map(fd => L.Atom.ALit(el_scalar_zero_lit(fd.ty))).to_vec()
+          let zv = U.lin_fresh_var(&vars, ty.clone())
+          out.push(.SLet(Some(zv), .RStruct(tid, xs), pos))
+          return .AVar(zv)
+        }
+      }
+      .ALit(.LitUnit)
+    }
+    _ => .ALit(.LitUnit)
+  }
+}
+
+fn el_is_vec_filled_callee(f: L.Function) -> bool {
+  if not f.name.starts_with(b"Vec_filled_h") or f.params.len != 2 {
+    return false
+  }
+  let p0 = U.lin_var_idx(f.params[0].v)
+  if p0 >= f.vars.elems.len or f.vars.elems[p0].ty != .TyInt(.TUsize) {
+    return false
+  }
+  f.ret is .TyVec(_)
+}
+
+/// Precompute a per-function byte mask marking `Vec_filled_h*` callees so
+/// `-j1` and `-jN` workers execute identically without reading `prog.fns`.
+pub fn el_build_vf_mask(prog: L.Program) -> Vec<u8> ! Alloc {
+  prog.fns.elems.map(f => if el_is_vec_filled_callee(f) { 1u8 } else { 0u8 }).to_vec()
+}
+
+fn el_vec_init_cap(r: L.Rhs) -> u64? {
+  match r {
+    RPrim(OpVecNew, _) => Some(0u64)
+    RPrim(OpVecWithCapacity, xs) if xs.len == 1 => {
+      if let OAtom(ALit(LitInt(TUsize, z))) = xs[0] {
+        if not z.neg { Some(z.mag) } else { None }
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+// Fuse `let tmp = vec_with_capacity(C) | vec_new() | Vec_filled(n, v); var dst = move tmp`
+// when `tmp` has exactly 1 use so downstream escape-free `Vec` passes see direct `SVar` defs.
+fn el_can_fuse_vec_move(s0: L.Stmt, s1: L.Stmt, vf_mask: Slice<u8>, uses: Slice<u32>) -> bool {
+  let (SLet(Some(tmp), r0, _), SVar(_, RMove(pl), _)) = (s0, s1) else {
+    return false
+  }
+  if pl.root != tmp or not pl.projs.is_empty {
+    return false
+  }
+  let ti = U.lin_var_idx(tmp)
+  if ti >= uses.len or uses[ti] != 1u32 {
+    return false
+  }
+  if el_vec_init_cap(r0) is Some(_) {
+    return true
+  }
+  if let RCall(fid, args) = r0 {
+    let fi = U.lin_fn_idx(fid)
+    return fi < vf_mask.len and vf_mask[fi] != 0u8 and args.len == 2
+  }
+  false
+}
+
+fn el_try_fuse_vec_move(
+  s0: L.Stmt,
+  s1: L.Stmt,
+  vf_mask: Slice<u8>,
+  uses: Slice<u32>,
+) -> L.Stmt? ! Alloc {
+  if not el_can_fuse_vec_move(s0, s1, vf_mask, uses) {
+    return None
+  }
+  match (s0, s1) {
+    (SLet(_, r0, _), SVar(dst, _, pos)) => Some(.SVar(dst, r0.clone(), pos))
+    _ => None
+  }
+}
+
+@[allow(loop_clone)]
+fn el_fuse_vec_moves_blk(blk: L.Block, vf_mask: Slice<u8>, uses: Slice<u32>) -> L.Block ! Alloc
+  decreases blk.size
+{
+  let n = blk.stmts.len
+  var out: Vec<L.Stmt> = Vec.with_capacity(n)
+  var i: usize = 0
+  while i < n
+      invariant i <= n
+      decreases n - i {
+    if i + 1 < n {
+      if let Some(fused_st) = el_try_fuse_vec_move(blk.stmts[i], blk.stmts[i + 1], vf_mask, uses) {
+        out.push(fused_st)
+        i = i + 2
+        continue
+      }
+    }
+    match blk.stmts[i] {
+      SJoin(jl, ps, jb) => {
+        out.push(.SJoin(jl, ps.clone(), el_fuse_vec_moves_blk(jb, vf_mask, uses)))
+      }
+      SFor(iv, lo, hi, step, args, fb) => {
+        out.push(
+          .SFor(
+            iv,
+            lo.clone(),
+            hi.clone(),
+            step.clone(),
+            args.clone(),
+            el_fuse_vec_moves_blk(fb, vf_mask, uses),
+          ),
+        )
+      }
+      other => out.push(other.clone())
+    }
+    i = i + 1
+  }
+  let nt: L.Term = match blk.term {
+    TCase(sc, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for k in 0..arms.len {
+        nas.push({
+          pat: arms[k].pat.clone(),
+          body: el_fuse_vec_moves_blk(arms[k].body, vf_mask, uses),
+        })
+      }
+      let nd = if let Some(db) = def_ {
+        Some(el_fuse_vec_moves_blk(db, vf_mask, uses))
+      } else {
+        None
+      }
+      .TCase(sc.clone(), nas, nd)
+    }
+    TLoop(l, ps, is, lb) => {
+      .TLoop(l, ps.clone(), is.clone(), el_fuse_vec_moves_blk(lb, vf_mask, uses))
+    }
+    other => other.clone()
+  }
+  { stmts: out, term: nt }
+}
+
+// --- Pass 3A: Escape-Free Push/Pop Stack Vec Small-Buffer Promotion ---
+struct ElSboScan {
+  cand: BitSet
+  def_cnt: Vec<u32>
+  push_cnt: Vec<u32>
+  init_cap: Vec<u64>
+}
+
+impl ElSboScan {
+  fn clear_var(mut self, v: L.VarId) {
+    let vi = U.lin_var_idx(v)
+    if vi < self.cand.limit {
+      let _ = self.cand.remove(vi)
+    }
+  }
+
+  fn clear_atom(mut self, a: L.Atom) {
+    if let AVar(v) = a { self.clear_var(v) }
+  }
+
+  fn clear_place(mut self, pl: L.Place) {
+    self.clear_var(pl.root)
+    for p in pl.projs {
+      match p {
+        PIndex(a, _) => self.clear_atom(a)
+        PRange(a, b, _) => {
+          self.clear_atom(a)
+          self.clear_atom(b)
+        }
+        _ => ()
+      }
+    }
+  }
+
+  fn scan_rhs(mut self, r: L.Rhs, allow_sbo_ops: bool, allow_len: bool) {
+    match r {
+      RRead(pl) | RMove(pl) => self.clear_place(pl)
+      RLit(_) | RStatic(_) => ()
+      RPrim(OpLen, xs) if xs.len == 1 => {
+        match xs[0] {
+          OAtom(AVar(v)) => if not allow_len { self.clear_var(v) }
+          OAtom(a) => self.clear_atom(a)
+          OMut(pl) => self.clear_place(pl)
+        }
+      }
+      RPrim(OpVecPush, xs) if xs.len == 2 => {
+        match (xs[0], xs[1]) {
+          (OMut(pl), OAtom(val)) if pl.projs.is_empty and allow_sbo_ops => {
+            let ri = U.lin_var_idx(pl.root)
+            if ri < self.push_cnt.len { U.lin_inc_u32_at(&self.push_cnt, ri) }
+            self.clear_atom(val)
+          }
+          _ => {
+            for o in xs {
+              match o {
+                OAtom(a) => self.clear_atom(a)
+                OMut(pl) => self.clear_place(pl)
+              }
+            }
+          }
+        }
+      }
+      RPrim(OpVecPop, xs) if xs.len == 1 => {
+        match xs[0] {
+          OMut(pl) if pl.projs.is_empty and allow_sbo_ops => ()
+          OMut(pl) => self.clear_place(pl)
+          OAtom(a) => self.clear_atom(a)
+        }
+      }
+      RPrim(OpVecTruncate, xs) if xs.len == 2 => {
+        match (xs[0], xs[1]) {
+          (OMut(pl), OAtom(ka)) if pl.projs.is_empty and allow_sbo_ops => self.clear_atom(ka)
+          _ => {
+            for o in xs {
+              match o {
+                OAtom(a) => self.clear_atom(a)
+                OMut(pl) => self.clear_place(pl)
+              }
+            }
+          }
+        }
+      }
+      RPrim(_, xs) => {
+        for o in xs {
+          match o {
+            OAtom(a) => self.clear_atom(a)
+            OMut(pl) => self.clear_place(pl)
+          }
+        }
+      }
+      RCall(_, args) | RExt(_, args) => {
+        for a in args {
+          match a {
+            ArgRead(x) | ArgOwn(x) => self.clear_atom(x)
+            ArgMut(pl) => self.clear_place(pl)
+          }
+        }
+      }
+      RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => {
+        for x in xs { self.clear_atom(x) }
+      }
+      RRepeat(a, _) => self.clear_atom(a)
+    }
+  }
+}
+
+fn el_sbo_scan_blk(blk: L.Block, in_loop: bool, in_sfor: bool, mut sc: ElSboScan)
+  decreases blk.size
+{
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SLet(Some(dv), r, _) => {
+        sc.clear_var(dv)
+        sc.scan_rhs(r, not in_sfor, not in_sfor)
+      }
+      SLet(None, r, _) => sc.scan_rhs(r, not in_sfor, false)
+      SVar(dv, r, _) => {
+        let di = U.lin_var_idx(dv)
+        if di < sc.def_cnt.len { U.lin_inc_u32_at(&sc.def_cnt, di) }
+        if sc.cand.test(di) and not in_loop {
+          if let Some(cap) = el_vec_init_cap(r) {
+            if di < sc.init_cap.len { U.lin_set_u64_at(&sc.init_cap, di, cap) }
+          } else {
+            sc.clear_var(dv)
+            sc.scan_rhs(r, false, false)
+          }
+        } else {
+          sc.clear_var(dv)
+          sc.scan_rhs(r, false, false)
+        }
+      }
+      SStore(pl, a, _) => {
+        sc.clear_place(pl)
+        sc.clear_atom(a)
+      }
+      SDrop(pl) => if not pl.projs.is_empty { sc.clear_place(pl) }
+      SJoin(_, ps, jb) => {
+        for p in ps { sc.clear_var(p.v) }
+        let _ = el_sbo_scan_blk(jb, in_loop, in_sfor, &sc)
+      }
+      SFor(iv, lo, hi, step, args, fb) => {
+        sc.clear_var(iv)
+        sc.clear_atom(lo)
+        sc.clear_atom(hi)
+        sc.clear_atom(step)
+        for a in args {
+          sc.clear_var(a.param.v)
+          sc.clear_var(a.out)
+          sc.clear_atom(a.init)
+        }
+        let _ = el_sbo_scan_blk(fb, true, true, &sc)
+      }
+    }
+  }
+  match blk.term {
+    TRet(a) => sc.clear_atom(a)
+    TJump(_, xs) | TContinue(_, xs) | TYield(xs) => {
+      for x in xs { sc.clear_atom(x) }
+    }
+    TCase(s, arms, def_) => {
+      sc.clear_atom(s)
+      for k in 0..arms.len {
+        if let PatCtor(_, bs) = arms[k].pat {
+          for b in bs { sc.clear_var(b) }
+        }
+        let _ = el_sbo_scan_blk(arms[k].body, in_loop, in_sfor, &sc)
+      }
+      if let Some(db) = def_ {
+        let _ = el_sbo_scan_blk(db, in_loop, in_sfor, &sc)
+      }
+    }
+    TLoop(_, ps, inits, lb) => {
+      for p in ps { sc.clear_var(p.v) }
+      for x in inits { sc.clear_atom(x) }
+      let _ = el_sbo_scan_blk(lb, true, in_sfor, &sc)
+    }
+    TTrap(_, _) => ()
+  }
+}
+
+struct ElSboInfo {
+  v: L.VarId
+  ety: L.Ty
+  cap: u64
+  sbuf: L.VarId
+  slen: L.VarId
+  on_heap: L.VarId
+}
+
+fn el_find_sbo(infos: Slice<ElSboInfo>, v: L.VarId) -> ElSboInfo? ! Alloc {
+  for info in infos {
+    if info.v == v {
+      return Some({
+        v: info.v,
+        ety: info.ety.clone(),
+        cap: info.cap,
+        sbuf: info.sbuf,
+        slen: info.slen,
+        on_heap: info.on_heap,
+      })
+    }
+  }
+  None
+}
+
+fn el_sbo_build_len(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  info: ElSboInfo,
+  dst: L.VarId,
+  pos: L.Pos?,
+  own out0: Vec<L.Stmt>,
+  own rest: L.Block,
+) -> L.Block ! Alloc {
+  var out = out0
+  let done_lbl = U.lin_fresh_label(&labels)
+  let oh_v = U.lin_fresh_var(&vars, .TyBool)
+  out.push(.SLet(Some(oh_v), U.mk_read(info.on_heap), pos))
+  out.push(.SJoin(done_lbl, Vec.with_capacity(1).push(L.JoinParam { v: dst, read: false }), rest))
+  let h_len = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let s_len = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  var arm_t_ss: Vec<L.Stmt> = Vec.with_capacity(1)
+  arm_t_ss.push(.SLet(Some(h_len), U.mk_un(.OpLen, .AVar(info.v)), pos))
+  var arm_f_ss: Vec<L.Stmt> = Vec.with_capacity(1)
+  arm_f_ss.push(.SLet(Some(s_len), U.mk_read(info.slen), pos))
+  var arms: Vec<L.Arm> = Vec.with_capacity(2)
+  arms.push({
+    pat: .PatBool(true),
+    body: {
+      stmts: arm_t_ss,
+      term: .TJump(done_lbl, Vec.with_capacity(1).push(L.Atom.AVar(h_len))),
+    },
+  })
+  arms.push({
+    pat: .PatBool(false),
+    body: {
+      stmts: arm_f_ss,
+      term: .TJump(done_lbl, Vec.with_capacity(1).push(L.Atom.AVar(s_len))),
+    },
+  })
+  { stmts: out, term: .TCase(.AVar(oh_v), arms, None) }
+}
+
+fn el_sbo_build_push(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  info: ElSboInfo,
+  val_a: L.Atom,
+  dst_opt: L.VarId?,
+  pos: L.Pos?,
+  own out0: Vec<L.Stmt>,
+  own rest0: L.Block,
+) -> L.Block ! Alloc {
+  var out = out0
+  var rest = rest0
+  if let Some(dv) = dst_opt {
+    rest.stmts.insert(0, .SLet(Some(dv), .RLit(.LitUnit), pos))
+  }
+  let done_lbl = U.lin_fresh_label(&labels)
+  let oh_v = U.lin_fresh_var(&vars, .TyBool)
+  out.push(.SLet(Some(oh_v), U.mk_read(info.on_heap), pos))
+  out.push(.SJoin(done_lbl, Vec.new(), rest))
+  var hp_ops: Vec<L.Operand> = Vec.with_capacity(2)
+  hp_ops.push(.OMut({ root: info.v, projs: Vec.new() }))
+  hp_ops.push(.OAtom(val_a.clone()))
+  var arm_t_ss: Vec<L.Stmt> = Vec.with_capacity(1)
+  arm_t_ss.push(.SLet(None, .RPrim(.OpVecPush, hp_ops.clone()), pos))
+  let cur_l = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let fits_v = U.lin_fresh_var(&vars, .TyBool)
+  var f_ss: Vec<L.Stmt> = Vec.with_capacity(2)
+  f_ss.push(.SLet(Some(cur_l), U.mk_read(info.slen), pos))
+  f_ss.push(.SLet(Some(fits_v), U.lin_mk_bin(.OpLt, .AVar(cur_l), el_mk_usize_lit(info.cap)), pos))
+  let nxt_l = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  var fit_ss: Vec<L.Stmt> = Vec.with_capacity(3)
+  fit_ss.push(
+    .SStore(
+      { root: info.sbuf, projs: Vec.with_capacity(1).push(L.Proj.PIndex(.AVar(cur_l), true)) },
+      val_a.clone(),
+      pos,
+    ),
+  )
+  fit_ss.push(
+    .SLet(Some(nxt_l), U.lin_mk_bin(.OpAddWrap, .AVar(cur_l), el_mk_usize_lit(1u64)), pos),
+  )
+  fit_ss.push(.SStore({ root: info.slen, projs: Vec.new() }, .AVar(nxt_l), pos))
+  let sp_lbl = U.lin_fresh_label(&labels)
+  let k_v = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let sp_c = U.lin_fresh_var(&vars, .TyBool)
+  let sp_e = U.lin_fresh_var(&vars, info.ety.clone())
+  let k_nxt = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  var sp_body_ss: Vec<L.Stmt> = Vec.with_capacity(3)
+  sp_body_ss.push(
+    .SLet(
+      Some(sp_e),
+      .RRead({
+        root: info.sbuf,
+        projs: Vec.with_capacity(1).push(L.Proj.PIndex(.AVar(k_v), true)),
+      }),
+      pos,
+    ),
+  )
+  var sp_push_ops: Vec<L.Operand> = Vec.with_capacity(2)
+  sp_push_ops.push(.OMut({ root: info.v, projs: Vec.new() }))
+  sp_push_ops.push(.OAtom(.AVar(sp_e)))
+  sp_body_ss.push(.SLet(None, .RPrim(.OpVecPush, sp_push_ops), pos))
+  sp_body_ss.push(
+    .SLet(Some(k_nxt), U.lin_mk_bin(.OpAddWrap, .AVar(k_v), el_mk_usize_lit(1u64)), pos),
+  )
+  var sp_done_ss: Vec<L.Stmt> = Vec.with_capacity(2)
+  sp_done_ss.push(.SLet(None, .RPrim(.OpVecPush, hp_ops), pos))
+  sp_done_ss.push(.SStore({ root: info.on_heap, projs: Vec.new() }, .ALit(.LitBool(true)), pos))
+  var sp_arms: Vec<L.Arm> = Vec.with_capacity(2)
+  sp_arms.push({
+    pat: .PatBool(true),
+    body: {
+      stmts: sp_body_ss,
+      term: .TContinue(sp_lbl, Vec.with_capacity(1).push(L.Atom.AVar(k_nxt))),
+    },
+  })
+  sp_arms.push({
+    pat: .PatBool(false),
+    body: { stmts: sp_done_ss, term: .TJump(done_lbl, Vec.new()) },
+  })
+  let sp_blk: L.Block = {
+    stmts: Vec.with_capacity(1).push(
+      L.Stmt.SLet(Some(sp_c), U.lin_mk_bin(.OpLt, .AVar(k_v), el_mk_usize_lit(info.cap)), pos),
+    ),
+    term: .TCase(.AVar(sp_c), sp_arms, None),
+  }
+  let spill_arm_blk: L.Block = {
+    stmts: Vec.new(),
+    term: .TLoop(
+      sp_lbl,
+      Vec.with_capacity(1).push(L.JoinParam { v: k_v, read: false }),
+      Vec.with_capacity(1).push(el_mk_usize_lit(0u64)),
+      sp_blk,
+    ),
+  }
+  var f_arms: Vec<L.Arm> = Vec.with_capacity(2)
+  f_arms.push({ pat: .PatBool(true), body: { stmts: fit_ss, term: .TJump(done_lbl, Vec.new()) } })
+  f_arms.push({ pat: .PatBool(false), body: spill_arm_blk })
+  var top_arms: Vec<L.Arm> = Vec.with_capacity(2)
+  top_arms.push({
+    pat: .PatBool(true),
+    body: { stmts: arm_t_ss, term: .TJump(done_lbl, Vec.new()) },
+  })
+  top_arms.push({
+    pat: .PatBool(false),
+    body: { stmts: f_ss, term: .TCase(.AVar(fits_v), f_arms, None) },
+  })
+  { stmts: out, term: .TCase(.AVar(oh_v), top_arms, None) }
+}
+
+fn el_sbo_build_pop(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  info: ElSboInfo,
+  dst_opt: L.VarId?,
+  checked: bool,
+  pos: L.Pos?,
+  own out0: Vec<L.Stmt>,
+  own rest: L.Block,
+) -> L.Block ! Alloc {
+  var out = out0
+  let done_lbl = U.lin_fresh_label(&labels)
+  let oh_v = U.lin_fresh_var(&vars, .TyBool)
+  out.push(.SLet(Some(oh_v), U.mk_read(info.on_heap), pos))
+  let jps: Vec<L.JoinParam> = if let Some(dv) = dst_opt {
+    Vec.with_capacity(1).push(L.JoinParam { v: dv, read: false })
+  } else {
+    Vec.new()
+  }
+  out.push(.SJoin(done_lbl, jps, rest))
+  var pop_ops: Vec<L.Operand> = Vec.with_capacity(1)
+  pop_ops.push(.OMut({ root: info.v, projs: Vec.new() }))
+  let h_val = U.lin_fresh_var(&vars, info.ety.clone())
+  var arm_t_ss: Vec<L.Stmt> = Vec.with_capacity(1)
+  arm_t_ss.push(.SLet(Some(h_val), .RPrim(.OpVecPop, pop_ops), pos))
+  let h_jargs: Vec<L.Atom> = if dst_opt is Some(_) {
+    Vec.with_capacity(1).push(L.Atom.AVar(h_val))
+  } else {
+    Vec.new()
+  }
+  let cur_l = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let nlen = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let s_val = U.lin_fresh_var(&vars, info.ety.clone())
+  var pop_ok_ss: Vec<L.Stmt> = Vec.with_capacity(3)
+  pop_ok_ss.push(
+    .SLet(Some(nlen), U.lin_mk_bin(.OpSubWrap, .AVar(cur_l), el_mk_usize_lit(1u64)), pos),
+  )
+  pop_ok_ss.push(.SStore({ root: info.slen, projs: Vec.new() }, .AVar(nlen), pos))
+  pop_ok_ss.push(
+    .SLet(
+      Some(s_val),
+      .RRead({
+        root: info.sbuf,
+        projs: Vec.with_capacity(1).push(L.Proj.PIndex(.AVar(nlen), true)),
+      }),
+      pos,
+    ),
+  )
+  let s_jargs: Vec<L.Atom> = if dst_opt is Some(_) {
+    Vec.with_capacity(1).push(L.Atom.AVar(s_val))
+  } else {
+    Vec.new()
+  }
+  let arm_f_blk: L.Block = if checked {
+    let nz_v = U.lin_fresh_var(&vars, .TyBool)
+    var f_ss: Vec<L.Stmt> = Vec.with_capacity(2)
+    f_ss.push(.SLet(Some(cur_l), U.mk_read(info.slen), pos))
+    f_ss.push(.SLet(Some(nz_v), U.lin_mk_bin(.OpGt, .AVar(cur_l), el_mk_usize_lit(0u64)), pos))
+    var nz_arms: Vec<L.Arm> = Vec.with_capacity(2)
+    nz_arms.push({
+      pat: .PatBool(true),
+      body: { stmts: pop_ok_ss, term: .TJump(done_lbl, s_jargs) },
+    })
+    nz_arms.push({
+      pat: .PatBool(false),
+      body: { stmts: Vec.new(), term: .TTrap("pop of empty vec".as_bytes().to_vec(), pos) },
+    })
+    { stmts: f_ss, term: .TCase(.AVar(nz_v), nz_arms, None) }
+  } else {
+    var f_ss: Vec<L.Stmt> = Vec.with_capacity(4)
+    f_ss.push(.SLet(Some(cur_l), U.mk_read(info.slen), pos))
+    for st in pop_ok_ss { f_ss.push(st.clone()) }
+    { stmts: f_ss, term: .TJump(done_lbl, s_jargs) }
+  }
+  var top_arms: Vec<L.Arm> = Vec.with_capacity(2)
+  top_arms.push({ pat: .PatBool(true), body: { stmts: arm_t_ss, term: .TJump(done_lbl, h_jargs) } })
+  top_arms.push({ pat: .PatBool(false), body: arm_f_blk })
+  { stmts: out, term: .TCase(.AVar(oh_v), top_arms, None) }
+}
+
+fn el_sbo_build_trunc(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  info: ElSboInfo,
+  ka: L.Atom,
+  dst_opt: L.VarId?,
+  pos: L.Pos?,
+  own out0: Vec<L.Stmt>,
+  own rest0: L.Block,
+) -> L.Block ! Alloc {
+  var out = out0
+  var rest = rest0
+  if let Some(dv) = dst_opt {
+    rest.stmts.insert(0, .SLet(Some(dv), .RLit(.LitUnit), pos))
+  }
+  let done_lbl = U.lin_fresh_label(&labels)
+  let oh_v = U.lin_fresh_var(&vars, .TyBool)
+  out.push(.SLet(Some(oh_v), U.mk_read(info.on_heap), pos))
+  out.push(.SJoin(done_lbl, Vec.new(), rest))
+  var tr_ops: Vec<L.Operand> = Vec.with_capacity(2)
+  tr_ops.push(.OMut({ root: info.v, projs: Vec.new() }))
+  tr_ops.push(.OAtom(ka.clone()))
+  var arm_t_ss: Vec<L.Stmt> = Vec.with_capacity(1)
+  arm_t_ss.push(.SLet(None, .RPrim(.OpVecTruncate, tr_ops), pos))
+  let cur_l = U.lin_fresh_var(&vars, .TyInt(.TUsize))
+  let lt_v = U.lin_fresh_var(&vars, .TyBool)
+  var f_ss: Vec<L.Stmt> = Vec.with_capacity(2)
+  f_ss.push(.SLet(Some(cur_l), U.mk_read(info.slen), pos))
+  f_ss.push(.SLet(Some(lt_v), U.lin_mk_bin(.OpLt, ka.clone(), .AVar(cur_l)), pos))
+  var lt_arms: Vec<L.Arm> = Vec.with_capacity(2)
+  lt_arms.push({
+    pat: .PatBool(true),
+    body: {
+      stmts: Vec.with_capacity(1).push(
+        L.Stmt.SStore({ root: info.slen, projs: Vec.new() }, ka.clone(), pos),
+      ),
+      term: .TJump(done_lbl, Vec.new()),
+    },
+  })
+  lt_arms.push({
+    pat: .PatBool(false),
+    body: { stmts: Vec.new(), term: .TJump(done_lbl, Vec.new()) },
+  })
+  var top_arms: Vec<L.Arm> = Vec.with_capacity(2)
+  top_arms.push({
+    pat: .PatBool(true),
+    body: { stmts: arm_t_ss, term: .TJump(done_lbl, Vec.new()) },
+  })
+  top_arms.push({
+    pat: .PatBool(false),
+    body: { stmts: f_ss, term: .TCase(.AVar(lt_v), lt_arms, None) },
+  })
+  { stmts: out, term: .TCase(.AVar(oh_v), top_arms, None) }
+}
+
+fn el_blk_jumps_to(blk: L.Block, target: L.LabelId) -> bool
+  decreases blk.size
+{
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SJoin(_, _, jb) | SFor(_, _, _, _, _, jb) => {
+        if el_blk_jumps_to(jb, target) {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TJump(l, _) => l == target
+    TCase(_, arms, def_) => {
+      for k in 0..arms.len {
+        if el_blk_jumps_to(arms[k].body, target) {
+          return true
+        }
+      }
+      if let Some(db) = def_ {
+        let r = el_blk_jumps_to(db, target)
+        r
+      } else {
+        false
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let r = el_blk_jumps_to(lb, target)
+      r
+    }
+    _ => false
+  }
+}
+
+fn el_sbo_split_var(st: L.Stmt) -> L.VarId? {
+  match st {
+    SLet(Some(_), RPrim(OpLen, xs), _) if xs.len == 1 => {
+      if let OAtom(AVar(rv)) = xs[0] { Some(rv) } else { None }
+    }
+    SLet(_, RPrim(OpVecPush, xs), _) | SLet(_, RPrim(OpVecTruncate, xs), _) if xs.len == 2 => {
+      if let OMut(pl) = xs[0] {
+        if pl.projs.is_empty { Some(pl.root) } else { None }
+      } else {
+        None
+      }
+    }
+    SLet(_, RPrim(OpVecPop, xs), _) if xs.len == 1 => {
+      if let OMut(pl) = xs[0] {
+        if pl.projs.is_empty { Some(pl.root) } else { None }
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+// Reject SBO on candidate `v` if splitting `blk` at an SBO op for `v` would leave
+// an earlier sibling `SJoin` jumping forward to a sibling `SJoin` declared after the split.
+fn el_sbo_reject_cross_join_splits(blk: L.Block, mut cand: BitSet)
+  ensures lim: cand.limit == old(cand).limit
+  decreases blk.size
+{
+  for i in 0..blk.stmts.len {
+    if let Some(sv) = el_sbo_split_var(blk.stmts[i]) {
+      let svi = U.lin_var_idx(sv)
+      if cand.test(svi) {
+        var crosses = false
+        for pre in 0..i {
+          if let SJoin(_, _, pre_jb) = blk.stmts[pre] {
+            for post in i + 1..blk.stmts.len {
+              if let SJoin(post_jl, _, _) = blk.stmts[post] {
+                if el_blk_jumps_to(pre_jb, post_jl) {
+                  crosses = true
+                }
+              }
+            }
+          }
+        }
+        if crosses and svi < cand.limit {
+          let _ = cand.remove(svi)
+        }
+      }
+    }
+    match blk.stmts[i] {
+      SJoin(_, _, jb) | SFor(_, _, _, _, _, jb) => {
+        let _ = el_sbo_reject_cross_join_splits(jb, &cand)
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TCase(_, arms, def_) => {
+      for k in 0..arms.len {
+        let _ = el_sbo_reject_cross_join_splits(arms[k].body, &cand)
+      }
+      if let Some(db) = def_ {
+        let _ = el_sbo_reject_cross_join_splits(db, &cand)
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let _ = el_sbo_reject_cross_join_splits(lb, &cand)
+    }
+    _ => ()
+  }
+}
+
+fn el_sbo_try_split_stmt(
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  infos: Slice<ElSboInfo>,
+  checked: bool,
+  st: L.Stmt,
+  own out: Vec<L.Stmt>,
+  own rest: L.Block,
+) -> L.Block? ! Alloc {
+  match st {
+    SLet(Some(dv), RPrim(OpLen, xs), pos) if xs.len == 1 => {
+      if let OAtom(AVar(rv)) = xs[0] {
+        if let Some(info) = el_find_sbo(infos, rv) {
+          return Some(el_sbo_build_len(&vars, &labels, info, dv, pos, out, rest))
+        }
+      }
+      None
+    }
+    SLet(dst_opt, RPrim(OpVecPush, xs), pos) if xs.len == 2 => {
+      if let (OMut(pl), OAtom(val_a)) = (xs[0], xs[1]) {
+        if pl.projs.is_empty {
+          if let Some(info) = el_find_sbo(infos, pl.root) {
+            return Some(
+              el_sbo_build_push(&vars, &labels, info, val_a.clone(), dst_opt, pos, out, rest),
+            )
+          }
+        }
+      }
+      None
+    }
+    SLet(dst_opt, RPrim(OpVecPop, xs), pos) if xs.len == 1 => {
+      if let OMut(pl) = xs[0] {
+        if pl.projs.is_empty {
+          if let Some(info) = el_find_sbo(infos, pl.root) {
+            return Some(el_sbo_build_pop(&vars, &labels, info, dst_opt, checked, pos, out, rest))
+          }
+        }
+      }
+      None
+    }
+    SLet(dst_opt, RPrim(OpVecTruncate, xs), pos) if xs.len == 2 => {
+      if let (OMut(pl), OAtom(ka)) = (xs[0], xs[1]) {
+        if pl.projs.is_empty {
+          if let Some(info) = el_find_sbo(infos, pl.root) {
+            return Some(
+              el_sbo_build_trunc(&vars, &labels, info, ka.clone(), dst_opt, pos, out, rest),
+            )
+          }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn el_sbo_is_split_stmt(infos: Slice<ElSboInfo>, st: L.Stmt) -> bool {
+  match st {
+    SLet(Some(_), RPrim(OpLen, xs), _) if xs.len == 1 => {
+      if let OAtom(AVar(rv)) = xs[0] { infos.any(e => e.v == rv) } else { false }
+    }
+    SLet(_, RPrim(OpVecPush, xs), _) | SLet(_, RPrim(OpVecTruncate, xs), _) if xs.len == 2 => {
+      if let OMut(pl) = xs[0] {
+        pl.projs.is_empty and infos.any(e => e.v == pl.root)
+      } else {
+        false
+      }
+    }
+    SLet(_, RPrim(OpVecPop, xs), _) if xs.len == 1 => {
+      if let OMut(pl) = xs[0] {
+        pl.projs.is_empty and infos.any(e => e.v == pl.root)
+      } else {
+        false
+      }
+    }
+    _ => false
+  }
+}
+
+@[allow(loop_clone)]
+fn el_sbo_rw_blk_from(
+  types: IndexVec<L.TypeTag, L.TypeDef>,
+  mut vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut labels: Vec<Vec<u8>>,
+  infos: Slice<ElSboInfo>,
+  checked: bool,
+  blk: L.Block,
+  start: usize,
+) -> L.Block ! Alloc
+  requires start <= blk.stmts.len
+  decreases (blk.size, blk.stmts.len - start)
+{
+  var out: Vec<L.Stmt> = Vec.with_capacity(blk.stmts.len - start)
+  var i = start
+  while i < blk.stmts.len
+      invariant start <= i and i <= blk.stmts.len
+      decreases blk.stmts.len - i {
+    if el_sbo_is_split_stmt(infos, blk.stmts[i]) {
+      let rest = el_sbo_rw_blk_from(types, &vars, &labels, infos, checked, blk, i + 1)
+      if let Some(nb) = el_sbo_try_split_stmt(
+        &vars,
+        &labels,
+        infos,
+        checked,
+        blk.stmts[i],
+        out,
+        rest,
+      ) {
+        return nb
+      }
+      return { stmts: Vec.new(), term: blk.term.clone() }
+    }
+    match blk.stmts[i] {
+      SVar(dv, _, pos) => {
+        if let Some(info) = el_find_sbo(infos, dv) {
+          let z_a = el_emit_pod_zero(types, &vars, info.ety.clone(), pos, &out)
+          out.push(.SVar(info.sbuf, .RRepeat(z_a, info.cap), pos))
+          out.push(.SVar(info.slen, .RLit(.LitInt(.TUsize, L.Z.zero())), pos))
+          out.push(.SVar(info.on_heap, .RLit(.LitBool(false)), pos))
+          out.push(.SVar(info.v, .RPrim(.OpVecNew, Vec.new()), pos))
+        } else {
+          out.push(blk.stmts[i].clone())
+        }
+      }
+      SJoin(jl, ps, jb) => {
+        out.push(
+          .SJoin(jl, ps.clone(), el_sbo_rw_blk_from(types, &vars, &labels, infos, checked, jb, 0)),
+        )
+      }
+      SFor(iv, lo, hi, step, args, fb) => {
+        out.push(
+          .SFor(
+            iv,
+            lo.clone(),
+            hi.clone(),
+            step.clone(),
+            args.clone(),
+            el_sbo_rw_blk_from(types, &vars, &labels, infos, checked, fb, 0),
+          ),
+        )
+      }
+      other => out.push(other.clone())
+    }
+    i = i + 1
+  }
+  let nt: L.Term = match blk.term {
+    TCase(s, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for k in 0..arms.len {
+        nas.push({
+          pat: arms[k].pat.clone(),
+          body: el_sbo_rw_blk_from(types, &vars, &labels, infos, checked, arms[k].body, 0),
+        })
+      }
+      let nd = if let Some(db) = def_ {
+        Some(el_sbo_rw_blk_from(types, &vars, &labels, infos, checked, db, 0))
+      } else {
+        None
+      }
+      .TCase(s.clone(), nas, nd)
+    }
+    TLoop(l, ps, is, lb) => {
+      .TLoop(
+        l,
+        ps.clone(),
+        is.clone(),
+        el_sbo_rw_blk_from(types, &vars, &labels, infos, checked, lb, 0),
+      )
+    }
+    other => other.clone()
+  }
+  { stmts: out, term: nt }
+}
+
+fn el_opt_stack_vec_sbo_fn(
+  types: IndexVec<L.TypeTag, L.TypeDef>,
+  fi: usize,
+  checked: bool,
+  mut f: L.Function,
+) -> bool ! Alloc {
+  let nv = f.vars.elems.len
+  if nv == 0 or nv > EL_VEC_MAX_VARS or el_has_self_call(f.body, Id.of(fi)) {
+    return false
+  }
+  var cand = BitSet.new(nv)
+  var any_cand = false
+  for v in 0..nv {
+    if let TyVec(ety) = f.vars.elems[v].ty {
+      let eb = el_pod_elem_bytes(types, ety)
+      if eb >= 1u64 and eb <= 64u64 and v < cand.limit {
+        let _ = cand.insert(v)
+        any_cand = true
+      }
+    }
+  }
+  if not any_cand {
+    return false
+  }
+  for p in f.params {
+    let pv = U.lin_var_idx(p.v)
+    if pv < cand.limit {
+      let _ = cand.remove(pv)
+    }
+  }
+  if cand.is_empty() {
+    return false
+  }
+  var uses: Vec<u32> = Vec.filled(nv, 0u32)
+  U.count_uses_block(f.body, &uses)
+  let fused = el_fuse_vec_moves_blk(f.body, Vec.new(), uses)
+  var sc: ElSboScan = {
+    cand,
+    def_cnt: Vec.filled(nv, 0u32),
+    push_cnt: Vec.filled(nv, 0u32),
+    init_cap: Vec.filled(nv, 0u64),
+  }
+  el_sbo_scan_blk(fused, false, false, &sc)
+  el_sbo_reject_cross_join_splits(fused, &sc.cand)
+  var infos: Vec<ElSboInfo> = Vec.new()
+  var total_bytes: u64 = 0u64
+  for v in 0..nv {
+    if infos.len < 2 and
+      v < f.vars.elems.len and
+        sc.cand.test(v) and
+          v < sc.def_cnt.len and
+            v < sc.push_cnt.len and
+              v < sc.init_cap.len and sc.def_cnt[v] == 1u32 and sc.push_cnt[v] >= 1u32 {
+      if let TyVec(ety) = f.vars.elems[v].ty {
+        let eb = el_pod_elem_bytes(types, ety)
+        if eb >= 1u64 {
+          let max_by_mem = EL_STACK_VEC_MAX_BYTES / eb
+          let req_cap = if sc.init_cap[v] >= 8u64 { sc.init_cap[v] } else { 32u64 }
+          let cap = if req_cap < max_by_mem {
+            if req_cap <= 64u64 { req_cap } else { 64u64 }
+          } else if max_by_mem <= 64u64 {
+            max_by_mem
+          } else {
+            64u64
+          }
+          let sz = cap *% eb
+          if cap >= 8u64 and total_bytes +% sz <= EL_STACK_VEC_MAX_BYTES {
+            let sbuf = U.lin_fresh_var(&f.vars, .TyArray(ety.clone(), cap))
+            let slen = U.lin_fresh_var(&f.vars, .TyInt(.TUsize))
+            let on_heap = U.lin_fresh_var(&f.vars, .TyBool)
+            infos.push({ v: Id.of(v), ety: ety.clone(), cap, sbuf, slen, on_heap })
+            total_bytes = total_bytes +% sz
+          }
+        }
+      }
+    }
+  }
+  if infos.is_empty {
+    return false
+  }
+  f.body = el_sbo_rw_blk_from(types, &f.vars, &f.labels, infos, checked, fused, 0)
+  true
+}
+
+// --- Pass 3B: Escape-Free Constant-Bounded `Vec.filled(N, v)` Stack Promotion ---
+struct ElFillScan {
+  vf_mask: Vec<u8>
+  cand: BitSet
+  def_cnt: Vec<u32>
+  fill_n: Vec<u64>
+}
+
+impl ElFillScan {
+  fn clear_var(mut self, v: L.VarId) {
+    let vi = U.lin_var_idx(v)
+    if vi < self.cand.limit {
+      let _ = self.cand.remove(vi)
+    }
+  }
+
+  fn clear_atom(mut self, a: L.Atom) {
+    if let AVar(v) = a { self.clear_var(v) }
+  }
+
+  fn check_elem_place(mut self, pl: L.Place) {
+    let ri = U.lin_var_idx(pl.root)
+    if self.cand.test(ri) {
+      let ok = not pl.projs.is_empty and pl.projs[0] is PIndex(_, _)
+      if not ok { self.clear_var(pl.root) }
+    }
+    for p in pl.projs {
+      match p {
+        PIndex(a, _) => self.clear_atom(a)
+        PRange(a, b, _) => {
+          self.clear_atom(a)
+          self.clear_atom(b)
+        }
+        _ => ()
+      }
+    }
+  }
+
+  fn scan_rhs(mut self, r: L.Rhs) {
+    match r {
+      RRead(pl) => self.check_elem_place(pl)
+      RMove(pl) => {
+        self.clear_var(pl.root)
+        self.check_elem_place(pl)
+      }
+      RLit(_) | RStatic(_) => ()
+      RPrim(OpLen, xs) if xs.len == 1 => {
+        match xs[0] {
+          OAtom(AVar(_)) => ()
+          OAtom(a) => self.clear_atom(a)
+          OMut(pl) => {
+            self.clear_var(pl.root)
+            self.check_elem_place(pl)
+          }
+        }
+      }
+      RPrim(_, xs) => {
+        for o in xs {
+          match o {
+            OAtom(a) => self.clear_atom(a)
+            OMut(pl) => self.check_elem_place(pl)
+          }
+        }
+      }
+      RCall(_, args) | RExt(_, args) => {
+        for a in args {
+          match a {
+            ArgRead(x) | ArgOwn(x) => self.clear_atom(x)
+            ArgMut(pl) => self.check_elem_place(pl)
+          }
+        }
+      }
+      RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => {
+        for x in xs { self.clear_atom(x) }
+      }
+      RRepeat(a, _) => self.clear_atom(a)
+    }
+  }
+
+  fn match_const_filled(self, r: L.Rhs) -> u64 {
+    let RCall(fid, args) = r else {
+      return 0u64
+    }
+    let fi = U.lin_fn_idx(fid)
+    if fi >= self.vf_mask.len or self.vf_mask[fi] == 0u8 or args.len != 2 {
+      return 0u64
+    }
+    if let (ArgRead(ALit(LitInt(TUsize, z))), ArgRead(_)) = (args[0], args[1]) {
+      if not z.neg and z.mag >= 1u64 and z.mag <= EL_FILLED_STACK_MAX_ELEMS {
+        return z.mag
+      }
+    }
+    0u64
+  }
+}
+
+fn el_fill_scan_blk(blk: L.Block, in_loop: bool, mut sc: ElFillScan)
+  decreases blk.size
+{
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SLet(Some(dv), r, _) | SVar(dv, r, _) => {
+        let di = U.lin_var_idx(dv)
+        if di < sc.def_cnt.len { U.lin_inc_u32_at(&sc.def_cnt, di) }
+        if sc.cand.test(di) and not in_loop {
+          let n = sc.match_const_filled(r)
+          if n > 0u64 {
+            if di < sc.fill_n.len { U.lin_set_u64_at(&sc.fill_n, di, n) }
+            if let RCall(_, args) = r {
+              if args.len == 2 {
+                if let ArgRead(init_a) = args[1] { sc.clear_atom(init_a) }
+              }
+            }
+          } else {
+            sc.clear_var(dv)
+            sc.scan_rhs(r)
+          }
+        } else {
+          sc.clear_var(dv)
+          sc.scan_rhs(r)
+        }
+      }
+      SLet(None, r, _) => sc.scan_rhs(r)
+      SStore(pl, a, _) => {
+        sc.check_elem_place(pl)
+        sc.clear_atom(a)
+      }
+      SDrop(pl) => if not pl.projs.is_empty { sc.check_elem_place(pl) }
+      SJoin(_, ps, jb) => {
+        for p in ps { sc.clear_var(p.v) }
+        let _ = el_fill_scan_blk(jb, in_loop, &sc)
+      }
+      SFor(iv, lo, hi, step, args, fb) => {
+        sc.clear_var(iv)
+        sc.clear_atom(lo)
+        sc.clear_atom(hi)
+        sc.clear_atom(step)
+        for a in args {
+          sc.clear_var(a.param.v)
+          sc.clear_var(a.out)
+          sc.clear_atom(a.init)
+        }
+        let _ = el_fill_scan_blk(fb, true, &sc)
+      }
+    }
+  }
+  match blk.term {
+    TRet(a) => sc.clear_atom(a)
+    TJump(_, xs) | TContinue(_, xs) | TYield(xs) => {
+      for x in xs { sc.clear_atom(x) }
+    }
+    TCase(s, arms, def_) => {
+      sc.clear_atom(s)
+      for k in 0..arms.len {
+        if let PatCtor(_, bs) = arms[k].pat {
+          for b in bs { sc.clear_var(b) }
+        }
+        let _ = el_fill_scan_blk(arms[k].body, in_loop, &sc)
+      }
+      if let Some(db) = def_ {
+        let _ = el_fill_scan_blk(db, in_loop, &sc)
+      }
+    }
+    TLoop(_, ps, inits, lb) => {
+      for p in ps { sc.clear_var(p.v) }
+      for x in inits { sc.clear_atom(x) }
+      let _ = el_fill_scan_blk(lb, true, &sc)
+    }
+    TTrap(_, _) => ()
+  }
+}
+
+fn el_fill_rw_rhs(r: L.Rhs, promo: BitSet, fill_n: Slice<u64>) -> L.Rhs ! Alloc {
+  if let RPrim(OpLen, xs) = r {
+    if xs.len == 1 {
+      if let OAtom(AVar(v)) = xs[0] {
+        let vi = U.lin_var_idx(v)
+        if promo.test(vi) and vi < fill_n.len {
+          return .RLit(.LitInt(.TUsize, L.Z.of(fill_n[vi])))
+        }
+      }
+    }
+  }
+  r.clone()
+}
+
+@[allow(loop_clone)]
+fn el_fill_rw_blk(blk: L.Block, promo: BitSet, fill_n: Slice<u64>) -> L.Block ! Alloc
+  decreases blk.size
+{
+  var out: Vec<L.Stmt> = Vec.with_capacity(blk.stmts.len)
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SLet(Some(dv), r, pos) => {
+        let di = U.lin_var_idx(dv)
+        if promo.test(di) and di < fill_n.len {
+          if let RCall(_, args) = r {
+            if args.len == 2 {
+              if let ArgRead(init_a) = args[1] {
+                out.push(.SLet(Some(dv), .RRepeat(init_a.clone(), fill_n[di]), pos))
+              } else {
+                out.push(.SLet(Some(dv), el_fill_rw_rhs(r, promo, fill_n), pos))
+              }
+            } else {
+              out.push(.SLet(Some(dv), el_fill_rw_rhs(r, promo, fill_n), pos))
+            }
+          } else {
+            out.push(.SLet(Some(dv), el_fill_rw_rhs(r, promo, fill_n), pos))
+          }
+        } else {
+          out.push(.SLet(Some(dv), el_fill_rw_rhs(r, promo, fill_n), pos))
+        }
+      }
+      SVar(dv, r, pos) => {
+        let di = U.lin_var_idx(dv)
+        if promo.test(di) and di < fill_n.len {
+          if let RCall(_, args) = r {
+            if args.len == 2 {
+              if let ArgRead(init_a) = args[1] {
+                out.push(.SVar(dv, .RRepeat(init_a.clone(), fill_n[di]), pos))
+              } else {
+                out.push(.SVar(dv, el_fill_rw_rhs(r, promo, fill_n), pos))
+              }
+            } else {
+              out.push(.SVar(dv, el_fill_rw_rhs(r, promo, fill_n), pos))
+            }
+          } else {
+            out.push(.SVar(dv, el_fill_rw_rhs(r, promo, fill_n), pos))
+          }
+        } else {
+          out.push(.SVar(dv, el_fill_rw_rhs(r, promo, fill_n), pos))
+        }
+      }
+      SLet(None, r, pos) => out.push(.SLet(None, el_fill_rw_rhs(r, promo, fill_n), pos))
+      SDrop(pl) => {
+        if not (pl.projs.is_empty and promo.test(U.lin_var_idx(pl.root))) {
+          out.push(.SDrop(pl.clone()))
+        }
+      }
+      SJoin(jl, ps, jb) => out.push(.SJoin(jl, ps.clone(), el_fill_rw_blk(jb, promo, fill_n)))
+      SFor(iv, lo, hi, step, args, fb) => {
+        out.push(
+          .SFor(
+            iv,
+            lo.clone(),
+            hi.clone(),
+            step.clone(),
+            args.clone(),
+            el_fill_rw_blk(fb, promo, fill_n),
+          ),
+        )
+      }
+      other => out.push(other.clone())
+    }
+  }
+  let nt: L.Term = match blk.term {
+    TCase(s, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for k in 0..arms.len {
+        nas.push({ pat: arms[k].pat.clone(), body: el_fill_rw_blk(arms[k].body, promo, fill_n) })
+      }
+      let nd = if let Some(db) = def_ { Some(el_fill_rw_blk(db, promo, fill_n)) } else { None }
+      .TCase(s.clone(), nas, nd)
+    }
+    TLoop(l, ps, is, lb) => .TLoop(l, ps.clone(), is.clone(), el_fill_rw_blk(lb, promo, fill_n))
+    other => other.clone()
+  }
+  { stmts: out, term: nt }
+}
+
+fn el_opt_filled_vec_stack_fn(vf_mask: Slice<u8>, fi: usize, mut f: L.Function) -> bool ! Alloc {
+  let nv = f.vars.elems.len
+  if nv == 0 or nv > EL_VEC_MAX_VARS or vf_mask.is_empty or el_has_self_call(f.body, Id.of(fi)) {
+    return false
+  }
+  var cand = BitSet.new(nv)
+  var any_cand = false
+  for v in 0..nv {
+    if let TyVec(ety) = f.vars.elems[v].ty {
+      if el_is_scalar_ty(ety) and v < cand.limit {
+        let _ = cand.insert(v)
+        any_cand = true
+      }
+    }
+  }
+  if not any_cand {
+    return false
+  }
+  for p in f.params {
+    let pv = U.lin_var_idx(p.v)
+    if pv < cand.limit {
+      let _ = cand.remove(pv)
+    }
+  }
+  var uses: Vec<u32> = Vec.filled(nv, 0u32)
+  U.count_uses_block(f.body, &uses)
+  let fused = el_fuse_vec_moves_blk(f.body, vf_mask, uses)
+  var vf_copy: Vec<u8> = Vec.with_capacity(vf_mask.len)
+  for b in vf_mask { vf_copy.push(b) }
+  var sc: ElFillScan =
+    { vf_mask: vf_copy, cand, def_cnt: Vec.filled(nv, 0u32), fill_n: Vec.filled(nv, 0u64) }
+  el_fill_scan_blk(fused, false, &sc)
+  var promo = BitSet.new(nv)
+  var any_promo = false
+  var total_bytes: u64 = 0u64
+  for v in 0..nv
+      invariant f.vars.elems.len == nv {
+    if sc.cand.test(v) and v < sc.def_cnt.len and v < sc.fill_n.len and sc.def_cnt[v] == 1u32 {
+      let n = sc.fill_n[v]
+      if n >= 1u64 and n <= EL_FILLED_STACK_MAX_ELEMS {
+        if let TyVec(ety) = f.vars.elems[v].ty {
+          let eb = el_scalar_bytes(ety)
+          let sz = n *% eb
+          if eb >= 1u64 and
+            sz <= EL_FILLED_STACK_MAX_BYTES and
+              total_bytes +% sz <= EL_FILLED_STACK_MAX_BYTES and v < promo.limit {
+            let _ = promo.insert(v)
+            f.vars.elems[v].ty = .TyArray(ety.clone(), n)
+            total_bytes = total_bytes +% sz
+            any_promo = true
+          }
+        }
+      }
+    }
+  }
+  if not any_promo {
+    return false
+  }
+  f.body = el_fill_rw_blk(fused, promo, sc.fill_n)
+  true
+}
+
+// --- Pass 3C: Loop-Local Non-Escaping `Vec` Hoist + `OpVecTruncate(0)` Reuse ---
+fn el_collect_inner_labels(blk: L.Block, mut inner: BitSet)
+  ensures lim: inner.limit == old(inner).limit
+  decreases blk.size
+{
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SJoin(jl, _, jb) => {
+        let li = U.lin_lbl_idx(jl)
+        if li < inner.limit {
+          let _ = inner.insert(li)
+        }
+        let _ = el_collect_inner_labels(jb, &inner)
+      }
+      SFor(_, _, _, _, _, fb) => {
+        let _ = el_collect_inner_labels(fb, &inner)
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TCase(_, arms, def_) => {
+      for k in 0..arms.len {
+        let _ = el_collect_inner_labels(arms[k].body, &inner)
+      }
+      if let Some(db) = def_ {
+        let _ = el_collect_inner_labels(db, &inner)
+      }
+    }
+    TLoop(ll, _, _, lb) => {
+      let li = U.lin_lbl_idx(ll)
+      if li < inner.limit {
+        let _ = inner.insert(li)
+      }
+      let _ = el_collect_inner_labels(lb, &inner)
+    }
+    _ => ()
+  }
+}
+
+fn el_blk_has_sfor(blk: L.Block) -> bool
+  decreases blk.size
+{
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SFor(_, _, _, _, _, _) => {
+        return true
+      }
+      SJoin(_, _, jb) => {
+        if el_blk_has_sfor(jb) {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TCase(_, arms, def_) => {
+      for k in 0..arms.len {
+        if el_blk_has_sfor(arms[k].body) {
+          return true
+        }
+      }
+      if let Some(db) = def_ {
+        let r = el_blk_has_sfor(db)
+        r
+      } else {
+        false
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let r = el_blk_has_sfor(lb)
+      r
+    }
+    _ => false
+  }
+}
+
+fn el_count_defs_blk(blk: L.Block, mut defs: Vec<u32>)
+  ensures dlen: defs.len == old(defs).len
+  decreases blk.size
+{
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SLet(Some(dv), _, _) | SVar(dv, _, _) => {
+        let di = U.lin_var_idx(dv)
+        if di < defs.len { U.lin_inc_u32_at(&defs, di) }
+      }
+      SJoin(_, ps, jb) => {
+        for p in ps {
+          let pi = U.lin_var_idx(p.v)
+          if pi < defs.len { U.lin_inc_u32_at(&defs, pi) }
+        }
+        let _ = el_count_defs_blk(jb, &defs)
+      }
+      SFor(iv, _, _, _, args, fb) => {
+        let ivi = U.lin_var_idx(iv)
+        if ivi < defs.len { U.lin_inc_u32_at(&defs, ivi) }
+        for a in args {
+          let pi = U.lin_var_idx(a.param.v)
+          if pi < defs.len { U.lin_inc_u32_at(&defs, pi) }
+          let oi = U.lin_var_idx(a.out)
+          if oi < defs.len { U.lin_inc_u32_at(&defs, oi) }
+        }
+        let _ = el_count_defs_blk(fb, &defs)
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TCase(_, arms, def_) => {
+      for k in 0..arms.len {
+        if let PatCtor(_, bs) = arms[k].pat {
+          for b in bs {
+            let bi = U.lin_var_idx(b)
+            if bi < defs.len { U.lin_inc_u32_at(&defs, bi) }
+          }
+        }
+        let _ = el_count_defs_blk(arms[k].body, &defs)
+      }
+      if let Some(db) = def_ {
+        let _ = el_count_defs_blk(db, &defs)
+      }
+    }
+    TLoop(_, ps, _, lb) => {
+      for p in ps {
+        let pi = U.lin_var_idx(p.v)
+        if pi < defs.len { U.lin_inc_u32_at(&defs, pi) }
+      }
+      let _ = el_count_defs_blk(lb, &defs)
+    }
+    _ => ()
+  }
+}
+
+fn el_lr_place_mentions_var_in_projs(pl: L.Place, v: L.VarId) -> bool {
+  for p in pl.projs {
+    match p {
+      PIndex(a, _) => {
+        if a == .AVar(v) {
+          return true
+        }
+      }
+      PRange(a, b, _) => {
+        if a == .AVar(v) or b == .AVar(v) {
+          return true
+        }
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+fn el_lr_omut_vec_op_ok(op: L.PrimOp) -> bool {
+  op == .OpVecPush or op == .OpVecPop or op == .OpVecTruncate or op == .OpVecExtend
+}
+
+fn el_lr_check_escaped_rhs(r: L.Rhs, v: L.VarId) -> bool {
+  match r {
+    RRead(pl) => pl.root == v and pl.projs.is_empty or el_lr_place_mentions_var_in_projs(pl, v)
+    RMove(pl) => pl.root == v or el_lr_place_mentions_var_in_projs(pl, v)
+    RPrim(op, xs) => {
+      for oi in 0..xs.len {
+        match xs[oi] {
+          OAtom(a) => {
+            if a == .AVar(v) and op != .OpLen {
+              return true
+            }
+          }
+          OMut(pl) => {
+            if el_lr_place_mentions_var_in_projs(pl, v) {
+              return true
+            }
+            if pl.root == v {
+              let allowed = oi == 0 and pl.projs.is_empty and el_lr_omut_vec_op_ok(op)
+              if not allowed {
+                return true
+              }
+            }
+          }
+        }
+      }
+      false
+    }
+    RCall(_, args) | RExt(_, args) => {
+      args.any(a => {
+        match a {
+          ArgOwn(AVar(x)) => x == v
+          ArgMut(pl) => pl.root == v or el_lr_place_mentions_var_in_projs(pl, v)
+          _ => false
+        }
+      })
+    }
+    RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => xs.any(x => x == .AVar(v))
+    RRepeat(a, _) => a == .AVar(v)
+    _ => false
+  }
+}
+
+fn el_lr_scan_loop(
+  blk: L.Block,
+  ll: L.LabelId,
+  v: L.VarId,
+  inner_lbls: BitSet,
+  mut init_cnt: u32,
+  mut drop_cnt: u32,
+  mut bad: bool,
+)
+  decreases blk.size
+{
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SVar(dv, r, _) => {
+        if dv == v {
+          if el_vec_init_cap(r) is Some(_) {
+            init_cnt = init_cnt +% 1u32
+          } else {
+            bad = true
+          }
+        } else if el_lr_check_escaped_rhs(r, v) {
+          bad = true
+        }
+      }
+      SLet(dst, r, _) => {
+        if dst == Some(v) or el_lr_check_escaped_rhs(r, v) {
+          bad = true
+        }
+      }
+      SStore(pl, a, _) => {
+        if pl.root == v and pl.projs.is_empty or el_lr_place_mentions_var_in_projs(pl, v) {
+          bad = true
+        }
+        if a == .AVar(v) {
+          bad = true
+        }
+      }
+      SDrop(pl) => {
+        if pl.root == v {
+          if pl.projs.is_empty {
+            drop_cnt = drop_cnt +% 1u32
+          } else {
+            bad = true
+          }
+        }
+      }
+      SJoin(_, ps, jb) => {
+        if ps.any(p => p.v == v) {
+          bad = true
+        }
+        let _ = el_lr_scan_loop(jb, ll, v, inner_lbls, &init_cnt, &drop_cnt, &bad)
+      }
+      SFor(iv, lo, hi, step, args, fb) => {
+        if iv == v or
+          lo == .AVar(v) or
+            hi == .AVar(v) or
+              step == .AVar(v) or
+                args.any(a => a.param.v == v or a.out == v or a.init == .AVar(v)) {
+          bad = true
+        }
+        let _ = el_lr_scan_loop(fb, ll, v, inner_lbls, &init_cnt, &drop_cnt, &bad)
+      }
+    }
+  }
+  match blk.term {
+    TRet(a) => {
+      if a == .AVar(v) {
+        bad = true
+      }
+    }
+    TJump(_, xs) => {
+      if xs.any(x => x == .AVar(v)) {
+        bad = true
+      }
+    }
+    TContinue(l, xs) => {
+      if xs.any(x => x == .AVar(v)) {
+        bad = true
+      }
+      let li = U.lin_lbl_idx(l)
+      let is_inner = li < inner_lbls.limit and inner_lbls.test(li)
+      if l != ll and not is_inner {
+        bad = true
+      }
+    }
+    TYield(_) => {
+      bad = true
+    }
+    TCase(s, arms, def_) => {
+      if s == .AVar(v) {
+        bad = true
+      }
+      for k in 0..arms.len {
+        if let PatCtor(_, bs) = arms[k].pat {
+          if bs.any(b => b == v) {
+            bad = true
+          }
+        }
+        let _ = el_lr_scan_loop(arms[k].body, ll, v, inner_lbls, &init_cnt, &drop_cnt, &bad)
+      }
+      if let Some(db) = def_ {
+        let _ = el_lr_scan_loop(db, ll, v, inner_lbls, &init_cnt, &drop_cnt, &bad)
+      }
+    }
+    TLoop(_, ps, inits, lb) => {
+      if ps.any(p => p.v == v) or inits.any(x => x == .AVar(v)) {
+        bad = true
+      }
+      let _ = el_lr_scan_loop(lb, ll, v, inner_lbls, &init_cnt, &drop_cnt, &bad)
+    }
+    TTrap(_, _) => ()
+  }
+}
+
+@[allow(loop_clone)]
+fn el_lr_rw_loop_body(blk: L.Block, v: L.VarId, inner_lbls: BitSet) -> L.Block ! Alloc
+  decreases blk.size
+{
+  var out: Vec<L.Stmt> = Vec.with_capacity(blk.stmts.len + 1)
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SVar(dv, _, pos) if dv == v => {
+        var ops: Vec<L.Operand> = Vec.with_capacity(2)
+        ops.push(.OMut({ root: v, projs: Vec.new() }))
+        ops.push(.OAtom(el_mk_usize_lit(0u64)))
+        out.push(.SLet(None, .RPrim(.OpVecTruncate, ops), pos))
+      }
+      SDrop(pl) if pl.root == v and pl.projs.is_empty => ()
+      SJoin(jl, ps, jb) => out.push(.SJoin(jl, ps.clone(), el_lr_rw_loop_body(jb, v, inner_lbls)))
+      SFor(iv, lo, hi, step, args, fb) => {
+        out.push(
+          .SFor(
+            iv,
+            lo.clone(),
+            hi.clone(),
+            step.clone(),
+            args.clone(),
+            el_lr_rw_loop_body(fb, v, inner_lbls),
+          ),
+        )
+      }
+      other => out.push(other.clone())
+    }
+  }
+  let nt: L.Term = match blk.term {
+    TRet(a) => {
+      out.push(.SDrop({ root: v, projs: Vec.new() }))
+      .TRet(a.clone())
+    }
+    TJump(l, xs) => {
+      let li = U.lin_lbl_idx(l)
+      if li >= inner_lbls.limit or not inner_lbls.test(li) {
+        out.push(.SDrop({ root: v, projs: Vec.new() }))
+      }
+      .TJump(l, xs.clone())
+    }
+    TCase(s, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for k in 0..arms.len {
+        nas.push({
+          pat: arms[k].pat.clone(),
+          body: el_lr_rw_loop_body(arms[k].body, v, inner_lbls),
+        })
+      }
+      let nd = if let Some(db) = def_ { Some(el_lr_rw_loop_body(db, v, inner_lbls)) } else { None }
+      .TCase(s.clone(), nas, nd)
+    }
+    TLoop(l, ps, is, lb) => .TLoop(l, ps.clone(), is.clone(), el_lr_rw_loop_body(lb, v, inner_lbls))
+    other => other.clone()
+  }
+  { stmts: out, term: nt }
+}
+
+fn el_lr_collect_cands(
+  blk: L.Block,
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  mut cands: Vec<L.VarId>,
+) ! Alloc
+  decreases blk.size
+{
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SVar(dv, r, _) => {
+        let di = U.lin_var_idx(dv)
+        if di < vars.elems.len and
+          vars.elems[di].ty is .TyVec(_) and
+            el_vec_init_cap(r) is Some(_) and not U.lin_has_var(cands, dv) and cands.len < 8 {
+          cands.push(dv)
+        }
+      }
+      SJoin(_, _, jb) => {
+        let _ = el_lr_collect_cands(jb, vars, &cands)
+      }
+      _ => ()
+    }
+  }
+  if let TCase(_, arms, def_) = blk.term {
+    for k in 0..arms.len {
+      let _ = el_lr_collect_cands(arms[k].body, vars, &cands)
+    }
+    if let Some(db) = def_ {
+      let _ = el_lr_collect_cands(db, vars, &cands)
+    }
+  }
+}
+
+@[allow(loop_clone)]
+fn el_lr_hoist_blk(
+  vars: IndexVec<L.VarTag, L.VarDecl>,
+  n_labels: usize,
+  total_uses: Slice<u32>,
+  total_defs: Slice<u32>,
+  is_param: BitSet,
+  blk: L.Block,
+  mut changed: bool,
+) -> L.Block ! Alloc
+  decreases blk.size
+{
+  var out: Vec<L.Stmt> = Vec.with_capacity(blk.stmts.len)
+  for i in 0..blk.stmts.len {
+    match blk.stmts[i] {
+      SJoin(jl, ps, jb) => {
+        out.push(
+          .SJoin(
+            jl,
+            ps.clone(),
+            el_lr_hoist_blk(vars, n_labels, total_uses, total_defs, is_param, jb, &changed),
+          ),
+        )
+      }
+      SFor(iv, lo, hi, step, args, fb) => {
+        out.push(
+          .SFor(
+            iv,
+            lo.clone(),
+            hi.clone(),
+            step.clone(),
+            args.clone(),
+            el_lr_hoist_blk(vars, n_labels, total_uses, total_defs, is_param, fb, &changed),
+          ),
+        )
+      }
+      other => out.push(other.clone())
+    }
+  }
+  let nt: L.Term = match blk.term {
+    TLoop(ll, ps, is, lb0) => {
+      var cands: Vec<L.VarId> = Vec.new()
+      el_lr_collect_cands(lb0, vars, &cands)
+      var cur_lb = lb0.clone()
+      if not cands.is_empty {
+        var lb_uses: Vec<u32> = Vec.filled(total_uses.len, 0u32)
+        U.count_uses_block(lb0, &lb_uses)
+        let lim_lbl = if n_labels <= usize.max - 63 { n_labels } else { 0 }
+        var inner_lbls = BitSet.new(lim_lbl)
+        el_collect_inner_labels(lb0, &inner_lbls)
+        for v in cands {
+          let vi = U.lin_var_idx(v)
+          let local_only = not is_param.test(vi) and
+            vi < total_defs.len and
+              total_defs[vi] == 1u32 and
+                vi < total_uses.len and vi < lb_uses.len and lb_uses[vi] == total_uses[vi]
+          if local_only {
+            var init_cnt: u32 = 0u32
+            var drop_cnt: u32 = 0u32
+            var bad = false
+            el_lr_scan_loop(cur_lb, ll, v, inner_lbls, &init_cnt, &drop_cnt, &bad)
+            if not bad and init_cnt == 1u32 and drop_cnt >= 1u32 {
+              out.push(.SVar(v, .RPrim(.OpVecNew, Vec.new()), None))
+              cur_lb = el_lr_rw_loop_body(cur_lb, v, inner_lbls)
+              changed = true
+            }
+          }
+        }
+      }
+      .TLoop(
+        ll,
+        ps.clone(),
+        is.clone(),
+        el_lr_hoist_blk(vars, n_labels, total_uses, total_defs, is_param, cur_lb, &changed),
+      )
+    }
+    TCase(s, arms, def_) => {
+      var nas: Vec<L.Arm> = Vec.with_capacity(arms.len)
+      for k in 0..arms.len {
+        nas.push({
+          pat: arms[k].pat.clone(),
+          body: el_lr_hoist_blk(
+            vars,
+            n_labels,
+            total_uses,
+            total_defs,
+            is_param,
+            arms[k].body,
+            &changed,
+          ),
+        })
+      }
+      let nd = if let Some(db) = def_ {
+        Some(el_lr_hoist_blk(vars, n_labels, total_uses, total_defs, is_param, db, &changed))
+      } else {
+        None
+      }
+      .TCase(s.clone(), nas, nd)
+    }
+    other => other.clone()
+  }
+  { stmts: out, term: nt }
+}
+
+fn el_opt_loop_vec_reuse_fn(mut f: L.Function) -> bool ! Alloc {
+  let nv = f.vars.elems.len
+  if nv == 0 or
+    nv > EL_VEC_MAX_VARS or
+      not f.vars.elems.any(vd => vd.ty is .TyVec(_)) or el_blk_has_sfor(f.body) {
+    return false
+  }
+  var uses0: Vec<u32> = Vec.filled(nv, 0u32)
+  U.count_uses_block(f.body, &uses0)
+  let fused = el_fuse_vec_moves_blk(f.body, Vec.new(), uses0)
+  var total_uses: Vec<u32> = Vec.filled(nv, 0u32)
+  U.count_uses_block(fused, &total_uses)
+  var total_defs: Vec<u32> = Vec.filled(nv, 0u32)
+  var is_param = BitSet.new(nv)
+  for p in f.params {
+    let pi = U.lin_var_idx(p.v)
+    if pi < is_param.limit {
+      let _ = is_param.insert(pi)
+    }
+    if pi < total_defs.len { U.lin_inc_u32_at(&total_defs, pi) }
+  }
+  el_count_defs_blk(fused, &total_defs)
+  var changed = false
+  let nb = el_lr_hoist_blk(f.vars, f.labels.len, total_uses, total_defs, is_param, fused, &changed)
+  if changed {
+    f.body = nb
+  }
+  changed
+}
+
+/// Fast read-only pre-filter so parallel workers skip functions that no pass modifies.
+pub fn el_fn_needs_work(f: L.Function, fi: usize) -> bool {
+  if U.lin_is_special_fn_basic(f) {
+    return false
+  }
+  if f.ret is .TyInt(_) and el_has_self_call(f.body, Id.of(fi)) {
+    return true
+  }
+  if f.vars.elems.len <= EL_VEC_MAX_VARS and f.vars.elems.any(vd => vd.ty is .TyVec(_)) {
+    return true
+  }
+  if f.vars.elems.len <= 4096 and
+    f
+      .vars
+      .elems
+      .any(vd => vd.ty is .TyNamed(_) or vd.ty is .TyArray(_, _) or vd.ty is .TyTuple(_)) {
+    return true
+  }
+  f.vars.elems.len <= EL_DSF_MAX_VARS and el_has_dsf_cand(f.body)
+}
+
+/// Parallel-safe per-function driver running associative tail-loop elimination,
+/// common-target diamond store sinking, and escape-free local `Vec` promotion
+/// using read-only `prog` and precomputed `vf_mask`. Returns `true` iff `f` was modified.
+pub fn el_opt_one_fn_par(
+  prog: L.Program,
+  vf_mask: Slice<u8>,
+  fi: usize,
+  checked: bool,
+  mut f: L.Function,
+) -> bool ! Alloc {
+  var modified = false
+  let (changed, vars, labels, nb) = el_opt_assoc_tail_one(prog, f, fi, checked)
+  if changed {
+    f.vars = vars
+    f.labels = labels
+    f.body = nb
+    modified = true
+  }
+  if not U.lin_is_special_fn_basic(f) and
+    f.vars.elems.len <= EL_DSF_MAX_VARS and el_has_dsf_cand(f.body) {
+    let bcopy = f.body.clone()
+    var dsf_changed = false
+    let nb2 = el_dsf_block(&f.vars, &f.labels, bcopy, &dsf_changed)
+    if dsf_changed {
+      f.body = nb2
+      modified = true
+    }
+  }
+  if not U.lin_is_special_fn_basic(f) {
+    if el_opt_loop_vec_reuse_fn(&f) {
+      modified = true
+    }
+    if el_opt_filled_vec_stack_fn(vf_mask, fi, &f) {
+      modified = true
+    }
+    if el_opt_stack_vec_sbo_fn(prog.types, fi, checked, &f) {
+      modified = true
+    }
+    if CF.cf_elim_large_copies_only_fn(prog.types, &f) {
+      modified = true
+    }
+  }
+  modified
+}
+
+fn el_opt_diamond_store_factor_fn(mut prog: L.Program, fi: usize) ! Alloc
+  ensures len_ge: prog.fns.elems.len >= old(prog).fns.elems.len
+{
+  if fi >= prog.fns.elems.len or U.lin_is_special_fn_basic(prog.fns.elems[fi]) {
+    return ()
+  }
+  if prog.fns.elems[fi].vars.elems.len > EL_DSF_MAX_VARS or
+    not el_has_dsf_cand(prog.fns.elems[fi].body) {
+    return ()
+  }
+  let bcopy = prog.fns.elems[fi].body.clone()
+  var changed = false
+  let nb = el_dsf_block(&prog.fns.elems[fi].vars, &prog.fns.elems[fi].labels, bcopy, &changed)
+  if changed {
+    prog.fns.elems[fi].body = nb
+  }
+}
+
+/// Run associative tail-loop elimination, common-target diamond store sinking,
+/// and escape-free local `Vec` stack-buffer / loop-reuse promotion over `prog`.
+pub fn escape_limb_tail_pass(mut prog: L.Program, checked: bool) ! Alloc {
+  let nf0 = prog.fns.elems.len
+  for fi in 0..nf0
+      invariant prog.fns.elems.len == nf0 { el_opt_assoc_tail_fn(&prog, fi, checked) }
+  for di in 0..nf0
+      invariant prog.fns.elems.len >= nf0 { el_opt_diamond_store_factor_fn(&prog, di) }
+  let vf_mask = el_build_vf_mask(prog)
+  let nf1 = prog.fns.elems.len
+  for vi in 0..nf1
+      invariant prog.fns.elems.len == nf1 {
+    if not U.lin_is_special_fn_basic(prog.fns.elems[vi]) {
+      let _ = el_opt_loop_vec_reuse_fn(&prog.fns.elems[vi])
+      let _ = el_opt_filled_vec_stack_fn(vf_mask, vi, &prog.fns.elems[vi])
+      let _ = el_opt_stack_vec_sbo_fn(prog.types, vi, checked, &prog.fns.elems[vi])
+      let _ = CF.cf_elim_large_copies_only_fn(prog.types, &prog.fns.elems[vi])
+    }
+  }
+}
+
+test "assoc tail-loop eliminates right-recursive wrapping sum" {
+  let v_n: L.VarId = Id.of(0)
+  let v_cond: L.VarId = Id.of(1)
+  let v_next: L.VarId = Id.of(2)
+  let v_rec: L.VarId = Id.of(3)
+  let v_sum: L.VarId = Id.of(4)
+  var vars: Vec<L.VarDecl> = Vec.new()
+  vars.push({ name: b"n".to_vec(), ty: .TyInt(.TU64) })
+  vars.push({ name: b"cond".to_vec(), ty: .TyBool })
+  vars.push({ name: b"next".to_vec(), ty: .TyInt(.TU64) })
+  vars.push({ name: b"rec".to_vec(), ty: .TyInt(.TU64) })
+  vars.push({ name: b"sum".to_vec(), ty: .TyInt(.TU64) })
+  let lit0 = L.Atom.ALit(.LitInt(.TU64, L.Z.zero()))
+  let lit1 = L.Atom.ALit(.LitInt(.TU64, L.Z.of(1u64)))
+  var rec_stmts: Vec<L.Stmt> = Vec.new()
+  rec_stmts.push(.SLet(Some(v_next), U.lin_mk_bin(.OpSubWrap, .AVar(v_n), lit1), None))
+  rec_stmts.push(
+    .SLet(Some(v_rec), .RCall(Id.of(0), Vec.new().push(L.Arg.ArgRead(.AVar(v_next)))), None),
+  )
+  rec_stmts.push(.SLet(Some(v_sum), U.lin_mk_bin(.OpAddWrap, .AVar(v_n), .AVar(v_rec)), None))
+  var arms: Vec<L.Arm> = Vec.new()
+  arms.push({ pat: .PatBool(true), body: { stmts: Vec.new(), term: .TRet(lit0) } })
+  arms.push({ pat: .PatBool(false), body: { stmts: rec_stmts, term: .TRet(.AVar(v_sum)) } })
+  let body: L.Block = {
+    stmts: Vec.new().push(
+      L.Stmt.SLet(
+        Some(v_cond),
+        U.lin_mk_bin(.OpEq, .AVar(v_n), L.Atom.ALit(.LitInt(.TU64, L.Z.zero()))),
+        None,
+      ),
+    ),
+    term: .TCase(.AVar(v_cond), arms, None),
+  }
+  let f: L.Function = {
+    name: b"sum_down".to_vec(),
+    params: Vec.new().push({ v: v_n, mode: .MRead }),
+    ret: .TyInt(.TU64),
+    vars: { elems: vars },
+    labels: Vec.new(),
+    body,
+  }
+  assert_eq(el_fn_needs_work(f, 0), true)
+  var prog: L.Program = {
+    files: Vec.new(),
+    types: { elems: Vec.new() },
+    statics: { elems: Vec.new() },
+    fns: { elems: Vec.new().push(f) },
+    proved: None,
+  }
+  escape_limb_tail_pass(&prog, true)
+  assert_eq(prog.fns.elems[0].body.term is .TLoop(_, _, _, _), true)
+  assert_eq(prog.fns.elems[0].labels.len, 1)
+}
+
+test "diamond store sinking factors identical-target boolean slice stores" {
+  let v_sl: L.VarId = Id.of(0)
+  let v_cond: L.VarId = Id.of(1)
+  let v_i: L.VarId = Id.of(2)
+  let v_a: L.VarId = Id.of(3)
+  let v_b: L.VarId = Id.of(4)
+  var vars: Vec<L.VarDecl> = Vec.new()
+  vars.push({ name: b"sl".to_vec(), ty: .TySlice(.TyInt(.TU64)) })
+  vars.push({ name: b"c".to_vec(), ty: .TyBool })
+  vars.push({ name: b"i".to_vec(), ty: .TyInt(.TUsize) })
+  vars.push({ name: b"a".to_vec(), ty: .TyInt(.TU64) })
+  vars.push({ name: b"b".to_vec(), ty: .TyInt(.TU64) })
+  let done_lbl: L.LabelId = Id.of(0)
+  let arm_t: L.Arm = {
+    pat: .PatBool(true),
+    body: {
+      stmts: Vec.new().push(
+        L.Stmt.SStore(
+          { root: v_sl, projs: Vec.new().push(L.Proj.PIndex(.AVar(v_i), false)) },
+          .AVar(v_a),
+          None,
+        ),
+      ),
+      term: .TJump(done_lbl, Vec.new()),
+    },
+  }
+  let arm_f: L.Arm = {
+    pat: .PatBool(false),
+    body: {
+      stmts: Vec.new().push(
+        L.Stmt.SStore(
+          { root: v_sl, projs: Vec.new().push(L.Proj.PIndex(.AVar(v_i), false)) },
+          .AVar(v_b),
+          None,
+        ),
+      ),
+      term: .TJump(done_lbl, Vec.new()),
+    },
+  }
+  let join_done: L.Stmt =
+    .SJoin(done_lbl, Vec.new(), { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) })
+  let body: L.Block = {
+    stmts: Vec.new().push(join_done),
+    term: .TCase(.AVar(v_cond), Vec.new().push(arm_t).push(arm_f), None),
+  }
+  var params: Vec<L.Param> = Vec.new()
+  params.push({ v: v_sl, mode: .MMut })
+  params.push({ v: v_cond, mode: .MRead })
+  params.push({ v: v_i, mode: .MRead })
+  params.push({ v: v_a, mode: .MRead })
+  params.push({ v: v_b, mode: .MRead })
+  let f: L.Function = {
+    name: b"pick_store".to_vec(),
+    params,
+    ret: .TyUnit,
+    vars: { elems: vars },
+    labels: Vec.new().push(b"done".to_vec()),
+    body,
+  }
+  assert_eq(el_fn_needs_work(f, 0), true)
+  var prog: L.Program = {
+    files: Vec.new(),
+    types: { elems: Vec.new() },
+    statics: { elems: Vec.new() },
+    fns: { elems: Vec.new().push(f) },
+    proved: None,
+  }
+  var f_copy = prog.fns.elems[0].clone()
+  let vf0 = el_build_vf_mask(prog)
+  assert_eq(el_opt_one_fn_par(prog, vf0, 0, true, &f_copy), true)
+  assert_eq(f_copy.labels.len, 2)
+  assert_eq(f_copy.body.stmts.len, 2)
+}
+
+test "assoc identity and fuel-zero fail-closed boundaries" {
+  assert_eq(
+    el_atom_is_identity(.ALit(el_assoc_identity(.OpAddWrap, .TU64)), .OpAddWrap, .TU64),
+    true,
+  )
+  assert_eq(
+    el_atom_is_identity(.ALit(el_assoc_identity(.OpMulWrap, .TU64)), .OpMulWrap, .TU64),
+    true,
+  )
+  assert_eq(el_atom_is_identity(.ALit(el_assoc_identity(.OpAnd, .TU8)), .OpAnd, .TU8), true)
+  assert_eq(
+    el_atom_is_identity(.ALit(el_assoc_identity(.OpAddWrap, .TU64)), .OpMulWrap, .TU64),
+    false,
+  )
+  let empty: L.Block = { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) }
+  assert_eq(el_has_self_call(empty, Id.of(0)), false)
+  assert_eq(el_has_dsf_cand(empty), false)
+}
+
+test "stack-vec SBO promotes non-escaping push/pop Vec<u64> and refuses escaping Vec" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let st = U.lin_fresh_var(&vars, L.Ty.TyVec(L.Ty.TyInt(.TU64)))
+  let popped = U.lin_fresh_var(&vars, L.Ty.TyInt(.TU64))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(
+    .SVar(
+      st,
+      .RPrim(
+        .OpVecWithCapacity,
+        Vec.with_capacity(1).push(L.Operand.OAtom(el_mk_usize_lit(16u64))),
+      ),
+      None,
+    ),
+  )
+  var pops: Vec<L.Operand> = Vec.with_capacity(2)
+  pops.push(.OMut({ root: st, projs: Vec.new() }))
+  pops.push(.OAtom(.ALit(.LitInt(.TU64, L.Z.of(42u64)))))
+  stmts.push(.SLet(None, .RPrim(.OpVecPush, pops), None))
+  stmts.push(
+    .SLet(
+      Some(popped),
+      .RPrim(.OpVecPop, Vec.with_capacity(1).push(L.Operand.OMut({ root: st, projs: Vec.new() }))),
+      None,
+    ),
+  )
+  stmts.push(.SDrop({ root: st, projs: Vec.new() }))
+  var f: L.Function = {
+    name: b"sbo_ok".to_vec(),
+    params: Vec.new(),
+    ret: .TyInt(.TU64),
+    vars,
+    labels: Vec.new(),
+    body: { stmts, term: .TRet(.AVar(popped)) },
+  }
+  assert_eq(el_opt_stack_vec_sbo_fn({ elems: Vec.new() }, 0, true, &f), true)
+  assert_eq(f.vars.elems.any(vd => vd.ty is .TyArray(.TyInt(.TU64), 16u64)), true)
+  var v2: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let esc = U.lin_fresh_var(&v2, L.Ty.TyVec(L.Ty.TyInt(.TU64)))
+  var s2: Vec<L.Stmt> = Vec.new()
+  s2.push(.SVar(esc, .RPrim(.OpVecNew, Vec.new()), None))
+  var p2: Vec<L.Operand> = Vec.with_capacity(2)
+  p2.push(.OMut({ root: esc, projs: Vec.new() }))
+  p2.push(.OAtom(.ALit(.LitInt(.TU64, L.Z.of(7u64)))))
+  s2.push(.SLet(None, .RPrim(.OpVecPush, p2), None))
+  var f2: L.Function = {
+    name: b"sbo_esc".to_vec(),
+    params: Vec.new(),
+    ret: .TyVec(.TyInt(.TU64)),
+    vars: v2,
+    labels: Vec.new(),
+    body: { stmts: s2, term: .TRet(.AVar(esc)) },
+  }
+  assert_eq(el_opt_stack_vec_sbo_fn({ elems: Vec.new() }, 0, true, &f2), false)
+}
+
+test "loop-local Vec hoist lifts Vec.new() before TLoop and reuses via OpVecTruncate(0)" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let iv = U.lin_fresh_var(&vars, L.Ty.TyInt(.TUsize))
+  let cond = U.lin_fresh_var(&vars, L.Ty.TyBool)
+  let tmp = U.lin_fresh_var(&vars, L.Ty.TyVec(L.Ty.TyInt(.TU64)))
+  let nxt = U.lin_fresh_var(&vars, L.Ty.TyInt(.TUsize))
+  let l_exit: L.LabelId = Id.of(0)
+  let l_loop: L.LabelId = Id.of(1)
+  var t_ss: Vec<L.Stmt> = Vec.new()
+  t_ss.push(.SVar(tmp, .RPrim(.OpVecNew, Vec.new()), None))
+  var pops: Vec<L.Operand> = Vec.with_capacity(2)
+  pops.push(.OMut({ root: tmp, projs: Vec.new() }))
+  pops.push(.OAtom(.ALit(.LitInt(.TU64, L.Z.of(1u64)))))
+  t_ss.push(.SLet(None, .RPrim(.OpVecPush, pops), None))
+  t_ss.push(.SDrop({ root: tmp, projs: Vec.new() }))
+  t_ss.push(.SLet(Some(nxt), U.lin_mk_bin(.OpAddWrap, .AVar(iv), el_mk_usize_lit(1u64)), None))
+  var arms: Vec<L.Arm> = Vec.with_capacity(2)
+  arms.push({
+    pat: .PatBool(true),
+    body: { stmts: t_ss, term: .TContinue(l_loop, Vec.with_capacity(1).push(L.Atom.AVar(nxt))) },
+  })
+  arms.push({ pat: .PatBool(false), body: { stmts: Vec.new(), term: .TJump(l_exit, Vec.new()) } })
+  var lb_ss: Vec<L.Stmt> = Vec.with_capacity(1)
+  lb_ss.push(.SLet(Some(cond), U.lin_mk_bin(.OpLt, .AVar(iv), el_mk_usize_lit(4u64)), None))
+  var labels: Vec<Vec<u8>> = Vec.new()
+  labels.push(b"exit".to_vec())
+  labels.push(b"loop".to_vec())
+  var f: L.Function = {
+    name: b"loop_reuse".to_vec(),
+    params: Vec.new(),
+    ret: .TyUnit,
+    vars,
+    labels,
+    body: {
+      stmts: Vec.with_capacity(1).push(
+        L.Stmt.SJoin(l_exit, Vec.new(), { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) }),
+      ),
+      term: .TLoop(
+        l_loop,
+        Vec.with_capacity(1).push(L.JoinParam { v: iv, read: false }),
+        Vec.with_capacity(1).push(el_mk_usize_lit(0u64)),
+        { stmts: lb_ss, term: .TCase(.AVar(cond), arms, None) },
+      ),
+    },
+  }
+  assert_eq(el_opt_loop_vec_reuse_fn(&f), true)
+  assert_eq(f.body.stmts.len, 2)
+  let hoisted_vec = match f.body.stmts[1] {
+    SVar(v, RPrim(OpVecNew, _), _) => v == tmp
+    _ => false
+  }
+  assert_eq(hoisted_vec, true)
+}
+
+test "loop-local Vec hoist rejects rows.push(row) ownership escape" {
+  var vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let rows = U.lin_fresh_var(&vars, L.Ty.TyVec(L.Ty.TyVec(L.Ty.TyInt(.TU64))))
+  let iv = U.lin_fresh_var(&vars, L.Ty.TyInt(.TUsize))
+  let cond = U.lin_fresh_var(&vars, L.Ty.TyBool)
+  let row = U.lin_fresh_var(&vars, L.Ty.TyVec(L.Ty.TyInt(.TU64)))
+  let nxt = U.lin_fresh_var(&vars, L.Ty.TyInt(.TUsize))
+  let l_exit: L.LabelId = Id.of(0)
+  let l_loop: L.LabelId = Id.of(1)
+  var t_ss: Vec<L.Stmt> = Vec.new()
+  t_ss.push(.SVar(row, .RPrim(.OpVecNew, Vec.new()), None))
+  var p1: Vec<L.Operand> = Vec.with_capacity(2)
+  p1.push(.OMut({ root: rows, projs: Vec.new() }))
+  p1.push(.OAtom(.AVar(row)))
+  t_ss.push(.SLet(None, .RPrim(.OpVecPush, p1), None))
+  t_ss.push(.SDrop({ root: row, projs: Vec.new() }))
+  t_ss.push(.SLet(Some(nxt), U.lin_mk_bin(.OpAddWrap, .AVar(iv), el_mk_usize_lit(1u64)), None))
+  var arms: Vec<L.Arm> = Vec.with_capacity(2)
+  arms.push({
+    pat: .PatBool(true),
+    body: { stmts: t_ss, term: .TContinue(l_loop, Vec.with_capacity(1).push(L.Atom.AVar(nxt))) },
+  })
+  arms.push({ pat: .PatBool(false), body: { stmts: Vec.new(), term: .TJump(l_exit, Vec.new()) } })
+  var lb_ss: Vec<L.Stmt> = Vec.with_capacity(1)
+  lb_ss.push(.SLet(Some(cond), U.lin_mk_bin(.OpLt, .AVar(iv), el_mk_usize_lit(4u64)), None))
+  var labels: Vec<Vec<u8>> = Vec.new()
+  labels.push(b"exit".to_vec())
+  labels.push(b"loop".to_vec())
+  var f: L.Function = {
+    name: b"rows_push_row".to_vec(),
+    params: Vec.with_capacity(1).push(L.Param { v: rows, mode: .MMut }),
+    ret: .TyUnit,
+    vars,
+    labels,
+    body: {
+      stmts: Vec.with_capacity(1).push(
+        L.Stmt.SJoin(l_exit, Vec.new(), { stmts: Vec.new(), term: .TRet(.ALit(.LitUnit)) }),
+      ),
+      term: .TLoop(
+        l_loop,
+        Vec.with_capacity(1).push(L.JoinParam { v: iv, read: false }),
+        Vec.with_capacity(1).push(el_mk_usize_lit(0u64)),
+        { stmts: lb_ss, term: .TCase(.AVar(cond), arms, None) },
+      ),
+    },
+  }
+  assert_eq(el_opt_loop_vec_reuse_fn(&f), false)
+}
+
+test "stack-vec SBO rejects SVar pop binding and forward SJoin -> SJoin across split" {
+  var v1: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let st1 = U.lin_fresh_var(&v1, L.Ty.TyVec(L.Ty.TyInt(.TU64)))
+  let pop1 = U.lin_fresh_var(&v1, L.Ty.TyInt(.TU64))
+  var ss1: Vec<L.Stmt> = Vec.new()
+  ss1.push(.SVar(st1, .RPrim(.OpVecNew, Vec.new()), None))
+  var p1: Vec<L.Operand> = Vec.with_capacity(2)
+  p1.push(.OMut({ root: st1, projs: Vec.new() }))
+  p1.push(.OAtom(.ALit(.LitInt(.TU64, L.Z.of(5u64)))))
+  ss1.push(.SLet(None, .RPrim(.OpVecPush, p1), None))
+  ss1.push(
+    .SVar(
+      pop1,
+      .RPrim(
+        .OpVecPop,
+        Vec.with_capacity(1).push(L.Operand.OMut({ root: st1, projs: Vec.new() })),
+      ),
+      None,
+    ),
+  )
+  ss1.push(.SDrop({ root: st1, projs: Vec.new() }))
+  var f1: L.Function = {
+    name: b"sbo_svar_pop".to_vec(),
+    params: Vec.new(),
+    ret: .TyInt(.TU64),
+    vars: v1,
+    labels: Vec.new(),
+    body: { stmts: ss1, term: .TRet(.AVar(pop1)) },
+  }
+  assert_eq(el_opt_stack_vec_sbo_fn({ elems: Vec.new() }, 0, true, &f1), false)
+  var v2: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let st2 = U.lin_fresh_var(&v2, L.Ty.TyVec(L.Ty.TyInt(.TU64)))
+  let l0: L.LabelId = Id.of(0)
+  let l1: L.LabelId = Id.of(1)
+  var ss2: Vec<L.Stmt> = Vec.new()
+  ss2.push(.SVar(st2, .RPrim(.OpVecNew, Vec.new()), None))
+  ss2.push(.SJoin(l0, Vec.new(), { stmts: Vec.new(), term: .TJump(l1, Vec.new()) }))
+  var p2: Vec<L.Operand> = Vec.with_capacity(2)
+  p2.push(.OMut({ root: st2, projs: Vec.new() }))
+  p2.push(.OAtom(.ALit(.LitInt(.TU64, L.Z.of(9u64)))))
+  ss2.push(.SLet(None, .RPrim(.OpVecPush, p2), None))
+  ss2.push(
+    .SJoin(
+      l1,
+      Vec.new(),
+      {
+        stmts: Vec.with_capacity(1).push(L.Stmt.SDrop({ root: st2, projs: Vec.new() })),
+        term: .TRet(.ALit(.LitUnit)),
+      },
+    ),
+  )
+  var lbls2: Vec<Vec<u8>> = Vec.new()
+  lbls2.push(b"l0".to_vec())
+  lbls2.push(b"l1".to_vec())
+  var f2: L.Function = {
+    name: b"sbo_fwd_join".to_vec(),
+    params: Vec.new(),
+    ret: .TyUnit,
+    vars: v2,
+    labels: lbls2,
+    body: { stmts: ss2, term: .TJump(l0, Vec.new()) },
+  }
+  assert_eq(el_opt_stack_vec_sbo_fn({ elems: Vec.new() }, 0, true, &f2), false)
+}
+
+test "escape_limb_tail -j1 and -jN parity on Vec_filled_h* and struct SBO" {
+  var fs: Vec<L.Field> = Vec.with_capacity(1)
+  fs.push({ name: b"a".to_vec(), ty: L.Ty.TyInt(.TUsize) })
+  var types: IndexVec<L.TypeTag, L.TypeDef> = { elems: Vec.new() }
+  types.elems.push({ name: b"Task1".to_vec(), kind: .TkStruct(fs), repr_c: false })
+  var vf_vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let vn = U.lin_fresh_var(&vf_vars, L.Ty.TyInt(.TUsize))
+  let vv = U.lin_fresh_var(&vf_vars, L.Ty.TyInt(.TU64))
+  let vf_fn: L.Function = {
+    name: b"Vec_filled_h1234".to_vec(),
+    params: Vec.new().push(L.Param { v: vn, mode: .MRead }).push(L.Param { v: vv, mode: .MRead }),
+    ret: .TyVec(.TyInt(.TU64)),
+    vars: vf_vars,
+    labels: Vec.new(),
+    body: { stmts: Vec.new(), term: .TTrap(b"stub".to_vec(), None) },
+  }
+  var c_vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let buf = U.lin_fresh_var(&c_vars, L.Ty.TyVec(L.Ty.TyInt(.TU64)))
+  let stk = U.lin_fresh_var(&c_vars, L.Ty.TyVec(L.Ty.TyNamed(Id.of(0))))
+  let t0 = U.lin_fresh_var(&c_vars, L.Ty.TyNamed(Id.of(0)))
+  let out = U.lin_fresh_var(&c_vars, L.Ty.TyInt(.TU64))
+  var ss: Vec<L.Stmt> = Vec.new()
+  ss.push(
+    .SVar(
+      buf,
+      .RCall(
+        Id.of(0),
+        Vec.new()
+          .push(L.Arg.ArgRead(el_mk_usize_lit(8u64)))
+          .push(L.Arg.ArgRead(.ALit(.LitInt(.TU64, L.Z.of(3u64))))),
+      ),
+      None,
+    ),
+  )
+  ss.push(
+    .SVar(
+      stk,
+      .RPrim(.OpVecWithCapacity, Vec.new().push(L.Operand.OAtom(el_mk_usize_lit(16u64)))),
+      None,
+    ),
+  )
+  ss.push(.SLet(Some(t0), .RStruct(Id.of(0), Vec.new().push(el_mk_usize_lit(1u64))), None))
+  ss.push(
+    .SLet(
+      None,
+      .RPrim(
+        .OpVecPush,
+        Vec.new().push(L.Operand.OMut({ root: stk, projs: Vec.new() })).push(.OAtom(.AVar(t0))),
+      ),
+      None,
+    ),
+  )
+  ss.push(
+    .SLet(
+      Some(out),
+      .RRead({ root: buf, projs: Vec.new().push(L.Proj.PIndex(el_mk_usize_lit(0u64), true)) }),
+      None,
+    ),
+  )
+  ss.push(.SDrop({ root: buf, projs: Vec.new() }))
+  ss.push(.SDrop({ root: stk, projs: Vec.new() }))
+  let caller: L.Function = {
+    name: b"parity_caller".to_vec(),
+    params: Vec.new(),
+    ret: .TyInt(.TU64),
+    vars: c_vars,
+    labels: Vec.new(),
+    body: { stmts: ss, term: .TRet(.AVar(out)) },
+  }
+  var p_seq: L.Program = {
+    files: Vec.new(),
+    types: { elems: types.elems.clone() },
+    statics: { elems: Vec.new() },
+    fns: { elems: Vec.new().push(vf_fn.clone()).push(caller.clone()) },
+    proved: None,
+  }
+  let vf_mask = el_build_vf_mask(p_seq)
+  let p_ro: L.Program = {
+    files: Vec.new(),
+    types: { elems: types.elems.clone() },
+    statics: { elems: Vec.new() },
+    fns: { elems: Vec.new() },
+    proved: None,
+  }
+  var f_par = caller.clone()
+  escape_limb_tail_pass(&p_seq, true)
+  assert_eq(el_opt_one_fn_par(p_ro, vf_mask[..], 1usize, true, &f_par), true)
+  assert_eq(p_seq.fns.elems[1].vars.elems.len, f_par.vars.elems.len)
+  assert_eq(p_seq.fns.elems[1].vars.elems[0].ty, f_par.vars.elems[0].ty)
+  assert_eq(f_par.vars.elems[0].ty is .TyArray(.TyInt(.TU64), 8u64), true)
+  assert_eq(f_par.vars.elems.any(vd => vd.ty is .TyArray(.TyNamed(_), 16u64)), true)
+}
+
+test "filled-vec stack promotion skips PRange-sliced Vec.filled buffers" {
+  var vf_vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let vn = U.lin_fresh_var(&vf_vars, L.Ty.TyInt(.TUsize))
+  let vv = U.lin_fresh_var(&vf_vars, L.Ty.TyFloat(.TF64))
+  let vf_fn: L.Function = {
+    name: b"Vec_filled_hf64".to_vec(),
+    params: [{ v: vn, mode: .MRead }, { v: vv, mode: .MRead }],
+    ret: .TyVec(.TyFloat(.TF64)),
+    vars: vf_vars,
+    labels: Vec.new(),
+    body: { stmts: Vec.new(), term: .TTrap(b"stub".to_vec(), None) },
+  }
+  var c_vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let buf = U.lin_fresh_var(&c_vars, L.Ty.TyVec(L.Ty.TyFloat(.TF64)))
+  let sl = U.lin_fresh_var(&c_vars, L.Ty.TySlice(L.Ty.TyFloat(.TF64)))
+  let pr = L.Proj.PRange(el_mk_usize_lit(0u64), el_mk_usize_lit(36u64), true)
+  let ss: Vec<L.Stmt> = [
+    .SVar(
+      buf,
+      .RCall(
+        Id.of(0),
+        [.ArgRead(el_mk_usize_lit(36u64)), .ArgRead(.ALit(.LitFloat(.TF64, 0u64)))],
+      ),
+      None,
+    ),
+    .SLet(Some(sl), .RRead({ root: buf, projs: [pr] }), None),
+    .SDrop({ root: buf, projs: Vec.new() }),
+  ]
+  var caller: L.Function = {
+    name: b"dare_like".to_vec(),
+    params: Vec.new(),
+    ret: .TyUnit,
+    vars: c_vars,
+    labels: Vec.new(),
+    body: { stmts: ss, term: .TRet(.ALit(.LitUnit)) },
+  }
+  let prog: L.Program = {
+    files: Vec.new(),
+    types: { elems: Vec.new() },
+    statics: { elems: Vec.new() },
+    fns: { elems: [vf_fn, caller.clone()] },
+    proved: None,
+  }
+  let vf_mask = el_build_vf_mask(prog)
+  assert_eq(el_opt_filled_vec_stack_fn(vf_mask[..], 1usize, &caller), false)
+  assert_eq(caller.vars.elems[0].ty is .TyVec(.TyFloat(.TF64)), true)
+}
+
+test "escape_limb_tail eliminates large-Copy builder copies with -j1/-jN parity" {
+  var fs: Vec<L.Field> = Vec.with_capacity(2)
+  fs.push({ name: b"deg".to_vec(), ty: .TyInt(.TUsize) })
+  fs.push({ name: b"c".to_vec(), ty: .TyArray(.TyInt(.TU64), 42u64) })
+  let poly_ty = L.Ty.TyNamed(Id.of(0))
+  var vars: IndexVec<L.VarTag, L.VarDecl> = { elems: Vec.new() }
+  let p = U.lin_fresh_var(&vars, poly_ty.clone())
+  let r = U.lin_fresh_var(&vars, poly_ty.clone())
+  let ss: Vec<L.Stmt> = [
+    .SVar(p, .RCall(Id.of(0), Vec.new()), None),
+    .SStore({ root: p, projs: [L.Proj.PField(0u32)] }, el_mk_usize_lit(1u64), None),
+    .SVar(r, U.mk_read(p), None),
+  ]
+  let f: L.Function = {
+    name: b"build_poly".to_vec(),
+    params: Vec.new(),
+    ret: poly_ty,
+    vars,
+    labels: Vec.new(),
+    body: { stmts: ss, term: .TRet(.AVar(r)) },
+  }
+  assert_eq(el_fn_needs_work(f, 0), true)
+  var p_seq: L.Program = {
+    files: Vec.new(),
+    types: {
+      elems: [L.TypeDef { name: b"Poly".to_vec(), kind: .TkStruct(fs.clone()), repr_c: false }],
+    },
+    statics: { elems: Vec.new() },
+    fns: { elems: [f.clone()] },
+    proved: None,
+  }
+  let p_ro: L.Program = {
+    files: Vec.new(),
+    types: { elems: [L.TypeDef { name: b"Poly".to_vec(), kind: .TkStruct(fs), repr_c: false }] },
+    statics: { elems: Vec.new() },
+    fns: { elems: [f.clone()] },
+    proved: None,
+  }
+  let vf_mask = el_build_vf_mask(p_ro)
+  var f_par = f.clone()
+  escape_limb_tail_pass(&p_seq, true)
+  assert_eq(el_opt_one_fn_par(p_ro, vf_mask[..], 0usize, true, &f_par), true)
+  assert_eq(p_seq.fns.elems[0].body.stmts.len, 2)
+  assert_eq(f_par.body.stmts.len, 2)
+}

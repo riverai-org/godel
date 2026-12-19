@@ -1,0 +1,256 @@
+module bench.gb300.p6_mamba_fla_ssm.gb87_fla_rwkv6_recurrent_fwd
+import std.gpu.{DevMem, Gpu, Simt, Vec4F32, Warp}
+import std.gpu.tensor.{TensorCore}
+
+/* GB300 Pack 6 — Deliverable GB87: RWKV-6 data-dependent-decay time mixing, exact semantics of
+   `fla.ops.rwkv6.fused_recurrent_rwkv6(r, k, v, w, u, scale)` (no initial / final state):
+
+     o_t = sum_i (scale * r_t[i]) * (S[i, :] + u[i] * k_t[i] * v_t)        (bonus on the current token)
+     S[i, :] = exp(w_t[i]) * S[i, :] + k_t[i] * v_t
+
+   `r, k, w: [B = 8, T = 2048, H = 32, K = 64]`, `v, o: [B, T, H, V = 64]` BF16, `u: [H, K]` BF16.
+
+   Register-resident recurrent design:
+     - One warp owns a `64 x 32` column slice of one head's state; lane `l` keeps the full `K = 64`
+       column `S[:, 32 * vs + l]` in `16` `Vec4F32` registers for all `2048` steps (zero SMEM state
+       traffic, every dot product lane-local).
+     - The bonus term factorizes: `sum_i r_i u_i k_i v = v * (r . (u * k))`, a warp-uniform scalar
+       computed once per step (2 products per lane + a 5-step `shfl.sync.bfly` sum) instead of a
+       per-element term, so each state element costs `3` FP32 ops per step (`o` FMA, decay `mul`,
+       update FMA) and `0.75` broadcast `ld.shared.v4.f32`.
+     - Inputs stream in blocks of `8` steps: `cp.async.cg` copies the next block's `r`, `k`, `w` rows and
+       `v` slices into a double-buffered BF16 SMEM stage while the current block computes (no
+       loop-carried register rotation of in-flight loads); per step `scale * r`, `k`, `exp(w)` are
+       computed once per element by its owning lane into a 4-slot FP32 ring (one `bar.warp.sync`).
+     - `o` is packed lane-pair-wise to BF16x2 (`shfl.sync.down`) and stored as 32-bit words.
+     - Grid `512` CTAs x `32` threads (`256` heads x `2` column slices). */
+/// Verified token-row index `(b * T + t) * H + h` (`T = 2048`, `H = 32`).
+@[gpu_device]
+fn gb87_row(b: u32, t: u32, h: u32) -> u32
+  requires b < 8
+  requires t < 2048
+  requires h < 32
+  ensures bound: result < 524288
+{ (b * 2048 + t) * 32 + h }
+
+/// Verified 32-bit word index of BF16 pair `j` (`< 32`) of a 64-wide row.
+@[gpu_device]
+fn gb87_w2(row: u32, j: u32) -> u32
+  requires row < 524288
+  requires j < 32
+  ensures bound: result < 16777216
+{ row * 32 + j }
+
+/// Verified SMEM word offset of ring slot `t % 4` (`192` words per slot: `r`, `k`, `exp(w)`).
+@[gpu_device]
+fn gb87_slot(t: u32) -> u32
+  ensures bound: result + 192 <= 768
+  ensures align: result % 4 == 0
+{ t % 4 * 192 }
+
+/// Verified (clamped) token index of row `r` of 8-step block `blk`: `min(8 * blk + r, T - 1)`.
+@[gpu_device]
+fn gb87_tok(blk: u32, r: u32) -> u32
+  requires blk < 258
+  requires r < 8
+  ensures bound: result < 2048
+{
+  let t = blk * 8 + r
+  if t < 2048 { t } else { 2047 }
+}
+
+/// Verified byte offset of 16 B chunk `cc` of token row `row` of a `128 B` (`64` BF16) row tensor.
+@[gpu_device]
+fn gb87_row_b(row: u32, cc: u32) -> u32
+  requires row < 524288
+  requires cc < 8
+  ensures bound: result < 67108864
+{ row * 128 + cc * 16 }
+
+/// Verified SMEM byte offset of BF16 stage `sb` (`3584 B` each after the `3072 B` FP32 ring):
+/// `r`, `k`, `w` rows at `+0`, `+1024`, `+2048`, `v` slices at `+3072`.
+@[gpu_device]
+fn gb87_stage(sb: u32) -> u32
+  requires sb < 2
+  ensures bound: result + 3584 <= 10240
+  ensures align: result % 16 == 0
+{ 3072 + sb * 3584 }
+
+/// `acc + s . a` over 4 lanes.
+@[gpu_device]
+fn gb87_dacc(acc: f32, s: Vec4F32, a: Vec4F32) -> f32 ! DevMem {
+  DevMem.fma_rn_f32(
+    s.w,
+    a.w,
+    DevMem.fma_rn_f32(s.z, a.z, DevMem.fma_rn_f32(s.y, a.y, DevMem.fma_rn_f32(s.x, a.x, acc))),
+  )
+}
+
+/// `S * exp(w) + k * v` on 4 lanes.
+@[gpu_device]
+fn gb87_upd(s: Vec4F32, ew: Vec4F32, kk: Vec4F32, v: f32) -> Vec4F32 ! DevMem {
+  {
+    x: DevMem.fma_rn_f32(s.x, ew.x, kk.x * v),
+    y: DevMem.fma_rn_f32(s.y, ew.y, kk.y * v),
+    z: DevMem.fma_rn_f32(s.z, ew.z, kk.z * v),
+    w: DevMem.fma_rn_f32(s.w, ew.w, kk.w * v),
+  }
+}
+
+/// One BF16 value of a 32-bit pair, selected by lane parity.
+@[gpu_device]
+fn gb87_pick(word: u32, l: u32) -> f32 ! TensorCore {
+  let lo = TensorCore.cvt_bf16_lo_to_f32(word)
+  let hi = TensorCore.cvt_bf16_hi_to_f32(word)
+  if l % 2 == 0 { lo } else { hi }
+}
+
+@[gpu_kernel("sm_103a")]
+@[reqntid(32)]
+@[max_smem(10240)]
+fn gb87_fla_rwkv6_recurrent_fwd(
+  r_ptr: u64,
+  k_ptr: u64,
+  v_ptr: u64,
+  w_ptr: u64,
+  u_ptr: u64,
+  o_ptr: u64,
+  scale: f32,
+) -> Unit ! {Simt, Warp, DevMem, TensorCore} {
+  @[shared]
+  var ring: [f32; 2560] = [0.0; 2560]
+  let lane = Gpu.thread_x() % 32
+  let cta = Gpu.block_x() % 512
+  let bh = cta / 2
+  let vs = cta % 2
+  let b = bh / 32
+  let h = bh % 32
+  let uw = DevMem.ld_nc_u32(u_ptr, h * 32 + lane)
+  let u0 = TensorCore.cvt_bf16_lo_to_f32(uw)
+  let u1 = TensorCore.cvt_bf16_hi_to_f32(uw)
+  var s0: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s1: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s2: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s3: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s4: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s5: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s6: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s7: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s8: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s9: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s10: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s11: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s12: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s13: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s14: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var s15: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var j: u32 = 0
+  while j < 257
+      invariant j <= 257
+      decreases 257 - j {
+    let stg_n = gb87_stage(j % 2)
+    for i in 0..2 {
+      let ck = lane + i * 32
+      let rw = gb87_row(b, gb87_tok(j, ck / 8), h)
+      TensorCore.cp_async_cg_16b(stg_n + ck * 16, r_ptr, gb87_row_b(rw, ck % 8))
+      TensorCore.cp_async_cg_16b(stg_n + 1024 + ck * 16, k_ptr, gb87_row_b(rw, ck % 8))
+      TensorCore.cp_async_cg_16b(stg_n + 2048 + ck * 16, w_ptr, gb87_row_b(rw, ck % 8))
+    }
+    TensorCore.cp_async_cg_16b(
+      stg_n + 3072 + lane * 16,
+      v_ptr,
+      gb87_row_b(gb87_row(b, gb87_tok(j, lane / 4), h), vs * 4 + lane % 4),
+    )
+    TensorCore.cp_async_commit()
+    if j > 0 {
+      TensorCore.cp_async_wait_1()
+      Warp.sync(0xffffffff)
+      let jc = j - 1
+      let stg = gb87_stage(jc % 2)
+      var s: u32 = 0
+      while s < 8
+          invariant s <= 8
+          decreases 8 - s {
+        let t = jc * 8 + s
+        let st = gb87_slot(t)
+        let ar = TensorCore.ld_shared_b_u32(stg + s * 128 + lane * 4)
+        let ak = TensorCore.ld_shared_b_u32(stg + 1024 + s * 128 + lane * 4)
+        let aw = TensorCore.ld_shared_b_u32(stg + 2048 + s * 128 + lane * 4)
+        let av = TensorCore.ld_shared_b_u32(stg + 3072 + s * 64 + lane / 2 * 4)
+        let r0 = TensorCore.cvt_bf16_lo_to_f32(ar) * scale
+        let r1 = TensorCore.cvt_bf16_hi_to_f32(ar) * scale
+        let k0 = TensorCore.cvt_bf16_lo_to_f32(ak)
+        let k1 = TensorCore.cvt_bf16_hi_to_f32(ak)
+        DevMem.st_shared_f32(st + lane * 2, r0)
+        DevMem.st_shared_f32(st + lane * 2 + 1, r1)
+        DevMem.st_shared_f32(st + 64 + lane * 2, k0)
+        DevMem.st_shared_f32(st + 65 + lane * 2, k1)
+        DevMem.st_shared_f32(
+          st + 128 + lane * 2,
+          DevMem.exp2_ftz_f32(TensorCore.cvt_bf16_lo_to_f32(aw) * 1.442695),
+        )
+        DevMem.st_shared_f32(
+          st + 129 + lane * 2,
+          DevMem.exp2_ftz_f32(TensorCore.cvt_bf16_hi_to_f32(aw) * 1.442695),
+        )
+        var bonus = DevMem.fma_rn_f32(r1 * u1, k1, r0 * u0 * k0)
+        bonus = bonus + Warp.shfl_xor(0xffffffff, bonus, 16)
+        bonus = bonus + Warp.shfl_xor(0xffffffff, bonus, 8)
+        bonus = bonus + Warp.shfl_xor(0xffffffff, bonus, 4)
+        bonus = bonus + Warp.shfl_xor(0xffffffff, bonus, 2)
+        bonus = bonus + Warp.shfl_xor(0xffffffff, bonus, 1)
+        Warp.sync(0xffffffff)
+        let v = gb87_pick(av, lane)
+        let sb = st / 4
+        var oa: f32 = 0.0
+        var ob: f32 = 0.0
+        var oc: f32 = 0.0
+        var od: f32 = 0.0
+        oa = gb87_dacc(oa, s0, DevMem.ld_shared_v4_f32(sb))
+        s0 = gb87_upd(s0, DevMem.ld_shared_v4_f32(sb + 32), DevMem.ld_shared_v4_f32(sb + 16), v)
+        ob = gb87_dacc(ob, s1, DevMem.ld_shared_v4_f32(sb + 1))
+        s1 = gb87_upd(s1, DevMem.ld_shared_v4_f32(sb + 33), DevMem.ld_shared_v4_f32(sb + 17), v)
+        oc = gb87_dacc(oc, s2, DevMem.ld_shared_v4_f32(sb + 2))
+        s2 = gb87_upd(s2, DevMem.ld_shared_v4_f32(sb + 34), DevMem.ld_shared_v4_f32(sb + 18), v)
+        od = gb87_dacc(od, s3, DevMem.ld_shared_v4_f32(sb + 3))
+        s3 = gb87_upd(s3, DevMem.ld_shared_v4_f32(sb + 35), DevMem.ld_shared_v4_f32(sb + 19), v)
+        oa = gb87_dacc(oa, s4, DevMem.ld_shared_v4_f32(sb + 4))
+        s4 = gb87_upd(s4, DevMem.ld_shared_v4_f32(sb + 36), DevMem.ld_shared_v4_f32(sb + 20), v)
+        ob = gb87_dacc(ob, s5, DevMem.ld_shared_v4_f32(sb + 5))
+        s5 = gb87_upd(s5, DevMem.ld_shared_v4_f32(sb + 37), DevMem.ld_shared_v4_f32(sb + 21), v)
+        oc = gb87_dacc(oc, s6, DevMem.ld_shared_v4_f32(sb + 6))
+        s6 = gb87_upd(s6, DevMem.ld_shared_v4_f32(sb + 38), DevMem.ld_shared_v4_f32(sb + 22), v)
+        od = gb87_dacc(od, s7, DevMem.ld_shared_v4_f32(sb + 7))
+        s7 = gb87_upd(s7, DevMem.ld_shared_v4_f32(sb + 39), DevMem.ld_shared_v4_f32(sb + 23), v)
+        oa = gb87_dacc(oa, s8, DevMem.ld_shared_v4_f32(sb + 8))
+        s8 = gb87_upd(s8, DevMem.ld_shared_v4_f32(sb + 40), DevMem.ld_shared_v4_f32(sb + 24), v)
+        ob = gb87_dacc(ob, s9, DevMem.ld_shared_v4_f32(sb + 9))
+        s9 = gb87_upd(s9, DevMem.ld_shared_v4_f32(sb + 41), DevMem.ld_shared_v4_f32(sb + 25), v)
+        oc = gb87_dacc(oc, s10, DevMem.ld_shared_v4_f32(sb + 10))
+        s10 = gb87_upd(s10, DevMem.ld_shared_v4_f32(sb + 42), DevMem.ld_shared_v4_f32(sb + 26), v)
+        od = gb87_dacc(od, s11, DevMem.ld_shared_v4_f32(sb + 11))
+        s11 = gb87_upd(s11, DevMem.ld_shared_v4_f32(sb + 43), DevMem.ld_shared_v4_f32(sb + 27), v)
+        oa = gb87_dacc(oa, s12, DevMem.ld_shared_v4_f32(sb + 12))
+        s12 = gb87_upd(s12, DevMem.ld_shared_v4_f32(sb + 44), DevMem.ld_shared_v4_f32(sb + 28), v)
+        ob = gb87_dacc(ob, s13, DevMem.ld_shared_v4_f32(sb + 13))
+        s13 = gb87_upd(s13, DevMem.ld_shared_v4_f32(sb + 45), DevMem.ld_shared_v4_f32(sb + 29), v)
+        oc = gb87_dacc(oc, s14, DevMem.ld_shared_v4_f32(sb + 14))
+        s14 = gb87_upd(s14, DevMem.ld_shared_v4_f32(sb + 46), DevMem.ld_shared_v4_f32(sb + 30), v)
+        od = gb87_dacc(od, s15, DevMem.ld_shared_v4_f32(sb + 15))
+        s15 = gb87_upd(s15, DevMem.ld_shared_v4_f32(sb + 47), DevMem.ld_shared_v4_f32(sb + 31), v)
+        let o = DevMem.fma_rn_f32(v, bonus, oa + ob + (oc + od))
+        let o_up = Warp.shfl_down(0xffffffff, o, 1)
+        if lane % 2 == 0 {
+          DevMem.st_global_u32(
+            o_ptr,
+            gb87_w2(gb87_row(b, t, h), vs * 16 + lane / 2),
+            TensorCore.cvt_f32x2_to_bf16x2(o, o_up),
+          )
+        }
+        s = s + 1
+      }
+      Warp.sync(0xffffffff)
+    }
+    j = j + 1
+  }
+}

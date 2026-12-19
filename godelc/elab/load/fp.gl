@@ -1,0 +1,674 @@
+//! Copy-on-Write fork-pool syscall wrappers, UTF-8 encoding, and parallel `Loaded` encoder helpers.
+//!
+//! Provides the raw-memory-free half of the parallel elaboration and COW-fork IPC layer:
+//! - Syscall primitives for COW-`fork`, child `_exit`, `waitpid`, `nanosleep`, `munmap`,
+//!   and atomic slot stealing (`fp_fork`, `fp_child_exit`, `fp_steal_next`,
+//!   `fp_sleep_10ms`).
+//! - Scalar UTF-32 -> UTF-8 encoder (`chars_to_utf8_seq`).
+//! - Split and full `Module`-list binary encoders (`enc_loaded_par_split_mods`, `enc_loaded_par_mods`).
+module godelc.elab.load.fp
+import std.classes
+import std.io.{IO}
+import std.par.{Par}
+import std.slice.*
+import std.sync.{atomic_fetch_add_u64, dmb_ish, linux_syscall6, slice_mut_ptr, slice_ptr, tcb_self}
+import godelc.elab.load.meta.{enc_decl_par_split, sha256_fast_hex}
+import godelc.elab.load.mod.{ElSwiss, Module, wire_module_visibility}
+import godelc.elab.load.wire_dec.{dec_file}
+import godelc.elab.load.wire_enc.{
+  el_br_bytes,
+  el_bw_bytes,
+  el_bw_vu,
+  enc_file,
+  enc_import_as,
+  enc_import_items,
+  enc_opt_bytes,
+  enc_vec_bytes,
+  push_u32_le,
+  put_u32_le_at,
+}
+import godelc.elab.load.xsha.{br_bool, br_new, br_usize, bw_bool, bw_new, bw_usize}
+import godelc.front.syn.{
+  Binder,
+  BkExplicit,
+  Block,
+  Decl,
+  DkDef,
+  EkId,
+  Expr,
+  File,
+  Ident,
+  ImportAs,
+  ImportItems,
+  Span,
+}
+import godelc.front.target as TGT
+
+/// True when AArch64 Linux or Apple Silicon Darwin COW-`fork` IPC is available and concurrency > 1.
+@[allow(unused_pub)]
+pub fn fp_can_fork_with(is_x64: bool) -> bool {
+  if TGT.compiler_jobs() <= 1 or tcb_self() == 0 or is_x64 {
+    return false
+  }
+  if TGT.is_darwin_host_noalloc() {
+    return linux_syscall6(2084, 0, 0, 0, 0, 0, 0) >= 4096
+  }
+  linux_syscall6(172, 0, 0, 0, 0, 0, 0) > 0
+}
+
+/// Fork a COW child process (`SYS_clone(SIGCHLD)` on Linux AArch64, `_fork` on Darwin).
+pub fn fp_fork() -> i64 {
+  if TGT.is_darwin_host_noalloc() {
+    linux_syscall6(2050, 0, 0, 0, 0, 0, 0)
+  } else {
+    linux_syscall6(220, 17, 0, 0, 0, 0, 0)
+  }
+}
+
+/// Immediately terminate a COW-fork worker child without flushing stdio buffers.
+pub fn fp_child_exit() -> Unit {
+  if TGT.is_darwin_host_noalloc() {
+    let _ = linux_syscall6(2056, 0, 0, 0, 0, 0, 0)
+  } else {
+    let _ = linux_syscall6(94, 0, 0, 0, 0, 0, 0)
+  }
+  ()
+}
+
+/// Atomically claim the next work slot index from `shm + 0`.
+pub fn fp_steal_next(shm: u64) -> usize = atomic_fetch_add_u64(shm, 1) as usize
+
+/// Sleep for 10 ms between parent progress polls.
+fn fp_sleep_10ms() ! Alloc {
+  var ts: Vec<u64> = Vec.filled(2, 0u64)
+  ts[0] = 0u64
+  ts[1] = 10000000u64
+  let p = slice_ptr(ts)
+  if TGT.is_darwin_host_noalloc() {
+    let _ = linux_syscall6(2074, p, 0, 0, 0, 0, 0)
+  } else {
+    let _ = linux_syscall6(101, p, 0, 0, 0, 0, 0)
+  }
+}
+
+/// Wait for `pid` (`options = 1` for `WNOHANG`, `0` for blocking).
+fn fp_waitpid(pid: i64, status_p: u64, options: u64, is_darwin: bool) -> i64 {
+  if is_darwin {
+    linux_syscall6(2075, pid as% u64, status_p, options, 0, 0, 0)
+  } else {
+    linux_syscall6(260, pid as% u64, status_p, options, 0, 0, 0)
+  }
+}
+
+/// Map a `MAP_SHARED | MAP_ANONYMOUS` IPC region of size `shm_sz` (returns `0` on failure).
+fn fp_mmap_shm(shm_sz: u64) -> u64 {
+  let raw_i = if TGT.is_darwin_host_noalloc() {
+    linux_syscall6(2085, 0, shm_sz, 3, 0x1001, 0xffffffffffffffffu64, 0)
+  } else {
+    linux_syscall6(222, 0, shm_sz, 3, 0x21, 0xffffffffffffffffu64, 0)
+  }
+  let shm = raw_i as% u64
+  if raw_i <= 0 or shm == 0 or shm > 0xfffffffffffff000u64 { 0u64 } else { shm }
+}
+
+/// Compute `slots_end_u` and map a `MAP_SHARED | MAP_ANONYMOUS` IPC region for `n_tasks` slots.
+@[allow(unused_pub)]
+pub fn fp_mmap_shm_for(n_tasks: usize) -> (u64, u64, u64) {
+  let slots_end_u: u64 = (64u64 +% (n_tasks as u64) *% 16u64 +% 63u64) & 0xffffffffffffffc0u64
+  let shm_sz: u64 = (slots_end_u +% 33554432u64 +% 16383u64) & 0xffffffffffffc000u64
+  (fp_mmap_shm(shm_sz), slots_end_u, shm_sz)
+}
+
+/// Release a `MAP_SHARED` IPC region mapped by `fp_init`.
+fn fp_unmap_shm(shm: u64, shm_sz: u64) {
+  if TGT.is_darwin_host_noalloc() {
+    let _ = linux_syscall6(2086, shm, shm_sz, 0, 0, 0, 0)
+  } else {
+    let _ = linux_syscall6(215, shm, shm_sz, 0, 0, 0, 0)
+  }
+}
+
+/// Encode a UTF-32 codepoint slice into UTF-8 bytes.
+fn chars_to_utf8_seq(chars: Slice<u32>) -> Vec<u8> ! Alloc {
+  var utf8: Vec<u8> = Vec.with_capacity(chars.len + 16)
+  for c in chars {
+    if c < 128u32 {
+      utf8.push(c as u8)
+    } else if c < 0x800u32 {
+      utf8.push(0xc0u32 | (c >> 6) as u8)
+      utf8.push(0x80u32 | (c & 0x3fu32) as u8)
+    } else if c < 0x10000u32 {
+      utf8.push(0xe0u32 | (c >> 12) as u8)
+      utf8.push(0x80u32 | ((c >> 6) & 0x3fu32) as u8)
+      utf8.push(0x80u32 | (c & 0x3fu32) as u8)
+    } else {
+      utf8.push(0xf0u32 | (c >> 18) as u8)
+      utf8.push(0x80u32 | ((c >> 12) & 0x3fu32) as u8)
+      utf8.push(0x80u32 | ((c >> 6) & 0x3fu32) as u8)
+      utf8.push(0x80u32 | (c & 0x3fu32) as u8)
+    }
+  }
+  utf8
+}
+
+/// Split-encode `modules` for multicore `elaborate_full`:
+/// returns `(hdr_buf, bodies_buf, body_offs, mod_base)` with bodies of stubbable runtime
+/// defs separated for lazy on-demand decoding in worker threads.
+pub fn enc_loaded_par_split_mods(
+  modules: Vec<Module>,
+  entry: usize,
+  skip_ctabs: bool,
+) -> (Vec<u8>, Vec<u8>, Vec<u64>, Vec<u64>) ! Alloc {
+  var total_decls: usize = 0
+  var mod_base: Vec<u64> = Vec.with_capacity(modules.len)
+  for m in modules {
+    mod_base.push(total_decls as u64)
+    total_decls = total_decls +% m.file.decls.len
+  }
+  var body_offs: Vec<u64> = Vec.filled(total_decls *% 2, 0u64)
+  var hw = bw_new(modules.len * 8192 + 4096)
+  var bw = bw_new(modules.len * 24576 + 4096)
+  bw_usize(&hw, modules.len)
+  bw_usize(&hw, entry)
+  bw_bool(&hw, skip_ctabs)
+  let rt_idx = if not modules.is_empty { modules.len - 1 } else { 0 }
+  for mi in 0usize..modules.len {
+    let m = modules[mi]
+    el_bw_bytes(&hw, m.name)
+    el_bw_bytes(&hw, m.path)
+    bw_bool(&hw, m.interface)
+    bw_bool(&hw, m.sees_all)
+    if mi == rt_idx {
+      enc_file(&hw, m.file, true)
+    } else {
+      let lp = hw.buf.len
+      push_u32_le(&hw.buf, 0u32)
+      let body_start = hw.buf.len
+      let f = m.file
+      enc_opt_bytes(&hw, f.module)
+      enc_vec_bytes(&hw, f.imports)
+      enc_vec_bytes(&hw, f.opens)
+      el_bw_vu(&hw, f.decls.len)
+      let base: usize = if mi < mod_base.len { mod_base[mi] as usize } else { 0 }
+      for di in 0usize..f.decls.len {
+        let (boff, bend) = enc_decl_par_split(&hw, &bw, f.decls[di])
+        if bend > boff {
+          let idx = (base +% di) *% 2
+          if body_offs.len > 1 and idx < body_offs.len - 1 {
+            body_offs[idx] = boff
+            body_offs[idx + 1] = bend
+          }
+        }
+      }
+      el_bw_vu(&hw, f.import_as.len)
+      for ia in f.import_as { enc_import_as(&hw, ia, true) }
+      el_bw_vu(&hw, f.import_items.len)
+      for ii in f.import_items { enc_import_items(&hw, ii, true) }
+      let flen: u32 = if hw.buf.len >= body_start { hw.buf.len - body_start as% u32 } else { 0u32 }
+      if lp + 4 <= hw.buf.len { put_u32_le_at(&hw.buf, lp, flen) }
+    }
+  }
+  (hw.buf, bw.buf, body_offs, mod_base)
+}
+
+/// Convert a raw little-endian UTF-32 byte buffer (`clen` codepoints) to UTF-8 and return its
+/// SHA-256 hex digest.
+pub fn el_u32le_bytes_to_sha_hex(raw_ro: Slice<u8>, clen: usize) -> Vec<u8> ! Alloc {
+  var utf8: Vec<u8> = Vec.with_capacity(clen +% 16)
+  for i in 0usize..clen {
+    let off = i * 4
+    if off + 3 < raw_ro.len {
+      let b0 = raw_ro[off]
+      let b1 = raw_ro[off + 1]
+      let b2 = raw_ro[off + 2]
+      let b3 = raw_ro[off + 3]
+      if b1 == 0 and b2 == 0 and b3 == 0 and b0 < 128 {
+        utf8.push(b0)
+      } else {
+        let c: u32 = b0 as u32 | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24)
+        if c < 0x800u32 {
+          utf8.push(0xc0u32 | (c >> 6) as u8)
+          utf8.push(0x80u32 | (c & 0x3fu32) as u8)
+        } else if c < 0x10000u32 {
+          utf8.push(0xe0u32 | (c >> 12) as u8)
+          utf8.push(0x80u32 | ((c >> 6) & 0x3fu32) as u8)
+          utf8.push(0x80u32 | (c & 0x3fu32) as u8)
+        } else {
+          utf8.push(0xf0u32 | (c >> 18) as u8)
+          utf8.push(0x80u32 | ((c >> 12) & 0x3fu32) as u8)
+          utf8.push(0x80u32 | ((c >> 6) & 0x3fu32) as u8)
+          utf8.push(0x80u32 | (c & 0x3fu32) as u8)
+        }
+      }
+    }
+  }
+  sha256_fast_hex(utf8)
+}
+
+/// Decode `(modules, entry, skip_ctabs)` from `raw_ro`, returning
+/// `(ok, modules, entry, skip_ctabs, raw_ro)`
+/// so the caller can safely call `vec_into_raw` on the returned `raw_ro`.
+pub fn el_dec_loaded_modules(
+  own raw_ro: Vec<u8>,
+) -> (bool, Vec<Module>, usize, bool, Vec<u8>) ! Alloc {
+  var r = br_new(raw_ro)
+  let nm = br_usize(&r)
+  let entry = br_usize(&r)
+  let skip_ctabs = br_bool(&r)
+  if r.bad or nm == 0 {
+    return (false, Vec.new(), 0, false, r.buf)
+  }
+  var modules: Vec<Module> = Vec.with_capacity(nm)
+  for _ in 0usize..nm {
+    if not r.bad {
+      let mname = el_br_bytes(&r)
+      let mpath = el_br_bytes(&r)
+      let iface = br_bool(&r)
+      let sall = br_bool(&r)
+      let fl = dec_file(&r)
+      modules.push({
+        name: mname,
+        path: mpath,
+        chars: Vec.new(),
+        file: fl,
+        interface: iface,
+        visible: Vec.new(),
+        vis_bits: Vec.new(),
+        ias_targets: Vec.new(),
+        sel_imports: Vec.new(),
+        leaf_aliases: Vec.new(),
+        sees_all: sall,
+      })
+    }
+  }
+  let ok = not r.bad and modules.len == nm
+  (ok, modules, entry, skip_ctabs, r.buf)
+}
+
+/// Wire module visibility for a decoded module list (excluding trailing runtime module),
+/// returning `(modules, mtab, midx, rt_idx)`.
+pub fn el_wire_decoded_modules(
+  own mods0: Vec<Module>,
+) -> (Vec<Module>, ElSwiss, Vec<usize>, usize)? ! Alloc {
+  var modules = mods0
+  if modules.is_empty {
+    return None
+  }
+  let rt_idx = modules.len - 1
+  let rm = modules.pop()?
+  let (mtab, midx) = wire_module_visibility(&modules)
+  modules.push(rm)
+  Some((modules, mtab, midx, rt_idx))
+}
+
+/// Non-blocking `waitpid` sweep over `pids`, updating `reaped` and decrementing `alive`.
+fn el_fp_reap_nonblock(
+  pids: Slice<i64>,
+  mut reaped: Vec<u8>,
+  mut alive: usize,
+  status_p: u64,
+  is_dw: bool,
+) {
+  for i in 0usize..pids.len {
+    if i < reaped.len and reaped[i] == 0u8 and pids[i] > 0 {
+      let wr = fp_waitpid(pids[i], status_p, 1, is_dw)
+      if wr > 0 or wr == -10 {
+        reaped[i] = 1u8
+        if alive > 0 {
+          alive -= 1
+        }
+      }
+    }
+  }
+}
+
+/// Blocking `waitpid` cleanup over any remaining unreaped child processes.
+fn el_fp_reap_blocking(pids: Slice<i64>, reaped: Slice<u8>, status_p: u64, is_dw: bool) {
+  for i in 0usize..pids.len {
+    if i < reaped.len and reaped[i] == 0u8 and pids[i] > 0 {
+      var wr = fp_waitpid(pids[i], status_p, 0, is_dw)
+      var spins: usize = 0
+      while wr == -4 and spins < 1000000
+          invariant hs: spins <= 1000000
+          decreases 1000000 - spins {
+        wr = fp_waitpid(pids[i], status_p, 0, is_dw)
+        spins += 1
+      }
+    }
+  }
+}
+
+/// Build pointer descriptors `(desc, args)` for parallel source SHA-256 workers.
+fn el_prep_src_sha_args(
+  modules: Slice<Module>,
+  sha_ptr: u64,
+  nw: usize,
+) -> (Vec<u64>, Vec<u64>) ! Alloc {
+  let nm = modules.len
+  var desc: Vec<u64> = Vec.filled(nm * 2, 0u64)
+  for mi in 0usize..nm {
+    if mi * 2 + 1 < desc.len {
+      desc[mi * 2] = slice_ptr(modules[mi].chars)
+      desc[mi * 2 + 1] = modules[mi].chars.len as u64
+    }
+  }
+  let desc_ptr = slice_ptr(desc)
+  var args: Vec<u64> = Vec.with_capacity(nw *% 5)
+  for w in 0usize..nw {
+    args.push(desc_ptr)
+    args.push(sha_ptr)
+    args.push(w as u64)
+    args.push(nw as u64)
+    args.push(nm as u64)
+  }
+  (desc, args)
+}
+
+/// Slice raw packed 64-byte SHA hex digests from `sha_raw` (falling back to sequential hash if
+/// short).
+fn el_collect_src_shas(modules: Slice<Module>, sha_raw: Vec<u8>) -> Vec<Vec<u8>> ! Alloc {
+  var out: Vec<Vec<u8>> = Vec.with_capacity(modules.len)
+  for mi in 0usize..modules.len {
+    let off = mi * 64
+    if off + 64 <= sha_raw.len {
+      out.push(Vec.from_slice(sha_raw[off..off + 64]))
+    } else {
+      out.push(sha256_fast_hex(chars_to_utf8_seq(modules[mi].chars)))
+    }
+  }
+  out
+}
+
+/// Initialize `(reaped, alive)` tracking state for a slice of forked worker PIDs.
+fn el_fp_init_reap(pids: Slice<i64>) -> (Vec<u8>, usize) ! Alloc {
+  var reaped: Vec<u8> = Vec.filled(pids.len, 0u8)
+  var alive: usize = 0
+  for i in 0usize..pids.len {
+    if pids[i] > 0 {
+      if alive < pids.len {
+        alive += 1
+      }
+    } else if i < reaped.len {
+      reaped[i] = 1u8
+    }
+  }
+  (reaped, alive)
+}
+
+/// Compute bounded `(shown_done, mod_path)` for a progress callback tick.
+fn el_fp_progress_info(
+  modules: Slice<Module>,
+  cur_done: usize,
+  cmi: usize,
+  hit_base: usize,
+  total_mods: usize,
+) -> (usize, Vec<u8>) ! Alloc {
+  let mpath = if cmi < modules.len { Vec.from_slice(modules[cmi].path) } else { Vec.new() }
+  let shown = if cur_done <= total_mods and hit_base <= total_mods - cur_done {
+    hit_base + cur_done
+  } else {
+    total_mods
+  }
+  (shown, mpath)
+}
+
+/// Poll COW-fork workers, stream progress ticks, reap children, collect blobs via
+/// `read_u64`/`read_blob`, and unmap `shm`.
+@[allow(unused_pub)]
+pub fn el_fp_poll_and_reap_with(
+  modules: Slice<Module>,
+  shm: u64,
+  pids: Slice<i64>,
+  n_tasks: usize,
+  hit_base: usize,
+  total_mods: usize,
+  on_mod: usize -> usize -> Vec<u8> -> Unit ! {IO, Alloc},
+  read_u64: u64 -> u64,
+  read_blob: u64 -> u64 -> Vec<u8> ! Alloc,
+) -> Vec<Vec<u8>> ! {IO, Alloc} {
+  var status_box: Vec<u64> = Vec.filled(1, 0u64)
+  let status_p = slice_mut_ptr(&status_box[..])
+  let (reaped0, alive0) = el_fp_init_reap(pids)
+  var reaped = reaped0
+  var alive = alive0
+  var prev_done: usize = 0
+  var polls: usize = 0
+  let is_dw = TGT.is_darwin_host_noalloc()
+  while alive > 0 and polls < 60000
+      invariant h_polls: polls <= 60000
+      decreases 60000 - polls {
+    polls += 1
+    let cur_done = read_u64(shm +% 8u64) as usize
+    if cur_done > prev_done {
+      prev_done = cur_done
+      let (shown, mpath) = el_fp_progress_info(
+        modules,
+        cur_done,
+        read_u64(shm +% 40u64) as usize,
+        hit_base,
+        total_mods,
+      )
+      on_mod(shown, total_mods, mpath)
+    }
+    el_fp_reap_nonblock(pids, &reaped, &alive, status_p, is_dw)
+    if alive > 0 { fp_sleep_10ms() }
+  }
+  el_fp_reap_blocking(pids, reaped, status_p, is_dw)
+  dmb_ish()
+  let final_done = read_u64(shm +% 8u64) as usize
+  if final_done > prev_done {
+    let (shown, mpath) = el_fp_progress_info(
+      modules,
+      final_done,
+      read_u64(shm +% 40u64) as usize,
+      hit_base,
+      total_mods,
+    )
+    on_mod(shown, total_mods, mpath)
+  }
+  let shm_sz = read_u64(shm +% 32u64)
+  var results: Vec<Vec<u8>> = Vec.with_capacity(n_tasks)
+  for slot in 0usize..n_tasks {
+    let sbase = shm +% 64u64 +% (slot as u64) *% 16u64
+    let off = read_u64(sbase)
+    let blen = read_u64(sbase +% 8u64)
+    if off > 0 and blen > 0 and off <= shm_sz and blen <= shm_sz -% off {
+      results.push(read_blob(shm +% off, blen))
+    } else {
+      results.push(Vec.new())
+    }
+  }
+  fp_unmap_shm(shm, shm_sz)
+  results
+}
+
+/// Compute SHA-256 hex digests of every module's source characters, using parallel threads
+/// only when total source size warrants worker spawn overhead (`>= 1.5M` codepoints).
+pub fn el_compute_mod_src_shas_via(
+  modules: Slice<Module>,
+  par_cap: usize,
+  stack_sz: u64,
+  worker: u64 -> Unit ! Alloc,
+) -> Vec<Vec<u8>> ! Alloc {
+  let nm = modules.len
+  let max_j = TGT.compiler_jobs()
+  if max_j <= 1 or nm < 16 {
+    return el_collect_src_shas(modules, Vec.new())
+  }
+  var total_chars: usize = 0
+  for mi in 0usize..nm {
+    total_chars = total_chars +% modules[mi].chars.len
+  }
+  if total_chars < 200000usize {
+    return el_collect_src_shas(modules, Vec.new())
+  }
+  let want_w = total_chars / 80000usize
+  let work_items = if want_w < nm { want_w } else { nm }
+  let nw0 = TGT.par_pool_workers(max_j, work_items, par_cap)
+  if nw0 <= 1 {
+    return el_collect_src_shas(modules, Vec.new())
+  }
+  let nw = nw0
+  var sha_raw: Vec<u8> = Vec.filled(nm *% 64, 0u8)
+  let (desc, args) = el_prep_src_sha_args(modules, slice_mut_ptr(&sha_raw[..]), nw)
+  let _ = stack_sz
+  Par.run_workers_strided(nw, 40u64, slice_ptr(args), worker)
+  if desc.len == 0xffffffff or args.len == 0xffffffff { () }
+  el_collect_src_shas(modules, sha_raw)
+}
+
+/// Parallel 64-byte hex-digest driver over `modules` (`nm_limit <= modules.len`), returning a
+/// packed `nm_limit * 64`-byte buffer when worker threads run or `None` for sequential fallback.
+pub fn el_compute_mod_hex64_via(
+  modules: Slice<Module>,
+  nm_limit: usize,
+  par_cap: usize,
+  stack_sz: u64,
+  mode: u64,
+  worker: u64 -> Unit ! Alloc,
+) -> Vec<u8>? ! Alloc {
+  let nm = if nm_limit < modules.len { nm_limit } else { modules.len }
+  let max_j = TGT.compiler_jobs()
+  if max_j <= 1 or nm < 16 {
+    return None
+  }
+  let nw = TGT.par_pool_workers(max_j, nm, par_cap)
+  if nw <= 1 {
+    return None
+  }
+  var sha_raw: Vec<u8> = Vec.filled(nm *% 64, 0u8)
+  let mods_ptr = slice_ptr(modules)
+  let out_ptr = slice_mut_ptr(&sha_raw[..])
+  var args: Vec<u64> = Vec.with_capacity(nw *% 6)
+  for w in 0usize..nw {
+    args.push(mods_ptr)
+    args.push(out_ptr)
+    args.push(w as u64)
+    args.push(nw as u64)
+    args.push(nm as u64)
+    args.push(mode)
+  }
+  let _ = stack_sz
+  Par.run_workers_strided(nw, 48u64, slice_ptr(args), worker)
+  if args.len == 0xffffffff { () }
+  Some(sha_raw)
+}
+
+test "chars_to_utf8_seq encodes ASCII and multi-byte UTF-8 codepoints" {
+  let chs: Vec<u32> = Vec.new().push(b'A' as u32).push(0x00e9u32).push(0x2603u32)
+  let bytes = chars_to_utf8_seq(chs)
+  assert_eq(bytes.len, 6usize)
+  assert_eq(bytes[0], b'A')
+  assert_eq(bytes[1], 0xc3u8)
+  assert_eq(bytes[2], 0xa9u8)
+  assert_eq(bytes[3], 0xe2u8)
+  assert_eq(bytes[4], 0x98u8)
+  assert_eq(bytes[5], 0x83u8)
+}
+
+test "enc_loaded_par_split_mods encodes empty module list cleanly" {
+  let (hdr, bodies, offs, mbase) = enc_loaded_par_split_mods(Vec.new(), 0, false)
+  assert_eq(hdr.len > 0usize, true)
+  assert_eq(bodies.len, 0usize)
+  assert_eq(offs.len, 0usize)
+  assert_eq(mbase.len, 0usize)
+}
+
+test "enc_loaded_par_split_mods round-trips import_items and stubbable decls with el_dec_loaded_modules" {
+  let sp = Span { line: 1, col: 1, start: 0, end: 150 }
+  let u64_ty = Expr { kind: EkId(b"u64".to_vec()), span: sp }
+  let bnd = Binder {
+    kind: BkExplicit,
+    names: Vec.new().push(Ident { name: b"x".to_vec(), span: sp }),
+    ty: Some(u64_ty.clone()),
+    span: sp,
+    ..
+  }
+  let d = Decl {
+    kind: DkDef,
+    name: Some(b"f".to_vec()),
+    line: 1,
+    span: sp,
+    mods: Vec.new(),
+    attrs: Vec.new(),
+    binders: Vec.new().push(bnd),
+    ty: Some(u64_ty),
+    contracts: Vec.new(),
+    body: Some(Block { stmts: Vec.new(), span: sp }),
+    expr_body: None,
+    fields: None,
+    proof_items: None,
+    ctors: Vec.new(),
+    extends: Vec.new(),
+    field_decls: Vec.new(),
+    ops: Vec.new(),
+    items: Vec.new(),
+    target: None,
+    guard: None,
+    word: None,
+    aux: Vec.new(),
+    invariants: Vec.new(),
+    measures: Vec.new(),
+    points: Vec.new(),
+    stmt_attrs: Vec.new(),
+    lacks: Vec.new(),
+    lacks_at: Vec.new(),
+    test_name: None,
+  }
+  let ia = ImportAs { name: Ident { name: b"S".to_vec(), span: sp }, path: b"std.seq".to_vec() }
+  let ii = ImportItems {
+    path: b"std.vec".to_vec(),
+    items: Vec.new().push(Ident { name: b"Vec".to_vec(), span: sp }),
+  }
+  let f0 = File {
+    module: Some(b"demo".to_vec()),
+    imports: Vec.new(),
+    opens: Vec.new(),
+    decls: Vec.new().push(d),
+    import_as: Vec.new().push(ia),
+    import_items: Vec.new().push(ii),
+  }
+  let frt = File {
+    module: Some(b"rt".to_vec()),
+    imports: Vec.new(),
+    opens: Vec.new(),
+    decls: Vec.new(),
+    import_as: Vec.new(),
+    import_items: Vec.new(),
+  }
+  let m0 = Module {
+    name: b"demo".to_vec(),
+    path: b"demo.gl".to_vec(),
+    chars: Vec.new(),
+    file: f0,
+    interface: false,
+    visible: Vec.new(),
+    vis_bits: Vec.new(),
+    ias_targets: Vec.new(),
+    sel_imports: Vec.new(),
+    sees_all: false,
+  }
+  let mrt = Module {
+    name: b"rt".to_vec(),
+    path: b"<rt>".to_vec(),
+    chars: Vec.new(),
+    file: frt,
+    interface: false,
+    visible: Vec.new(),
+    vis_bits: Vec.new(),
+    ias_targets: Vec.new(),
+    sel_imports: Vec.new(),
+    sees_all: true,
+  }
+  let (hdr, bodies, offs, _) = enc_loaded_par_split_mods(Vec.new().push(m0).push(mrt), 0, false)
+  assert_eq(bodies.len > 0usize, true)
+  assert_eq(offs.len, 2usize)
+  let (ok, mods, entry, skip_ctabs, _) = el_dec_loaded_modules(hdr)
+  assert_eq(ok, true)
+  assert_eq(entry, 0usize)
+  assert_eq(skip_ctabs, false)
+  assert_eq(mods.len, 2usize)
+  assert_eq(mods[0].file.decls.len, 1usize)
+  assert_eq(mods[0].file.import_as.len, 1usize)
+  assert_eq(mods[0].file.import_items.len, 1usize)
+}

@@ -1,0 +1,1921 @@
+//! Parallel parse/scope-check orchestration helpers and incremental module assembly.
+//!
+//! Houses the pure/safe front-end pipeline stages shared by `godelc.elab.load.eload`:
+//! - Shard sorting and load-balanced packing for parallel parse and scope-check workers.
+//! - Worker output stream decoders (`el_dec_parse_errs`, `el_dec_check_reports`).
+//! - Sequential `.gast` lookup and parse fallback helpers.
+//! - `senv.Env` unit ingestion (`push_parsed_unit`, `take_units`), ref-arena lowering,
+//!   derived-default resolution, skip-mask computation, finding filtering, `Module` list
+//!   assembly (`el_build_modules_from_env`), and incremental entry checking (`el_inc_build_modules`).
+module godelc.elab.load.par_front
+import std.classes
+import std.format.{format}
+import std.io.{IO}
+import std.par.{Par}
+import std.slice.*
+import std.sync.{clock_ns, dmb_ish, slice_mut_ptr, slice_ptr}
+import std.text
+import godelc.anf.scheck.{Report, check_unit}
+import godelc.elab.load.build_cache.{mkdir_p}
+import godelc.elab.load.default.{el_resolve_derived_defaults}
+import godelc.elab.load.gast.{
+  EL_PAR_CHECK_WORKERS,
+  EL_PAR_WORKERS,
+  exe_fp_valid,
+  finish_decode_and_words,
+  gast_cache_dir_sys,
+  gast_decode_in_place,
+  gast_filename,
+  gast_key,
+  gast_key_flags,
+  gast_lookup_io,
+  gast_store,
+  gast_store_io,
+  gscp_key,
+  gscp_lookup,
+  gscp_store,
+  prep_decode_buffers,
+  sys_mkdir_p,
+  sys_read_all,
+  sysroot_gast_dir_io,
+  sysroot_gast_dir_sys,
+}
+import godelc.elab.load.gmeta.{gmeta_is_std_label}
+import godelc.elab.load.mod.{ElSwiss, Module, rt_label, rt_module_name, wire_module_visibility}
+import godelc.elab.load.senv_codec.{
+  br_u64_le,
+  dec_senv_shared,
+  el_unit_check_weight,
+  enc_senv_shared_with,
+  senv_scope_fp_buf,
+}
+import godelc.elab.load.src.{
+  SrcEntry,
+  SrcRow,
+  check_pass_findings,
+  is_manifest_dsl_label,
+  keep_findings,
+  normalize_file_std_imports,
+  src_label,
+  src_lib,
+  src_text,
+}
+import godelc.elab.load.wire_dec.{dec_file, skip_enc_file}
+import godelc.elab.load.wire_enc.{
+  dec_vec_bytes,
+  el_br_bytes,
+  el_bw_bytes,
+  enc_file,
+  enc_vec_bytes,
+  read_le32,
+}
+import godelc.elab.load.xsha.{
+  BinW,
+  br_bool,
+  br_new,
+  br_u32,
+  br_usize,
+  bw_bool,
+  bw_new,
+  bw_u32,
+  bw_usize,
+  fp128_slice,
+}
+import godelc.elab.spec.ref_lower as RL
+import godelc.front.parse.{default_block_words, parse_source, parse_source_manifest}
+import godelc.front.senv.{Env, PUnit, eid, env_new, env_text, finish, load}
+import godelc.front.syn.{Decl, File}
+import godelc.front.target as TGT
+
+/// Append a parsed unit `f0` into `env` (normalizing `std.*` imports) and record its source index
+/// `i`.
+pub fn push_parsed_unit(
+  mut env: Env,
+  mut unit_src_idx: Vec<usize>,
+  i: usize,
+  label: Vec<u8>,
+  gdi: bool,
+  own f0: File,
+) ! Alloc {
+  let f = normalize_file_std_imports(f0)
+  let module: Vec<u8> = match f.module {
+    Some(m) => if m.len > 0 { Vec.from_slice(m) } else { Vec.from_slice(label) }
+    None => Vec.from_slice(label)
+  }
+  let mid = eid(&env, module)
+  env.units.push({ label: Vec.from_slice(label), module: mid, file: f, interface: gdi })
+  unit_src_idx.push(i)
+}
+
+/// Extract all `PUnit`s out of `env` in reverse order (last first) via zero-clone `pop`.
+fn take_units(own env: Env) -> Vec<PUnit> ! Alloc {
+  var e = env
+  let nu = e.units.len
+  var rev: Vec<PUnit> = Vec.with_capacity(nu)
+  for _ in 0..nu {
+    if let Some(u) = e.units.pop() { rev.push(u) }
+  }
+  rev
+}
+
+/// Sort `idxs` in descending order of `srcs[si].src_text().len` (Shell sort, O(N log N)) and pack
+/// greedily onto `nw` balanced worker shards.
+fn el_pack_parse_shards<S>(
+  srcs: Vec<S>,
+  idxs: Vec<usize>,
+  nw: usize,
+  overhead: usize,
+)[SrcEntry<S>] -> Vec<Vec<u64>> ! Alloc {
+  let n = srcs.len
+  var sorted: Vec<usize> = Vec.with_capacity(idxs.len)
+  for si in idxs { sorted.push(si) }
+  let ns = sorted.len
+  var gap = ns / 2
+  while gap > 0
+      invariant h_len: sorted.len == ns
+      decreases gap {
+    for i in gap..ns
+        invariant h_len2: sorted.len == ns {
+      let key = sorted[i]
+      let kw = if key < n { srcs[key].src_text().len } else { 0 }
+      var j = i
+      while j >= gap and
+        (if sorted[j - gap] < n { srcs[sorted[j - gap]].src_text().len } else { 0 }) < kw
+          invariant j <= i and i < ns and sorted.len == ns
+          decreases j {
+        sorted[j] = sorted[j - gap]
+        j -= gap
+      }
+      sorted[j] = key
+    }
+    gap = gap / 2
+  }
+  let nw_eff = if nw > 0 { nw } else { 1 }
+  var shards: Vec<Vec<u64>> = Vec.with_capacity(nw_eff)
+  var loads: Vec<usize> = Vec.filled(nw_eff, 0)
+  for _ in 0..nw_eff { shards.push(Vec.new()) }
+  for si in sorted {
+    if si < n {
+      var best: usize = 0
+      var best_l = if not loads.is_empty { loads[0] } else { 0 }
+      for w in 1..nw_eff {
+        if w < loads.len and loads[w] < best_l {
+          best = w
+          best_l = loads[w]
+        }
+      }
+      if best < shards.len { shards[best].push(si as u64) }
+      if best < loads.len {
+        loads[best] = loads[best] +% srcs[si].src_text().len +% overhead
+      }
+    }
+  }
+  shards
+}
+
+fn el_try_gast_read_dir(
+  dir: Slice<u8>,
+  fname: Slice<u8>,
+  k0: u64,
+  k1: u64,
+  exe_fp: (u64, u64, u64),
+  src_len: usize,
+  is_lib: bool,
+) -> (File, Vec<u8>?)? ! Alloc {
+  if dir.is_empty {
+    return None
+  }
+  let full = format(f"{dir}{fname}")
+  let raw = sys_read_all(full, 67108864)?
+  let (ok, payload_end) = gast_decode_in_place(raw, k0, k1, exe_fp, src_len)
+  if ok and payload_end >= 59 and payload_end <= raw.len {
+    var fr = br_new(raw)
+    fr.pos = 59
+    let f = dec_file(&fr)
+    if not fr.bad {
+      let enc_opt: Vec<u8>? = if not is_lib and payload_end <= fr.buf.len {
+        Some(Vec.from_slice(fr.buf[59..payload_end]))
+      } else {
+        None
+      }
+      return Some((f, enc_opt))
+    }
+  }
+  None
+}
+
+/// Sequential `.gast` lookup pass for `miss_idxs` (probing `sys_gast_dir` first for `std/*`),
+/// filling `out_files`, `out_enc`, `keys_buf`, and returning the remaining uncached source indices.
+fn el_gast_lookup_seq<S>(
+  srcs: Vec<S>,
+  miss_idxs: Vec<usize>,
+  gast_dir: Slice<u8>,
+  sys_gast_dir: Slice<u8>,
+  exe_fp: (u64, u64, u64),
+  words_fp: (u64, u64),
+  mut keys_buf: Vec<u64>,
+  mut out_files: Vec<File?>,
+  mut out_enc: Vec<Vec<u8>?>,
+)[SrcEntry<S>] -> Vec<usize> ! Alloc {
+  let n = srcs.len
+  var real_misses: Vec<usize> = Vec.with_capacity(miss_idxs.len)
+  for si in miss_idxs {
+    if si >= n {
+      continue
+    }
+    let lbl = srcs[si].src_label()
+    let is_manifest = is_manifest_dsl_label(lbl)
+    let is_std = gmeta_is_std_label(lbl)
+    let key_flags: u8 = if is_manifest { 2u8 } else { 0u8 }
+    let src_t = srcs[si].src_text()
+    let (k0, k1) = gast_key_flags(exe_fp, words_fp, key_flags, src_t)
+    if si * 2 + 1 < keys_buf.len {
+      keys_buf[si * 2] = k0
+      keys_buf[si * 2 + 1] = k1
+    }
+    let fname = gast_filename(k0, k1)
+    let is_lib = srcs[si].src_lib()
+    let hit_opt = if is_std and not sys_gast_dir.is_empty {
+      match el_try_gast_read_dir(sys_gast_dir, fname, k0, k1, exe_fp, src_t.len, is_lib) {
+        Some(h) => Some(h)
+        None => {
+          if not gast_dir.is_empty and not gast_dir.eq(sys_gast_dir) {
+            el_try_gast_read_dir(gast_dir, fname, k0, k1, exe_fp, src_t.len, is_lib)
+          } else {
+            None
+          }
+        }
+      }
+    } else {
+      el_try_gast_read_dir(gast_dir, fname, k0, k1, exe_fp, src_t.len, is_lib)
+    }
+    match hit_opt {
+      Some((f, enc_opt)) => {
+        if si < out_files.len and si < out_enc.len {
+          out_files[si] = Some(f)
+          if let Some(eb) = enc_opt {
+            out_enc[si] = Some(eb)
+          }
+        } else {
+          real_misses.push(si)
+        }
+      }
+      None => real_misses.push(si)
+    }
+  }
+  real_misses
+}
+
+/// Sort `check_us` heaviest-first and serialize `nw` balanced check-worker shard buffers.
+fn el_build_check_shard_bufs(
+  env: Env,
+  check_us: Vec<usize>,
+  unit_src_idx: Vec<usize>,
+  enc_files: Vec<Vec<u8>?>,
+  nw: usize,
+) -> Vec<Vec<u8>> ! Alloc {
+  var sorted: Vec<usize> = Vec.with_capacity(check_us.len)
+  var weights: Vec<usize> = Vec.with_capacity(check_us.len)
+  for u in check_us {
+    sorted.push(u)
+    weights.push(el_unit_check_weight(env, u, unit_src_idx, enc_files))
+  }
+  let n_sort = sorted.len
+  var gap = n_sort / 2
+  while gap > 0
+      invariant h_sl: sorted.len == n_sort and weights.len == n_sort
+      decreases gap {
+    for i in gap..n_sort
+        invariant h_sl2: sorted.len == n_sort and weights.len == n_sort {
+      let key = sorted[i]
+      let kw = weights[i]
+      var j = i
+      while j >= gap and weights[j - gap] < kw
+          invariant j <= i and i < n_sort and sorted.len == n_sort and weights.len == n_sort
+          decreases j {
+        sorted[j] = sorted[j - gap]
+        weights[j] = weights[j - gap]
+        j -= gap
+      }
+      sorted[j] = key
+      weights[j] = kw
+    }
+    gap = gap / 2
+  }
+  let nw_eff = if nw > 0 { nw } else { 1 }
+  var shards: Vec<Vec<usize>> = Vec.with_capacity(nw_eff)
+  var loads: Vec<usize> = Vec.filled(nw_eff, 0)
+  for _ in 0..nw_eff { shards.push(Vec.new()) }
+  for k in 0..n_sort {
+    let u = sorted[k]
+    var best: usize = 0
+    for w in 1..nw_eff {
+      if w < loads.len and best < loads.len and loads[w] < loads[best] {
+        best = w
+      }
+    }
+    if best < shards.len { shards[best].push(u) }
+    if best < loads.len and u < env.units.len {
+      loads[best] = loads[best] +% weights[k] +% 2048
+    }
+  }
+  var shard_bufs: Vec<Vec<u8>> = Vec.with_capacity(nw_eff)
+  for w in 0..nw_eff {
+    let cap_hint = if w < loads.len { loads[w] +% 256 } else { 256 }
+    var sw = bw_new(cap_hint)
+    if w < shards.len {
+      bw_usize(&sw, shards[w].len)
+      for u in shards[w] {
+        if u < env.units.len {
+          bw_usize(&sw, u)
+          let si = if u < unit_src_idx.len { unit_src_idx[u] } else { enc_files.len }
+          if si < enc_files.len {
+            if let Some(pre) = enc_files[si] {
+              sw.buf.extend_from_slice(pre)
+            } else {
+              enc_file(&sw, env.units[u].file, true)
+            }
+          } else {
+            enc_file(&sw, env.units[u].file, true)
+          }
+        }
+      }
+    } else {
+      bw_usize(&sw, 0)
+    }
+    shard_bufs.push(sw.buf)
+  }
+  shard_bufs
+}
+
+/// Decode a check-worker result buffer into `out[u]`.
+fn el_dec_check_rep_buf(own obuf: Vec<u8>, mut out: Vec<Report?>) ! Alloc {
+  var r = br_new(obuf)
+  let cnt = br_usize(&r)
+  for _ in 0..cnt {
+    if not r.bad {
+      let u = br_usize(&r)
+      let unit = el_br_bytes(&r)
+      let errs = dec_vec_bytes(&r)
+      let parsed = br_bool(&r)
+      if not r.bad and u < out.len {
+        out[u] = Some({ unit, errors: errs, parsed })
+      }
+    }
+  }
+}
+
+/// Index every parsed unit in `env` via `senv.load` and record each module's first source label.
+fn el_load_all_units(mut env: Env) ! Alloc
+  ensures units_same: env.units.len == old(env).units.len
+{
+  let nu = env.units.len
+  for u in 0..nu
+      invariant units_len: env.units.len == nu {
+    load(&env, u)
+    let m = env.units[u].module
+    if m >= 0 and m < env.info.len and env.info[m].file is None {
+      env.info[m].file = Some(Vec.from_slice(env.units[u].label))
+    }
+  }
+}
+
+/// Run `RL.lower_ref_arenas_tracked`, `el_resolve_derived_defaults`, `senv.load`, `senv.finish`,
+/// and compute `(check_us, skip_eff, invalidated_all_enc, ref_changed_units)` for all units in
+/// `env`.
+pub fn el_senv_index_and_plan<S>(
+  mut env: Env,
+  srcs: Vec<S>,
+  unit_src_idx: Vec<usize>,
+  skip_check: Vec<bool>,
+)[SrcEntry<S>] -> Result<(Vec<usize>, Vec<bool>, bool, Vec<bool>), Vec<Vec<u8>>> ! Alloc {
+  let (_, ref_changed_units) = RL.lower_ref_arenas_tracked(&env)?
+  let def_did_resolve = el_resolve_derived_defaults(&env)
+  el_load_all_units(&env)
+  finish(&env)
+  var check_us: Vec<usize> = Vec.new()
+  var skip_eff: Vec<bool> = Vec.filled(env.units.len, false)
+  for u in 0..env.units.len {
+    let u_ref_changed = u < ref_changed_units.len and ref_changed_units[u]
+    let skip_u = if u < unit_src_idx.len {
+      let si = unit_src_idx[u]
+      let from_cache =
+        not u_ref_changed and not def_did_resolve and si < skip_check.len and skip_check[si]
+      let bg_std_lib = not srcs.is_empty and
+        si < srcs.len - 1 and
+          srcs[si].src_lib() and
+            (srcs[si].src_label().starts_with("std/".as_bytes()) or
+              srcs[si].src_label().contains_bytes("/std/".as_bytes()))
+      from_cache or bg_std_lib
+    } else {
+      false
+    }
+    if u < skip_eff.len {
+      skip_eff[u] = skip_u
+    }
+    if not skip_u { check_us.push(u) }
+  }
+  Result.Ok((check_us, skip_eff, def_did_resolve, ref_changed_units))
+}
+
+/// Merge parallel or sequential scope-check reports into `reports`, then filter via
+/// `check_pass_findings` / `keep_findings` returning `Ok(warnings)` or `Err(errors)`.
+pub fn el_finish_scope_reports<S>(
+  env: Env,
+  srcs: Vec<S>,
+  skip_eff: Vec<bool>,
+  own par_reps_opt: Vec<Report?>?,
+  mut reports: Vec<Report>,
+  check_pass: bool,
+)[SrcEntry<S>] -> Result<Vec<Vec<u8>>, Vec<Vec<u8>>> ! Alloc {
+  if let Some(pr0) = par_reps_opt {
+    var pr = pr0
+    let n_pr = pr.len
+    var rev_pr: Vec<Report?> = Vec.with_capacity(n_pr)
+    for _ in 0..n_pr {
+      if let Some(x) = pr.pop() { rev_pr.push(x) }
+    }
+    for u in 0..env.units.len {
+      let skip_u = u < skip_eff.len and skip_eff[u]
+      let rp: Report? = if let Some(x) = rev_pr.pop() { x } else { None }
+      if skip_u {
+        reports.push({ unit: Vec.from_slice(env.units[u].label), errors: Vec.new(), parsed: true })
+      } else if let Some(r) = rp {
+        reports.push(r)
+      } else {
+        reports.push(check_unit(env, u))
+      }
+    }
+  } else {
+    for u in 0..env.units.len {
+      let skip_u = u < skip_eff.len and skip_eff[u]
+      if skip_u {
+        reports.push({ unit: Vec.from_slice(env.units[u].label), errors: Vec.new(), parsed: true })
+      } else {
+        reports.push(check_unit(env, u))
+      }
+    }
+  }
+  if check_pass {
+    let cp = check_pass_findings(reports, srcs)
+    if cp.len > 0 {
+      return Result.Err(cp)
+    }
+  }
+  let kept = keep_findings(reports, srcs)
+  if kept.errors.len > 0 { Result.Err(kept.errors) } else { Result.Ok(kept.warnings) }
+}
+
+/// Convert `env` + decoded `chars_in` + runtime `(rt_chars, rt_file)` into wired
+/// `(modules, mtab, midx, rt_idx)`.
+pub fn el_build_modules_from_env(
+  own env: Env,
+  unit_src_idx: Vec<usize>,
+  own chars_in: Vec<Vec<u32>>,
+  own rt_chars: Vec<u32>,
+  own rt_file: File,
+) -> (Vec<Module>, ElSwiss, Vec<usize>, usize) ! Alloc {
+  var names_: Vec<Vec<u8>> = Vec.with_capacity(env.units.len)
+  for u in env.units { names_.push(env_text(env, u.module)) }
+  var rev = take_units(env)
+  var modules: Vec<Module> = Vec.with_capacity(rev.len + 1)
+  var chars = chars_in
+  var rev_chars: Vec<Vec<u32>> = Vec.with_capacity(rev.len)
+  var ci: usize = chars.len
+  var ui: usize = unit_src_idx.len
+  let n_chars = chars.len
+  for _ in 0..n_chars {
+    if let Some(c) = chars.pop() {
+      if ci > 0 {
+        ci -= 1
+      }
+      if ui > 0 and ui <= unit_src_idx.len and unit_src_idx[ui - 1] == ci {
+        rev_chars.push(c)
+        ui -= 1
+      }
+    }
+  }
+  var k: usize = 0
+  let n_rev = rev.len
+  for _ in 0..n_rev {
+    if let Some(u) = rev.pop() {
+      let chs: Vec<u32> = rev_chars.pop() ?: Vec.new()
+      let nm = if k < names_.len { Vec.from_slice(names_[k]) } else { Vec.from_slice(u.label) }
+      modules.push({
+        name: nm,
+        path: Vec.from_slice(u.label),
+        chars: chs,
+        file: u.file,
+        interface: false,
+        visible: Vec.new(),
+        vis_bits: Vec.new(),
+        ias_targets: Vec.new(),
+        sel_imports: Vec.new(),
+        leaf_aliases: Vec.new(),
+        sees_all: false,
+      })
+      k = k +% 1
+    }
+  }
+  let (mtab, midx) = wire_module_visibility(&modules)
+  let rt_idx = modules.len
+  modules.push({
+    name: rt_module_name(),
+    path: rt_label(),
+    chars: rt_chars,
+    file: rt_file,
+    interface: false,
+    visible: Vec.new(),
+    vis_bits: Vec.new(),
+    ias_targets: Vec.new(),
+    sel_imports: Vec.new(),
+    leaf_aliases: Vec.new(),
+    sees_all: true,
+  })
+  (modules, mtab, midx, rt_idx)
+}
+
+/// Format scope-check findings for an incremental entry unit, returning `Err` if any fatal errors
+/// remain.
+fn el_inc_filter_report(rep: Report, check_pass: bool) -> Result<Unit, Vec<Vec<u8>>> ! Alloc {
+  if rep.errors.is_empty {
+    return Result.Ok()
+  }
+  if check_pass {
+    var out: Vec<Vec<u8>> = Vec.with_capacity(rep.errors.len)
+    for err in rep.errors {
+      var line: Vec<u8> = Vec.with_capacity(9 + rep.unit.len + err.len)
+      line.push(1u8)
+      line.extend_from_slice("SCHECK".as_bytes())
+      line.push(2u8)
+      line.extend_from_slice(rep.unit)
+      line.push(2u8)
+      line.extend_from_slice(err)
+      out.push(line)
+    }
+    return Result.Err(out)
+  }
+  var out: Vec<Vec<u8>> = Vec.new()
+  for err in rep.errors {
+    let member = err.contains_bytes("scope: unknown member".as_bytes()) or
+      err.contains_bytes("scope: unknown case".as_bytes())
+    if not member { out.push(format(f"{rep.unit}:{err}")) }
+  }
+  if not out.is_empty { Result.Err(out) } else { Result.Ok() }
+}
+
+/// Scope-check only `changed_decls` in the entry unit at `entry_idx`, restoring the full unit AST.
+fn el_inc_check_entry_unit(
+  mut env: Env,
+  entry_label: Vec<u8>,
+  entry_idx: usize,
+  changed_decls: Vec<Decl>,
+) -> Report ! Alloc {
+  match env.units.pop() {
+    None => { unit: Vec.from_slice(entry_label), errors: Vec.new(), parsed: true }
+    Some(eu) => {
+      let mod_opt: Vec<u8>? = if let Some(m) = eu.file.module {
+        Some(Vec.from_slice(m))
+      } else {
+        None
+      }
+      let tiny_file: File = {
+        module: mod_opt,
+        imports: eu.file.imports.clone(),
+        opens: eu.file.opens.clone(),
+        decls: changed_decls.clone(),
+        import_as: eu.file.import_as.clone(),
+        import_items: eu.file.import_items.clone(),
+      }
+      env
+        .units
+        .push({
+          label: Vec.from_slice(eu.label),
+          module: eu.module,
+          file: tiny_file,
+          interface: eu.interface,
+        })
+      let r0 = check_unit(env, entry_idx)
+      let _ = env.units.pop()
+      env.units.push(eu)
+      r0
+    }
+  }
+}
+
+/// Incremental entry check: index cached interface `files`, scope-check only `changed_decls`
+/// in the entry unit, and build wired `(modules, mtab, midx, rt_idx)` ready for `Loaded`.
+@[allow(unused_pub)]
+pub fn el_inc_build_modules(
+  labels: Vec<Vec<u8>>,
+  own files: Vec<File>,
+  own entry_chars: Vec<u32>,
+  changed_decls: Vec<Decl>,
+  own rt_chars: Vec<u32>,
+  own rt_file: File,
+  check_pass: bool,
+) -> Result<(Vec<Module>, ElSwiss, Vec<usize>, usize), Vec<Vec<u8>>> ! Alloc {
+  let n = files.len
+  if n == 0 or labels.len != n {
+    return Result.Err(Vec.new().push(b"internal: load_units_inc empty".to_vec()))
+  }
+  let entry_idx = n - 1
+  var env = env_new()
+  var mod_names: Vec<Vec<u8>> = Vec.with_capacity(n)
+  var fs_in = files
+  let n_fs = fs_in.len
+  var rev_in: Vec<File> = Vec.with_capacity(n_fs)
+  for _ in 0..n_fs {
+    if let Some(f) = fs_in.pop() { rev_in.push(f) }
+  }
+  var idx_i: usize = 0
+  let n_rev_in = rev_in.len
+  for _ in 0..n_rev_in {
+    if let Some(f0) = rev_in.pop() {
+      let f = normalize_file_std_imports(f0)
+      let lbl = if idx_i < labels.len { Vec.from_slice(labels[idx_i]) } else { Vec.new() }
+      let mname: Vec<u8> = match f.module {
+        Some(m) => if m.len > 0 { Vec.from_slice(m) } else { Vec.from_slice(lbl) }
+        None => Vec.from_slice(lbl)
+      }
+      mod_names.push(Vec.from_slice(mname))
+      let mid = eid(&env, mname)
+      env.units.push({ label: lbl, module: mid, file: f, interface: false })
+      idx_i = idx_i +% 1
+    }
+  }
+  let _ = RL.lower_ref_arenas(&env)?
+  let _ = el_resolve_derived_defaults(&env)
+  el_load_all_units(&env)
+  finish(&env)
+  let rep = el_inc_check_entry_unit(&env, labels[entry_idx], entry_idx, changed_decls)
+  el_inc_filter_report(rep, check_pass)?
+  var modules: Vec<Module> = Vec.with_capacity(n + 1)
+  var rev_units = take_units(env)
+  var k: usize = 0
+  var echars = entry_chars
+  let n_ru = rev_units.len
+  for _ in 0..n_ru {
+    if let Some(u) = rev_units.pop() {
+      let lbl = if k < labels.len { Vec.from_slice(labels[k]) } else { Vec.from_slice(u.label) }
+      let mn = if k < mod_names.len { Vec.from_slice(mod_names[k]) } else { Vec.from_slice(lbl) }
+      let chs = if k == entry_idx {
+        let t = echars
+        echars = Vec.new()
+        t
+      } else {
+        Vec.new()
+      }
+      modules.push({
+        name: mn,
+        path: lbl,
+        chars: chs,
+        file: u.file,
+        interface: false,
+        visible: Vec.new(),
+        vis_bits: Vec.new(),
+        ias_targets: Vec.new(),
+        sel_imports: Vec.new(),
+        leaf_aliases: Vec.new(),
+        sees_all: false,
+      })
+      k = k +% 1
+    }
+  }
+  let (mtab, midx) = wire_module_visibility(&modules)
+  let rt_idx = modules.len
+  modules.push({
+    name: rt_module_name(),
+    path: rt_label(),
+    chars: rt_chars,
+    file: rt_file,
+    interface: false,
+    visible: Vec.new(),
+    vis_bits: Vec.new(),
+    ias_targets: Vec.new(),
+    sel_imports: Vec.new(),
+    leaf_aliases: Vec.new(),
+    sees_all: true,
+  })
+  Result.Ok((modules, mtab, midx, rt_idx))
+}
+
+/// Helper invoking `parse_source` (or `parse_source_manifest` for `build.gl`/`workspace.gl`)
+/// outside inner loops.
+fn el_parse_source_with_words_mode(
+  own chs: Vec<u32>,
+  gdi: bool,
+  manifest_dsl: bool,
+  words: Vec<Vec<u8>>,
+) -> Result<File, Vec<u8>> ! Alloc {
+  let res = if manifest_dsl and not gdi {
+    parse_source_manifest(chs, gdi, words.clone())
+  } else {
+    parse_source(chs, gdi, words.clone())
+  }
+  match res {
+    Ok(f) => Result.Ok(f)
+    Err(e) => Result.Err(format(f"{e.line as u64}:{e.col as u64}: syntax: {e.msg}"))
+  }
+}
+
+/// Pure check-worker body: checks every unit in `sh_ro` against `env_ro` with `.gscp` caching,
+/// returning `(result_buf, env_ro_back, sh_ro_back)` so the caller can release borrowed raw views.
+pub fn el_run_check_worker_buf(
+  own env_ro: Vec<u8>,
+  own sh_ro: Vec<u8>,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) ! Alloc {
+  var er = br_new(env_ro)
+  let gast_dir = el_br_bytes(&er)
+  let exe_fp = (br_u64_le(&er), br_u64_le(&er), br_u64_le(&er))
+  let env_fp = (br_u64_le(&er), br_u64_le(&er))
+  let n_lbls = br_usize(&er)
+  var ulbls: Vec<Vec<u8>> = Vec.with_capacity(n_lbls)
+  for _ in 0usize..n_lbls {
+    if not er.bad { ulbls.push(el_br_bytes(&er)) }
+  }
+  let use_gscp = gast_dir.len > 0 and not er.bad
+  var sr = br_new(sh_ro)
+  let cnt = br_usize(&sr)
+  var uids: Vec<usize> = Vec.with_capacity(cnt)
+  var cached_ok: Vec<bool> = Vec.with_capacity(cnt)
+  var f_starts: Vec<usize> = Vec.with_capacity(cnt)
+  var sk0s: Vec<u64> = Vec.with_capacity(cnt)
+  var sk1s: Vec<u64> = Vec.with_capacity(cnt)
+  var any_miss = false
+  for _ in 0usize..cnt {
+    if not sr.bad {
+      let u = br_usize(&sr)
+      let (f_start, f_end) = skip_enc_file(&sr)
+      var hit = false
+      var sk0: u64 = 0
+      var sk1: u64 = 0
+      if use_gscp and not sr.bad and f_start < f_end and f_end <= sr.buf.len and u < ulbls.len {
+        let (k0, k1) = gscp_key(exe_fp, env_fp, u, fp128_slice(sr.buf, f_start, f_end))
+        sk0 = k0
+        sk1 = k1
+        hit = gscp_lookup(gast_dir, k0, k1, exe_fp)
+      }
+      if not hit {
+        any_miss = true
+      }
+      uids.push(u)
+      cached_ok.push(hit)
+      f_starts.push(f_start)
+      sk0s.push(sk0)
+      sk1s.push(sk1)
+    }
+  }
+  var out = bw_new(cnt *% 64 +% 2048)
+  bw_usize(&out, uids.len)
+  if not any_miss {
+    for u in uids {
+      bw_usize(&out, u)
+      if u < ulbls.len { el_bw_bytes(&out, ulbls[u]) } else { el_bw_bytes(&out, Vec.new()) }
+      enc_vec_bytes(&out, Vec.new())
+      bw_bool(&out, true)
+    }
+    return (out.buf, er.buf, sr.buf)
+  }
+  var wenv = dec_senv_shared(&er)
+  for k in 0usize..uids.len {
+    if not (k < cached_ok.len and cached_ok[k]) and k < f_starts.len {
+      let u = uids[k]
+      sr.pos = f_starts[k]
+      sr.bad = false
+      let f = dec_file(&sr)
+      if u < wenv.units.len {
+        wenv.units[u].file = f
+      }
+    }
+  }
+  var dir_ensured = false
+  for k in 0usize..uids.len {
+    let u = uids[k]
+    if k < cached_ok.len and cached_ok[k] and u < ulbls.len {
+      bw_usize(&out, u)
+      el_bw_bytes(&out, ulbls[u])
+      enc_vec_bytes(&out, Vec.new())
+      bw_bool(&out, true)
+    } else {
+      let rep = check_unit(wenv, u)
+      if use_gscp and rep.parsed and rep.errors.len == 0 and k < sk0s.len and k < sk1s.len {
+        if not dir_ensured {
+          sys_mkdir_p(gast_dir)
+          dir_ensured = true
+        }
+        gscp_store(gast_dir, sk0s[k], sk1s[k], exe_fp)
+      }
+      bw_usize(&out, u)
+      el_bw_bytes(&out, rep.unit)
+      enc_vec_bytes(&out, rep.errors)
+      bw_bool(&out, rep.parsed)
+    }
+  }
+  (out.buf, er.buf, sr.buf)
+}
+
+/// Sequentially parse remaining uncached `real_misses` and store `.gast` blobs when `use_gast` is
+/// set.
+fn el_parse_misses_seq<S>(
+  srcs: Vec<S>,
+  real_misses: Vec<usize>,
+  words: Vec<Vec<u8>>,
+  gast_dir: Slice<u8>,
+  sys_gast_dir: Slice<u8>,
+  exe_fp: (u64, u64, u64),
+  use_gast: bool,
+  keys_buf: Vec<u64>,
+  mut out_files: Vec<File?>,
+  mut out_errs: Vec<Vec<u8>?>,
+  mut out_enc: Vec<Vec<u8>?>,
+  decode_fn: Vec<u8> -> Vec<u32> ! Alloc,
+)[SrcEntry<S>] ! Alloc {
+  let n = srcs.len
+  for si in real_misses {
+    if si < n {
+      let lbl = srcs[si].src_label()
+      let is_manifest = is_manifest_dsl_label(lbl)
+      let is_std = gmeta_is_std_label(lbl)
+      match el_parse_source_with_words_mode(
+        decode_fn(srcs[si].src_text()),
+        false,
+        is_manifest,
+        words,
+      ) {
+        Ok(f0) => {
+          let f = normalize_file_std_imports(f0)
+          var fbuf = bw_new(srcs[si].src_text().len * 3 + 1024)
+          enc_file(&fbuf, f, true)
+          if use_gast and si * 2 + 1 < keys_buf.len {
+            let store_dir = if is_std and not sys_gast_dir.is_empty {
+              sys_gast_dir
+            } else {
+              gast_dir
+            }
+            if store_dir.len > 0 {
+              gast_store(
+                store_dir,
+                keys_buf[si * 2],
+                keys_buf[si * 2 + 1],
+                exe_fp,
+                srcs[si].src_text().len,
+                fbuf.buf,
+              )
+            }
+          }
+          if si < out_files.len and si < out_enc.len {
+            out_files[si] = Some(f)
+            out_enc[si] = Some(fbuf.buf)
+          }
+        }
+        Err(line) => {
+          if si < out_errs.len {
+            out_errs[si] = Some(line)
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Partition `cached_in` into `cached_opts` and `miss_idxs`, parse any uncached units, and
+/// populate `(env, unit_src_idx, reports, parsed_fresh, enc_files)`.
+pub fn el_ingest_units<S>(
+  srcs: Vec<S>,
+  words: Vec<Vec<u8>>,
+  own cached_in: Vec<File?>,
+  par_parse: Vec<S> -> Vec<Vec<u8>> -> Vec<usize> -> (Vec<File?>, Vec<Vec<u8>?>, Vec<Vec<u8>?>) ! Alloc,
+  decode_fn: Vec<u8> -> Vec<u32> ! Alloc,
+)[SrcEntry<S>] -> (Env, Vec<usize>, Vec<Report>, Vec<bool>, Vec<Vec<u8>?>) ! Alloc {
+  var ctmp = cached_in
+  ctmp.reverse()
+  var cached_opts: Vec<File?> = Vec.with_capacity(srcs.len)
+  var miss_idxs: Vec<usize> = Vec.new()
+  for i in 0usize..srcs.len {
+    let hit: File? = ctmp.pop() ?: None
+    if let Some(f) = hit {
+      cached_opts.push(Some(f))
+    } else {
+      cached_opts.push(None)
+      miss_idxs.push(i)
+    }
+  }
+  var reports: Vec<Report> = Vec.with_capacity(srcs.len)
+  var env = env_new()
+  var unit_src_idx: Vec<usize> = Vec.with_capacity(srcs.len)
+  var parsed_fresh: Vec<bool> = Vec.filled(srcs.len, false)
+  var enc_files: Vec<Vec<u8>?> = Vec.new()
+  cached_opts.reverse()
+  if miss_idxs.len >= 4 {
+    let (pfiles0, perrs, penc) = par_parse(srcs, words, miss_idxs)
+    enc_files = penc
+    var pfiles = pfiles0
+    pfiles.reverse()
+    for i in 0usize..srcs.len {
+      let ch: File? = cached_opts.pop() ?: None
+      let pf: File? = pfiles.pop() ?: None
+      if let Some(f) = ch {
+        push_parsed_unit(&env, &unit_src_idx, i, srcs[i].src_label(), false, f)
+      } else if let Some(f) = pf {
+        push_parsed_unit(&env, &unit_src_idx, i, srcs[i].src_label(), false, f)
+        parsed_fresh.set(i, true)
+      } else if i < perrs.len and perrs[i] is Some(_) {
+        if let Some(line) = perrs[i] {
+          reports.push({
+            unit: Vec.from_slice(srcs[i].src_label()),
+            errors: Vec.new().push(Vec.from_slice(line)),
+            parsed: false,
+          })
+        }
+      } else {
+        let is_manifest = is_manifest_dsl_label(srcs[i].src_label())
+        match el_parse_source_with_words_mode(
+          decode_fn(srcs[i].src_text()),
+          false,
+          is_manifest,
+          words,
+        ) {
+          Ok(f) => {
+            push_parsed_unit(&env, &unit_src_idx, i, srcs[i].src_label(), false, f)
+            parsed_fresh.set(i, true)
+          }
+          Err(line) => {
+            reports.push({
+              unit: Vec.from_slice(srcs[i].src_label()),
+              errors: Vec.new().push(line),
+              parsed: false,
+            })
+          }
+        }
+      }
+    }
+  } else {
+    for i in 0usize..srcs.len {
+      let hit: File? = cached_opts.pop() ?: None
+      if let Some(f) = hit {
+        push_parsed_unit(&env, &unit_src_idx, i, srcs[i].src_label(), false, f)
+      } else {
+        let is_manifest = is_manifest_dsl_label(srcs[i].src_label())
+        match el_parse_source_with_words_mode(
+          decode_fn(srcs[i].src_text()),
+          false,
+          is_manifest,
+          words,
+        ) {
+          Ok(f) => {
+            push_parsed_unit(&env, &unit_src_idx, i, srcs[i].src_label(), false, f)
+            parsed_fresh.set(i, true)
+          }
+          Err(line) => {
+            reports.push({
+              unit: Vec.from_slice(srcs[i].src_label()),
+              errors: Vec.new().push(line),
+              parsed: false,
+            })
+          }
+        }
+      }
+    }
+  }
+  (env, unit_src_idx, reports, parsed_fresh, enc_files)
+}
+
+fn el_store_io_gast_entry(
+  is_std: bool,
+  gast_dir: Slice<u8>,
+  sys_dir: Slice<u8>,
+  mut dir_ensured: bool,
+  mut sys_dir_ensured: bool,
+  k0: u64,
+  k1: u64,
+  exe_fp: (u64, u64, u64),
+  src_len: usize,
+  payload: Slice<u8>,
+) ! {IO, Alloc} {
+  if is_std and not sys_dir.is_empty {
+    if not sys_dir_ensured {
+      mkdir_p(Vec.from_slice(sys_dir))
+      sys_dir_ensured = true
+    }
+    gast_store_io(sys_dir, k0, k1, exe_fp, src_len, payload)
+  } else {
+    if not dir_ensured {
+      mkdir_p(Vec.from_slice(gast_dir))
+      dir_ensured = true
+    }
+    gast_store_io(gast_dir, k0, k1, exe_fp, src_len, payload)
+  }
+}
+
+/// Lookup or parse-and-cache the runtime module `.gast` entry via portable `IO`.
+fn el_load_io_rt_gast(
+  rt: Vec<u8>,
+  gast_dir: Vec<u8>,
+  sys_dir: Vec<u8>,
+  exe_fp: (u64, u64, u64),
+  mut dir_ensured: bool,
+  mut sys_dir_ensured: bool,
+  decode_fn: Vec<u8> -> Vec<u32> ! Alloc,
+) -> File? ! {IO, Alloc} {
+  let (rk0, rk1) = gast_key(exe_fp, (0x72745f776f726473u64, 1u64), false, rt)
+  let (rhit0, rpay0) = if not sys_dir.is_empty {
+    gast_lookup_io(sys_dir, rk0, rk1, exe_fp, rt.len)
+  } else {
+    (false, Vec.new())
+  }
+  let (rhit, rpay) = if rhit0 {
+    (true, rpay0)
+  } else {
+    gast_lookup_io(gast_dir, rk0, rk1, exe_fp, rt.len)
+  }
+  if rhit {
+    var rfr = br_new(rpay)
+    let rf = dec_file(&rfr)
+    if not rfr.bad {
+      return Some(rf)
+    }
+  }
+  if let Ok(rf) = parse_source(decode_fn(rt), false, default_block_words()) {
+    var rbuf = bw_new(rt.len * 3 + 512)
+    enc_file(&rbuf, rf, true)
+    el_store_io_gast_entry(
+      true,
+      gast_dir,
+      sys_dir,
+      &dir_ensured,
+      &sys_dir_ensured,
+      rk0,
+      rk1,
+      exe_fp,
+      rt.len,
+      rbuf.buf,
+    )
+    return Some(rf)
+  }
+  None
+}
+
+/// Portable `! {IO, Alloc}` `.gast` lookup and miss-population pass for non-Linux hosts.
+fn el_load_io_gast_cache<S>(
+  srcs: Vec<S>,
+  words: Vec<Vec<u8>>,
+  rt: Vec<u8>,
+  gast_dir: Vec<u8>,
+  exe_fp: (u64, u64, u64),
+  words_fp: (u64, u64),
+  par_parse: Vec<S> -> Vec<Vec<u8>> -> Vec<usize> -> (Vec<File?>, Vec<Vec<u8>?>, Vec<Vec<u8>?>) ! Alloc,
+  decode_fn: Vec<u8> -> Vec<u32> ! Alloc,
+)[SrcEntry<S>] -> (Vec<File?>, File?) ! {IO, Alloc} {
+  let n = srcs.len
+  let sys_dir = sysroot_gast_dir_io()
+  var cached: Vec<File?> = Vec.with_capacity(n)
+  var miss_idxs: Vec<usize> = Vec.new()
+  var k0s: Vec<u64> = Vec.with_capacity(n)
+  var k1s: Vec<u64> = Vec.with_capacity(n)
+  for i in 0usize..n {
+    let lbl = srcs[i].src_label()
+    let is_manifest = is_manifest_dsl_label(lbl)
+    let is_std = gmeta_is_std_label(lbl)
+    let key_flags: u8 = if is_manifest { 2u8 } else { 0u8 }
+    let (k0, k1) = gast_key_flags(exe_fp, words_fp, key_flags, srcs[i].src_text())
+    k0s.push(k0)
+    k1s.push(k1)
+    let (ghit0, payload0) = if is_std and sys_dir.len > 0 {
+      gast_lookup_io(sys_dir, k0, k1, exe_fp, srcs[i].src_text().len)
+    } else {
+      (false, Vec.new())
+    }
+    let (ghit, payload) = if ghit0 {
+      (true, payload0)
+    } else {
+      gast_lookup_io(gast_dir, k0, k1, exe_fp, srcs[i].src_text().len)
+    }
+    if ghit {
+      var fr = br_new(payload)
+      let f = dec_file(&fr)
+      if not fr.bad {
+        cached.push(Some(f))
+      } else {
+        cached.push(None)
+        miss_idxs.push(i)
+      }
+    } else {
+      cached.push(None)
+      miss_idxs.push(i)
+    }
+  }
+  var dir_ensured = false
+  var sys_dir_ensured = false
+  if miss_idxs.len >= 4 {
+    let (pfiles0, _, penc) = par_parse(srcs, words, miss_idxs)
+    var pfiles = pfiles0
+    for si in miss_idxs {
+      if si < pfiles.len and si < cached.len {
+        if let Some(f) = replace(&pfiles[si], None) {
+          if si < penc.len and si < k0s.len and si < k1s.len and si < srcs.len {
+            if let Some(enc_bs) = penc[si] {
+              el_store_io_gast_entry(
+                gmeta_is_std_label(srcs[si].src_label()),
+                gast_dir,
+                sys_dir,
+                &dir_ensured,
+                &sys_dir_ensured,
+                k0s[si],
+                k1s[si],
+                exe_fp,
+                srcs[si].src_text().len,
+                enc_bs,
+              )
+            }
+          }
+          cached[si] = Some(f)
+        }
+      }
+    }
+  } else {
+    for si in miss_idxs {
+      if si < srcs.len and si < cached.len and si < k0s.len and si < k1s.len {
+        let lbl = srcs[si].src_label()
+        let is_manifest = is_manifest_dsl_label(lbl)
+        if let Ok(f) = el_parse_source_with_words_mode(
+          decode_fn(srcs[si].src_text()),
+          false,
+          is_manifest,
+          words,
+        ) {
+          var fbuf = bw_new(srcs[si].src_text().len * 3 + 512)
+          enc_file(&fbuf, f, true)
+          el_store_io_gast_entry(
+            gmeta_is_std_label(lbl),
+            gast_dir,
+            sys_dir,
+            &dir_ensured,
+            &sys_dir_ensured,
+            k0s[si],
+            k1s[si],
+            exe_fp,
+            srcs[si].src_text().len,
+            fbuf.buf,
+          )
+          cached[si] = Some(f)
+        }
+      }
+    }
+  }
+  let rt_cached =
+    el_load_io_rt_gast(rt, gast_dir, sys_dir, exe_fp, &dir_ensured, &sys_dir_ensured, decode_fn)
+  (cached, rt_cached)
+}
+
+/// Execute `nw` workers on the persistent `std.par` pool where worker `w` receives
+/// `args_ptr + (w * stride) * 8`.
+fn el_spawn_join_pool(
+  nw: usize,
+  stride: usize,
+  args_ptr: u64,
+  worker: u64 -> Unit ! Alloc,
+) ! Alloc = Par.run_workers_strided(nw, (stride as u64) *% 8u64, args_ptr, worker)
+
+/// Build the flat 3-word-per-source descriptor table `(text_ptr, text_len, flags)`
+/// where `flags` packs `bit 0 = reserved (0)`, `bit 1 = is_manifest_dsl`, `bit 2 = is_std`.
+fn el_build_src_descs<S>(srcs: Vec<S>)[SrcEntry<S>] -> Vec<u64> ! Alloc {
+  let n = srcs.len
+  var desc: Vec<u64> = Vec.filled(n * 3, 0u64)
+  for i in 0usize..n {
+    if i * 3 + 2 < desc.len {
+      let lbl = srcs[i].src_label()
+      let is_manifest = is_manifest_dsl_label(lbl)
+      let is_std = gmeta_is_std_label(lbl)
+      let flags: u64 = (if is_manifest { 2u64 } else { 0u64 }) | (if is_std { 4u64 } else { 0u64 })
+      desc[i * 3] = slice_ptr(srcs[i].src_text())
+      desc[i * 3 + 1] = srcs[i].src_text().len as u64
+      desc[i * 3 + 2] = flags
+    }
+  }
+  desc
+}
+
+/// Build 14-word-per-worker argument table for `gast_read_worker`.
+fn el_prep_gast_read_args(
+  rshards: Vec<Vec<u64>>,
+  gast_dir: Vec<u8>,
+  sys_gast_dir: Vec<u8>,
+  exe_fp: (u64, u64, u64),
+  words_fp: (u64, u64),
+  desc_ptr: u64,
+  keys_ptr: u64,
+  hits_ptr: u64,
+  nw: usize,
+) -> Vec<u64> ! Alloc {
+  var rargs: Vec<u64> = Vec.with_capacity(nw *% 14)
+  let gd_ptr = slice_ptr(gast_dir)
+  let gd_len = gast_dir.len as u64
+  let sgd_ptr = if not sys_gast_dir.is_empty { slice_ptr(sys_gast_dir) } else { 0u64 }
+  let sgd_len = sys_gast_dir.len as u64
+  for w in 0usize..nw {
+    let (sp, sl) = if w < rshards.len {
+      (slice_ptr(rshards[w]), rshards[w].len as u64)
+    } else {
+      (0u64, 0u64)
+    }
+    rargs.push(gd_ptr)
+    rargs.push(gd_len)
+    rargs.push(exe_fp.0)
+    rargs.push(exe_fp.1)
+    rargs.push(exe_fp.2)
+    rargs.push(desc_ptr)
+    rargs.push(keys_ptr)
+    rargs.push(sp)
+    rargs.push(sl)
+    rargs.push(hits_ptr)
+    rargs.push(words_fp.0)
+    rargs.push(words_fp.1)
+    rargs.push(sgd_ptr)
+    rargs.push(sgd_len)
+  }
+  rargs
+}
+
+/// Build `(gctx, args_buf)` for `parse_worker`.
+fn el_prep_parse_args(
+  shards: Vec<Vec<u64>>,
+  ww_buf: Vec<u8>,
+  desc_ptr: u64,
+  gast_dir: Vec<u8>,
+  sys_gast_dir: Vec<u8>,
+  exe_fp: (u64, u64, u64),
+  use_gast: bool,
+  keys_buf: Vec<u64>,
+  parsed_ptr: u64,
+  res_ptr: u64,
+  nw: usize,
+) -> (Vec<u64>, Vec<u64>) ! Alloc {
+  var gctx: Vec<u64> = Vec.filled(8, 0u64)
+  if use_gast {
+    gctx[0] = if not gast_dir.is_empty { slice_ptr(gast_dir) } else { 0u64 }
+    gctx[1] = gast_dir.len as u64
+    gctx[2] = exe_fp.0
+    gctx[3] = exe_fp.1
+    gctx[4] = exe_fp.2
+    gctx[5] = slice_ptr(keys_buf)
+    gctx[6] = if not sys_gast_dir.is_empty { slice_ptr(sys_gast_dir) } else { 0u64 }
+    gctx[7] = sys_gast_dir.len as u64
+  }
+  let gctx_ptr = if use_gast { slice_ptr(gctx) } else { 0u64 }
+  var args_buf: Vec<u64> = Vec.with_capacity(nw *% 8)
+  let w_ptr = slice_ptr(ww_buf)
+  let w_len = ww_buf.len as u64
+  for w in 0usize..nw {
+    let (sp, sl) = if w < shards.len {
+      (slice_ptr(shards[w]), shards[w].len as u64)
+    } else {
+      (0u64, 0u64)
+    }
+    args_buf.push(w_ptr)
+    args_buf.push(w_len)
+    args_buf.push(desc_ptr)
+    args_buf.push(sp)
+    args_buf.push(sl)
+    args_buf.push(res_ptr +% (w as u64) *% 3u64 *% 8u64)
+    args_buf.push(gctx_ptr)
+    args_buf.push(parsed_ptr)
+  }
+  (gctx, args_buf)
+}
+
+/// Build 5-word-per-worker argument table for `check_worker`.
+fn el_prep_check_args(
+  env_buf: Vec<u8>,
+  shard_bufs: Vec<Vec<u8>>,
+  res_ptr: u64,
+  nw: usize,
+) -> Vec<u64> ! Alloc {
+  var args_buf: Vec<u64> = Vec.with_capacity(nw *% 5)
+  let env_ptr = slice_ptr(env_buf)
+  let env_len = env_buf.len as u64
+  for w in 0usize..nw {
+    let (sp, sl) = if w < shard_bufs.len {
+      (slice_ptr(shard_bufs[w]), shard_bufs[w].len as u64)
+    } else {
+      (0u64, 0u64)
+    }
+    args_buf.push(env_ptr)
+    args_buf.push(env_len)
+    args_buf.push(sp)
+    args_buf.push(sl)
+    args_buf.push(res_ptr +% (w as u64) *% 3u64 *% 8u64)
+  }
+  args_buf
+}
+
+/// Decode a parse-worker error buffer with a 4-byte LE error count prefix into `out_errs[si]`.
+fn el_dec_parse_err_buf_le32(own obuf: Vec<u8>, mut out_errs: Vec<Vec<u8>?>) ! Alloc {
+  var r = br_new(obuf)
+  let cnt = read_le32(r.buf, 0) as usize
+  r.pos = 4
+  for _ in 0usize..cnt {
+    if not r.bad {
+      let si = br_usize(&r)
+      let _ = br_u32(&r)
+      let _ = br_u32(&r)
+      let msg = el_br_bytes(&r)
+      if not r.bad and si < out_errs.len {
+        out_errs[si] = Some(msg)
+      }
+    }
+  }
+}
+
+/// Parse one file inside a parse worker, normalizing `std.*` imports and storing `.gast` if
+/// requested.
+pub fn el_parse_worker_one_mode(
+  own chs: Vec<u32>,
+  gdi: bool,
+  manifest_dsl: bool,
+  words: Vec<Vec<u8>>,
+  gdir: Slice<u8>,
+  k0: u64,
+  k1: u64,
+  exe_fp: (u64, u64, u64),
+  tlen: usize,
+  do_store: bool,
+) -> Result<File, Vec<u8>> ! Alloc {
+  match el_parse_source_with_words_mode(chs, gdi, manifest_dsl, words) {
+    Ok(f0) => {
+      let f = normalize_file_std_imports(f0)
+      if do_store and not gdir.is_empty {
+        var fbuf = bw_new(tlen *% 3 +% 1024)
+        enc_file(&fbuf, f, true)
+        gast_store(gdir, k0, k1, exe_fp, tlen, fbuf.buf)
+      }
+      Result.Ok(f)
+    }
+    Err(line) => Result.Err(line)
+  }
+}
+
+/// Build `mod_enc` aligned with `unit_src_idx` (+ trailing `None` for runtime module).
+pub fn el_align_mod_enc_files(
+  unit_src_idx: Vec<usize>,
+  enc_files: Vec<Vec<u8>?>,
+  n_srcs: usize,
+  n_mods: usize,
+) -> Vec<Vec<u8>?> ! Alloc {
+  if enc_files.len != n_srcs {
+    return Vec.new()
+  }
+  var mod_enc: Vec<Vec<u8>?> = Vec.with_capacity(n_mods)
+  for si in unit_src_idx {
+    if si < enc_files.len {
+      if let Some(bs) = enc_files[si] {
+        mod_enc.push(Some(Vec.from_slice(bs)))
+      } else {
+        mod_enc.push(None)
+      }
+    } else {
+      mod_enc.push(None)
+    }
+  }
+  mod_enc.push(None)
+  mod_enc
+}
+
+/// Allocate empty `(out_files, out_errs, out_enc)` result vectors of length `n`.
+fn el_init_parse_outs(n: usize) -> (Vec<File?>, Vec<Vec<u8>?>, Vec<Vec<u8>?>) ! Alloc {
+  var out_files: Vec<File?> = Vec.with_capacity(n)
+  var out_errs: Vec<Vec<u8>?> = Vec.with_capacity(n)
+  var out_enc: Vec<Vec<u8>?> = Vec.with_capacity(n)
+  for _ in 0usize..n {
+    out_files.push(None)
+    out_errs.push(None)
+    out_enc.push(None)
+  }
+  (out_files, out_errs, out_enc)
+}
+
+/// Allocate an `n`-element `Vec<File?>` filled with `None`.
+pub fn el_none_files(n: usize) -> Vec<File?> ! Alloc {
+  var cached: Vec<File?> = Vec.with_capacity(n)
+  for _ in 0usize..n { cached.push(None) }
+  cached
+}
+
+/// Allocate an `n`-element `Vec<Report?>` filled with `None`.
+fn el_none_reports(n: usize) -> Vec<Report?> ! Alloc {
+  var out: Vec<Report?> = Vec.with_capacity(n)
+  for _ in 0usize..n { out.push(None) }
+  out
+}
+
+/// Run sequential `check_unit` over `check_us`, populating `out[u]`.
+fn el_check_units_seq(env: Env, check_us: Vec<usize>, mut out: Vec<Report?>) ! Alloc {
+  for u in check_us {
+    if u < env.units.len and u < out.len {
+      out[u] = Some(check_unit(env, u))
+    }
+  }
+}
+
+/// Encode `words` and return
+/// `(ww_buf, gast_dir, sys_gast_dir, exe_fp, use_gast, words_fp, keys_buf, desc)` for
+/// `parallel_parse_misses`.
+fn el_prep_parse_session<S>(
+  srcs: Vec<S>,
+  words: Vec<Vec<u8>>,
+  exe_fp_fn: () -> (u64, u64, u64) ! Alloc,
+  fp128_fn: Vec<u8> -> usize -> usize -> (u64, u64),
+)[SrcEntry<S>] -> (Vec<u8>, Vec<u8>, Vec<u8>, (u64, u64, u64), bool, (u64, u64), Vec<u64>, Vec<u64>) ! Alloc {
+  var ww = bw_new(128)
+  enc_vec_bytes(&ww, words)
+  let gast_dir = gast_cache_dir_sys()
+  let sys_gast_dir = if gast_dir.len > 0 { sysroot_gast_dir_sys() } else { Vec.new() }
+  let exe_fp = if gast_dir.len > 0 or sys_gast_dir.len > 0 {
+    exe_fp_fn()
+  } else {
+    (0u64, 0u64, 0u64)
+  }
+  let use_gast = (gast_dir.len > 0 or sys_gast_dir.len > 0) and exe_fp_valid(exe_fp)
+  let words_fp = if use_gast { fp128_fn(ww.buf, 0, ww.buf.len) } else { (0u64, 0u64) }
+  let keys_buf: Vec<u64> = if use_gast { Vec.filled(srcs.len * 2, 0u64) } else { Vec.new() }
+  let desc = el_build_src_descs(srcs)
+  (ww.buf, gast_dir, sys_gast_dir, exe_fp, use_gast, words_fp, keys_buf, desc)
+}
+
+/// Copy `miss_idxs` into a newly owned vector.
+fn el_copy_usizes(xs: Vec<usize>) -> Vec<usize> ! Alloc {
+  var out: Vec<usize> = Vec.with_capacity(xs.len)
+  for x in xs { out.push(x) }
+  out
+}
+
+/// Append one parse error entry `(si, line)` to a parse worker's `BinW` output buffer.
+pub fn el_push_parse_err(mut out: BinW, si: usize, line: Vec<u8>) ! Alloc {
+  bw_usize(&out, si)
+  bw_u32(&out, 0u32)
+  bw_u32(&out, 0u32)
+  el_bw_bytes(&out, line)
+}
+
+/// Encode `env` with `.gscp` header using caller-supplied `sys_exe_fp_fn` and `fp128_fn`.
+pub fn el_enc_senv_shared_via(
+  env: Env,
+  sys_exe_fp_fn: () -> (u64, u64, u64) ! Alloc,
+  fp128_fn: Vec<u8> -> usize -> usize -> (u64, u64),
+) -> Vec<u8> ! Alloc {
+  let gast_dir = gast_cache_dir_sys()
+  let exe_fp = if gast_dir.len > 0 { sys_exe_fp_fn() } else { (0u64, 0u64, 0u64) }
+  let use_gscp = gast_dir.len > 0 and exe_fp_valid(exe_fp)
+  let env_fp = if use_gscp {
+    let buf = senv_scope_fp_buf(env)
+    fp128_fn(buf, 0, buf.len)
+  } else {
+    (0u64, 0u64)
+  }
+  enc_senv_shared_with(env, if use_gscp { gast_dir } else { Vec.new() }, exe_fp, env_fp)
+}
+
+/// Run the portable `! {IO, Alloc}` `.gast` lookup + words-fp setup for non-Linux hosts.
+pub fn el_load_io_gast_via<S>(
+  srcs: Vec<S>,
+  words: Vec<Vec<u8>>,
+  rt: Vec<u8>,
+  gast_dir: Vec<u8>,
+  exe_fp: (u64, u64, u64),
+  fp128_fn: Vec<u8> -> usize -> usize -> (u64, u64),
+  par_parse: Vec<S> -> Vec<Vec<u8>> -> Vec<usize> -> (Vec<File?>, Vec<Vec<u8>?>, Vec<Vec<u8>?>) ! Alloc,
+  decode_fn: Vec<u8> -> Vec<u32> ! Alloc,
+)[SrcEntry<S>] -> (Vec<File?>, File?) ! {IO, Alloc} {
+  var ww = bw_new(128)
+  enc_vec_bytes(&ww, words)
+  el_load_io_gast_cache(
+    srcs,
+    words,
+    rt,
+    gast_dir,
+    exe_fp,
+    fp128_fn(ww.buf, 0, ww.buf.len),
+    par_parse,
+    decode_fn,
+  )
+}
+
+/// Decode all source buffers (spawning parallel workers only when total source size >= 2 MiB)
+/// and collect active block keywords.
+pub fn el_compute_block_words_and_chars_via<S>(
+  srcs: Vec<S>,
+  worker: u64 -> Unit ! Alloc,
+  decode_fn: Vec<u8> -> Vec<u32> ! Alloc,
+  take_u32s: u64 -> u64 -> u64 -> Vec<u32> ! Alloc,
+)[SrcEntry<S>] -> (Vec<Vec<u32>>, Vec<Vec<u8>>) ! Alloc {
+  let n = srcs.len
+  let max_j = TGT.compiler_jobs()
+  if max_j > 1 and n >= 16 and clock_ns() != 0 {
+    var total_bytes: usize = 0
+    for i in 0usize..n {
+      total_bytes = total_bytes +% srcs[i].src_text().len
+    }
+    if total_bytes >= 2000000usize {
+      let want_w = total_bytes / 750000usize
+      let work_items = if want_w < n { want_w } else { n }
+      let nw = TGT.par_pool_workers(max_j, work_items, EL_PAR_WORKERS)
+      if nw > 1 {
+        let (in_meta, out_meta0) = prep_decode_buffers(srcs)
+        var out_meta = out_meta0
+        var next_idx: Vec<u64> = Vec.filled(1, 0u64)
+        var args_buf: Vec<u64> = Vec.new()
+          .push(n as u64)
+          .push(slice_mut_ptr(&next_idx[..]))
+          .push(slice_ptr(in_meta))
+          .push(slice_mut_ptr(&out_meta[..]))
+        dmb_ish()
+        el_spawn_join_pool(nw, 0, slice_ptr(args_buf), worker)
+        if in_meta.len == 0xffffffff or args_buf.len == 0xffffffff or next_idx.len == 0xffffffff {
+          ()
+        }
+        return finish_decode_and_words(srcs, out_meta, decode_fn, take_u32s)
+      }
+    }
+  }
+  finish_decode_and_words(srcs, Vec.new(), decode_fn, take_u32s)
+}
+
+/// Read all `paths` and compute their 128-bit fingerprints in parallel across OS worker threads.
+pub fn el_read_files_par_via(
+  paths: Vec<Vec<u8>>,
+  worker: u64 -> Unit ! Alloc,
+  fp128_fn: Vec<u8> -> usize -> usize -> (u64, u64),
+  take_raw: u64 -> u64 -> u64 -> Vec<u8> ! Alloc,
+) -> (Vec<Vec<u8>?>, Vec<(u64, u64)>) ! Alloc {
+  let n = paths.len
+  var contents: Vec<Vec<u8>?> = Vec.with_capacity(n)
+  var fps: Vec<(u64, u64)> = Vec.with_capacity(n)
+  if n == 0 {
+    return (contents, fps)
+  }
+  let max_j = TGT.compiler_jobs()
+  if max_j <= 1 or n < 8 or clock_ns() == 0 {
+    for i in 0usize..n {
+      match sys_read_all(paths[i], 67108864) {
+        Some(bs) => {
+          fps.push(fp128_fn(bs, 0, bs.len))
+          contents.push(Some(bs))
+        }
+        None => {
+          fps.push((0u64, 0u64))
+          contents.push(None)
+        }
+      }
+    }
+    return (contents, fps)
+  }
+  let nw = TGT.par_pool_workers(max_j, n, EL_PAR_WORKERS)
+  var in_meta: Vec<u64> = Vec.filled(n * 2, 0u64)
+  for i in 0usize..n {
+    if i * 2 + 1 < in_meta.len {
+      in_meta[i * 2] = if not paths[i].is_empty { slice_ptr(paths[i]) } else { 0u64 }
+      in_meta[i * 2 + 1] = paths[i].len as u64
+    }
+  }
+  var out_meta: Vec<u64> = Vec.filled(n * 5, 0u64)
+  var next_idx: Vec<u64> = Vec.filled(1, 0u64)
+  var args_buf: Vec<u64> = Vec.new()
+    .push(n as u64)
+    .push(slice_mut_ptr(&next_idx[..]))
+    .push(slice_ptr(in_meta))
+    .push(slice_mut_ptr(&out_meta[..]))
+  dmb_ish()
+  el_spawn_join_pool(nw, 0, slice_ptr(args_buf), worker)
+  if in_meta.len == 0xffffffff or args_buf.len == 0xffffffff or next_idx.len == 0xffffffff { () }
+  for i in 0usize..n {
+    let base = i * 5
+    if base + 4 < out_meta.len {
+      let ok = out_meta[base]
+      let p = out_meta[base + 1]
+      let l = out_meta[base + 2]
+      let h0 = out_meta[base + 3]
+      let h1 = out_meta[base + 4]
+      if ok != 0u64 {
+        let bs: Vec<u8> = if p != 0 and l > 0 { take_raw(p, l, ok) } else { Vec.new() }
+        contents.push(Some(bs))
+        fps.push((h0, h1))
+      } else {
+        contents.push(None)
+        fps.push((0u64, 0u64))
+      }
+    } else {
+      contents.push(None)
+      fps.push((0u64, 0u64))
+    }
+  }
+  (contents, fps)
+}
+
+fn el_read_triple(buf: Slice<u64>, idx: usize) -> (u64, u64, u64)? {
+  let limit = buf.len / 3
+  if idx < limit {
+    let b = idx * 3
+    Some((buf[b], buf[b + 1], buf[b + 2]))
+  } else {
+    None
+  }
+}
+
+/// Scope-check `check_us` in parallel across OS worker threads using caller-supplied worker & raw
+/// decoder.
+pub fn el_parallel_check_units_via(
+  env: Env,
+  check_us: Vec<usize>,
+  unit_src_idx: Vec<usize>,
+  enc_files: Vec<Vec<u8>?>,
+  enc_senv_fn: Env -> Vec<u8> ! Alloc,
+  worker: u64 -> Unit ! Alloc,
+  take_raw: u64 -> u64 -> u64 -> Vec<u8> ! Alloc,
+) -> Vec<Report?> ! Alloc {
+  var out = el_none_reports(env.units.len)
+  if check_us.is_empty {
+    return out
+  }
+  let max_j = TGT.compiler_jobs()
+  if max_j <= 1 or check_us.len <= 1 {
+    el_check_units_seq(env, check_us, &out)
+    return out
+  }
+  let nw = TGT.par_pool_workers(max_j, check_us.len, EL_PAR_CHECK_WORKERS)
+  let env_buf = enc_senv_fn(env)
+  let shard_bufs = el_build_check_shard_bufs(env, check_us, unit_src_idx, enc_files, nw)
+  var res_buf: Vec<u64> = Vec.filled(nw *% 3, 0u64)
+  let args_buf = el_prep_check_args(env_buf, shard_bufs, slice_mut_ptr(&res_buf[..]), nw)
+  el_spawn_join_pool(nw, 5, slice_ptr(args_buf), worker)
+  for h in 0usize..nw {
+    if let Some((p, l, c)) = el_read_triple(res_buf, h) {
+      el_dec_check_rep_buf(take_raw(p, l, c), &out)
+    }
+  }
+  out
+}
+
+/// Run parallel `.gast` disk reads over `miss_idxs`, storing hits in `out_files` and returning
+/// misses.
+fn el_gast_lookup_par<S>(
+  srcs: Vec<S>,
+  miss_idxs: Vec<usize>,
+  gast_dir: Vec<u8>,
+  sys_gast_dir: Vec<u8>,
+  exe_fp: (u64, u64, u64),
+  words_fp: (u64, u64),
+  desc_ptr: u64,
+  nrw: usize,
+  mut keys_buf: Vec<u64>,
+  mut out_files: Vec<File?>,
+  gast_worker: u64 -> Unit ! Alloc,
+  take_file: u64 -> u64 -> u64 -> File? ! Alloc,
+)[SrcEntry<S>] -> Vec<usize> ! Alloc {
+  let n = srcs.len
+  let rshards = el_pack_parse_shards(srcs, miss_idxs, nrw, 1)
+  var hits_buf: Vec<u64> = Vec.filled(n *% 3, 0u64)
+  let rargs = el_prep_gast_read_args(
+    rshards,
+    gast_dir,
+    sys_gast_dir,
+    exe_fp,
+    words_fp,
+    desc_ptr,
+    slice_mut_ptr(&keys_buf[..]),
+    slice_mut_ptr(&hits_buf[..]),
+    nrw,
+  )
+  el_spawn_join_pool(nrw, 14, slice_ptr(rargs), gast_worker)
+  var misses: Vec<usize> = Vec.new()
+  for si in miss_idxs {
+    let hit_f: File? = if let Some((p, l, c)) = el_read_triple(hits_buf, si) {
+      if p != 0 and l > 0 { take_file(p, l, c) } else { None }
+    } else {
+      None
+    }
+    if let Some(f) = hit_f {
+      if si < out_files.len {
+        out_files[si] = Some(f)
+      }
+    } else {
+      misses.push(si)
+    }
+  }
+  misses
+}
+
+/// Run the parallel parse worker pool over `real_misses`, populating `out_files` and `out_errs`.
+fn el_parse_misses_par<S>(
+  srcs: Vec<S>,
+  real_misses: Vec<usize>,
+  ww_buf: Vec<u8>,
+  desc_ptr: u64,
+  gast_dir: Vec<u8>,
+  sys_gast_dir: Vec<u8>,
+  exe_fp: (u64, u64, u64),
+  use_gast: bool,
+  keys_buf: Vec<u64>,
+  nw: usize,
+  mut out_files: Vec<File?>,
+  mut out_errs: Vec<Vec<u8>?>,
+  parse_worker: u64 -> Unit ! Alloc,
+  take_file: u64 -> u64 -> u64 -> File? ! Alloc,
+  take_raw: u64 -> u64 -> u64 -> Vec<u8> ! Alloc,
+)[SrcEntry<S>] ! Alloc {
+  let n = srcs.len
+  let shards = el_pack_parse_shards(srcs, real_misses, nw, 256)
+  var parsed_buf: Vec<u64> = Vec.filled(n *% 3, 0u64)
+  var res_buf: Vec<u64> = Vec.filled(nw *% 3, 0u64)
+  let (gctx, args_buf) = el_prep_parse_args(
+    shards,
+    ww_buf,
+    desc_ptr,
+    gast_dir,
+    sys_gast_dir,
+    exe_fp,
+    use_gast,
+    keys_buf,
+    slice_mut_ptr(&parsed_buf[..]),
+    slice_mut_ptr(&res_buf[..]),
+    nw,
+  )
+  el_spawn_join_pool(nw, 8, slice_ptr(args_buf), parse_worker)
+  if not gctx.is_empty and
+    not keys_buf.is_empty and
+      not gast_dir.is_empty and
+        not sys_gast_dir.is_empty and
+          gctx[0] == 0xffffffffffffffffu64 and
+            keys_buf[0] == 0xffffffffffffffffu64 and
+              gast_dir[0] == 255u8 and sys_gast_dir[0] == 255u8 {
+    ()
+  }
+  for si in real_misses {
+    if si < out_files.len {
+      if let Some((p, l, c)) = el_read_triple(parsed_buf, si) {
+        if p != 0 and l > 0 {
+          if let Some(f) = take_file(p, l, c) {
+            out_files[si] = Some(f)
+          }
+        }
+      }
+    }
+  }
+  for w in 0usize..nw {
+    if let Some((p, l, c)) = el_read_triple(res_buf, w) {
+      el_dec_parse_err_buf_le32(take_raw(p, l, c), &out_errs)
+    }
+  }
+}
+
+/// Run parallel `.gast` read pool + parse worker pool over `miss_idxs` using caller-supplied
+/// worker functions and raw slot/buffer collectors.
+pub fn el_parallel_parse_misses_via<S>(
+  srcs: Vec<S>,
+  words: Vec<Vec<u8>>,
+  miss_idxs: Vec<usize>,
+  sys_exe_fp_fn: () -> (u64, u64, u64) ! Alloc,
+  fp128_fn: Vec<u8> -> usize -> usize -> (u64, u64),
+  decode_fn: Vec<u8> -> Vec<u32> ! Alloc,
+  gast_worker: u64 -> Unit ! Alloc,
+  parse_worker: u64 -> Unit ! Alloc,
+  take_file: u64 -> u64 -> u64 -> File? ! Alloc,
+  take_raw: u64 -> u64 -> u64 -> Vec<u8> ! Alloc,
+)[SrcEntry<S>] -> (Vec<File?>, Vec<Vec<u8>?>, Vec<Vec<u8>?>) ! Alloc {
+  let n = srcs.len
+  let (out_files0, out_errs0, out_enc0) = el_init_parse_outs(n)
+  var out_files = out_files0
+  var out_errs = out_errs0
+  var out_enc = out_enc0
+  if miss_idxs.is_empty {
+    return (out_files, out_errs, out_enc)
+  }
+  let (ww_buf, gast_dir, sys_gast_dir, exe_fp, use_gast, words_fp, keys_buf0, desc) =
+    el_prep_parse_session(srcs, words, sys_exe_fp_fn, fp128_fn)
+  var keys_buf = keys_buf0
+  let desc_ptr = slice_ptr(desc)
+  let max_j = TGT.compiler_jobs()
+  let real_misses: Vec<usize> = if use_gast and max_j > 1 and miss_idxs.len >= 12 {
+    let want_rw = (miss_idxs.len +% 3usize) / 4usize
+    let nrw0 = TGT.par_pool_workers(max_j, want_rw, EL_PAR_WORKERS)
+    let nrw = if nrw0 > 0 { nrw0 } else { 1 }
+    if nrw <= 1 {
+      el_gast_lookup_seq(
+        srcs,
+        miss_idxs,
+        gast_dir,
+        sys_gast_dir,
+        exe_fp,
+        words_fp,
+        &keys_buf,
+        &out_files,
+        &out_enc,
+      )
+    } else {
+      el_gast_lookup_par(
+        srcs,
+        miss_idxs,
+        gast_dir,
+        sys_gast_dir,
+        exe_fp,
+        words_fp,
+        desc_ptr,
+        nrw,
+        &keys_buf,
+        &out_files,
+        gast_worker,
+        take_file,
+      )
+    }
+  } else if use_gast {
+    el_gast_lookup_seq(
+      srcs,
+      miss_idxs,
+      gast_dir,
+      sys_gast_dir,
+      exe_fp,
+      words_fp,
+      &keys_buf,
+      &out_files,
+      &out_enc,
+    )
+  } else {
+    el_copy_usizes(miss_idxs)
+  }
+  if real_misses.is_empty {
+    return (out_files, out_errs, out_enc)
+  }
+  if use_gast {
+    if gast_dir.len > 0 { sys_mkdir_p(gast_dir) }
+    if sys_gast_dir.len > 0 { sys_mkdir_p(sys_gast_dir) }
+  }
+  if max_j <= 1 or real_misses.len <= 2 {
+    el_parse_misses_seq(
+      srcs,
+      real_misses,
+      words,
+      gast_dir,
+      sys_gast_dir,
+      exe_fp,
+      use_gast,
+      keys_buf,
+      &out_files,
+      &out_errs,
+      &out_enc,
+      decode_fn,
+    )
+    return (out_files, out_errs, out_enc)
+  }
+  let nw = TGT.par_pool_workers(max_j, real_misses.len, EL_PAR_WORKERS)
+  if nw > 0 {
+    el_parse_misses_par(
+      srcs,
+      real_misses,
+      ww_buf,
+      desc_ptr,
+      gast_dir,
+      sys_gast_dir,
+      exe_fp,
+      use_gast,
+      keys_buf,
+      nw,
+      &out_files,
+      &out_errs,
+      parse_worker,
+      take_file,
+      take_raw,
+    )
+  }
+  (out_files, out_errs, out_enc)
+}
+
+test "el_pack_parse_shards balances descending source sizes across workers" {
+  let s0: SrcRow = { label: b"a.gl".to_vec(), text: Vec.filled(10, b'a'), lib: false }
+  let s1: SrcRow = { label: b"b.gl".to_vec(), text: Vec.filled(100, b'b'), lib: false }
+  let s2: SrcRow = { label: b"c.gl".to_vec(), text: Vec.filled(50, b'c'), lib: false }
+  let s3: SrcRow = { label: b"d.gl".to_vec(), text: Vec.filled(40, b'd'), lib: false }
+  let srcs = Vec.new().push(s0).push(s1).push(s2).push(s3)
+  let idxs: Vec<usize> = Vec.new().push(0).push(1).push(2).push(3)
+  let shards = el_pack_parse_shards(srcs, idxs, 2, 1)
+  assert_eq(shards.len, 2usize)
+  assert_eq(shards[0].len + shards[1].len, 4usize)
+  assert_eq(shards[0][0], 1u64)
+}
+
+test "push_parsed_unit and take_units round-trip unit ordering" {
+  var env = env_new()
+  var uidx: Vec<usize> = Vec.new()
+  let f: File = {
+    module: Some(b"demo".to_vec()),
+    imports: Vec.new(),
+    opens: Vec.new(),
+    decls: Vec.new(),
+    import_as: Vec.new(),
+    import_items: Vec.new(),
+  }
+  push_parsed_unit(&env, &uidx, 3, b"demo.gl".to_vec(), false, f)
+  assert_eq(uidx.len, 1usize)
+  assert_eq(uidx[0], 3usize)
+  let units = take_units(env)
+  assert_eq(units.len, 1usize)
+  assert_eq(units[0].label.eq("demo.gl".as_bytes()), true)
+}

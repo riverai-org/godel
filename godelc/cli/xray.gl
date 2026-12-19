@@ -1,0 +1,2607 @@
+//! Compiler X-Ray, Layout/ABI inspector, Roofline bottleneck classifier, and
+//! source-interleaved hot basic-block disassembly (`--explain`, `--layout`,
+//! `--asm-hotspots`, `--json`).
+//!
+//! Reads lowered `LinIR`, `MachIR`, `FuncAlloc`, and `TypeInfo` directly to report:
+//! - SIMD lane width and unroll factor vs `MISSED_AUTOVEC` with blocker location and fix hint.
+//! - Surviving vs proved-elided runtime traps and hidden allocations/clones inside loops.
+//! - Register-allocator spills, stack frame size, and inner-loop instruction counts.
+//! - Struct/enum size, alignment, padding, 64 B cache-line straddling, and return ABI.
+//! - Roofline bottleneck classification and hot loop basic-block disassembly.
+module godelc.cli.xray
+import std.format.{format}
+import std.idx
+import std.json.{Json}
+import std.seq
+import std.slice.*
+import std.string.*
+import std.text.*
+import godelc.cli.diag_render.{ansi_bold}
+import godelc.codegen.dwarf as DW
+import godelc.codegen.max_stack as MS
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.linir.{
+  OpAdd,
+  OpBox,
+  OpDiv,
+  OpDivFloor,
+  OpModFloor,
+  OpMul,
+  OpRem,
+  OpSub,
+  OpVecExtend,
+  OpVecPush,
+  OpVecWithCapacity,
+  PIndex,
+  PRange,
+  RCall,
+  RMove,
+  RPrim,
+  RRead,
+  SJoin,
+  SLet,
+  SStore,
+  SVar,
+  TCase,
+  TLoop,
+  TTrap,
+  TkData,
+  TkStruct,
+}
+import godelc.mach.ir.mach as M
+import godelc.mach.ir.mach.{
+  MbAdd,
+  MbAnd,
+  MbAshr,
+  MbFadd,
+  MbFdiv,
+  MbFmul,
+  MbFsub,
+  MbLshr,
+  MbMul,
+  MbOr,
+  MbSdiv,
+  MbShl,
+  MbSub,
+  MbUdiv,
+  MbXor,
+  McalDmbIsh,
+  McalFn,
+  McalIndirect,
+  McalNeonAnyNonzeroU8x16,
+  McalNeonBcax,
+  McalNeonBinF32,
+  McalNeonBinF64,
+  McalNeonBinInt,
+  McalNeonCmpeqU8x16,
+  McalNeonCmpgtU8x16,
+  McalNeonCopy128,
+  McalNeonEor3,
+  McalNeonFmlaF32,
+  McalNeonFmlaF64,
+  McalNeonHsumF32,
+  McalNeonHsumF64,
+  McalNeonHsumInt,
+  McalNeonMovemask64U8x16,
+  McalNeonMovemaskU8x16,
+  McalNeonShiftInt,
+  McalNeonSplatF32,
+  McalNeonSplatF64,
+  McalNeonSplatGp,
+  McalNeonTbl16,
+  McalNeonTestMask16,
+  McalNeonUnF32,
+  McalNeonUnF64,
+  McalNeonUnInt,
+  McalPrefetchRead,
+  MiBin,
+  MiBintrap,
+  MiCall,
+  MiCopy,
+  MiCsel,
+  MiCselOp,
+  MiLoad,
+  MiMadd,
+  MiMemcpyConst,
+  MiMsub,
+  MiSelect,
+  MiStore,
+  MiTrapIf,
+  MtBr,
+  MtJmp,
+  MtRet,
+  MtTrap,
+}
+import godelc.mach.regalloc.regalloc as RA
+import godelc.mach.regalloc.regalloc.{AiInst, AiMove, LocSpill, LocV, LocX}
+
+/// Return-value passing class under the AArch64/Gödel ABI.
+pub enum AbiPassClass {
+  AbiZeroSized
+  AbiRegGp
+  AbiRegPackedEnum
+  AbiSretStack
+} deriving(Copy, Eq, Clone, Show)
+
+/// Human-readable label and JSON tag accessors for `AbiPassClass`.
+impl AbiPassClass {
+  /// Human-readable description of this ABI return passing class.
+  pub fn label(self) -> str {
+    match self {
+      AbiZeroSized => "zero-sized (0 regs)"
+      AbiRegGp => "register-return (<=16B, x0..x1)"
+      AbiRegPackedEnum => "register-return packed enum (<=32B)"
+      AbiSretStack => "sret stack-copy (>16B)"
+    }
+  }
+
+  fn json_tag(self) -> str {
+    match self {
+      AbiZeroSized => "zero_sized"
+      AbiRegGp => "reg_gp_16b"
+      AbiRegPackedEnum => "reg_packed_enum_32b"
+      AbiSretStack => "sret_stack"
+    }
+  }
+}
+
+/// Mathematical ABI return classification specification.
+pub spec fn abi_return_spec(size: Nat, is_enum: bool, has_packed_cells: bool) -> AbiPassClass {
+  if size == 0 {
+    AbiZeroSized
+  } else if size <= 16 {
+    if is_enum and has_packed_cells { AbiRegPackedEnum } else { AbiRegGp }
+  } else if size <= 32 {
+    if is_enum and has_packed_cells { AbiRegPackedEnum } else { AbiSretStack }
+  } else {
+    AbiSretStack
+  }
+}
+
+/// Classify a type's AArch64/Gödel return ABI (`<=16B` GP register-return,
+/// `<=32B` packed enum, or `sret` stack copy) with proved size bounds.
+fn classify_abi_return(size: u64, is_enum: bool, has_packed_cells: bool) -> AbiPassClass
+  ensures eq_spec: result == abi_return_spec((size: Nat), is_enum, has_packed_cells)
+  ensures zero_iff: result == AbiZeroSized <==> size == 0
+  ensures gp_bound: result == AbiRegGp ==> size >= 1 and size <= 16
+  ensures packed_bound: result == AbiRegPackedEnum ==>
+    is_enum and has_packed_cells and size >= 1 and size <= 32
+  ensures sret_bound: result == AbiSretStack ==> size > 16
+{
+  proof {
+    reveal abi_return_spec
+  }
+  if size == 0 {
+    AbiZeroSized
+  } else if size <= 16 {
+    if is_enum and has_packed_cells { AbiRegPackedEnum } else { AbiRegGp }
+  } else if size <= 32 {
+    if is_enum and has_packed_cells { AbiRegPackedEnum } else { AbiSretStack }
+  } else {
+    AbiSretStack
+  }
+}
+
+/// Every non-empty struct of size `<= 16 B` returns in GP registers, and every
+/// `AbiSretStack` type exceeds 16 bytes.
+theorem abi_reg_return_invariants(size: Nat, is_enum: bool, has_packed_cells: bool)
+  ensures struct_reg: not is_enum and 1 <= size and size <= 16 ==>
+    abi_return_spec(size, is_enum, has_packed_cells) == AbiRegGp
+  ensures sret_gt16: abi_return_spec(size, is_enum, has_packed_cells) == AbiSretStack ==> size > 16
+{
+  reveal abi_return_spec
+}
+
+/// Primary microarchitectural bottleneck identified by the Roofline classifier.
+pub enum BottleneckClass {
+  BnAllocPageFault
+  BnSpillCall
+  BnBranchMispredict
+  BnMemoryBw
+  BnLatencyChain
+  BnComputeBound
+} deriving(Copy, Eq, Clone, Show)
+
+/// Display name and optimization advice accessors for `BottleneckClass`.
+impl BottleneckClass {
+  /// Short display name for this performance bottleneck classification.
+  pub fn name(self) -> str {
+    match self {
+      BnAllocPageFault => "Alloc/PageFault-Bound"
+      BnSpillCall => "Spill/Call-Bound"
+      BnBranchMispredict => "Branch-Mispredict-Bound"
+      BnMemoryBw => "Memory-BW-Bound"
+      BnLatencyChain => "Latency-Chain-Bound"
+      BnComputeBound => "Compute-Bound"
+    }
+  }
+
+  /// Actionable optimization guidance for this bottleneck classification.
+  pub fn advice(self) -> str {
+    match self {
+      BnAllocPageFault => {
+        "hoist Vec allocations out of loops, pass &scratch[..], or use Zone<G> / Vec.into_filter_map"
+      }
+      BnSpillCall => {
+        "inline hot loop callees or reduce live-across-call state to eliminate stack spills"
+      }
+      BnBranchMispredict => {
+        "replace data-dependent inner-loop `if` branches with branchless select/min/max"
+      }
+      BnMemoryBw => {
+        "fuse sequential passes with std.seq `.fold2(...)` or pack hot structs to <=16B/64B"
+      }
+      BnLatencyChain => {
+        "replace serial `.fold(...)` with `.sum()`/`.dot()` or 4 independent accumulators"
+      }
+      BnComputeBound => "verify 128-bit SIMD lanes/unroll factor or eliminate remaining scalar ops"
+    }
+  }
+}
+
+/// Mathematical Roofline & microarchitectural bottleneck priority model.
+spec fn bottleneck_spec(
+  allocs_x100: Nat,
+  minflt_x100: Nat,
+  spill_slots: Nat,
+  loop_calls: Nat,
+  branches: Nat,
+  branch_misses: Nat,
+  bytes_per_op: Nat,
+  gib_x100: Nat,
+  ipc_x100: Nat,
+) -> BottleneckClass {
+  if allocs_x100 >= 100 or minflt_x100 >= 100 {
+    BnAllocPageFault
+  } else if spill_slots > 0 or loop_calls > 0 {
+    BnSpillCall
+  } else if branches >= 100 and branch_misses * 100 >= branches * 2 {
+    BnBranchMispredict
+  } else if bytes_per_op >= 256 and gib_x100 >= 1500 {
+    BnMemoryBw
+  } else if ipc_x100 > 0 and ipc_x100 < 120 {
+    BnLatencyChain
+  } else {
+    BnComputeBound
+  }
+}
+
+/// Deterministic microarchitectural bottleneck classifier combining allocator/page-fault
+/// telemetry, regalloc spills/loop calls, hardware PMU branch-misses/IPC, and bandwidth.
+pub fn classify_bottleneck(
+  allocs_x100: u64,
+  minflt_x100: u64,
+  spill_slots: u32,
+  loop_calls: usize,
+  branches: u64,
+  branch_misses: u64,
+  bytes_per_op: u64,
+  gib_x100: u64,
+  ipc_x100: u64,
+) -> BottleneckClass
+  ensures alloc_prio: allocs_x100 >= 100 or minflt_x100 >= 100 ==> result == BnAllocPageFault
+  ensures spill_prio: allocs_x100 < 100 and
+    minflt_x100 < 100 and (spill_slots > 0 or loop_calls > 0) ==> result == BnSpillCall
+{
+  if allocs_x100 >= 100 or minflt_x100 >= 100 {
+    BnAllocPageFault
+  } else if spill_slots > 0 or loop_calls > 0 {
+    BnSpillCall
+  } else if branches >= 100 and
+    branch_misses <= 184467440737095516 and
+      branches <= 9223372036854775807 and branch_misses * 100 >= branches * 2 {
+    BnBranchMispredict
+  } else if bytes_per_op >= 256 and gib_x100 >= 1500 {
+    BnMemoryBw
+  } else if ipc_x100 > 0 and ipc_x100 < 120 {
+    BnLatencyChain
+  } else {
+    BnComputeBound
+  }
+}
+
+/// Allocator/page-fault waste always takes top priority, followed by spills and loop calls.
+theorem bottleneck_classifier_sound(
+  allocs_x100: Nat,
+  minflt_x100: Nat,
+  spill_slots: Nat,
+  loop_calls: Nat,
+  branches: Nat,
+  branch_misses: Nat,
+  bytes_per_op: Nat,
+  gib_x100: Nat,
+  ipc_x100: Nat,
+)
+  ensures p1: allocs_x100 >= 100 or minflt_x100 >= 100 ==>
+    bottleneck_spec(
+      allocs_x100,
+      minflt_x100,
+      spill_slots,
+      loop_calls,
+      branches,
+      branch_misses,
+      bytes_per_op,
+      gib_x100,
+      ipc_x100,
+    ) == BnAllocPageFault
+  ensures p2: allocs_x100 < 100 and minflt_x100 < 100 and (spill_slots > 0 or loop_calls > 0) ==>
+    bottleneck_spec(
+      allocs_x100,
+      minflt_x100,
+      spill_slots,
+      loop_calls,
+      branches,
+      branch_misses,
+      bytes_per_op,
+      gib_x100,
+      ipc_x100,
+    ) == BnSpillCall
+{
+  reveal bottleneck_spec
+}
+
+/// Surviving runtime trap location recorded during X-Ray analysis.
+pub struct TrapSite {
+  kind: String
+  file: String
+  line: u32
+  in_loop: bool
+  hint: str
+} deriving(Eq, Clone)
+
+/// Heap allocation or clone call site discovered inside a loop body.
+pub struct LoopAllocSite {
+  callee: String
+  file: String
+  line: u32
+} deriving(Eq, Clone)
+
+/// Surviving inner-loop checked `PIndex(_, false)` / `PRange(_, _, false)` site.
+pub struct LoopPIndexSite {
+  var_name: String
+  root_ty: String
+  provenance: str
+  is_store: bool
+  file: String
+  line: u32
+} deriving(Eq, Clone)
+
+/// Surviving inner-loop checked integer arithmetic op blocking vectorization.
+pub struct LoopArithSite {
+  op: str
+  ty: String
+  dst_name: String
+  tag: str
+  file: String
+  line: u32
+} deriving(Eq, Clone)
+
+/// Surviving inner-loop non-inlined `RCall` with callee body statement count.
+pub struct LoopCallSite {
+  callee: String
+  callee_stmts: usize
+  tag: str
+  file: String
+  line: u32
+} deriving(Eq, Clone)
+
+/// Surviving `Vec.filled` / `rt.alloc_zeroed` or `OpVecPush` / `rt.vec_grow` site.
+pub struct ZeroInitSite {
+  callee: String
+  tag: str
+  in_loop: bool
+  file: String
+  line: u32
+} deriving(Eq, Clone)
+
+/// Per-function X-Ray diagnostic summary across LinIR, MachIR, and regalloc.
+pub struct FnXray {
+  fn_idx: usize
+  name: Vec<u8>
+  file: String
+  line: u32
+  has_loop: bool
+  loop_blocks: usize
+  loop_insts: usize
+  total_insts: usize
+  simd_lanes: u32
+  simd_insts: usize
+  unroll_factor: u32
+  simd_kind: str
+  missed_autovec: bool
+  missed_reason: Vec<u8>
+  missed_file: String
+  missed_line: u32
+  missed_hint: str
+  traps_before: usize
+  surviving_traps: usize
+  surviving_loop_traps: usize
+  elided_traps: usize
+  trap_sites: Vec<TrapSite>
+  loop_alloc_sites: Vec<LoopAllocSite>
+  loop_calls: usize
+  spill_slots: u32
+  spill_ops: usize
+  loop_spill_ops: usize
+  frame_bytes: u64
+  tloop_count: usize = 0
+  sfor_count: usize = 0
+  tvec_ops: usize = 0
+  checked_pindex_sites: Vec<LoopPIndexSite> = Vec.new()
+  checked_arith_sites: Vec<LoopArithSite> = Vec.new()
+  loop_call_sites: Vec<LoopCallSite> = Vec.new()
+  zero_init_sites: Vec<ZeroInitSite> = Vec.new()
+  param_gp_words: usize = 0
+  fat_slice_params: bool = false
+  root_causes: Vec<str> = Vec.new()
+}
+
+/// Struct or enum memory layout, cache-line footprint, and return ABI summary.
+pub struct TypeLayoutInfo {
+  name: String
+  is_enum: bool
+  field_count: usize
+  size_bytes: u64
+  align_bytes: u64
+  stride_bytes: u64
+  useful_bytes: u64
+  padding_bytes: u64
+  cache_lines: u64
+  straddles_64b: bool
+  abi_class: AbiPassClass
+}
+
+impl TypeLayoutInfo {
+  /// Well-formedness invariant: alignment is positive and padding never exceeds total size.
+  pub spec fn wf(self) -> Prop = self.align_bytes >= 1 and self.padding_bytes <= self.size_bytes
+}
+
+/// True iff `nm` is a compiler runtime, profiler, harness, stdlib, or synthetic entry name.
+pub fn xray_is_internal_name(nm: Vec<u8>) -> bool {
+  let s: Slice<u8> = nm
+  s.strip_prefix("rt.".as_bytes) is Some(_) or
+    s.strip_prefix("drop.".as_bytes) is Some(_) or
+      s.strip_prefix("Simd_".as_bytes) is Some(_) or
+        s.strip_prefix("root_".as_bytes) is Some(_) or
+          s.strip_prefix("__gdl_b_".as_bytes) is Some(_) or
+            s.strip_prefix("prof.".as_bytes) is Some(_) or
+              s.strip_prefix("bench.".as_bytes) is Some(_) or
+                s.strip_prefix("std.".as_bytes) is Some(_) or
+                  s.eq("main".as_bytes) or s.eq("main_2".as_bytes)
+}
+
+fn xray_is_alloc_or_clone_callee(nm: Vec<u8>) -> bool {
+  let s: Slice<u8> = nm
+  s.eq("rt.alloc".as_bytes) or
+    s.eq("rt.alloc_zeroed".as_bytes) or
+      s.eq("rt.alloc_big".as_bytes) or
+        s.eq("rt.vec_grow".as_bytes) or
+          s.eq("rt.memmove".as_bytes) or
+            s.contains_bytes(".clone".as_bytes) or s.contains_bytes("Clone_".as_bytes)
+}
+
+fn xray_file_name(files: Vec<(u32, Vec<u8>)>, fid: u32) -> String ! Alloc {
+  for file in files {
+    if file.0 == fid {
+      return String.from_bytes(file.1)
+    }
+  }
+  "<unknown>".to_string()
+}
+
+fn xray_trap_hint(msg: Vec<u8>) -> str {
+  let s: Slice<u8> = msg
+  if s.contains_bytes("bound".as_bytes) or
+    s.contains_bytes("index".as_bytes) or s.contains_bytes("slice".as_bytes) {
+    "add `requires i < xs.len` / `xs.len == n` or slice once before the loop so `lin_opt` elides bounds trap"
+  } else if s.contains_bytes("div".as_bytes) or
+    s.contains_bytes("zero".as_bytes) or s.contains_bytes("rem".as_bytes) {
+    "add `requires d > 0` (or power-of-two `requires (d & (d - 1)) == 0`) to erase division trap"
+  } else if s.contains_bytes("overflow".as_bytes) or s.contains_bytes("underflow".as_bytes) {
+    "use wrapping arithmetic (`+%`, `*%`) for hashes/checksums or bound operands in `requires`"
+  } else {
+    "add `requires` contract or hoist invariant guard outside the loop"
+  }
+}
+
+fn xray_trap_kind(msg: Vec<u8>) -> String ! Alloc {
+  let s: Slice<u8> = msg
+  if s.contains_bytes("bound".as_bytes) or
+    s.contains_bytes("index".as_bytes) or s.contains_bytes("slice".as_bytes) {
+    "bounds".to_string()
+  } else if s.contains_bytes("div".as_bytes) or
+    s.contains_bytes("zero".as_bytes) or s.contains_bytes("rem".as_bytes) {
+    "div-zero".to_string()
+  } else if s.contains_bytes("overflow".as_bytes) or s.contains_bytes("underflow".as_bytes) {
+    "overflow".to_string()
+  } else if not msg.is_empty {
+    String.from_bytes(s)
+  } else {
+    "trap".to_string()
+  }
+}
+
+struct LinScanAcc {
+  total_traps: usize
+  loop_traps: usize
+  has_loop: bool
+  loop_has_branch: bool
+  loop_has_call: bool
+  first_call_name: String
+  first_call_file: String
+  first_call_line: u32
+  first_branch_file: String
+  first_branch_line: u32
+  traps: Vec<TrapSite>
+  loop_allocs: Vec<LoopAllocSite>
+  tloop_count: usize
+  sfor_count: usize
+  tvec_ops: usize
+  checked_pindex_sites: Vec<LoopPIndexSite>
+  checked_arith_sites: Vec<LoopArithSite>
+  loop_call_sites: Vec<LoopCallSite>
+  zero_init_sites: Vec<ZeroInitSite>
+}
+
+impl LinScanAcc {
+  fn new() -> LinScanAcc ! Alloc {
+    LinScanAcc {
+      total_traps: 0,
+      loop_traps: 0,
+      has_loop: false,
+      loop_has_branch: false,
+      loop_has_call: false,
+      first_call_name: String.new(),
+      first_call_file: String.new(),
+      first_call_line: 0,
+      first_branch_file: String.new(),
+      first_branch_line: 0,
+      traps: Vec.new(),
+      loop_allocs: Vec.new(),
+      tloop_count: 0,
+      sfor_count: 0,
+      tvec_ops: 0,
+      checked_pindex_sites: Vec.new(),
+      checked_arith_sites: Vec.new(),
+      loop_call_sites: Vec.new(),
+      zero_init_sites: Vec.new(),
+    }
+  }
+}
+
+fn xray_int_ty_name(it: L.IntTy) -> str {
+  match it {
+    .TI8 => "i8"
+    .TI16 => "i16"
+    .TI32 => "i32"
+    .TI64 => "i64"
+    .TU8 => "u8"
+    .TU16 => "u16"
+    .TU32 => "u32"
+    .TU64 => "u64"
+    .TUsize => "usize"
+    .TIsize => "isize"
+  }
+}
+
+fn xray_ty_short(p: L.Program, ty: L.Ty, depth: usize) -> String ! Alloc
+  decreases depth
+{
+  if depth == 0 {
+    return "...".to_string()
+  }
+  match ty {
+    .TyInt(it) => xray_int_ty_name(it).to_string()
+    .TyFloat(.TF32) => "f32".to_string()
+    .TyFloat(.TF64) => "f64".to_string()
+    .TyBool => "bool".to_string()
+    .TyUnit => "Unit".to_string()
+    .TyStr => "str".to_string()
+    .TySlice(inner) => {
+      let s = xray_ty_short(p, inner, depth - 1)
+      String.from_bytes(format(f"Slice<{s}>"))
+    }
+    .TyVec(inner) => {
+      let s = xray_ty_short(p, inner, depth - 1)
+      String.from_bytes(format(f"Vec<{s}>"))
+    }
+    .TyArray(inner, n) => {
+      let s = xray_ty_short(p, inner, depth - 1)
+      String.from_bytes(format(f"[{s}; {n}]"))
+    }
+    .TyBox(inner) => {
+      let s = xray_ty_short(p, inner, depth - 1)
+      String.from_bytes(format(f"Box<{s}>"))
+    }
+    .TySimd(n, inner) => {
+      let s = xray_ty_short(p, inner, depth - 1)
+      String.from_bytes(format(f"Simd<{s}, {n}>"))
+    }
+    .TVec(el, lanes) => String.from_bytes(format(f"TVec<{el.name}, {lanes}>"))
+    .TyTuple(ts) => String.from_bytes(format(f"Tuple{ts.len}"))
+    .TyNamed(tid) => {
+      let idx = tid.raw as usize
+      if idx < p.types.elems.len {
+        String.from_bytes(p.types.elems[idx].name)
+      } else {
+        "Struct".to_string()
+      }
+    }
+  }
+}
+
+fn xray_var_name(f: L.Function, vid: L.VarId) -> String ! Alloc {
+  let vi = vid.raw as usize
+  if vi < f.vars.elems.len and not f.vars.elems[vi].name.is_empty {
+    String.from_bytes(f.vars.elems[vi].name)
+  } else {
+    String.from_bytes(format(f"v{vi}"))
+  }
+}
+
+fn xray_prov_label(code: u8) -> str {
+  if code == 1u8 {
+    "param_slice"
+  } else if code == 2u8 {
+    "prange_view"
+  } else if code == 3u8 {
+    "struct_field"
+  } else if code == 4u8 {
+    "local_vec"
+  } else {
+    "local"
+  }
+}
+
+fn xray_scan_prov_block(blk: L.Block, mut prov: Vec<u8>, mut is_iv: Vec<u8>)
+  decreases blk.size
+{
+  for st in blk.stmts {
+    match st {
+      SLet(Some(v), rhs, _) | SVar(v, rhs, _) => {
+        let vi = v.raw as usize
+        if vi < prov.len {
+          match rhs {
+            RRead(pl) | RMove(pl) => {
+              let has_range = pl.projs.any(pr => pr is PRange(_, _, _))
+              let has_field = pl.projs.any(pr => pr is .PField(_))
+              if has_range {
+                prov[vi] = 2u8
+              } else if has_field {
+                prov[vi] = 3u8
+              } else if pl.projs.is_empty {
+                let ri = pl.root.raw as usize
+                if ri < prov.len and prov[vi] == 0u8 {
+                  prov[vi] = prov[ri]
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      SJoin(_, _, jblk) => xray_scan_prov_block(jblk, &prov, &is_iv)
+      .SFor(iv, _, _, _, _, fbody) => {
+        let ii = iv.raw as usize
+        if ii < is_iv.len {
+          is_iv[ii] = 1u8
+        }
+        xray_scan_prov_block(fbody, &prov, &is_iv)
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TLoop(_, params, _, lbody) => {
+      for jp in params {
+        let vi = jp.v.raw as usize
+        if vi < is_iv.len {
+          is_iv[vi] = 1u8
+        }
+      }
+      let _ = xray_scan_prov_block(lbody, &prov, &is_iv)
+    }
+    TCase(_, arms, def_opt) => {
+      for arm in arms {
+        let _ = xray_scan_prov_block(arm.body, &prov, &is_iv)
+      }
+      if let Some(db) = def_opt {
+        let _ = xray_scan_prov_block(db, &prov, &is_iv)
+      }
+    }
+    _ => ()
+  }
+}
+
+fn xray_build_var_meta(f: L.Function) -> (Vec<u8>, Vec<u8>) ! Alloc {
+  let nv = f.vars.elems.len
+  var prov: Vec<u8> = Vec.filled(nv, 0u8)
+  var is_iv: Vec<u8> = Vec.filled(nv, 0u8)
+  for vi in 0..nv {
+    if f.vars.elems[vi].ty is .TyVec(_) {
+      prov[vi] = 4u8
+    }
+  }
+  for pr in f.params {
+    let vi = pr.v.raw as usize
+    if vi < nv and f.vars.elems[vi].ty is .TySlice(_) {
+      prov[vi] = 1u8
+    }
+  }
+  xray_scan_prov_block(f.body, &prov, &is_iv)
+  (prov, is_iv)
+}
+
+fn xray_param_gp_words(p: L.Program, f: L.Function) -> usize {
+  var words: usize = 0
+  for pr in f.params {
+    let vi = pr.v.raw as usize
+    if vi < f.vars.elems.len {
+      let w: usize = match f.vars.elems[vi].ty {
+        .TySlice(_) | .TyStr => 2
+        .TyVec(_) => 3
+        .TyFloat(_) | .TyUnit => 0
+        .TyInt(_) | .TyBool | .TyBox(_) => 1
+        .TyNamed(tid) => {
+          let idx = tid.raw as usize
+          if idx < p.types.elems.len {
+            match p.types.elems[idx].kind {
+              TkStruct(fs) => if fs.len > 2 { 2 } else if fs.is_empty { 0 } else { fs.len }
+              TkData(_) => 2
+            }
+          } else {
+            1
+          }
+        }
+        _ => 1
+      }
+      words = words +% w
+    }
+  }
+  words
+}
+
+fn xray_count_block_stmts(blk: L.Block) -> usize
+  decreases blk.size
+{
+  var total = blk.stmts.len
+  for st in blk.stmts {
+    match st {
+      SJoin(_, _, jblk) => {
+        total = total +% xray_count_block_stmts(jblk)
+      }
+      .SFor(_, _, _, _, _, fbody) => {
+        total = total +% xray_count_block_stmts(fbody)
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TLoop(_, _, _, lbody) => {
+      total = total +% xray_count_block_stmts(lbody)
+    }
+    TCase(_, arms, def_opt) => {
+      for arm in arms {
+        total = total +% xray_count_block_stmts(arm.body)
+      }
+      if let Some(db) = def_opt {
+        total = total +% xray_count_block_stmts(db)
+      }
+    }
+    _ => ()
+  }
+  total
+}
+
+fn xray_first_block_pos(p: L.Program, blk: L.Block) -> (String, u32)? ! Alloc
+  decreases blk.size
+{
+  for st in blk.stmts {
+    match st {
+      SLet(_, _, Some(ps)) | SVar(_, _, Some(ps)) | SStore(_, _, Some(ps)) => {
+        return Some((xray_file_name(p.files, ps.file), ps.line))
+      }
+      SJoin(_, _, jblk) => {
+        if let Some(loc) = xray_first_block_pos(p, jblk) {
+          return Some(loc)
+        }
+      }
+      .SFor(_, _, _, _, _, fbody) => {
+        if let Some(loc) = xray_first_block_pos(p, fbody) {
+          return Some(loc)
+        }
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TTrap(_, Some(ps)) => Some((xray_file_name(p.files, ps.file), ps.line))
+    TLoop(_, _, _, lbody) => {
+      let r = xray_first_block_pos(p, lbody)
+      r
+    }
+    TCase(_, arms, def_opt) => {
+      for arm in arms {
+        if let Some(loc) = xray_first_block_pos(p, arm.body) {
+          return Some(loc)
+        }
+      }
+      if let Some(db) = def_opt {
+        let r = xray_first_block_pos(p, db)
+        r
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+}
+
+fn xray_arith_op_label(op: L.PrimOp) -> str? {
+  match op {
+    OpAdd => Some("add")
+    OpSub => Some("sub")
+    OpMul => Some("mul")
+    OpDiv => Some("div")
+    OpRem => Some("rem")
+    OpDivFloor => Some("div_floor")
+    OpModFloor => Some("mod_floor")
+    .OpShl => Some("shl")
+    .OpConv => Some("conv")
+    _ => None
+  }
+}
+
+fn xray_is_tvec_op(op: L.PrimOp) -> bool {
+  match op {
+    .OpVecLoad | .OpVecStore | .OpVecLoadMasked | .OpVecStoreMasked | .OpVecSplat | .OpVecBin |
+    .OpVecUn | .OpVecFma | .OpVecCmpSelect | .OpVecPermute | .OpVecExtract | .OpVecInsert |
+    .OpVecReduce | .OpVecReduceOrderedFp | .OpVecDot | .OpVecConvert | .OpVecBitcast |
+    .OpVecMaskBits => true
+    _ => false
+  }
+}
+
+fn xray_operands_are_iv_step(dst_opt: L.VarId?, xs: Slice<L.Operand>, is_iv: Slice<u8>) -> bool {
+  let Some(dst) = dst_opt else {
+    return false
+  }
+  if xs.len != 2 {
+    return false
+  }
+  let mut_iv = match xs[0] {
+    .OAtom(.AVar(v)) => {
+      let vi = v.raw as usize
+      v.raw == dst.raw and vi < is_iv.len and is_iv[vi] != 0u8
+    }
+    _ => false
+  }
+  let rhs_lit = xs[1] is .OAtom(.ALit(_))
+  mut_iv and rhs_lit
+}
+
+fn xray_record_pindex_site(
+  p: L.Program,
+  f: L.Function,
+  prov: Slice<u8>,
+  pl: L.Place,
+  is_store: bool,
+  fl: String,
+  ln: u32,
+  mut acc: LinScanAcc,
+) ! Alloc {
+  if acc.checked_pindex_sites.len >= 16 {
+    return ()
+  }
+  let ri = pl.root.raw as usize
+  let vname = xray_var_name(f, pl.root)
+  let rty = if ri < f.vars.elems.len {
+    xray_ty_short(p, f.vars.elems[ri].ty, 3)
+  } else {
+    "?".to_string()
+  }
+  let pcode = if ri < prov.len { prov[ri] } else { 0u8 }
+  acc
+    .checked_pindex_sites
+    .push(LoopPIndexSite {
+      var_name: vname,
+      root_ty: rty,
+      provenance: xray_prov_label(pcode),
+      is_store,
+      file: fl.clone(),
+      line: ln,
+    })
+}
+
+fn xray_record_prim_site(
+  p: L.Program,
+  f: L.Function,
+  is_iv: Slice<u8>,
+  dst_opt: L.VarId?,
+  op: L.PrimOp,
+  xs: Slice<L.Operand>,
+  in_loop: bool,
+  fl: String,
+  ln: u32,
+  mut acc: LinScanAcc,
+) ! Alloc {
+  if xray_is_tvec_op(op) {
+    acc.tvec_ops = acc.tvec_ops +% 1
+  }
+  if (op is OpVecPush or op is OpVecExtend) and acc.zero_init_sites.len < 12 {
+    acc
+      .zero_init_sites
+      .push(ZeroInitSite {
+        callee: op.name.to_string(),
+        tag: "RT_VEC_GROW",
+        in_loop,
+        file: fl.clone(),
+        line: ln,
+      })
+  }
+  if in_loop {
+    if let Some(opl) = xray_arith_op_label(op) {
+      let (is_int, ty_s, dname) = match dst_opt {
+        Some(dv) => {
+          let di = dv.raw as usize
+          if di < f.vars.elems.len {
+            let dt = f.vars.elems[di].ty
+            (dt is .TyInt(_), xray_ty_short(p, dt, 2), xray_var_name(f, dv))
+          } else {
+            (true, "int".to_string(), xray_var_name(f, dv))
+          }
+        }
+        None => (true, "int".to_string(), "_".to_string())
+      }
+      if is_int and acc.checked_arith_sites.len < 16 {
+        let is_iv_arith =
+          (op is OpAdd or op is OpSub) and xray_operands_are_iv_step(dst_opt, xs, is_iv)
+        let tag = if is_iv_arith { "ELIDABLE_IV_ARITH" } else { "LANG_OVERFLOW_BARRIER" }
+        acc
+          .checked_arith_sites
+          .push(LoopArithSite {
+            op: opl,
+            ty: ty_s,
+            dst_name: dname,
+            tag,
+            file: fl.clone(),
+            line: ln,
+          })
+      }
+    }
+  }
+}
+
+fn xray_record_call_site(
+  p: L.Program,
+  fid: L.FnId,
+  in_loop: bool,
+  fl: String,
+  ln: u32,
+  mut acc: LinScanAcc,
+) ! Alloc {
+  let fi = fid.index()
+  let (cname, cstmts) = if 0 <= fi and fi < p.fns.elems.len {
+    (p.fns.elems[fi].name.clone(), xray_count_block_stmts(p.fns.elems[fi].body))
+  } else {
+    (b"<fn>".to_vec(), 0usize)
+  }
+  let cs: Slice<u8> = cname
+  let is_zero = cs.eq("rt.alloc_zeroed".as_bytes) or
+    cs.contains_bytes("Vec_filled".as_bytes) or cs.contains_bytes("vec_filled".as_bytes)
+  let is_grow = cs.eq("rt.vec_grow".as_bytes)
+  if (is_zero or is_grow) and acc.zero_init_sites.len < 12 {
+    acc
+      .zero_init_sites
+      .push(ZeroInitSite {
+        callee: String.from_bytes(cs),
+        tag: if is_zero { "LANG_DEAD_ZERO_INIT" } else { "RT_VEC_GROW" },
+        in_loop,
+        file: fl.clone(),
+        line: ln,
+      })
+  }
+  if in_loop and
+    not cs.starts_with("Simd_".as_bytes) and
+      not cs.eq("rt.clock_ns".as_bytes) and acc.loop_call_sites.len < 16 {
+    let tag = if is_zero {
+      "LANG_DEAD_ZERO_INIT"
+    } else if is_grow {
+      "RT_VEC_GROW"
+    } else {
+      "MISSED_INLINE"
+    }
+    acc
+      .loop_call_sites
+      .push(LoopCallSite {
+        callee: String.from_bytes(cs),
+        callee_stmts: cstmts,
+        tag,
+        file: fl.clone(),
+        line: ln,
+      })
+  }
+}
+
+fn xray_prim_can_trap(op: L.PrimOp) -> bool {
+  match op {
+    OpAdd | OpSub | OpMul | OpDiv | OpRem | OpDivFloor | OpModFloor => true
+    _ => false
+  }
+}
+
+fn xray_prim_is_alloc(op: L.PrimOp) -> bool {
+  match op {
+    OpBox | OpVecWithCapacity | OpVecPush | OpVecExtend => true
+    _ => false
+  }
+}
+
+fn xray_pos_loc(
+  p: L.Program,
+  pos: L.Pos?,
+  def_file: String,
+  def_line: u32,
+) -> (String, u32) ! Alloc {
+  if let Some(ps) = pos {
+    (xray_file_name(p.files, ps.file), ps.line)
+  } else {
+    (def_file.clone(), def_line)
+  }
+}
+
+fn xray_place_bounds_traps(pl: L.Place) -> usize {
+  pl.projs.filter(p => p is PIndex(_, false) or p is PRange(_, _, false)).count()
+}
+
+fn xray_scan_lin_block_ex(
+  p: L.Program,
+  f: L.Function,
+  prov: Slice<u8>,
+  is_iv: Slice<u8>,
+  blk: L.Block,
+  in_loop: bool,
+  def_file: String,
+  def_line: u32,
+  mut acc: LinScanAcc,
+) ! Alloc
+  decreases blk.size
+{
+  for st in blk.stmts {
+    match st {
+      SLet(dst, rhs, pos) => {
+        let (fl, ln) = xray_pos_loc(p, pos, def_file, def_line)
+        xray_scan_lin_rhs(p, f, prov, is_iv, dst, rhs, in_loop, fl, ln, &acc)
+      }
+      SVar(v, rhs, pos) => {
+        let (fl, ln) = xray_pos_loc(p, pos, def_file, def_line)
+        xray_scan_lin_rhs(p, f, prov, is_iv, Some(v), rhs, in_loop, fl, ln, &acc)
+      }
+      SStore(pl, _, pos) => {
+        let bt = xray_place_bounds_traps(pl)
+        if bt > 0 {
+          acc.total_traps = acc.total_traps +% bt
+          if in_loop {
+            acc.loop_traps = acc.loop_traps +% bt
+            let (fl, ln) = xray_pos_loc(p, pos, def_file, def_line)
+            xray_record_pindex_site(p, f, prov, pl, true, fl, ln, &acc)
+          }
+        }
+      }
+      SJoin(_, _, jblk) => {
+        xray_scan_lin_block_ex(p, f, prov, is_iv, jblk, in_loop, def_file, def_line, &acc)
+      }
+      .SFor(_, _, _, _, _, fbody) => {
+        acc.has_loop = true
+        acc.sfor_count = acc.sfor_count +% 1
+        xray_scan_lin_block_ex(p, f, prov, is_iv, fbody, true, def_file, def_line, &acc)
+      }
+      _ => ()
+    }
+  }
+  match blk.term {
+    TTrap(msg, pos) => {
+      acc.total_traps = acc.total_traps +% 1
+      if in_loop {
+        acc.loop_traps = acc.loop_traps +% 1
+      }
+      if acc.traps.len < 12 {
+        let (fl, ln) = xray_pos_loc(p, pos, def_file, def_line)
+        acc
+          .traps
+          .push(TrapSite {
+            kind: xray_trap_kind(msg),
+            file: fl,
+            line: ln,
+            in_loop,
+            hint: xray_trap_hint(msg),
+          })
+      }
+    }
+    TLoop(_, _, _, lbody) => {
+      acc.has_loop = true
+      acc.tloop_count = acc.tloop_count +% 1
+      let _ = xray_scan_lin_block_ex(p, f, prov, is_iv, lbody, true, def_file, def_line, &acc)
+    }
+    TCase(_, arms, def_opt) => {
+      if in_loop and not acc.loop_has_branch and arms.len >= 2 {
+        acc.loop_has_branch = true
+        acc.first_branch_file = def_file.clone()
+        acc.first_branch_line = def_line
+      }
+      for arm in arms {
+        let _ = xray_scan_lin_block_ex(
+          p,
+          f,
+          prov,
+          is_iv,
+          arm.body,
+          in_loop,
+          def_file,
+          def_line,
+          &acc,
+        )
+      }
+      if let Some(db) = def_opt {
+        let _ = xray_scan_lin_block_ex(p, f, prov, is_iv, db, in_loop, def_file, def_line, &acc)
+      }
+    }
+    _ => ()
+  }
+}
+
+fn xray_scan_lin_rhs(
+  p: L.Program,
+  f: L.Function,
+  prov: Slice<u8>,
+  is_iv: Slice<u8>,
+  dst_opt: L.VarId?,
+  rhs: L.Rhs,
+  in_loop: bool,
+  fl: String,
+  ln: u32,
+  mut acc: LinScanAcc,
+) ! Alloc {
+  match rhs {
+    RRead(pl) | RMove(pl) => {
+      let bt = xray_place_bounds_traps(pl)
+      if bt > 0 {
+        acc.total_traps = acc.total_traps +% bt
+        if in_loop {
+          acc.loop_traps = acc.loop_traps +% bt
+          xray_record_pindex_site(p, f, prov, pl, false, fl, ln, &acc)
+        }
+      }
+    }
+    RPrim(op, xs) => {
+      if xray_prim_can_trap(op) {
+        acc.total_traps = acc.total_traps +% 1
+        if in_loop {
+          acc.loop_traps = acc.loop_traps +% 1
+        }
+      }
+      if in_loop and xray_prim_is_alloc(op) and acc.loop_allocs.len < 8 {
+        acc
+          .loop_allocs
+          .push(LoopAllocSite { callee: op.name.to_string(), file: fl.clone(), line: ln })
+      }
+      xray_record_prim_site(p, f, is_iv, dst_opt, op, xs, in_loop, fl, ln, &acc)
+    }
+    RCall(fid, _) => {
+      let fi = fid.index()
+      let cname = if 0 <= fi and fi < p.fns.elems.len {
+        p.fns.elems[fi].name.clone()
+      } else {
+        b"<fn>".to_vec()
+      }
+      if in_loop {
+        if xray_is_alloc_or_clone_callee(cname) {
+          if acc.loop_allocs.len < 8 {
+            acc
+              .loop_allocs
+              .push(LoopAllocSite { callee: String.from_bytes(cname), file: fl.clone(), line: ln })
+          }
+        } else if not cname.strip_prefix("rt.".as_bytes) is Some(_) and not acc.loop_has_call {
+          acc.loop_has_call = true
+          acc.first_call_name = String.from_bytes(cname)
+          acc.first_call_file = fl.clone()
+          acc.first_call_line = ln
+        }
+      }
+      xray_record_call_site(p, fid, in_loop, fl, ln, &acc)
+    }
+    _ => ()
+  }
+}
+
+fn mark_loop_range(mut marks: Vec<u8>, target: u32, bi: usize) {
+  let tu = target as usize
+  if tu <= bi and bi < marks.len {
+    var k = tu
+    while k <= bi and k < marks.len
+        decreases bi + 1 - k {
+      marks[k] = 1
+      k += 1
+    }
+  }
+}
+
+/// Identify blocks belonging to natural back-edge loops (`target <= bi`) in `f`.
+fn xray_mark_loop_blocks(f: M.MFunc) -> Vec<u8> ! Alloc {
+  var marks: Vec<u8> = Vec.filled(f.blocks.len, 0)
+  for bi in 0..f.blocks.len {
+    match f.blocks[bi].term {
+      MtJmp(t) => mark_loop_range(&marks, t, bi)
+      MtBr(_, _, _, t, fa) => {
+        mark_loop_range(&marks, t, bi)
+        mark_loop_range(&marks, fa, bi)
+      }
+      _ => ()
+    }
+  }
+  marks
+}
+
+fn xray_callee_simd_info(c: M.MCallee) -> (u32, str) {
+  match c {
+    McalNeonBinF32(_) | McalNeonUnF32(_) | McalNeonSplatF32 | McalNeonHsumF32 | McalNeonFmlaF32 => {
+      (4, "f32x4 NEON")
+    }
+    McalNeonBinF64(_) | McalNeonUnF64(_) | McalNeonSplatF64 | McalNeonHsumF64 | McalNeonFmlaF64 => {
+      (2, "f64x2 NEON")
+    }
+    McalNeonBinInt(elem, _) | McalNeonUnInt(elem, _) | McalNeonShiftInt(elem, _) |
+    McalNeonHsumInt(elem) | McalNeonSplatGp(elem) => {
+      if elem == 1 {
+        (16, "i8x16 NEON")
+      } else if elem == 2 {
+        (8, "i16x8 NEON")
+      } else if elem == 4 {
+        (4, "i32x4 NEON")
+      } else {
+        (2, "i64x2 NEON")
+      }
+    }
+    McalNeonCmpeqU8x16 | McalNeonCmpgtU8x16 | McalNeonMovemaskU8x16 | McalNeonMovemask64U8x16 |
+    McalNeonAnyNonzeroU8x16 | McalNeonTbl16 | McalNeonTestMask16 => (16, "u8x16 NEON")
+    McalNeonCopy128 | McalNeonEor3 | McalNeonBcax => (4, "128b NEON")
+    _ => (0, "")
+  }
+}
+
+fn xray_count_block_spills(ba: RA.BlockAlloc) -> usize {
+  let item_spills = ba
+    .items
+    .filter(it => {
+      match it {
+        AiMove(mv) => mv.dst.is_spill or mv.src.is_spill
+        _ => false
+      }
+    })
+    .count()
+  let term_spills = ba.term_moves.filter(mv => mv.dst.is_spill or mv.src.is_spill).count()
+  item_spills +% term_spills
+}
+
+/// Look up the source `(file_path, line)` for `name` in DWARF function locations.
+@[allow(loop_clone)]
+pub fn xray_find_loc(locs: Vec<DW.FnSourceLoc>, name: Vec<u8>) -> (Vec<u8>, u32) ! Alloc {
+  for loc in locs {
+    if loc.fn_name.eq(name) {
+      return (loc.file_path.clone(), loc.line)
+    }
+  }
+  (b"<source>".to_vec(), 1)
+}
+
+fn xray_find_lin_fn(prog: L.Program, name: Vec<u8>) -> usize? {
+  for i in 0..prog.fns.elems.len {
+    if prog.fns.elems[i].name.eq(name) {
+      return Some(i)
+    }
+  }
+  None
+}
+
+struct MachScanSummary {
+  has_loop: bool
+  loop_blocks: usize
+  loop_insts: usize
+  total_insts: usize
+  simd_lanes: u32
+  simd_insts: usize
+  simd_kind: str
+  mach_traps: usize
+  mach_loop_traps: usize
+  loop_calls: usize
+  first_mcall: String
+}
+
+fn xray_record_mach_trap(
+  msg: Vec<u8>,
+  file: String,
+  line: u32,
+  in_lp: bool,
+  mut mach_traps: usize,
+  mut mach_loop_traps: usize,
+  mut opt_acc: LinScanAcc,
+) ! Alloc {
+  mach_traps = mach_traps +% 1
+  if in_lp {
+    mach_loop_traps = mach_loop_traps +% 1
+  }
+  if opt_acc.traps.len < 12 {
+    opt_acc
+      .traps
+      .push(TrapSite {
+        kind: xray_trap_kind(msg),
+        file: file.clone(),
+        line,
+        in_loop: in_lp,
+        hint: xray_trap_hint(msg),
+      })
+  }
+}
+
+fn xray_record_mach_call(
+  mp: M.MProgram,
+  callee: M.MCallee,
+  file: String,
+  line: u32,
+  in_lp: bool,
+  mut simd_lanes: u32,
+  mut simd_insts: usize,
+  mut simd_kind: str,
+  mut loop_calls: usize,
+  mut first_mcall: String,
+  mut opt_acc: LinScanAcc,
+) ! Alloc {
+  let (lanes, sk) = xray_callee_simd_info(callee)
+  if lanes > 0 {
+    simd_insts = simd_insts +% 1
+    if lanes > simd_lanes {
+      simd_lanes = lanes
+      simd_kind = sk
+    }
+  } else if in_lp {
+    match callee {
+      McalFn(cfid) => {
+        let cu = cfid as usize
+        if cu < mp.funcs.len {
+          let cnm = mp.funcs[cu].name
+          if xray_is_alloc_or_clone_callee(cnm) {
+            if opt_acc.loop_allocs.len < 8 {
+              opt_acc
+                .loop_allocs
+                .push(LoopAllocSite { callee: String.from_bytes(cnm), file: file.clone(), line })
+            }
+            loop_calls = loop_calls +% 1
+          } else if not cnm.eq("rt.clock_ns".as_bytes) {
+            loop_calls = loop_calls +% 1
+            if first_mcall.is_empty {
+              first_mcall = String.from_bytes(cnm)
+            }
+          }
+        }
+      }
+      McalIndirect(_) => {
+        loop_calls = loop_calls +% 1
+        if first_mcall.is_empty {
+          first_mcall = "<indirect>".to_string()
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+@[allow(loop_clone)]
+fn xray_scan_mach_func(
+  mp: M.MProgram,
+  f: M.MFunc,
+  lmarks: Vec<u8>,
+  file: String,
+  line: u32,
+  mut opt_acc: LinScanAcc,
+) -> MachScanSummary ! Alloc {
+  var has_loop = opt_acc.has_loop
+  var loop_blocks: usize = 0
+  var loop_insts: usize = 0
+  var total_insts: usize = 0
+  var simd_lanes: u32 = 0
+  var simd_insts: usize = 0
+  var simd_kind: str = "scalar"
+  var mach_traps: usize = 0
+  var mach_loop_traps: usize = 0
+  var loop_calls: usize = 0
+  var first_mcall = String.new()
+  for bi in 0..f.blocks.len {
+    let in_lp = bi < lmarks.len and lmarks[bi] != 0
+    if in_lp {
+      has_loop = true
+      loop_blocks = loop_blocks +% 1
+    }
+    let insns = f.blocks[bi].insts
+    total_insts = total_insts +% insns.len +% 1
+    if in_lp {
+      loop_insts = loop_insts +% insns.len +% 1
+    }
+    for ii in 0..insns.len {
+      match insns[ii] {
+        MiTrapIf(_, _, _, msg) | MiBintrap(_, _, _, _, msg) => {
+          xray_record_mach_trap(
+            msg,
+            file.clone(),
+            line,
+            in_lp,
+            &mach_traps,
+            &mach_loop_traps,
+            &opt_acc,
+          )
+        }
+        MiCall(_, callee, _) => {
+          xray_record_mach_call(
+            mp,
+            callee,
+            file.clone(),
+            line,
+            in_lp,
+            &simd_lanes,
+            &simd_insts,
+            &simd_kind,
+            &loop_calls,
+            &first_mcall,
+            &opt_acc,
+          )
+        }
+        _ => ()
+      }
+    }
+    if let MtTrap(msg) = f.blocks[bi].term {
+      xray_record_mach_trap(msg, file.clone(), line, in_lp, &mach_traps, &mach_loop_traps, &opt_acc)
+    }
+  }
+  MachScanSummary {
+    has_loop,
+    loop_blocks,
+    loop_insts,
+    total_insts,
+    simd_lanes,
+    simd_insts,
+    simd_kind,
+    mach_traps,
+    mach_loop_traps,
+    loop_calls,
+    first_mcall,
+  }
+}
+
+fn xray_diagnose_missed_autovec(
+  opt_acc: LinScanAcc,
+  ms: MachScanSummary,
+  file: String,
+  line: u32,
+) -> (Vec<u8>, String, u32, str) ! Alloc {
+  if ms.mach_loop_traps > 0 {
+    let reason = b"MISSED_AUTOVEC: surviving runtime trap inside loop".to_vec()
+    if not opt_acc.traps.is_empty {
+      (reason, opt_acc.traps[0].file.clone(), opt_acc.traps[0].line, opt_acc.traps[0].hint)
+    } else {
+      (
+        reason,
+        file.clone(),
+        line,
+        "add `requires` bounds/non-zero contract so `lin_opt` erases inner-loop trap",
+      )
+    }
+  } else if not opt_acc.loop_allocs.is_empty {
+    let reason =
+      format(f"MISSED_AUTOVEC: allocation/clone inside loop: {opt_acc.loop_allocs[0].callee}")
+    (
+      reason,
+      opt_acc.loop_allocs[0].file.clone(),
+      opt_acc.loop_allocs[0].line,
+      "hoist Vec allocation out of loop and pass `&scratch[..]`",
+    )
+  } else if opt_acc.loop_has_call or ms.loop_calls > 0 {
+    let cn = if not opt_acc.first_call_name.is_empty {
+      opt_acc.first_call_name.clone()
+    } else if not ms.first_mcall.is_empty {
+      ms.first_mcall.clone()
+    } else {
+      "<callee>".to_string()
+    }
+    let reason = format(f"MISSED_AUTOVEC: non-inlined call inside loop: {cn}")
+    let (mf, ml) = if not opt_acc.first_call_file.is_empty {
+      (opt_acc.first_call_file.clone(), opt_acc.first_call_line)
+    } else {
+      (file.clone(), line)
+    }
+    (reason, mf, ml, "mark inner callee `inline fn` or lift call out of hot loop")
+  } else if opt_acc.loop_has_branch {
+    let reason = b"MISSED_AUTOVEC: loop-carried branch/control-flow inside loop".to_vec()
+    let (mf, ml) = if not opt_acc.first_branch_file.is_empty {
+      (opt_acc.first_branch_file.clone(), opt_acc.first_branch_line)
+    } else {
+      (file.clone(), line)
+    }
+    (
+      reason,
+      mf,
+      ml,
+      "replace conditional branch with branchless `select`/min/max or `std.seq` pipeline",
+    )
+  } else {
+    let reason = b"MISSED_AUTOVEC: scalar recurrence or non-vectorizable loop body".to_vec()
+    (
+      reason,
+      file.clone(),
+      line,
+      "express dataflow via `std.seq` `.zip().map().sum()` / `.dot()` for 4-way NEON",
+    )
+  }
+}
+
+fn xray_compute_root_causes(
+  opt_acc: LinScanAcc,
+  missed_autovec: bool,
+  spill_slots: u32,
+  fat_slice_params: bool,
+) -> Vec<str> ! Alloc {
+  var out: Vec<str> = Vec.new()
+  if not opt_acc.checked_pindex_sites.is_empty { out.push("MISSED_BCE") }
+  if opt_acc.checked_arith_sites.any(s => s.tag.as_bytes.eq("LANG_OVERFLOW_BARRIER".as_bytes)) {
+    out.push("LANG_OVERFLOW_BARRIER")
+  }
+  if opt_acc.loop_call_sites.any(s => s.tag.as_bytes.eq("MISSED_INLINE".as_bytes)) {
+    out.push("MISSED_INLINE")
+  }
+  if opt_acc.zero_init_sites.any(s => s.tag.as_bytes.eq("LANG_DEAD_ZERO_INIT".as_bytes)) {
+    out.push("LANG_DEAD_ZERO_INIT")
+  }
+  if missed_autovec and opt_acc.tvec_ops == 0 { out.push("MISSED_VEC") }
+  if spill_slots > 0 { out.push("REG_SPILL") }
+  if fat_slice_params { out.push("LANG_FAT_SLICE_ABI") }
+  out
+}
+
+fn xray_analyze_one_fn_core(
+  lpre: L.Program,
+  lopt: L.Program,
+  mp: M.MProgram,
+  fi: usize,
+  file: String,
+  line: u32,
+  spill_slots: u32,
+  spill_ops: usize,
+  loop_spill_ops: usize,
+  frame_bytes: u64,
+  lmarks: Vec<u8>,
+) -> FnXray ! Alloc
+  requires fi_ok: fi < mp.funcs.len
+{
+  let f = mp.funcs[fi]
+  var pre_acc = LinScanAcc.new()
+  if let Some(li) = xray_find_lin_fn(lpre, f.name) {
+    if li < lpre.fns.elems.len {
+      let lf = lpre.fns.elems[li]
+      let (prov, is_iv) = xray_build_var_meta(lf)
+      xray_scan_lin_block_ex(lpre, lf, prov, is_iv, lf.body, false, file, line, &pre_acc)
+    }
+  }
+  var opt_acc = LinScanAcc.new()
+  var param_gp_words: usize = 0
+  if let Some(li) = xray_find_lin_fn(lopt, f.name) {
+    if li < lopt.fns.elems.len {
+      let lf = lopt.fns.elems[li]
+      param_gp_words = xray_param_gp_words(lopt, lf)
+      let (prov, is_iv) = xray_build_var_meta(lf)
+      xray_scan_lin_block_ex(lopt, lf, prov, is_iv, lf.body, false, file, line, &opt_acc)
+    }
+  }
+  let ms = xray_scan_mach_func(mp, f, lmarks, file, line, &opt_acc)
+  let traps_before = if pre_acc.total_traps >= ms.mach_traps {
+    pre_acc.total_traps
+  } else {
+    ms.mach_traps
+  }
+  let elided_traps = traps_before - ms.mach_traps
+  let unroll_factor: u32 = if ms.simd_insts >= 4 { 4 } else if ms.simd_insts >= 2 { 2 } else { 1 }
+  let missed_autovec = ms.has_loop and ms.simd_lanes == 0
+  let (missed_reason, missed_file, missed_line, missed_hint) = if missed_autovec {
+    xray_diagnose_missed_autovec(opt_acc, ms, file, line)
+  } else {
+    (Vec.new(), file.clone(), line, "")
+  }
+  let fat_slice_params = param_gp_words > 6
+  let root_causes = xray_compute_root_causes(opt_acc, missed_autovec, spill_slots, fat_slice_params)
+  FnXray {
+    fn_idx: fi,
+    name: f.name.clone(),
+    file: file.clone(),
+    line,
+    has_loop: ms.has_loop,
+    loop_blocks: ms.loop_blocks,
+    loop_insts: ms.loop_insts,
+    total_insts: ms.total_insts,
+    simd_lanes: ms.simd_lanes,
+    simd_insts: ms.simd_insts,
+    unroll_factor,
+    simd_kind: ms.simd_kind,
+    missed_autovec,
+    missed_reason,
+    missed_file,
+    missed_line,
+    missed_hint,
+    traps_before,
+    surviving_traps: ms.mach_traps,
+    surviving_loop_traps: ms.mach_loop_traps,
+    elided_traps,
+    trap_sites: opt_acc.traps,
+    loop_alloc_sites: opt_acc.loop_allocs,
+    loop_calls: ms.loop_calls,
+    spill_slots,
+    spill_ops,
+    loop_spill_ops,
+    frame_bytes,
+    tloop_count: opt_acc.tloop_count,
+    sfor_count: opt_acc.sfor_count,
+    tvec_ops: opt_acc.tvec_ops,
+    checked_pindex_sites: opt_acc.checked_pindex_sites,
+    checked_arith_sites: opt_acc.checked_arith_sites,
+    loop_call_sites: opt_acc.loop_call_sites,
+    zero_init_sites: opt_acc.zero_init_sites,
+    param_gp_words,
+    fat_slice_params,
+    root_causes,
+  }
+}
+
+/// Analyze one compiled function across pre-opt `LinIR`, post-opt `LinIR`, `MachIR`,
+/// and register allocation (`FuncAlloc` + `StackReport`).
+fn xray_analyze_one_fn(
+  lpre: L.Program,
+  lopt: L.Program,
+  mp: M.MProgram,
+  allocs: Vec<RA.FuncAlloc>,
+  srep: MS.StackReport,
+  locs: Vec<DW.FnSourceLoc>,
+  fi: usize,
+) -> FnXray ! Alloc
+  requires fi_ok: fi < mp.funcs.len
+{
+  let f = mp.funcs[fi]
+  let (file_raw, line) = xray_find_loc(locs, f.name)
+  let file = String.from_bytes(file_raw)
+  let lmarks = xray_mark_loop_blocks(f)
+  let spill_slots: u32 = if fi < allocs.len { allocs[fi].nspills } else { 0 }
+  var spill_ops: usize = 0
+  var loop_spill_ops: usize = 0
+  if fi < allocs.len {
+    let ba_list = allocs[fi].blocks
+    for bi in 0..ba_list.len {
+      let sc = xray_count_block_spills(ba_list[bi])
+      spill_ops = spill_ops +% sc
+      if bi < lmarks.len and lmarks[bi] != 0 {
+        loop_spill_ops = loop_spill_ops +% sc
+      }
+    }
+  }
+  let frame_bytes: u64 = if fi < srep.frames.len { srep.frames[fi] } else { 0 }
+  xray_analyze_one_fn_core(
+    lpre,
+    lopt,
+    mp,
+    fi,
+    file,
+    line,
+    spill_slots,
+    spill_ops,
+    loop_spill_ops,
+    frame_bytes,
+    lmarks,
+  )
+}
+
+/// Analyze selected compiled functions directly for `godel asm --xray`, inferring
+/// source `(file, line)` from `LinIR` positions and using per-function `(spill_slots, frame_bytes)`
+/// summaries (works across both AArch64 and x86_64 backends).
+pub fn xray_analyze_asm_program(
+  lpre: L.Program,
+  lopt: L.Program,
+  mp: M.MProgram,
+  selected: Slice<usize>,
+  allocs_opt: Slice<RA.FuncAlloc>,
+  spill_frames: Slice<(u32, u64)>,
+) -> Vec<FnXray> ! Alloc {
+  var out: Vec<FnXray> = Vec.with_capacity(selected.len)
+  for fi in selected {
+    if fi < mp.funcs.len {
+      let f = mp.funcs[fi]
+      let (file, line) = if let Some(li) = xray_find_lin_fn(lopt, f.name) {
+        if li < lopt.fns.elems.len {
+          xray_first_block_pos(lopt, lopt.fns.elems[li].body) ?: ("<source>".to_string(), 0u32)
+        } else {
+          ("<source>".to_string(), 0u32)
+        }
+      } else {
+        ("<source>".to_string(), 0u32)
+      }
+      let lmarks = xray_mark_loop_blocks(f)
+      let (spill_slots, frame_bytes) = if fi < spill_frames.len {
+        spill_frames[fi]
+      } else if fi < allocs_opt.len {
+        (allocs_opt[fi].nspills, 0u64)
+      } else {
+        (0u32, 0u64)
+      }
+      var spill_ops: usize = 0
+      var loop_spill_ops: usize = 0
+      if fi < allocs_opt.len {
+        let ba_list = allocs_opt[fi].blocks
+        for bi in 0..ba_list.len {
+          let sc = xray_count_block_spills(ba_list[bi])
+          spill_ops = spill_ops +% sc
+          if bi < lmarks.len and lmarks[bi] != 0 {
+            loop_spill_ops = loop_spill_ops +% sc
+          }
+        }
+      }
+      out.push(
+        xray_analyze_one_fn_core(
+          lpre,
+          lopt,
+          mp,
+          fi,
+          file,
+          line,
+          spill_slots,
+          spill_ops,
+          loop_spill_ops,
+          frame_bytes,
+          lmarks,
+        ),
+      )
+    }
+  }
+  out
+}
+
+/// True iff `fp` points into the standard library or a synthetic `<source>`/`<unknown>` location.
+pub fn xray_is_std_file(fp: Vec<u8>) -> bool {
+  let s: Slice<u8> = fp
+  s.strip_prefix("std/".as_bytes) is Some(_) or
+    s.contains_bytes("/std/".as_bytes) or s.eq("<source>".as_bytes) or s.eq("<unknown>".as_bytes)
+}
+
+/// Analyze all user functions matching `fn_filter` (or all non-internal user-source functions if
+/// `None`).
+pub fn xray_analyze_program(
+  lpre: L.Program,
+  lopt: L.Program,
+  mp: M.MProgram,
+  allocs: Vec<RA.FuncAlloc>,
+  locs: Vec<DW.FnSourceLoc>,
+  fn_filter: Vec<u8>?,
+) -> Vec<FnXray> ! Alloc {
+  let srep = MS.analyze_program_stack(mp, allocs)
+  var out: Vec<FnXray> = Vec.new()
+  for fi in 0..mp.funcs.len {
+    let nm = mp.funcs[fi].name
+    if not xray_is_internal_name(nm) {
+      let (fp, _) = xray_find_loc(locs, nm)
+      if not xray_is_std_file(fp) {
+        let keep = if let Some(flt) = fn_filter { nm.contains_bytes(flt) } else { true }
+        if keep {
+          out.push(xray_analyze_one_fn(lpre, lopt, mp, allocs, srep, locs, fi))
+        }
+      }
+    }
+  }
+  out
+}
+
+fn xray_is_internal_type(nm: Vec<u8>) -> bool {
+  let s: Slice<u8> = nm
+  s.strip_prefix("__gdl_".as_bytes) is Some(_) or
+    s.strip_prefix("rt.".as_bytes) is Some(_) or
+      s.strip_prefix("std.".as_bytes) is Some(_) or
+        s.strip_prefix("Bench".as_bytes) is Some(_) or
+          s.strip_prefix("Alloc".as_bytes) is Some(_) or
+            s.strip_prefix("Pmu".as_bytes) is Some(_) or
+              s.strip_prefix("FnProfile".as_bytes) is Some(_) or
+                s.strip_prefix("Complexity".as_bytes) is Some(_) or
+                  s.strip_prefix("Contract".as_bytes) is Some(_) or
+                    s.strip_prefix("InputBench".as_bytes) is Some(_) or
+                      s.strip_prefix("Option_".as_bytes) is Some(_) or
+                        s.strip_prefix("Result_".as_bytes) is Some(_) or
+                          s.strip_prefix("PullSeq".as_bytes) is Some(_) or
+                            s.strip_prefix("PushSeq".as_bytes) is Some(_) or
+                              s.strip_prefix("Range_".as_bytes) is Some(_)
+}
+
+fn xray_pad_bytes(sz: u64, useful: u64) -> u64
+  ensures le: result <= sz
+{
+  if sz >= useful { sz - useful } else { 0 }
+}
+
+/// Inspect every user-defined struct and enum in `lprog` using `M.compute_type_info`:
+/// exact byte size, alignment, wasted padding bytes, 64 B cache-line straddle check,
+/// and register-return vs `sret` stack-copy ABI classification.
+pub fn xray_analyze_layouts(lprog: L.Program) -> Vec<TypeLayoutInfo> ! Alloc {
+  let ti = M.compute_type_info(lprog)
+  var out: Vec<TypeLayoutInfo> = Vec.new()
+  for i in 0..lprog.types.elems.len {
+    let td = lprog.types.elems[i]
+    if not xray_is_internal_type(td.name) and i < ti.named_lay.len {
+      let lay = ti.named_lay[i]
+      let sz = lay.size
+      let al = if lay.align == 0 { 1 } else { lay.align }
+      let stride = lay.stride
+      var is_enum = false
+      var fcnt: usize = 0
+      var useful: u64 = 0
+      var has_packed = false
+      match td.kind {
+        TkStruct(fs) => {
+          fcnt = fs.len
+          useful = fs.fold(0 as u64, (acc, fld) => acc +% M.layout_of(lprog, ti, fld.ty).size)
+        }
+        TkData(cs) => {
+          is_enum = true
+          fcnt = cs.len
+          has_packed = i < ti.named_cells.len and ti.named_cells[i] is Some(_)
+          let tag_sz: u64 = if cs.len <= 256 { 1 } else if cs.len <= 65536 { 2 } else { 4 }
+          let max_p = cs.fold(
+            0 as u64,
+            (best, ctor) => {
+              let cur_p =
+                ctor.fields.fold(0 as u64, (acc, ft) => acc +% M.layout_of(lprog, ti, ft).size)
+              if cur_p > best { cur_p } else { best }
+            },
+          )
+          useful = tag_sz +% max_p
+        }
+      }
+      let pad = xray_pad_bytes(sz, useful)
+      let cache_lines: u64 = if sz == 0 { 0 } else { (sz - 1) / 64 + 1 }
+      let straddles = sz > 64 or stride > 0 and stride < 64 and 64 % stride != 0
+      let abi_class = classify_abi_return(sz, is_enum, has_packed)
+      out.push(TypeLayoutInfo {
+        name: String.from_bytes(td.name),
+        is_enum,
+        field_count: fcnt,
+        size_bytes: sz,
+        align_bytes: al,
+        stride_bytes: stride,
+        useful_bytes: useful,
+        padding_bytes: pad,
+        cache_lines,
+        straddles_64b: straddles,
+        abi_class,
+      })
+    }
+  }
+  out
+}
+
+fn xray_fmt_loc(mut out: Vec<u8>, l: RA.Loc) ! Alloc {
+  match l {
+    LocX(r) => out.write(f"x{r}")
+    LocV(r) => out.write(f"v{r}")
+    LocSpill(s) => out.write(f"[sp+{(s as u64) *% 8}]")
+  }
+}
+
+fn xray_fmt_minst(mut out: Vec<u8>, mp: M.MProgram, ins: M.MInst) ! Alloc {
+  match ins {
+    MiCopy(d, _) => out.write(f"mov v{d}")
+    MiBin(op, d, _, _) => {
+      let mn = match op {
+        MbAdd => "add"
+        MbSub => "sub"
+        MbMul => "mul"
+        MbUdiv => "udiv"
+        MbSdiv => "sdiv"
+        MbAnd => "and"
+        MbOr => "orr"
+        MbXor => "eor"
+        MbShl => "lsl"
+        MbLshr => "lsr"
+        MbAshr => "asr"
+        MbFadd => "fadd"
+        MbFsub => "fsub"
+        MbFmul => "fmul"
+        MbFdiv => "fdiv"
+        _ => "alu"
+      }
+      out.write(f"{mn} v{d}")
+    }
+    MiBintrap(_, _, _, _, msg) => out.write(f"adds/trap  ; [TRAP: {xray_trap_kind(msg)}]")
+    MiTrapIf(_, _, _, msg) => out.write(f"cmp/b.trap ; [TRAP: {xray_trap_kind(msg)}]")
+    MiLoad(_, d, _) => out.write(f"ldr v{d}")
+    MiStore(_, _, _) => out.write(f"str [mem]")
+    MiMadd(d, _, _, _) => out.write(f"madd v{d}")
+    MiMsub(d, _, _, _) => out.write(f"msub v{d}")
+    MiCsel(_, d, _, _, _, _) | MiCselOp(_, _, d, _, _, _, _) | MiSelect(d, _, _, _) => {
+      out.write(f"csel v{d}")
+    }
+    MiCall(_, callee, _) => {
+      let (lanes, sk) = xray_callee_simd_info(callee)
+      if lanes > 0 {
+        out.write(f"neon {sk}")
+      } else {
+        match callee {
+          McalFn(fid) => {
+            let fu = fid as usize
+            if fu < mp.funcs.len {
+              out.write(f"bl <{mp.funcs[fu].name}> ; [CALL]")
+            } else {
+              out.write(f"bl <fn> ; [CALL]")
+            }
+          }
+          McalIndirect(_) => out.write(f"blr <ind> ; [CALL]")
+          McalDmbIsh => out.write(f"dmb ish")
+          McalPrefetchRead => out.write(f"prfm pldl1keep")
+          _ => out.write(f"intrinsic")
+        }
+      }
+    }
+    MiMemcpyConst(_, _, sz) => out.write(f"memcpy #{sz}B")
+    _ => out.write(f"op")
+  }
+}
+
+fn xray_fmt_term(mut out: Vec<u8>, term: M.MTerm) ! Alloc {
+  match term {
+    MtBr(_, _, _, t, fa) => out.write(f"      b.cond bb{t} / bb{fa}\n")
+    MtJmp(t) => out.write(f"      b bb{t}\n")
+    MtTrap(msg) => out.write(f"      brk ; [TRAP: {xray_trap_kind(msg)}]\n")
+    MtRet(_) => out.write(f"      ret\n")
+    _ => ()
+  }
+}
+
+fn xray_emit_hot_block(
+  mut out: Vec<u8>,
+  mp: M.MProgram,
+  allocs: Vec<RA.FuncAlloc>,
+  fi: usize,
+  bi: usize,
+  blk: M.MBlock,
+  in_loop: bool,
+  mut emitted_lines: usize,
+) ! Alloc {
+  let tag = if in_loop { "HOT LOOP" } else { "ENTRY" }
+  out.write(f"    bb{bi} [{tag}, {blk.insts.len +% 1} insts]:\n")
+  if fi < allocs.len and bi < allocs[fi].blocks.len {
+    let ba = allocs[fi].blocks[bi]
+    for ai in 0..ba.items.len {
+      if emitted_lines < 32 {
+        match ba.items[ai] {
+          AiMove(mv) => {
+            if mv.dst.is_spill or mv.src.is_spill {
+              out.write(f"      ")
+              xray_fmt_loc(&out, mv.dst)
+              out.write(f" <- ")
+              xray_fmt_loc(&out, mv.src)
+              out.write(f"  ; [SPILL]\n")
+              emitted_lines += 1
+            }
+          }
+          AiInst(idx, _, _) => {
+            let iu = idx as usize
+            if iu < blk.insts.len {
+              out.write(f"      ")
+              xray_fmt_minst(&out, mp, blk.insts[iu])
+              out.push(b'\n')
+              emitted_lines += 1
+            }
+          }
+        }
+      }
+    }
+  } else {
+    for ii in 0..blk.insts.len {
+      if emitted_lines < 32 {
+        out.write(f"      ")
+        xray_fmt_minst(&out, mp, blk.insts[ii])
+        out.push(b'\n')
+        emitted_lines += 1
+      }
+    }
+  }
+  xray_fmt_term(&out, blk.term)
+}
+
+/// Emit compact source-interleaved hot basic-block disassembly for target functions
+/// (loop blocks or entry block, capped at 32 lines per function, tagged with
+/// `[SPILL]`, `[TRAP: ...]`, and `[CALL]`).
+pub fn xray_format_asm_hotspots(
+  mp: M.MProgram,
+  allocs: Vec<RA.FuncAlloc>,
+  locs: Vec<DW.FnSourceLoc>,
+  src_text: Vec<u8>,
+  target_fns: Vec<usize>,
+  color: bool,
+) -> Vec<u8> ! Alloc {
+  let src_lines = src_text.split_byte(b'\n').collect
+  var out: Vec<u8> = Vec.with_capacity(1024)
+  for ti in 0..target_fns.len {
+    let fi = target_fns[ti]
+    if fi < mp.funcs.len {
+      let f = mp.funcs[fi]
+      let (file, line) = xray_find_loc(locs, f.name)
+      let lmarks = xray_mark_loop_blocks(f)
+      out = ansi_bold(out, color, "  [asm-hotspots] ")
+      out.write(f"{f.name} ({file}:{line})\n")
+      if line >= 1 {
+        let s0 = line - 1 as usize
+        let send = if s0 + 4 < src_lines.len { s0 + 4 } else { src_lines.len }
+        var li = s0
+        while li < send
+            decreases send - li {
+          out.write(f"    | {li + 1}: {src_lines[li]}\n")
+          li += 1
+        }
+      }
+      let has_any_loop = lmarks.any(b => b != 0)
+      var emitted_lines: usize = 0
+      for bi in 0..f.blocks.len {
+        let in_lp = bi < lmarks.len and lmarks[bi] != 0
+        let is_hot = if has_any_loop { in_lp } else { bi == 0 }
+        if is_hot and emitted_lines < 32 {
+          xray_emit_hot_block(&out, mp, allocs, fi, bi, f.blocks[bi], in_lp, &emitted_lines)
+        }
+      }
+    }
+  }
+  out
+}
+
+/// Append a human-readable Compiler X-Ray report for one function to `out_in`.
+pub fn xray_render_fn_human(
+  own out_in: Vec<u8>,
+  xr: FnXray,
+  bn: BottleneckClass,
+  color: bool,
+) -> Vec<u8> ! Alloc {
+  var o = ansi_bold(out_in, color, "  [xray] ")
+  o.write(f"{xr.name} ({xr.file}:{xr.line})\n    SIMD/Loop:  ")
+  if xr.simd_lanes > 0 {
+    o.write(
+      f"{xr.simd_kind} (lanes={xr.simd_lanes}, unroll={xr.unroll_factor}x, simd_ops={xr.simd_insts})\n",
+    )
+  } else if xr.missed_autovec {
+    o.write(f"{xr.missed_reason} at {xr.missed_file}:{xr.missed_line}\n")
+  } else {
+    o.write(f"straight-line (no inner loop)\n")
+  }
+  if xr.missed_autovec and not xr.missed_hint.is_empty {
+    o.write(f"    Fix hint:   {xr.missed_hint}\n")
+  }
+  if xr.surviving_traps == 0 {
+    o.write(f"    Traps:      0 surviving traps (proved; {xr.elided_traps} elided)\n")
+  } else {
+    o.write(
+      f"    Traps:      {xr.surviving_traps} surviving ({xr.surviving_loop_traps} in loop, {xr.elided_traps} elided)",
+    )
+    let show_t = if xr.trap_sites.len < 3 { xr.trap_sites.len } else { 3 }
+    for ti in 0..show_t {
+      let sep = if ti == 0 { " [" } else { ", " }
+      let ts = xr.trap_sites[ti]
+      o.write(f"{sep}{ts.kind}@{ts.file}:{ts.line}")
+    }
+    if show_t > 0 { o.push(b']') }
+    o.push(b'\n')
+  }
+  if not xr.loop_alloc_sites.is_empty {
+    o.write(f"    Loop alloc: ")
+    for ai in 0..xr.loop_alloc_sites.len {
+      if ai > 0 { o.write(f", ") }
+      let la = xr.loop_alloc_sites[ai]
+      o.write(f"{la.callee}@{la.file}:{la.line}")
+    }
+    o.push(b'\n')
+  }
+  o.write(
+    f"    Codegen:    frame={xr.frame_bytes} B | spills={xr.spill_slots} slots ({xr.spill_ops} ops) | loop_insts={xr.loop_insts} | total_insts={xr.total_insts} | param_gp_words={xr.param_gp_words}\n",
+  )
+  if not xr.root_causes.is_empty {
+    o.write(f"    Blockages:  ")
+    for ci in 0..xr.root_causes.len {
+      if ci > 0 { o.write(f", ") }
+      o.write(f"{xr.root_causes[ci]}")
+    }
+    o.push(b'\n')
+  }
+  if not xr.checked_pindex_sites.is_empty {
+    let lim = if xr.checked_pindex_sites.len < 4 { xr.checked_pindex_sites.len } else { 4 }
+    o.write(f"    Loop BCE:   ")
+    for pi in 0..lim {
+      if pi > 0 { o.write(f", ") }
+      let ps = xr.checked_pindex_sites[pi]
+      o.write(f"{ps.var_name}:{ps.root_ty}[{ps.provenance}]@{ps.file}:{ps.line}")
+    }
+    o.push(b'\n')
+  }
+  if not xr.checked_arith_sites.is_empty {
+    let lim = if xr.checked_arith_sites.len < 4 { xr.checked_arith_sites.len } else { 4 }
+    o.write(f"    Loop Arith: ")
+    for ai in 0..lim {
+      if ai > 0 { o.write(f", ") }
+      let ar = xr.checked_arith_sites[ai]
+      o.write(f"{ar.op}({ar.ty})[{ar.tag}]@{ar.file}:{ar.line}")
+    }
+    o.push(b'\n')
+  }
+  if not xr.loop_call_sites.is_empty {
+    let lim = if xr.loop_call_sites.len < 4 { xr.loop_call_sites.len } else { 4 }
+    o.write(f"    Loop Calls: ")
+    for ci in 0..lim {
+      if ci > 0 { o.write(f", ") }
+      let lc = xr.loop_call_sites[ci]
+      o.write(f"{lc.callee}(stmts={lc.callee_stmts})[{lc.tag}]@{lc.file}:{lc.line}")
+    }
+    o.push(b'\n')
+  }
+  o.write(f"    Bottleneck: {bn.name} -> {bn.advice}\n")
+  o
+}
+
+fn xray_write_pindex_sites_json(mut o: Vec<u8>, sites: Slice<LoopPIndexSite>) ! Alloc {
+  o.push(b'[')
+  for i in 0..sites.len {
+    if i > 0 { o.push(b',') }
+    let s = sites[i]
+    o.write(f"{{\"var\":")
+    Json.write_string(&o, s.var_name.as_bytes)
+    o.write(f",\"root_ty\":")
+    Json.write_string(&o, s.root_ty.as_bytes)
+    o.write(f",\"provenance\":")
+    Json.write_string(&o, s.provenance.as_bytes)
+    o.write(f",\"is_store\":{s.is_store},\"file\":")
+    Json.write_string(&o, s.file.as_bytes)
+    o.write(f",\"line\":{s.line}}}")
+  }
+  o.push(b']')
+}
+
+fn xray_write_arith_sites_json(mut o: Vec<u8>, sites: Slice<LoopArithSite>) ! Alloc {
+  o.push(b'[')
+  for i in 0..sites.len {
+    if i > 0 { o.push(b',') }
+    let s = sites[i]
+    o.write(f"{{\"op\":")
+    Json.write_string(&o, s.op.as_bytes)
+    o.write(f",\"ty\":")
+    Json.write_string(&o, s.ty.as_bytes)
+    o.write(f",\"dst\":")
+    Json.write_string(&o, s.dst_name.as_bytes)
+    o.write(f",\"tag\":")
+    Json.write_string(&o, s.tag.as_bytes)
+    o.write(f",\"file\":")
+    Json.write_string(&o, s.file.as_bytes)
+    o.write(f",\"line\":{s.line}}}")
+  }
+  o.push(b']')
+}
+
+fn xray_write_call_sites_json(mut o: Vec<u8>, sites: Slice<LoopCallSite>) ! Alloc {
+  o.push(b'[')
+  for i in 0..sites.len {
+    if i > 0 { o.push(b',') }
+    let s = sites[i]
+    o.write(f"{{\"callee\":")
+    Json.write_string(&o, s.callee.as_bytes)
+    o.write(f",\"callee_stmts\":{s.callee_stmts},\"tag\":")
+    Json.write_string(&o, s.tag.as_bytes)
+    o.write(f",\"file\":")
+    Json.write_string(&o, s.file.as_bytes)
+    o.write(f",\"line\":{s.line}}}")
+  }
+  o.push(b']')
+}
+
+fn xray_write_zero_init_sites_json(mut o: Vec<u8>, sites: Slice<ZeroInitSite>) ! Alloc {
+  o.push(b'[')
+  for i in 0..sites.len {
+    if i > 0 { o.push(b',') }
+    let s = sites[i]
+    o.write(f"{{\"callee\":")
+    Json.write_string(&o, s.callee.as_bytes)
+    o.write(f",\"tag\":")
+    Json.write_string(&o, s.tag.as_bytes)
+    o.write(f",\"in_loop\":{s.in_loop},\"file\":")
+    Json.write_string(&o, s.file.as_bytes)
+    o.write(f",\"line\":{s.line}}}")
+  }
+  o.push(b']')
+}
+
+/// Append a compact RFC 8259 JSON object describing `xr` and `bn` to `out_in`.
+pub fn xray_render_fn_json(
+  own out_in: Vec<u8>,
+  xr: FnXray,
+  bn: BottleneckClass,
+) -> Vec<u8> ! Alloc {
+  var o = out_in
+  o.write(f"{{\"name\":")
+  Json.write_string(&o, String.from_bytes(xr.name).as_bytes)
+  o.write(f",\"file\":")
+  Json.write_string(&o, xr.file.as_bytes)
+  o.write(
+    f",\"line\":{xr.line},\"simd_lanes\":{xr.simd_lanes},\"simd_insts\":{xr.simd_insts},\"unroll_factor\":{xr.unroll_factor},\"simd_kind\":",
+  )
+  Json.write_string(&o, xr.simd_kind.as_bytes)
+  o.write(f",\"missed_autovec\":{xr.missed_autovec},\"missed_reason\":")
+  Json.write_string(&o, String.from_bytes(xr.missed_reason).as_bytes)
+  o.write(f",\"missed_line\":{xr.missed_line},\"missed_hint\":")
+  Json.write_string(&o, xr.missed_hint.as_bytes)
+  o.write(
+    f",\"traps_before\":{xr.traps_before},\"surviving_traps\":{xr.surviving_traps},\"surviving_loop_traps\":{xr.surviving_loop_traps},\"elided_traps\":{xr.elided_traps},\"loop_alloc_sites\":{xr.loop_alloc_sites.len},\"spills\":{xr.spill_slots},\"spill_ops\":{xr.spill_ops},\"loop_spill_ops\":{xr.loop_spill_ops},\"frame_bytes\":{xr.frame_bytes},\"loop_insts\":{xr.loop_insts},\"total_insts\":{xr.total_insts},\"tloops\":{xr.tloop_count},\"sfors\":{xr.sfor_count},\"tvec_ops\":{xr.tvec_ops},\"param_gp_words\":{xr.param_gp_words},\"fat_slice_params\":{xr.fat_slice_params},\"root_causes\":[",
+  )
+  for ci in 0..xr.root_causes.len {
+    if ci > 0 { o.push(b',') }
+    Json.write_string(&o, xr.root_causes[ci].as_bytes)
+  }
+  o.write(f"],\"checked_pindex_sites\":")
+  xray_write_pindex_sites_json(&o, xr.checked_pindex_sites)
+  o.write(f",\"checked_arith_sites\":")
+  xray_write_arith_sites_json(&o, xr.checked_arith_sites)
+  o.write(f",\"loop_call_sites\":")
+  xray_write_call_sites_json(&o, xr.loop_call_sites)
+  o.write(f",\"zero_init_sites\":")
+  xray_write_zero_init_sites_json(&o, xr.zero_init_sites)
+  o.write(f",\"bottleneck_class\":")
+  Json.write_string(&o, bn.name.as_bytes)
+  o.write(f",\"advice\":")
+  Json.write_string(&o, bn.advice.as_bytes)
+  o.push(b'}')
+  o
+}
+
+/// Render a complete RFC 8259 JSON report for `godel asm` X-Ray output.
+pub fn xray_render_asm_json(target_tag: Slice<u8>, xrs: Slice<FnXray>) -> Vec<u8> ! Alloc {
+  var o: Vec<u8> = Vec.with_capacity(1024)
+  o.write(f"{{\"target\":")
+  Json.write_string(&o, String.from_bytes(target_tag).as_bytes)
+  o.write(f",\"functions\":[")
+  for i in 0..xrs.len {
+    if i > 0 { o.push(b',') }
+    let xr = xrs[i]
+    let bn = classify_bottleneck(0, 0, xr.spill_slots, xr.loop_calls, 0, 0, 0, 0, 0)
+    o = xray_render_fn_json(o, xr, bn)
+  }
+  o.write(f"]}}\n")
+  o
+}
+
+/// Render a human-readable X-Ray report block for `godel asm` output.
+pub fn xray_render_asm_human(xrs: Slice<FnXray>, color: bool) -> Vec<u8> ! Alloc {
+  var o: Vec<u8> = Vec.with_capacity(1024)
+  o = ansi_bold(o, color, "\nCompiler X-Ray Surviving Blockages (--xray)\n")
+  for i in 0..xrs.len {
+    let xr = xrs[i]
+    let bn = classify_bottleneck(0, 0, xr.spill_slots, xr.loop_calls, 0, 0, 0, 0, 0)
+    o = xray_render_fn_human(o, xr, bn, color)
+  }
+  o
+}
+
+/// Append a human-readable `--layout` struct/enum ABI table to `out_in`.
+pub fn xray_render_layouts_human(
+  own out_in: Vec<u8>,
+  layouts: Vec<TypeLayoutInfo>,
+  color: bool,
+) -> Vec<u8> ! Alloc {
+  var o = ansi_bold(out_in, color, "\nType Layout & ABI Register-Return Report (--layout)\n")
+  o.write(f"Type                      size  align  pad  64B-straddle  ABI\n")
+  o.write(f"--------------------------------------------------------------------------------\n")
+  for i in 0..layouts.len {
+    let t = layouts[i]
+    o.write(f"{t.name}")
+    let pad_n = if t.name.len < 24 { 24 - t.name.len } else { 1 }
+    Json.write_spaces(&o, pad_n)
+    let straddle_s = if t.straddles_64b { "YES" } else { "no " }
+    o.write(
+      f"  {t.size_bytes}B  align={t.align_bytes}  pad={t.padding_bytes}B  {straddle_s}  {t.abi_class.label}\n",
+    )
+  }
+  o
+}
+
+/// Append a compact RFC 8259 JSON array of type layout summaries to `out_in`.
+pub fn xray_render_layouts_json(
+  own out_in: Vec<u8>,
+  layouts: Vec<TypeLayoutInfo>,
+) -> Vec<u8> ! Alloc {
+  var o = out_in
+  o.push(b'[')
+  for i in 0..layouts.len {
+    if i > 0 { o.push(b',') }
+    let t = layouts[i]
+    o.write(f"{{\"name\":")
+    Json.write_string(&o, t.name.as_bytes)
+    o.write(
+      f",\"is_enum\":{t.is_enum},\"size_bytes\":{t.size_bytes},\"align_bytes\":{t.align_bytes},\"padding_bytes\":{t.padding_bytes},\"cache_lines\":{t.cache_lines},\"straddles_64b\":{t.straddles_64b},\"abi\":",
+    )
+    Json.write_string(&o, t.abi_class.json_tag.as_bytes)
+    o.push(b'}')
+  }
+  o.push(b']')
+  o
+}
+
+test "classify_abi_return covers zero, GP, packed enum, and sret boundaries" {
+  assert_eq(classify_abi_return(0, false, false), AbiZeroSized)
+  assert_eq(classify_abi_return(0, true, true), AbiZeroSized)
+  assert_eq(classify_abi_return(1, false, false), AbiRegGp)
+  assert_eq(classify_abi_return(16, false, false), AbiRegGp)
+  assert_eq(classify_abi_return(17, false, false), AbiSretStack)
+  assert_eq(classify_abi_return(16, true, false), AbiRegGp)
+  assert_eq(classify_abi_return(16, true, true), AbiRegPackedEnum)
+  assert_eq(classify_abi_return(32, true, true), AbiRegPackedEnum)
+  assert_eq(classify_abi_return(32, true, false), AbiSretStack)
+  assert_eq(classify_abi_return(33, true, true), AbiSretStack)
+  assert_eq(AbiRegGp.json_tag, "reg_gp_16b")
+  assert_eq(AbiRegPackedEnum.json_tag, "reg_packed_enum_32b")
+  assert_eq(AbiSretStack.json_tag, "sret_stack")
+  assert_eq(AbiZeroSized.json_tag, "zero_sized")
+}
+
+test "classify_bottleneck enforces Roofline priority ladder" {
+  assert_eq(classify_bottleneck(100, 0, 5, 2, 1000, 500, 512, 3000, 50), BnAllocPageFault)
+  assert_eq(classify_bottleneck(0, 100, 0, 0, 0, 0, 0, 0, 0), BnAllocPageFault)
+  assert_eq(classify_bottleneck(99, 99, 1, 0, 1000, 500, 512, 3000, 50), BnSpillCall)
+  assert_eq(classify_bottleneck(0, 0, 0, 1, 1000, 500, 512, 3000, 50), BnSpillCall)
+  assert_eq(classify_bottleneck(0, 0, 0, 0, 100, 2, 512, 3000, 50), BnBranchMispredict)
+  assert_eq(classify_bottleneck(0, 0, 0, 0, 100, 1, 256, 1500, 50), BnMemoryBw)
+  assert_eq(classify_bottleneck(0, 0, 0, 0, 0, 0, 64, 500, 119), BnLatencyChain)
+  assert_eq(classify_bottleneck(0, 0, 0, 0, 0, 0, 64, 500, 120), BnComputeBound)
+  assert_eq(classify_bottleneck(0, 0, 0, 0, 0, 0, 0, 0, 0), BnComputeBound)
+  assert_eq(BnMemoryBw.name, "Memory-BW-Bound")
+}
+
+test "filters and trap classification handle internal names, std paths, and messages" {
+  assert xray_is_internal_name(b"rt.alloc".to_vec())
+  assert xray_is_internal_name(b"main".to_vec())
+  assert not xray_is_internal_name(b"dot_f32_vec".to_vec())
+  assert xray_is_std_file(b"std/seq.gl".to_vec())
+  assert xray_is_std_file(b"/repo/std/vec.gl".to_vec())
+  assert not xray_is_std_file(b"bench/kernel.gl".to_vec())
+  assert xray_is_alloc_or_clone_callee(b"rt.vec_grow".to_vec())
+  assert xray_is_alloc_or_clone_callee(b"Foo.clone".to_vec())
+  assert not xray_is_alloc_or_clone_callee(b"sum_row".to_vec())
+  assert xray_is_internal_type(b"Option_u64".to_vec())
+  assert not xray_is_internal_type(b"Small16".to_vec())
+  assert_eq(xray_trap_kind(b"slice index out of bounds".to_vec()), "bounds".to_string())
+  assert_eq(xray_trap_kind(b"division by zero".to_vec()), "div-zero".to_string())
+  assert_eq(xray_trap_kind(b"integer overflow".to_vec()), "overflow".to_string())
+  assert_eq(xray_trap_kind(b"".to_vec()), "trap".to_string())
+}
+
+test "JSON and human renderers emit valid RFC 8259 JSON and expected summaries" {
+  let xr = FnXray {
+    fn_idx: 3,
+    name: b"dot\"v1".to_vec(),
+    file: "bench/dot.gl".to_string(),
+    line: 42,
+    has_loop: true,
+    loop_blocks: 2,
+    loop_insts: 14,
+    total_insts: 28,
+    simd_lanes: 4,
+    simd_insts: 4,
+    unroll_factor: 4,
+    simd_kind: "f32x4 NEON",
+    missed_autovec: false,
+    missed_reason: Vec.new(),
+    missed_file: "bench/dot.gl".to_string(),
+    missed_line: 42,
+    missed_hint: "",
+    traps_before: 2,
+    surviving_traps: 0,
+    surviving_loop_traps: 0,
+    elided_traps: 2,
+    trap_sites: Vec.new(),
+    loop_alloc_sites: Vec.new(),
+    loop_calls: 0,
+    spill_slots: 0,
+    spill_ops: 0,
+    loop_spill_ops: 0,
+    frame_bytes: 32,
+  }
+  let fn_json = xray_render_fn_json(Vec.new(), xr, BnComputeBound)
+  assert_ok(Json.parse(fn_json))
+  let fn_human = xray_render_fn_human(Vec.new(), xr, BnComputeBound, false)
+  assert fn_human.contains_bytes("f32x4 NEON".as_bytes)
+  assert fn_human.contains_bytes("0 surviving traps (proved; 2 elided)".as_bytes)
+  var traps: Vec<TrapSite> = Vec.new()
+  traps.push(TrapSite {
+    kind: "bounds".to_string(),
+    file: "bench/slow.gl".to_string(),
+    line: 12,
+    in_loop: true,
+    hint: "add `requires`",
+  })
+  var allocs: Vec<LoopAllocSite> = Vec.new()
+  allocs.push(LoopAllocSite {
+    callee: "rt.vec_grow".to_string(),
+    file: "bench/slow.gl".to_string(),
+    line: 14,
+  })
+  let xr_missed = FnXray {
+    fn_idx: 4,
+    name: b"slow_loop".to_vec(),
+    file: "bench/slow.gl".to_string(),
+    line: 10,
+    has_loop: true,
+    loop_blocks: 1,
+    loop_insts: 20,
+    total_insts: 30,
+    simd_lanes: 0,
+    simd_insts: 0,
+    unroll_factor: 1,
+    simd_kind: "scalar",
+    missed_autovec: true,
+    missed_reason: b"MISSED_AUTOVEC: surviving runtime trap inside loop".to_vec(),
+    missed_file: "bench/slow.gl".to_string(),
+    missed_line: 12,
+    missed_hint: "add `requires`",
+    traps_before: 3,
+    surviving_traps: 1,
+    surviving_loop_traps: 1,
+    elided_traps: 2,
+    trap_sites: traps,
+    loop_alloc_sites: allocs,
+    loop_calls: 1,
+    spill_slots: 2,
+    spill_ops: 4,
+    loop_spill_ops: 2,
+    frame_bytes: 64,
+  }
+  let missed_json = xray_render_fn_json(Vec.new(), xr_missed, BnAllocPageFault)
+  assert_ok(Json.parse(missed_json))
+  let missed_human = xray_render_fn_human(Vec.new(), xr_missed, BnAllocPageFault, false)
+  assert missed_human.contains_bytes("MISSED_AUTOVEC".as_bytes)
+  assert missed_human.contains_bytes("Fix hint:".as_bytes)
+  assert missed_human.contains_bytes("Loop alloc: rt.vec_grow@bench/slow.gl:14".as_bytes)
+  assert_eq(xray_pad_bytes(24, 18), 6)
+  assert_eq(xray_pad_bytes(16, 20), 0)
+  var lays: Vec<TypeLayoutInfo> = Vec.new()
+  lays.push(TypeLayoutInfo {
+    name: "Small16".to_string(),
+    is_enum: false,
+    field_count: 2,
+    size_bytes: 16,
+    align_bytes: 8,
+    stride_bytes: 16,
+    useful_bytes: 16,
+    padding_bytes: 0,
+    cache_lines: 1,
+    straddles_64b: false,
+    abi_class: AbiRegGp,
+  })
+  lays.push(TypeLayoutInfo {
+    name: "Big72".to_string(),
+    is_enum: false,
+    field_count: 9,
+    size_bytes: 72,
+    align_bytes: 8,
+    stride_bytes: 72,
+    useful_bytes: 72,
+    padding_bytes: 0,
+    cache_lines: 2,
+    straddles_64b: true,
+    abi_class: AbiSretStack,
+  })
+  let lay_json = xray_render_layouts_json(Vec.new(), lays)
+  assert_ok(Json.parse(lay_json))
+  let lay_human = xray_render_layouts_human(Vec.new(), lays, false)
+  assert lay_human.contains_bytes("Small16".as_bytes)
+  assert lay_human.contains_bytes("sret stack-copy (>16B)".as_bytes)
+}
+
+test "surviving blockage pinpointing and asm JSON report emit valid RFC 8259 JSON" {
+  var pxs: Vec<LoopPIndexSite> = Vec.new()
+  pxs.push(LoopPIndexSite {
+    var_name: "row".to_string(),
+    root_ty: "Slice<f64>".to_string(),
+    provenance: "prange_view",
+    is_store: false,
+    file: "bench/k.gl".to_string(),
+    line: 21,
+  })
+  var ars: Vec<LoopArithSite> = Vec.new()
+  ars.push(LoopArithSite {
+    op: "mul",
+    ty: "i64".to_string(),
+    dst_name: "prod".to_string(),
+    tag: "LANG_OVERFLOW_BARRIER",
+    file: "bench/k.gl".to_string(),
+    line: 22,
+  })
+  var lcs: Vec<LoopCallSite> = Vec.new()
+  lcs.push(LoopCallSite {
+    callee: "helper_step".to_string(),
+    callee_stmts: 84,
+    tag: "MISSED_INLINE",
+    file: "bench/k.gl".to_string(),
+    line: 23,
+  })
+  var zis: Vec<ZeroInitSite> = Vec.new()
+  zis.push(ZeroInitSite {
+    callee: "Vec_filled".to_string(),
+    tag: "LANG_DEAD_ZERO_INIT",
+    in_loop: false,
+    file: "bench/k.gl".to_string(),
+    line: 15,
+  })
+  var rcs: Vec<str> = Vec.new()
+  rcs.push("MISSED_BCE")
+  rcs.push("LANG_OVERFLOW_BARRIER")
+  rcs.push("LANG_FAT_SLICE_ABI")
+  let xr = FnXray {
+    fn_idx: 0,
+    name: b"hot_kernel".to_vec(),
+    file: "bench/k.gl".to_string(),
+    line: 14,
+    has_loop: true,
+    loop_blocks: 2,
+    loop_insts: 34,
+    total_insts: 52,
+    simd_lanes: 0,
+    simd_insts: 0,
+    unroll_factor: 1,
+    simd_kind: "scalar",
+    missed_autovec: true,
+    missed_reason: b"MISSED_AUTOVEC: surviving runtime trap inside loop".to_vec(),
+    missed_file: "bench/k.gl".to_string(),
+    missed_line: 21,
+    missed_hint: "add requires",
+    traps_before: 4,
+    surviving_traps: 2,
+    surviving_loop_traps: 2,
+    elided_traps: 2,
+    trap_sites: Vec.new(),
+    loop_alloc_sites: Vec.new(),
+    loop_calls: 1,
+    spill_slots: 3,
+    spill_ops: 6,
+    loop_spill_ops: 4,
+    frame_bytes: 96,
+    tloop_count: 1,
+    sfor_count: 0,
+    tvec_ops: 0,
+    checked_pindex_sites: pxs,
+    checked_arith_sites: ars,
+    loop_call_sites: lcs,
+    zero_init_sites: zis,
+    param_gp_words: 8,
+    fat_slice_params: true,
+    root_causes: rcs,
+  }
+  var arr: Vec<FnXray> = Vec.new()
+  arr.push(xr)
+  let asm_json = xray_render_asm_json("aarch64-linux".as_bytes, arr)
+  assert_ok(Json.parse(asm_json))
+  assert asm_json.contains_bytes("LANG_OVERFLOW_BARRIER".as_bytes)
+  assert asm_json.contains_bytes("prange_view".as_bytes)
+  assert asm_json.contains_bytes("LANG_FAT_SLICE_ABI".as_bytes)
+  let asm_human = xray_render_asm_human(arr, false)
+  assert asm_human.contains_bytes("Loop BCE:".as_bytes)
+  assert asm_human.contains_bytes("Loop Arith:".as_bytes)
+  assert asm_human.contains_bytes("Loop Calls:".as_bytes)
+}
+
+test "xray_operands_are_iv_step requires destination VarId to match IV" {
+  let iv_v: L.VarId = { raw: 1 }
+  let other_v: L.VarId = { raw: 2 }
+  let is_iv: Vec<u8> = [0u8, 1u8, 0u8]
+  let ops: Vec<L.Operand> = [.OAtom(.AVar(iv_v)), .OAtom(.ALit(.LitInt(.TUsize, L.Z.of(1u64))))]
+  assert_eq(xray_operands_are_iv_step(Some(iv_v), ops, is_iv), true)
+  assert_eq(xray_operands_are_iv_step(Some(other_v), ops, is_iv), false)
+  assert_eq(xray_operands_are_iv_step(None, ops, is_iv), false)
+}

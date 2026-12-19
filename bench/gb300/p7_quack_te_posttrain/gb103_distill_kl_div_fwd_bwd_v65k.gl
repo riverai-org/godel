@@ -1,0 +1,254 @@
+module bench.gb300.p7_quack_te_posttrain.gb103_distill_kl_div_fwd_bwd_v65k
+import std.gpu.{Block, DevMem, Gpu, Simt, Vec4F32, Vec4U32, Warp}
+import std.gpu.tensor.{TensorCore}
+
+/* GB300 Pack 7 — Deliverable GB103: Fused KL-Divergence Forward + In-Place Gradient
+   (`[B=4096, V=65536]`, BF16, `reduction='batchmean'`).
+   2-pass SMEM+L2 architecture: caches `student_logits[row]` (`128 KiB`) in L1 Shared Memory on Pass 1
+   while `teacher_logits[row]` (`19 MiB` active across 152 SMs) stays 100% L2-resident; Pass 2 reads
+   `student` from L1 SMEM, streams `dstudent = (Q - P) / B` via `st.global.cs.v4.b32`, and reduces `KL(P || Q) / B`.
+
+   Shape:
+     - `student_logits[4096, 65536]` (`bf16`, `512 MiB`, overwritten in-place with `dstudent_logits`)
+     - `teacher_logits[4096, 65536]` (`bf16`, `512 MiB`)
+     - `loss_out[4096]` (`f32`, `16 KiB`)
+     - Total HBM3e traffic: `1,536.02 MiB` (`1.50 GiB`)
+     - Launch: `gridDim = (4096, 1, 1)`, `blockDim = (512, 1, 1)`, `smem = 131584 B`. */
+/// Max across 8 BF16 lanes in `v: Vec4U32`.
+@[gpu_device]
+fn gb103_v4_max(v: Vec4U32) -> f32 ! DevMem {
+  let m0 = DevMem.max_f32(DevMem.bits_to_f32(v.x << 16), DevMem.bits_to_f32(v.x & 4294901760))
+  let m1 = DevMem.max_f32(DevMem.bits_to_f32(v.y << 16), DevMem.bits_to_f32(v.y & 4294901760))
+  let m2 = DevMem.max_f32(DevMem.bits_to_f32(v.z << 16), DevMem.bits_to_f32(v.z & 4294901760))
+  let m3 = DevMem.max_f32(DevMem.bits_to_f32(v.w << 16), DevMem.bits_to_f32(v.w & 4294901760))
+  DevMem.max_f32(DevMem.max_f32(m0, m1), DevMem.max_f32(m2, m3))
+}
+
+/// Sum of `exp2((x - m) * log2(e))` across 8 BF16 lanes in `v: Vec4U32`.
+@[gpu_device]
+fn gb103_v4_sum_exp2(v: Vec4U32, m: f32) -> f32 ! DevMem {
+  let l2e: f32 = 1.44269504
+  let e0 = DevMem.exp2_ftz_f32((DevMem.bits_to_f32(v.x << 16) - m) * l2e) +
+    DevMem.exp2_ftz_f32((DevMem.bits_to_f32(v.x & 4294901760) - m) * l2e)
+  let e1 = DevMem.exp2_ftz_f32((DevMem.bits_to_f32(v.y << 16) - m) * l2e) +
+    DevMem.exp2_ftz_f32((DevMem.bits_to_f32(v.y & 4294901760) - m) * l2e)
+  let e2 = DevMem.exp2_ftz_f32((DevMem.bits_to_f32(v.z << 16) - m) * l2e) +
+    DevMem.exp2_ftz_f32((DevMem.bits_to_f32(v.z & 4294901760) - m) * l2e)
+  let e3 = DevMem.exp2_ftz_f32((DevMem.bits_to_f32(v.w << 16) - m) * l2e) +
+    DevMem.exp2_ftz_f32((DevMem.bits_to_f32(v.w & 4294901760) - m) * l2e)
+  e0 + e1 + (e2 + e3)
+}
+
+/// Evaluate 2 elements `(lo, hi)` of `(ws, wt)`, returning
+/// `{ x: kl0 + kl1, y: packed_grad_bf16x2_as_f32, z: 0, w: 0 }`.
+@[gpu_device]
+fn gb103_kl_grad_pair(
+  ws: u32,
+  wt: u32,
+  rms: f32,
+  log_zs: f32,
+  rmt: f32,
+  log_zt: f32,
+  inv_b: f32,
+) -> Vec4F32 ! DevMem {
+  let l2e: f32 = 1.44269504
+  let lq0 = DevMem.bits_to_f32(ws << 16) - rms - log_zs
+  let lp0 = DevMem.bits_to_f32(wt << 16) - rmt - log_zt
+  let q0 = DevMem.exp2_ftz_f32(lq0 * l2e)
+  let p0 = DevMem.exp2_ftz_f32(lp0 * l2e)
+  let lq1 = DevMem.bits_to_f32(ws & 4294901760) - rms - log_zs
+  let lp1 = DevMem.bits_to_f32(wt & 4294901760) - rmt - log_zt
+  let q1 = DevMem.exp2_ftz_f32(lq1 * l2e)
+  let p1 = DevMem.exp2_ftz_f32(lp1 * l2e)
+  let pk = DevMem.cvt_f32x2_to_bf16x2((q0 - p0) * inv_b, (q1 - p1) * inv_b)
+  { x: p0 * (lp0 - lq0) + p1 * (lp1 - lq1), y: DevMem.bits_to_f32(pk), z: 0.0, w: 0.0 }
+}
+
+/// Fused Pass-2 chunk: accumulate `kl` and stream 8 BF16 `dstudent` values via
+/// `st.global.cs.v4.b32`.
+@[gpu_device]
+fn gb103_kl_bwd_v4(
+  acc_kl: f32,
+  student_ptr: u64,
+  g_idx4: u32,
+  vs: Vec4U32,
+  vt: Vec4U32,
+  rms: f32,
+  log_zs: f32,
+  rmt: f32,
+  log_zt: f32,
+  inv_b: f32,
+) -> f32 ! DevMem {
+  let c0 = gb103_kl_grad_pair(vs.x, vt.x, rms, log_zs, rmt, log_zt, inv_b)
+  let c1 = gb103_kl_grad_pair(vs.y, vt.y, rms, log_zs, rmt, log_zt, inv_b)
+  let c2 = gb103_kl_grad_pair(vs.z, vt.z, rms, log_zs, rmt, log_zt, inv_b)
+  let c3 = gb103_kl_grad_pair(vs.w, vt.w, rms, log_zs, rmt, log_zt, inv_b)
+  let out_v: Vec4F32 = { x: c0.y, y: c1.y, z: c2.y, w: c3.y }
+  DevMem.st_cs_v4_f32(student_ptr, g_idx4, out_v)
+  acc_kl + (c0.x + c1.x) + (c2.x + c3.x)
+}
+
+/// Warp butterfly online `(m, d)` reduction across 32 lanes, returning
+/// `{ x: m, y: d, z: 0, w: 0 }`.
+@[gpu_device]
+fn gb103_warp_online_md(m0: f32, d0: f32) -> Vec4F32 ! {Warp, DevMem} {
+  let l2e: f32 = 1.44269504
+  var m = m0
+  var d = d0
+  let om16 = Warp.shfl_xor(0xffffffff, m, 16)
+  let od16 = Warp.shfl_xor(0xffffffff, d, 16)
+  let nm16 = DevMem.max_f32(m, om16)
+  d = DevMem.fma_rn_f32(
+    d,
+    DevMem.exp2_ftz_f32((m - nm16) * l2e),
+    od16 * DevMem.exp2_ftz_f32((om16 - nm16) * l2e),
+  )
+  m = nm16
+  let om8 = Warp.shfl_xor(0xffffffff, m, 8)
+  let od8 = Warp.shfl_xor(0xffffffff, d, 8)
+  let nm8 = DevMem.max_f32(m, om8)
+  d = DevMem.fma_rn_f32(
+    d,
+    DevMem.exp2_ftz_f32((m - nm8) * l2e),
+    od8 * DevMem.exp2_ftz_f32((om8 - nm8) * l2e),
+  )
+  m = nm8
+  let om4 = Warp.shfl_xor(0xffffffff, m, 4)
+  let od4 = Warp.shfl_xor(0xffffffff, d, 4)
+  let nm4 = DevMem.max_f32(m, om4)
+  d = DevMem.fma_rn_f32(
+    d,
+    DevMem.exp2_ftz_f32((m - nm4) * l2e),
+    od4 * DevMem.exp2_ftz_f32((om4 - nm4) * l2e),
+  )
+  m = nm4
+  let om2 = Warp.shfl_xor(0xffffffff, m, 2)
+  let od2 = Warp.shfl_xor(0xffffffff, d, 2)
+  let nm2 = DevMem.max_f32(m, om2)
+  d = DevMem.fma_rn_f32(
+    d,
+    DevMem.exp2_ftz_f32((m - nm2) * l2e),
+    od2 * DevMem.exp2_ftz_f32((om2 - nm2) * l2e),
+  )
+  m = nm2
+  let om1 = Warp.shfl_xor(0xffffffff, m, 1)
+  let od1 = Warp.shfl_xor(0xffffffff, d, 1)
+  let nm1 = DevMem.max_f32(m, om1)
+  d = DevMem.fma_rn_f32(
+    d,
+    DevMem.exp2_ftz_f32((m - nm1) * l2e),
+    od1 * DevMem.exp2_ftz_f32((om1 - nm1) * l2e),
+  )
+  { x: nm1, y: d, z: 0.0, w: 0.0 }
+}
+
+@[gpu_kernel("sm_103a")]
+@[reqntid(512)]
+@[max_regs(64)]
+@[max_smem(131584)]
+fn gb103_distill_kl_div_fwd_bwd_v65k(
+  student_ptr: u64,
+  teacher_ptr: u64,
+  loss_ptr: u64,
+  inv_b: f32,
+) -> Unit ! {Simt, Warp, Block, DevMem, TensorCore} {
+  @[shared]
+  var smem: [u32; 32896] = [0; 32896]
+  let row = Gpu.block_x() % 4096
+  let tid = Gpu.thread_x() % 512
+  let lane = tid & 31
+  let wid = tid >> 5
+  let row_base4 = row *% 8192
+  let l2e: f32 = 1.44269504
+  let ln2: f32 = 0.69314718
+  var ms: f32 = -10000000000.0
+  var ds: f32 = 0.0
+  var mt: f32 = -10000000000.0
+  var dt: f32 = 0.0
+  for it in 0..16 {
+    let col4 = (it as u32) *% 512 +% tid
+    let vs = DevMem.ld_nc_v4_u32(student_ptr, row_base4 +% col4)
+    let vt = DevMem.ld_nc_v4_u32(teacher_ptr, row_base4 +% col4)
+    TensorCore.st_shared_v4_u32(col4, vs)
+    let cms = gb103_v4_max(vs)
+    let nms = DevMem.max_f32(ms, cms)
+    ds = DevMem.fma_rn_f32(ds, DevMem.exp2_ftz_f32((ms - nms) * l2e), gb103_v4_sum_exp2(vs, nms))
+    ms = nms
+    let cmt = gb103_v4_max(vt)
+    let nmt = DevMem.max_f32(mt, cmt)
+    dt = DevMem.fma_rn_f32(dt, DevMem.exp2_ftz_f32((mt - nmt) * l2e), gb103_v4_sum_exp2(vt, nmt))
+    mt = nmt
+  }
+  let ws = gb103_warp_online_md(ms, ds)
+  let wt = gb103_warp_online_md(mt, dt)
+  if lane == 0 {
+    TensorCore.st_shared_u32(32768 +% wid, DevMem.f32_to_bits(ws.x))
+    TensorCore.st_shared_u32(32784 +% wid, DevMem.f32_to_bits(ws.y))
+    TensorCore.st_shared_u32(32800 +% wid, DevMem.f32_to_bits(wt.x))
+    TensorCore.st_shared_u32(32816 +% wid, DevMem.f32_to_bits(wt.y))
+  }
+  Block.sync()
+  if tid == 0 {
+    var rms = DevMem.bits_to_f32(TensorCore.ld_shared_u32(32768))
+    var rmt = DevMem.bits_to_f32(TensorCore.ld_shared_u32(32800))
+    for w in 1..16 {
+      let wu = w as u32
+      rms = DevMem.max_f32(rms, DevMem.bits_to_f32(TensorCore.ld_shared_u32(32768 +% wu)))
+      rmt = DevMem.max_f32(rmt, DevMem.bits_to_f32(TensorCore.ld_shared_u32(32800 +% wu)))
+    }
+    var rds: f32 = 0.0
+    var rdt: f32 = 0.0
+    for w in 0..16 {
+      let wu = w as u32
+      let m_s = DevMem.bits_to_f32(TensorCore.ld_shared_u32(32768 +% wu))
+      let d_s = DevMem.bits_to_f32(TensorCore.ld_shared_u32(32784 +% wu))
+      rds = DevMem.fma_rn_f32(d_s, DevMem.exp2_ftz_f32((m_s - rms) * l2e), rds)
+      let m_t = DevMem.bits_to_f32(TensorCore.ld_shared_u32(32800 +% wu))
+      let d_t = DevMem.bits_to_f32(TensorCore.ld_shared_u32(32816 +% wu))
+      rdt = DevMem.fma_rn_f32(d_t, DevMem.exp2_ftz_f32((m_t - rmt) * l2e), rdt)
+    }
+    TensorCore.st_shared_u32(32864, DevMem.f32_to_bits(rms))
+    TensorCore.st_shared_u32(32865, DevMem.f32_to_bits(DevMem.log2_ftz_f32(rds) * ln2))
+    TensorCore.st_shared_u32(32866, DevMem.f32_to_bits(rmt))
+    TensorCore.st_shared_u32(32867, DevMem.f32_to_bits(DevMem.log2_ftz_f32(rdt) * ln2))
+  }
+  Block.sync()
+  let row_ms = DevMem.bits_to_f32(TensorCore.ld_shared_u32(32864))
+  let log_zs = DevMem.bits_to_f32(TensorCore.ld_shared_u32(32865))
+  let row_mt = DevMem.bits_to_f32(TensorCore.ld_shared_u32(32866))
+  let log_zt = DevMem.bits_to_f32(TensorCore.ld_shared_u32(32867))
+  var kl_sum: f32 = 0.0
+  for it in 0..16 {
+    let col4 = (it as u32) *% 512 +% tid
+    let vs = TensorCore.ld_shared_v4_u32(col4)
+    let vt = DevMem.ld_nc_v4_u32(teacher_ptr, row_base4 +% col4)
+    kl_sum = gb103_kl_bwd_v4(
+      kl_sum,
+      student_ptr,
+      row_base4 +% col4,
+      vs,
+      vt,
+      row_ms,
+      log_zs,
+      row_mt,
+      log_zt,
+      inv_b,
+    )
+  }
+  kl_sum = kl_sum + Warp.shfl_xor(0xffffffff, kl_sum, 16)
+  kl_sum = kl_sum + Warp.shfl_xor(0xffffffff, kl_sum, 8)
+  kl_sum = kl_sum + Warp.shfl_xor(0xffffffff, kl_sum, 4)
+  kl_sum = kl_sum + Warp.shfl_xor(0xffffffff, kl_sum, 2)
+  kl_sum = kl_sum + Warp.shfl_xor(0xffffffff, kl_sum, 1)
+  if lane == 0 {
+    TensorCore.st_shared_u32(32832 +% wid, DevMem.f32_to_bits(kl_sum))
+  }
+  Block.sync()
+  if tid == 0 {
+    var tot_kl: f32 = 0.0
+    for w in 0..16 {
+      tot_kl = tot_kl + DevMem.bits_to_f32(TensorCore.ld_shared_u32(32832 +% (w as u32)))
+    }
+    DevMem.st_global_f32(loss_ptr, row, tot_kl * inv_b)
+  }
+}

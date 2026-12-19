@@ -1,0 +1,1069 @@
+//! Lazy spec-unfolding, lemma-discovery, and Peano-induction Houdini engines.
+//!
+//! Strictly lazy (zero cost on already-passing obligations) and zero-TCB
+//! (`gkernel` independently certifies every emitted obligation, lemma
+//! precondition, and induction subgoal):
+//! 1. Fuel-bounded auto-reveal (`rh_collect_auto_reveals`): unfolds opaque
+//!    `spec fn` applications appearing in a failing obligation's goal and
+//!    hypotheses, prioritizing goal terms and concrete constant arguments.
+//! 2. Prior-SCC lemma cuts (`discover_lemma_cuts`): unifies ground terms
+//!    against strictly earlier SCC theorems, certifies every parameter sort
+//!    invariant and precondition, and injects instantiated postconditions.
+//! 3. Peano induction (`rh_try_nat_induction_split`): splits a failing theorem
+//!    over a non-negative integer parameter into `(base[p := 0], step[p > 0, IH(p - 1)])`.
+module godelc.prove.reveal_houdini
+import std.classes
+import std.format.{format}
+import std.seq
+import std.slice.*
+import std.time.{Clock}
+import std.vec.*
+import gkernel.kernel.native_reflect.{NativeReflectCache}
+import godelc.prove.auto.{ProverBudget, auto_prove_with_budget}
+import godelc.prove.egraph.{term_children}
+import godelc.prove.houdini.{houdini_check_vc}
+import godelc.prove.ir.{
+  Arena,
+  ProverSort,
+  ProverSpan,
+  PsBool,
+  PsBv,
+  PsInt,
+  PsNat,
+  TermKind,
+  TkAdd,
+  TkAnd,
+  TkApp,
+  TkBool,
+  TkBv,
+  TkEq,
+  TkExists,
+  TkForall,
+  TkImplies,
+  TkInt,
+  TkLe,
+  TkLt,
+  TkMul,
+  TkSeqGet,
+  TkSeqLen,
+  TkSub,
+  TkVar,
+  arena_fn_id,
+  arena_new,
+  arena_subst_many,
+  arena_subst_var,
+  arena_var_id,
+  mk_add,
+  mk_and,
+  mk_app,
+  mk_bv_range,
+  mk_eq,
+  mk_iff,
+  mk_implies,
+  mk_int,
+  mk_le,
+  mk_lt,
+  mk_sub,
+  mk_var_by_id,
+  span_none,
+}
+import godelc.prove.vc.{VcEnv, VcTheoremSig, vc_env_new}
+
+const RH_MAX_UNFOLDS_R1: usize = 14
+const RH_MAX_UNFOLDS_R2: usize = 24
+const RH_MAX_LEMMA_INSTS: usize = 4
+const RH_MAX_SCAN_TERMS: usize = 160
+
+/// Enrichment output for one failing obligation.
+/// `reveal_hyps` holds only definitional `spec fn` unfoldings (never circular
+/// lemma conclusions) and is shared with emitted lemma precondition obligations.
+pub struct RhEnrichResult {
+  reveal_hyps: Vec<u32>
+  extra_hyps: Vec<u32>
+  req_names: Vec<Vec<u8>>
+  req_goals: Vec<u32>
+  reveal_count: usize
+  lemma_count: usize
+} deriving(Clone)
+
+/// Structural Peano-induction split on non-negative integer parameter `param_vid`.
+pub struct RhIndSplit {
+  param_vid: u32
+  base_hyps: Vec<u32>
+  base_goal: u32
+  step_hyps: Vec<u32>
+  step_goal: u32
+} deriving(Clone)
+
+/// Every instantiated lemma index is strictly below `prior_scc_bound`,
+/// ruling out same-SCC or forward-SCC circularity.
+pub spec fn rh_lemmas_acyclic(used_idxs: Slice<usize>, prior_scc_bound: usize) -> bool {
+  forall (i: usize) => i < used_idxs.len ==> used_idxs[i] < prior_scc_bound
+}
+
+/// Every emitted lemma cut pairs each obligation name with its goal term.
+pub spec fn rh_enrich_well_formed(r: RhEnrichResult) -> bool = r.req_names.len == r.req_goals.len
+
+/// Peano induction soundness predicate for a non-negative integer parameter.
+pub spec fn rh_peano_ind_sound(base_proved: bool, step_proved: bool, param_nonneg: bool) -> bool {
+  base_proved and step_proved and param_nonneg
+}
+
+/// Acyclicity is monotone with respect to any larger prior-SCC prefix bound.
+pub theorem rh_prior_scc_acyclic_mono(used_idxs: Slice<usize>, b1: usize, b2: usize)
+  requires ha: rh_lemmas_acyclic(used_idxs, b1)
+  requires hle: b1 <= b2
+  ensures ha2: rh_lemmas_acyclic(used_idxs, b2)
+{
+  reveal rh_lemmas_acyclic
+}
+
+/// Peano induction soundness implies base, step, and non-negativity all hold.
+pub theorem rh_peano_ind_requires_both(base_ok: bool, step_ok: bool, nn: bool)
+  requires hs: rh_peano_ind_sound(base_ok, step_ok, nn)
+  ensures hboth: base_ok and step_ok and nn
+{
+  reveal rh_peano_ind_sound
+}
+
+fn push_unique_u32(mut xs: Vec<u32>, v: u32) ! Alloc {
+  if not xs.contains(v) { xs.push(v) }
+}
+
+fn term_is_bool(a: Arena, t: u32) -> bool {
+  t as usize < a.nodes.len and a.nodes[t as usize].sort == PsBool
+}
+
+/// Collect up to `max_terms` unique reachable subterms from `roots` (depth-first,
+/// stopping at quantifier binders).
+pub fn rh_collect_subterms(a: Arena, roots: Slice<u32>, max_terms: usize) -> Vec<u32> ! Alloc {
+  var out: Vec<u32> = Vec.with_capacity(64)
+  var work: Vec<u32> = Vec.with_capacity(64)
+  var i = roots.len
+  while i > 0
+      invariant i <= roots.len
+      decreases i {
+    i -= 1
+    work.push(roots[i])
+  }
+  let cap = if max_terms > 1024 { 1024 } else { max_terms }
+  var rem = cap * 3 + 32
+  while rem > 0 and out.len < cap
+      decreases rem {
+    rem -= 1
+    let Some(tid) = work.pop() else {
+      return out
+    }
+    if tid as usize < a.nodes.len and not out.contains(tid) {
+      out.push(tid)
+      match a.nodes[tid as usize].kind {
+        TkForall(_, _, _, _, _) | TkExists(_, _, _, _, _) => ()
+        _ => term_children(a, tid, &work)
+      }
+    }
+  }
+  out
+}
+
+fn fold_const_arg(mut a: Arena, t: u32, fuel: usize) -> u32 ! Alloc
+  decreases fuel
+{
+  if fuel == 0 or t as usize >= a.nodes.len {
+    return t
+  }
+  let nf = fuel - 1
+  match a.nodes[t as usize].kind {
+    TkAdd(l, r) => {
+      let nl = fold_const_arg(&a, l, nf)
+      let nr = fold_const_arg(&a, r, nf)
+      if nl as usize < a.nodes.len and nr as usize < a.nodes.len {
+        if let (TkInt(x), TkInt(y)) = (a.nodes[nl as usize].kind, a.nodes[nr as usize].kind) {
+          if x > -1000000 and x < 1000000 and y > -1000000 and y < 1000000 {
+            return mk_int(&a, x + y)
+          }
+        }
+      }
+      t
+    }
+    TkSub(l, r) => {
+      let nl = fold_const_arg(&a, l, nf)
+      let nr = fold_const_arg(&a, r, nf)
+      if nl as usize < a.nodes.len and nr as usize < a.nodes.len {
+        if let (TkInt(x), TkInt(y)) = (a.nodes[nl as usize].kind, a.nodes[nr as usize].kind) {
+          if x > -1000000 and x < 1000000 and y > -1000000 and y < 1000000 {
+            return mk_int(&a, x - y)
+          }
+        }
+      }
+      t
+    }
+    _ => t
+  }
+}
+
+fn app_args_folded(mut a: Arena, start: u32, len: u32) -> (Vec<u32>, Vec<u32>) ! Alloc {
+  var raw: Vec<u32> = Vec.with_capacity(len as usize)
+  var folded: Vec<u32> = Vec.with_capacity(len as usize)
+  for k in 0..len as usize {
+    let idx = start as usize + k
+    if idx < a.args.len {
+      let arg = a.args[idx]
+      raw.push(arg)
+      folded.push(fold_const_arg(&a, arg, 4))
+    }
+  }
+  (raw, folded)
+}
+
+fn app_has_const_arg(a: Arena, args: Slice<u32>) -> bool {
+  for t in args {
+    if t as usize < a.nodes.len {
+      match a.nodes[t as usize].kind {
+        TkInt(_) | TkBool(_) | TkBv(_, _, _) => {
+          return true
+        }
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+fn flatten_and_into(a: Arena, t: u32, mut out: Vec<u32>, fuel: usize) ! Alloc
+  decreases fuel
+{
+  if fuel == 0 or t as usize >= a.nodes.len {
+    push_unique_u32(&out, t)
+    return
+  }
+  if let TkAnd(x, y) = a.nodes[t as usize].kind {
+    flatten_and_into(a, x, &out, fuel - 1)
+    flatten_and_into(a, y, &out, fuel - 1)
+  } else {
+    push_unique_u32(&out, t)
+  }
+}
+
+fn unfold_one_spec_app(
+  mut a: Arena,
+  env: VcEnv,
+  app_t: u32,
+  fid: u32,
+  raw_args: Slice<u32>,
+  args: Slice<u32>,
+  known_hyps: Slice<u32>,
+  mut seen_apps: Vec<u32>,
+  mut out_facts: Vec<u32>,
+  mut new_rhss: Vec<u32>,
+) -> bool ! Alloc {
+  let Some(si) = env.specs.position_by(sd => sd.fn_id == fid and sd.param_ids.len == args.len) else {
+    return false
+  }
+  if si >= env.specs.len {
+    return false
+  }
+  seen_apps.push(app_t)
+  let sd = env.specs[si]
+  let folded_app = mk_app(&a, fid, args)
+  let rhs = arena_subst_many(&a, sd.body, sd.param_ids, args)
+  if term_is_bool(a, app_t) and term_is_bool(a, rhs) {
+    push_unique_u32(&out_facts, mk_iff(&a, app_t, rhs))
+    if known_hyps.contains(app_t) { flatten_and_into(a, rhs, &out_facts, 6usize) }
+  }
+  push_unique_u32(&out_facts, mk_eq(&a, app_t, rhs))
+  if folded_app != app_t {
+    push_unique_u32(&out_facts, mk_eq(&a, app_t, folded_app))
+    push_unique_u32(&out_facts, mk_eq(&a, folded_app, rhs))
+  }
+  if raw_args.len == args.len {
+    for k in 0usize..args.len {
+      if raw_args[k] != args[k] {
+        push_unique_u32(&out_facts, mk_eq(&a, raw_args[k], args[k]))
+      }
+    }
+  }
+  new_rhss.push(rhs)
+  for ax in env.spec_axioms {
+    if ax.0 == fid { push_unique_u32(&out_facts, ax.1) }
+  }
+  true
+}
+
+/// Unfold up to `max_unfolds` opaque `spec fn` applications from `apps`,
+/// prioritizing applications with constant arguments first (or exclusively when
+/// `const_only` is true).
+pub fn rh_unfold_app_list(
+  mut a: Arena,
+  env: VcEnv,
+  apps: Slice<u32>,
+  known_hyps: Slice<u32>,
+  max_unfolds: usize,
+  const_only: bool,
+  mut seen_apps: Vec<u32>,
+  mut out_facts: Vec<u32>,
+  mut new_rhss: Vec<u32>,
+) -> usize ! Alloc {
+  var count = 0usize
+  let max_pass = if const_only { 1usize } else { 2usize }
+  for pass in 0usize..max_pass {
+    for app_t in apps {
+      if count < max_unfolds and not seen_apps.contains(app_t) and app_t as usize < a.nodes.len {
+        if let TkApp(fid, s, l) = a.nodes[app_t as usize].kind {
+          let (raw_args, args) = app_args_folded(&a, s, l)
+          let take = pass == 1usize or app_has_const_arg(a, args)
+          if take and
+            unfold_one_spec_app(
+              &a,
+              env,
+              app_t,
+              fid,
+              raw_args,
+              args,
+              known_hyps,
+              &seen_apps,
+              &out_facts,
+              &new_rhss,
+            ) {
+            count = count +% 1usize
+          }
+        }
+      }
+    }
+  }
+  count
+}
+
+/// Demand-unfold opaque `spec fn` applications present in `(hyps, goal)` up to
+/// 2 fuel steps plus a constant-argument 3rd step, prioritizing `goal` terms
+/// and concrete base-case arguments.
+pub fn rh_collect_auto_reveals(
+  mut a: Arena,
+  env: VcEnv,
+  hyps: Slice<u32>,
+  goal: u32,
+) -> (Vec<u32>, usize) ! Alloc {
+  if env.specs.len == 0usize {
+    return (Vec.new(), 0usize)
+  }
+  var roots: Vec<u32> = Vec.with_capacity(hyps.len + 1usize)
+  roots.push(goal)
+  roots.extend_from_slice(hyps)
+  let subterms = rh_collect_subterms(a, roots, RH_MAX_SCAN_TERMS)
+  var seen_apps: Vec<u32> = Vec.new()
+  var out_facts: Vec<u32> = Vec.new()
+  var r1_rhss: Vec<u32> = Vec.new()
+  let c1 = rh_unfold_app_list(
+    &a,
+    env,
+    subterms,
+    hyps,
+    RH_MAX_UNFOLDS_R1,
+    false,
+    &seen_apps,
+    &out_facts,
+    &r1_rhss,
+  )
+  var c2 = 0usize
+  var c3 = 0usize
+  if not r1_rhss.is_empty and c1 < RH_MAX_UNFOLDS_R2 {
+    let sub2 = rh_collect_subterms(a, r1_rhss, 96usize)
+    var r2_rhss: Vec<u32> = Vec.new()
+    c2 = rh_unfold_app_list(
+      &a,
+      env,
+      sub2,
+      hyps,
+      RH_MAX_UNFOLDS_R2 - c1,
+      false,
+      &seen_apps,
+      &out_facts,
+      &r2_rhss,
+    )
+    if not r2_rhss.is_empty and c1 +% c2 < RH_MAX_UNFOLDS_R2 {
+      let sub3 = rh_collect_subterms(a, r2_rhss, 64usize)
+      var r3_rhss: Vec<u32> = Vec.new()
+      c3 = rh_unfold_app_list(
+        &a,
+        env,
+        sub3,
+        hyps,
+        RH_MAX_UNFOLDS_R2 - (c1 +% c2),
+        true,
+        &seen_apps,
+        &out_facts,
+        &r3_rhss,
+      )
+    }
+  }
+  (out_facts, c1 +% c2 +% c3)
+}
+
+fn unify_var(
+  pat: u32,
+  ground: u32,
+  vid: u32,
+  param_ids: Slice<u32>,
+  mut bound: Vec<u8>,
+  mut bindings: Vec<u32>,
+) -> bool
+  requires hlen: bound.len == param_ids.len and bindings.len == param_ids.len
+  ensures hlen_out: bound.len == param_ids.len and bindings.len == param_ids.len
+{
+  let Some(pi) = param_ids.index_of(vid) else {
+    return pat == ground
+  }
+  if pi >= bound.len or pi >= bindings.len {
+    return false
+  }
+  if bound[pi] != 0u8 {
+    return bindings[pi] == ground
+  }
+  bound[pi] = 1u8
+  bindings[pi] = ground
+  true
+}
+
+fn binary_match_pair(k1: TermKind, k2: TermKind) -> (u32, u32, u32, u32)? {
+  match k1, k2 {
+    TkSeqGet(x1, y1), TkSeqGet(x2, y2) => Some((x1, y1, x2, y2))
+    TkAdd(x1, y1), TkAdd(x2, y2) => Some((x1, y1, x2, y2))
+    TkSub(x1, y1), TkSub(x2, y2) => Some((x1, y1, x2, y2))
+    TkMul(x1, y1), TkMul(x2, y2) => Some((x1, y1, x2, y2))
+    TkLe(x1, y1), TkLe(x2, y2) => Some((x1, y1, x2, y2))
+    TkLt(x1, y1), TkLt(x2, y2) => Some((x1, y1, x2, y2))
+    TkEq(x1, y1), TkEq(x2, y2) => Some((x1, y1, x2, y2))
+    _, _ => None
+  }
+}
+
+// Shallow heuristic pattern-unification depth cap for automatic lemma seeding.
+const RH_UNIFY_MAX_DEPTH: usize = 10usize
+
+fn unify_pat(
+  a: Arena,
+  pat: u32,
+  ground: u32,
+  param_ids: Slice<u32>,
+  mut bound: Vec<u8>,
+  mut bindings: Vec<u32>,
+  max_depth: usize,
+) -> bool
+  requires hlen: bound.len == param_ids.len and bindings.len == param_ids.len
+  ensures hlen_out: bound.len == param_ids.len and bindings.len == param_ids.len
+  decreases max_depth
+{
+  if max_depth == 0 or pat as usize >= a.nodes.len or ground as usize >= a.nodes.len {
+    return false
+  }
+  let nf = max_depth - 1
+  let pk = a.nodes[pat as usize].kind
+  let gk = a.nodes[ground as usize].kind
+  if let Some((x1, y1, x2, y2)) = binary_match_pair(pk, gk) {
+    return unify_pat(a, x1, x2, param_ids, &bound, &bindings, nf) and
+      unify_pat(a, y1, y2, param_ids, &bound, &bindings, nf)
+  }
+  match pk, gk {
+    TkVar(vid, _), _ => unify_var(pat, ground, vid, param_ids, &bound, &bindings)
+    TkInt(v1), TkInt(v2) => v1 == v2
+    TkBool(b1), TkBool(b2) => b1 == b2
+    TkSeqLen(x1), TkSeqLen(x2) => unify_pat(a, x1, x2, param_ids, &bound, &bindings, nf)
+    TkApp(f1, s1, l1), TkApp(f2, s2, l2) => {
+      if f1 != f2 or l1 != l2 {
+        return false
+      }
+      for k in 0..l1 as usize {
+        let i1 = s1 as usize + k
+        let i2 = s2 as usize + k
+        if i1 >= a.args.len or i2 >= a.args.len {
+          return false
+        }
+        if not unify_pat(a, a.args[i1], a.args[i2], param_ids, &bound, &bindings, nf) {
+          return false
+        }
+      }
+      true
+    }
+    _, _ => pat == ground
+  }
+}
+
+fn is_seed_term(a: Arena, t: u32) -> bool {
+  if t as usize >= a.nodes.len {
+    return false
+  }
+  match a.nodes[t as usize].kind {
+    TkApp(_, _, _) | TkSeqLen(_) | TkSeqGet(_, _) => true
+    _ => false
+  }
+}
+
+fn extract_pat_seeds(a: Arena, prop: u32, mut seeds: Vec<u32>, fuel: usize) ! Alloc
+  decreases fuel
+{
+  if fuel == 0 or prop as usize >= a.nodes.len or seeds.len >= 6 {
+    return
+  }
+  let nf = fuel - 1
+  match a.nodes[prop as usize].kind {
+    TkAnd(x, y) => {
+      extract_pat_seeds(a, x, &seeds, nf)
+      extract_pat_seeds(a, y, &seeds, nf)
+    }
+    TkImplies(_, rhs) => extract_pat_seeds(a, rhs, &seeds, nf)
+    TkApp(_, _, _) => push_unique_u32(&seeds, prop)
+    TkEq(l, r) | TkLe(l, r) | TkLt(l, r) => {
+      push_unique_u32(&seeds, prop)
+      if is_seed_term(a, l) { push_unique_u32(&seeds, l) }
+      if is_seed_term(a, r) { push_unique_u32(&seeds, r) }
+    }
+    _ => ()
+  }
+}
+
+fn join_req_name(thm_name: Slice<u8>, idx: usize) -> Vec<u8> ! Alloc {
+  let prefix = if thm_name.len > 37 { thm_name[0..37] } else { thm_name }
+  format(f"auto_lemma.{prefix}.r{idx as u64}")
+}
+
+fn sort_is_numeric(s: ProverSort) -> bool {
+  match s {
+    PsInt | PsNat | PsBv(_, _) => true
+    _ => false
+  }
+}
+
+/// Check sort compatibility of binding `gterm` for parameter `pvid`, appending
+/// any sort-domain obligations (`0 <= gterm` for `Nat`, `mk_bv_range` for `PsBv`)
+/// to `sort_reqs` so `gkernel` certifies every parameter invariant.
+fn binding_sort_check(
+  mut a: Arena,
+  pvid: u32,
+  gterm: u32,
+  mut sort_reqs: Vec<u32>,
+) -> bool ! Alloc {
+  if pvid as usize >= a.var_count() or gterm as usize >= a.nodes.len {
+    return false
+  }
+  let ps = a.var_sort(pvid)
+  let gs = a.nodes[gterm as usize].sort
+  match ps {
+    PsInt => sort_is_numeric(gs)
+    PsNat => {
+      if sort_is_numeric(gs) {
+        push_unique_u32(&sort_reqs, mk_le(&a, a.t_zero, gterm))
+        true
+      } else {
+        false
+      }
+    }
+    PsBv(pw, psg) => {
+      if sort_is_numeric(gs) {
+        push_unique_u32(&sort_reqs, mk_bv_range(&a, gterm, pw, psg))
+        true
+      } else {
+        false
+      }
+    }
+    _ => ps.eq(gs)
+  }
+}
+
+fn collect_present_fids(a: Arena, gterms: Slice<u32>) -> Vec<u32> ! Alloc {
+  var fids: Vec<u32> = Vec.new()
+  for gt in gterms {
+    if gt as usize < a.nodes.len {
+      if let TkApp(fid, _, _) = a.nodes[gt as usize].kind { push_unique_u32(&fids, fid) }
+    }
+  }
+  fids
+}
+
+fn term_is_present_app(a: Arena, t: u32, present_fids: Slice<u32>) -> bool {
+  if t as usize >= a.nodes.len {
+    return false
+  }
+  if let TkApp(fid, _, _) = a.nodes[t as usize].kind { present_fids.contains(fid) } else { false }
+}
+
+fn seeds_relevant(a: Arena, seeds: Slice<u32>, present_fids: Slice<u32>) -> bool {
+  for st in seeds {
+    if st as usize < a.nodes.len {
+      match a.nodes[st as usize].kind {
+        TkApp(fid, _, _) => {
+          if present_fids.contains(fid) {
+            return true
+          }
+        }
+        TkEq(l, r) | TkLe(l, r) | TkLt(l, r) => {
+          if term_is_present_app(a, l, present_fids) or term_is_present_app(a, r, present_fids) {
+            return true
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  false
+}
+
+fn verify_lemma_reqs(
+  mut a: Arena,
+  thm: VcTheoremSig,
+  bindings: Slice<u32>,
+  base_hyps: Slice<u32>,
+  sp: ProverSpan,
+  mut rc: NativeReflectCache,
+  mut inst_reqs: Vec<u32>,
+) -> bool ! {Alloc, Clock} {
+  var sort_reqs: Vec<u32> = Vec.new()
+  let np = thm.param_ids.len
+  if bindings.len != np {
+    return false
+  }
+  for pi in 0usize..np {
+    if not binding_sort_check(&a, thm.param_ids[pi], bindings[pi], &sort_reqs) {
+      return false
+    }
+  }
+  for srp in sort_reqs {
+    if srp != a.t_true and not base_hyps.contains(srp) {
+      let (ok, _) = houdini_check_vc(&a, base_hyps, srp, sp, &rc)
+      if not ok {
+        return false
+      }
+      inst_reqs.push(srp)
+    }
+  }
+  for req in thm.reqs {
+    let rp = arena_subst_many(&a, req, thm.param_ids, bindings)
+    if rp != a.t_true and not base_hyps.contains(rp) {
+      let (ok, _) = houdini_check_vc(&a, base_hyps, rp, sp, &rc)
+      if not ok {
+        return false
+      }
+      inst_reqs.push(rp)
+    }
+  }
+  true
+}
+
+fn try_apply_lemma_match(
+  mut a: Arena,
+  thm: VcTheoremSig,
+  bindings: Slice<u32>,
+  base_hyps: Slice<u32>,
+  sp: ProverSpan,
+  mut rc: NativeReflectCache,
+  mut out_hyps: Vec<u32>,
+  mut req_names: Vec<Vec<u8>>,
+  mut req_goals: Vec<u32>,
+) -> bool ! {Alloc, Clock}
+  requires hwf: req_names.len == req_goals.len
+  ensures hwf_out: req_names.len == req_goals.len
+{
+  var new_ens: Vec<u32> = Vec.new()
+  for ens in thm.enss {
+    let ep = arena_subst_many(&a, ens, thm.param_ids, bindings)
+    if ep != a.t_true and not base_hyps.contains(ep) and not out_hyps.contains(ep) {
+      new_ens.push(ep)
+    }
+  }
+  if new_ens.len == 0usize {
+    return false
+  }
+  var inst_reqs: Vec<u32> = Vec.new()
+  if not verify_lemma_reqs(&a, thm, bindings, base_hyps, sp, &rc, &inst_reqs) {
+    return false
+  }
+  for ri in 0usize..inst_reqs.len
+      invariant req_names.len == req_goals.len {
+    req_names.push(join_req_name(thm.name, ri))
+    req_goals.push(inst_reqs[ri])
+  }
+  for ep in new_ens { push_unique_u32(&out_hyps, ep) }
+  true
+}
+
+fn match_theorem_seeds(
+  mut a: Arena,
+  thm: VcTheoremSig,
+  seeds: Slice<u32>,
+  gterms: Slice<u32>,
+  base_hyps: Slice<u32>,
+  sp: ProverSpan,
+  max_add: usize,
+  mut rc: NativeReflectCache,
+  mut out_hyps: Vec<u32>,
+  mut req_names: Vec<Vec<u8>>,
+  mut req_goals: Vec<u32>,
+) -> usize ! {Alloc, Clock}
+  requires hwf: req_names.len == req_goals.len
+  ensures hwf_out: req_names.len == req_goals.len
+{
+  let np = thm.param_ids.len
+  var added = 0usize
+  for pat in seeds
+      invariant req_names.len == req_goals.len {
+    for gt in gterms
+        invariant req_names.len == req_goals.len {
+      if added < 2usize and added < max_add {
+        var bound: Vec<u8> = Vec.filled(np, 0u8)
+        var bindings: Vec<u32> = Vec.filled(np, 0u32)
+        if unify_pat(a, pat, gt, thm.param_ids, &bound, &bindings, RH_UNIFY_MAX_DEPTH) and
+          not bound.contains(0u8) {
+          if try_apply_lemma_match(
+            &a,
+            thm,
+            bindings,
+            base_hyps,
+            sp,
+            &rc,
+            &out_hyps,
+            &req_names,
+            &req_goals,
+          ) {
+            added = added +% 1usize
+          }
+        }
+      }
+    }
+  }
+  added
+}
+
+fn discover_lemma_cuts(
+  mut a: Arena,
+  env: VcEnv,
+  prior_thm_count: usize,
+  cur_fn_name: Slice<u8>,
+  base_hyps: Slice<u32>,
+  goal: u32,
+  sp: ProverSpan,
+  mut rc: NativeReflectCache,
+  mut out_hyps: Vec<u32>,
+  mut req_names: Vec<Vec<u8>>,
+  mut req_goals: Vec<u32>,
+) -> usize ! {Alloc, Clock}
+  requires hwf: req_names.len == req_goals.len
+  ensures hwf_out: req_names.len == req_goals.len
+{
+  let lim_thms = if prior_thm_count < env.theorems.len { prior_thm_count } else { env.theorems.len }
+  if lim_thms == 0usize {
+    return 0usize
+  }
+  var roots: Vec<u32> = Vec.with_capacity(base_hyps.len + 1usize)
+  roots.push(goal)
+  roots.extend_from_slice(base_hyps)
+  let gterms = rh_collect_subterms(a, roots, 96usize)
+  let present_fids = collect_present_fids(a, gterms)
+  if present_fids.len == 0usize {
+    return 0usize
+  }
+  var lemma_cnt = 0usize
+  var ti = lim_thms
+  var scanned = 0usize
+  while ti > 0usize and lemma_cnt < RH_MAX_LEMMA_INSTS and scanned < 96usize
+      invariant ti <= lim_thms
+      invariant hwf_l: req_names.len == req_goals.len
+      decreases ti {
+    ti -= 1usize
+    scanned = scanned +% 1usize
+    let thm = env.theorems[ti]
+    let np = thm.param_ids.len
+    if np >= 1usize and np <= 4usize and thm.enss.len > 0usize and not thm.name.eq(cur_fn_name) {
+      var seeds: Vec<u32> = Vec.new()
+      for ens in thm.enss { extract_pat_seeds(a, ens, &seeds, 4usize) }
+      if seeds_relevant(a, seeds, present_fids) {
+        let added = match_theorem_seeds(
+          &a,
+          thm,
+          seeds,
+          gterms,
+          base_hyps,
+          sp,
+          RH_MAX_LEMMA_INSTS - lemma_cnt,
+          &rc,
+          &out_hyps,
+          &req_names,
+          &req_goals,
+        )
+        lemma_cnt = lemma_cnt +% added
+      }
+    }
+  }
+  lemma_cnt
+}
+
+/// Run auto-reveal and prior-SCC lemma-cut enrichment for a single failing obligation.
+pub fn rh_enrich_failing_oblig(
+  mut a: Arena,
+  env: VcEnv,
+  prior_thm_count: usize,
+  cur_fn_name: Slice<u8>,
+  hyps: Slice<u32>,
+  goal: u32,
+  sp: ProverSpan,
+  mut rc: NativeReflectCache,
+) -> RhEnrichResult ! {Alloc, Clock}
+  ensures hwf: rh_enrich_well_formed(result)
+{
+  let (rev_facts, rev_cnt) = rh_collect_auto_reveals(&a, env, hyps, goal)
+  var combined_hyps = Vec.from_slice(hyps)
+  for f in rev_facts { push_unique_u32(&combined_hyps, f) }
+  var extra_hyps = rev_facts.clone()
+  var req_names: Vec<Vec<u8>> = Vec.new()
+  var req_goals: Vec<u32> = Vec.new()
+  let lem_cnt = discover_lemma_cuts(
+    &a,
+    env,
+    prior_thm_count,
+    cur_fn_name,
+    combined_hyps,
+    goal,
+    sp,
+    &rc,
+    &extra_hyps,
+    &req_names,
+    &req_goals,
+  )
+  let res: RhEnrichResult = {
+    reveal_hyps: rev_facts,
+    extra_hyps,
+    req_names,
+    req_goals,
+    reveal_count: rev_cnt,
+    lemma_count: lem_cnt,
+  }
+  assert wf_ok: rh_enrich_well_formed(res) by {
+    reveal rh_enrich_well_formed
+  }
+  res
+}
+
+fn param_is_nonneg_int(a: Arena, hyps: Slice<u32>, vid: u32) -> bool {
+  if vid as usize >= a.var_count() {
+    return false
+  }
+  match a.var_sort(vid) {
+    PsNat | PsBv(_, false) => true
+    PsInt => {
+      for h in hyps {
+        if h as usize < a.nodes.len {
+          if let TkLe(l, r) = a.nodes[h as usize].kind {
+            if l == a.t_zero and r as usize < a.nodes.len {
+              if let TkVar(v, _) = a.nodes[r as usize].kind {
+                if v == vid {
+                  return true
+                }
+              }
+            }
+          }
+        }
+      }
+      false
+    }
+    _ => false
+  }
+}
+
+fn term_mentions_vid(a: Arena, root: u32, vid: u32) -> bool ! Alloc {
+  var r: Vec<u32> = Vec.with_capacity(1usize)
+  r.push(root)
+  let subs = rh_collect_subterms(a, r, 128usize)
+  for t in subs {
+    if t as usize < a.nodes.len {
+      if let TkVar(v, _) = a.nodes[t as usize].kind {
+        if v == vid {
+          return true
+        }
+      }
+    }
+  }
+  false
+}
+
+fn build_nat_ind_base(
+  mut a: Arena,
+  env: VcEnv,
+  vid: u32,
+  hyps: Slice<u32>,
+  goal: u32,
+) -> (Vec<u32>, u32) ! Alloc {
+  var base_hyps: Vec<u32> = Vec.with_capacity(hyps.len + 8usize)
+  for h in hyps {
+    let h0 = arena_subst_var(&a, h, vid, a.t_zero)
+    if h0 != a.t_true { push_unique_u32(&base_hyps, h0) }
+  }
+  let base_goal = arena_subst_var(&a, goal, vid, a.t_zero)
+  let (base_revs, _) = rh_collect_auto_reveals(&a, env, base_hyps, base_goal)
+  for rf in base_revs { push_unique_u32(&base_hyps, rf) }
+  (base_hyps, base_goal)
+}
+
+fn build_nat_ind_step(
+  mut a: Arena,
+  env: VcEnv,
+  vid: u32,
+  hyps: Slice<u32>,
+  goal: u32,
+) -> Vec<u32> ! Alloc {
+  let vt = mk_var_by_id(&a, vid)
+  let prev = mk_sub(&a, vt, a.t_one)
+  var step_hyps = Vec.from_slice(hyps)
+  push_unique_u32(&step_hyps, mk_lt(&a, a.t_zero, vt))
+  push_unique_u32(&step_hyps, mk_le(&a, a.t_zero, prev))
+  var ih_guard: u32? = None
+  for h in hyps {
+    if term_mentions_vid(a, h, vid) {
+      let hp = arena_subst_var(&a, h, vid, prev)
+      if hp != a.t_true {
+        ih_guard = if let Some(acc) = ih_guard { Some(mk_and(&a, acc, hp)) } else { Some(hp) }
+      }
+    }
+  }
+  let ih_concl = arena_subst_var(&a, goal, vid, prev)
+  let ih = if let Some(g) = ih_guard { mk_implies(&a, g, ih_concl) } else { ih_concl }
+  push_unique_u32(&step_hyps, ih)
+  var g_roots: Vec<u32> = Vec.with_capacity(1usize)
+  g_roots.push(goal)
+  let g_subs = rh_collect_subterms(a, g_roots, 64usize)
+  var seen_step: Vec<u32> = Vec.new()
+  var step_revs: Vec<u32> = Vec.new()
+  var step_rhss: Vec<u32> = Vec.new()
+  let _ = rh_unfold_app_list(
+    &a,
+    env,
+    g_subs,
+    step_hyps,
+    8usize,
+    false,
+    &seen_step,
+    &step_revs,
+    &step_rhss,
+  )
+  for rf in step_revs { push_unique_u32(&step_hyps, rf) }
+  step_hyps
+}
+
+/// Attempt structural Peano induction on each non-negative integer parameter of
+/// a failing `theorem`/`lemma`, returning an enriched `(base, step)` split when
+/// both subgoals verify within budget.
+pub fn rh_try_nat_induction_split(
+  mut a: Arena,
+  env: VcEnv,
+  param_ids: Slice<u32>,
+  hyps: Slice<u32>,
+  goal: u32,
+  sp: ProverSpan,
+  mut rc: NativeReflectCache,
+) -> RhIndSplit? ! {Alloc, Clock} {
+  let np = if param_ids.len < 4usize { param_ids.len } else { 4usize }
+  let ibud: ProverBudget =
+    { max_fuel: 4000usize, max_vc_ms: 40u64, slow_vc_ms: 500u64, strict_slow: false }
+  for pi in 0usize..np {
+    let vid = param_ids[pi]
+    if param_is_nonneg_int(a, hyps, vid) and term_mentions_vid(a, goal, vid) {
+      let (base_hyps, base_goal) = build_nat_ind_base(&a, env, vid, hyps, goal)
+      let (base_res, _) = auto_prove_with_budget(&a, base_hyps, base_goal, &rc, ibud)
+      if base_res is Some(_) {
+        let step_hyps = build_nat_ind_step(&a, env, vid, hyps, goal)
+        let (step_res, _) = auto_prove_with_budget(&a, step_hyps, goal, &rc, ibud)
+        if step_res is Some(_) {
+          return Some({ param_vid: vid, base_hyps, base_goal, step_hyps, step_goal: goal })
+        }
+      }
+    }
+  }
+  None
+}
+
+test "rh_collect_subterms deduplicates and respects max_terms" {
+  var a = arena_new()
+  let x = mk_var_by_id(&a, arena_var_id(&a, "x".as_bytes(), PsInt))
+  let one = mk_int(&a, 1i64)
+  let sum = mk_add(&a, x, one)
+  let eq = mk_eq(&a, sum, sum)
+  var roots: Vec<u32> = Vec.new()
+  roots.push(eq)
+  let subs = rh_collect_subterms(a, roots, 16usize)
+  assert_eq(subs.contains(eq), true)
+  let capped = rh_collect_subterms(a, roots, 1usize)
+  assert_eq(capped.len, 1usize)
+}
+
+test "fold_const_arg folds small sums and respects fuel and range" {
+  var a = arena_new()
+  let two = mk_int(&a, 2i64)
+  let three = mk_int(&a, 3i64)
+  let sum = mk_add(&a, two, three)
+  let five = mk_int(&a, 5i64)
+  assert_eq(fold_const_arg(&a, sum, 4usize), five)
+  assert_eq(fold_const_arg(&a, sum, 0usize), sum)
+  let x = mk_var_by_id(&a, arena_var_id(&a, "x".as_bytes(), PsInt))
+  let sym = mk_add(&a, x, two)
+  assert_eq(fold_const_arg(&a, sym, 4usize), sym)
+}
+
+test "unify_pat and binding_sort_check enforce structural and sort compatibility" {
+  var a = arena_new()
+  let px = arena_var_id(&a, "px".as_bytes(), PsNat)
+  let pxt = mk_var_by_id(&a, px)
+  let fid = arena_fn_id(&a, "f".as_bytes(), PsInt)
+  var pat_args: Vec<u32> = Vec.new()
+  pat_args.push(pxt)
+  let pat = mk_app(&a, fid, pat_args)
+  let five = mk_int(&a, 5i64)
+  var g_args: Vec<u32> = Vec.new()
+  g_args.push(five)
+  let ground = mk_app(&a, fid, g_args)
+  var pids: Vec<u32> = Vec.new()
+  pids.push(px)
+  var bound: Vec<u8> = Vec.filled(1usize, 0u8)
+  var bindings: Vec<u32> = Vec.filled(1usize, 0u32)
+  assert_eq(unify_pat(a, pat, ground, pids, &bound, &bindings, 8usize), true)
+  assert_eq(bound[0], 1u8)
+  assert_eq(bindings[0], five)
+  var sort_reqs: Vec<u32> = Vec.new()
+  assert_eq(binding_sort_check(&a, px, five, &sort_reqs), true)
+  assert_eq(sort_reqs.len, 1usize)
+  assert_eq(binding_sort_check(&a, px, a.t_true, &sort_reqs), false)
+}
+
+test "rh_collect_auto_reveals unfolds spec fn and join_req_name truncates cleanly" {
+  var a = arena_new()
+  let p = arena_var_id(&a, "p".as_bytes(), PsInt)
+  let pt = mk_var_by_id(&a, p)
+  let fid = arena_fn_id(&a, "inc".as_bytes(), PsInt)
+  let body = mk_add(&a, pt, mk_int(&a, 1i64))
+  var env = vc_env_new()
+  var pids: Vec<u32> = Vec.new()
+  pids.push(p)
+  env.specs.push({ fn_id: fid, param_ids: pids, body })
+  var args: Vec<u32> = Vec.new()
+  args.push(mk_int(&a, 4i64))
+  let call_t = mk_app(&a, fid, args)
+  let goal = mk_eq(&a, call_t, mk_int(&a, 5i64))
+  let empty_hyps: Vec<u32> = Vec.new()
+  let (facts, count) = rh_collect_auto_reveals(&a, env, empty_hyps, goal)
+  assert_eq(count >= 1usize, true)
+  assert_eq(facts.len >= 1usize, true)
+  let short_nm = join_req_name(b"lem", 2usize)
+  assert_eq(short_nm.eq(b"auto_lemma.lem.r2"), true)
+  let long_nm = join_req_name(b"abcdefghijklmnopqrstuvwxyz0123456789_extra_tail", 0usize)
+  assert_eq(long_nm.eq(b"auto_lemma.abcdefghijklmnopqrstuvwxyz0123456789_.r0"), true)
+}
+
+test "param_is_nonneg_int recognizes Nat and guarded Int parameters" {
+  var a = arena_new()
+  let n_id = arena_var_id(&a, "n".as_bytes(), PsNat)
+  let i_id = arena_var_id(&a, "i".as_bytes(), PsInt)
+  let i_t = mk_var_by_id(&a, i_id)
+  let empty: Vec<u32> = Vec.new()
+  assert_eq(param_is_nonneg_int(a, empty, n_id), true)
+  assert_eq(param_is_nonneg_int(a, empty, i_id), false)
+  var hyps: Vec<u32> = Vec.new()
+  hyps.push(mk_le(&a, a.t_zero, i_t))
+  assert_eq(param_is_nonneg_int(a, hyps, i_id), true)
+  let sp = span_none()
+  assert_eq(sp.line, 0u32)
+}

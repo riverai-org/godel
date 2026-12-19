@@ -1,0 +1,1065 @@
+//! GROB02 ChaCha20-Poly1305 AEAD framing, anti-replay window, OS CSPRNG, and OIDC config.
+//!
+//! Provides authenticated, replay-protected `GROB02` request/response sealing and opening,
+//! a 65,536-slot open-addressed timestamped replay table that never evicts live entries,
+//! `0600` `~/.godel/remote.cfg` persistence, and Cloud Run OIDC JWT expiration parsing
+//! backed by `std.hex_base64` (`Base64Url`) and `std.json` (`Json.parse`).
+module gbuild.remote_auth
+import std.aead.{ChaCha20Poly1305}
+import std.blake3.{Blake3}
+import std.bytes.{Bytes}
+import std.env.{Env}
+import std.format.{format}
+import std.hex_base64.{Base64Url}
+import std.indexmap.{IndexMap}
+import std.io.{IO, file_size_b}
+import std.json.{JInt, JObj, Json}
+import std.path.{Path}
+import std.process.{Command}
+import std.sandbox.{Sandbox}
+import std.secret.{Secret}
+import std.slice.*
+import std.string.*
+import std.sync.{atomic_fetch_add_u64, clock_ns, slice_mut_ptr, slice_ptr, tcb_self}
+import std.sys.{
+  SYS_AT_FDCWD,
+  SYS_CLOCK_REALTIME,
+  SYS_EINTR,
+  SYS_O_CLOEXEC,
+  SYS_O_CREAT,
+  SYS_O_EXCL,
+  SYS_O_RDONLY,
+  SYS_O_WRONLY,
+  SYS_O_WR_CREAT_TRUNC,
+  Sys,
+  sys_clock_gettime,
+  sys_close,
+  sys_getrandom,
+  sys_openat,
+  sys_read,
+  sys_renameat,
+  sys_unlinkat,
+  sys_write,
+}
+import std.text.*
+import std.vec.*
+import std.wire.{Wire}
+import gbuild.cas.{bzl_read_all_file}
+import gbuild.remote_exec.{bzl_find_in_path_env}
+import gbuild.remote_wire.{GmkAuthScope, RemoteErr, ScopeNone, ScopeRead, ScopeWrite, rem_put_u64}
+
+/// Capacity of the open-addressed timestamped replay window (power of two).
+@[allow(unused_pub)]
+pub inline const GMK_REPLAY_CAP: usize = 65536
+
+/// Bitmask for indexing into the replay window (`GMK_REPLAY_CAP - 1`).
+@[allow(unused_pub)]
+pub inline const GMK_REPLAY_MASK: usize = 65535
+
+/// Request freshness window in seconds (`+-300s`).
+@[allow(unused_pub)]
+pub inline const GMK_REPLAY_TTL_SEC: u64 = 300
+
+/// Maximum linear-probe length before failing closed on a full bucket chain.
+@[allow(unused_pub)]
+pub inline const GMK_REPLAY_MAX_PROBE: usize = 64
+
+/// Thread-local nonce counter offset inside the runtime TCB.
+@[allow(unused_pub)]
+pub inline const GMK_TLS_NONCE_CTR: u64 = 1760
+
+/// Derived 256-bit ChaCha20-Poly1305 AEAD key, 64-bit public key ID, and scope for one token.
+pub struct GmkKeyEntry {
+  key_id: [u8; 8]
+  aead_key: [u8; 32]
+  scope: GmkAuthScope
+} deriving(Copy, Eq, Clone)
+
+/// Server-side capability authentication configuration (`enabled == false` => legacy
+/// unauthenticated mode).
+pub struct GmkAuthConfig {
+  enabled: bool
+  keys: Vec<GmkKeyEntry>
+}
+
+/// One slot in the 65,536-entry open-addressed timestamped replay set (`ts_sec == 0` => empty).
+pub struct GmkReplaySlot {
+  ts_sec: u64
+  key_id: [u8; 8]
+  nonce: [u8; 12]
+} deriving(Copy, Eq, Clone)
+
+/// 65,536-slot open-addressed per-key timestamped replay detector
+/// (`(key_id, nonce) -> req_ts_sec`).
+/// Only evicts expired slots (`now_sec - slot.ts_sec > 300`); fails closed if a probe chain is full
+/// of live entries.
+pub struct GmkReplayWindow {
+  slots: Vec<GmkReplaySlot>
+  salt: [u8; 32]
+}
+
+/// Formal request freshness predicate (`ts_sec > 0`, `now_sec > 0`, `|now_sec - ts_sec| <= 300`).
+pub spec fn gmk_ts_fresh(req_ts: u64, now_sec: u64) -> bool {
+  req_ts > 0 and
+    now_sec > 0 and
+      (now_sec >= req_ts and now_sec - req_ts <= 300 or req_ts > now_sec and req_ts - now_sec <= 300)
+}
+
+/// Formal slot expiration predicate: a slot is evictable only once its freshness window has
+/// elapsed.
+pub spec fn gmk_replay_slot_expired(slot_ts: u64, now_sec: u64) -> bool {
+  slot_ts > 0 and now_sec > slot_ts and now_sec - slot_ts > 300
+}
+
+/// Formal theorem: no live (within-freshness-window) nonce slot can ever be evicted by a flood.
+pub theorem gmk_replay_no_live_eviction(slot_ts: u64, now_sec: u64)
+  ensures safe: gmk_replay_slot_expired(slot_ts, now_sec) ==> not gmk_ts_fresh(slot_ts, now_sec)
+{
+  reveal gmk_replay_slot_expired
+  reveal gmk_ts_fresh
+}
+
+/// Executable freshness check proved identical to `gmk_ts_fresh`.
+fn gmk_ts_fresh_check(req_ts: u64, now_sec: u64) -> bool
+  ensures eq_spec: result == gmk_ts_fresh(req_ts, now_sec)
+{
+  proof {
+    reveal gmk_ts_fresh
+  }
+  req_ts > 0 and
+    now_sec > 0 and
+      (now_sec >= req_ts and now_sec - req_ts <= 300 or req_ts > now_sec and req_ts - now_sec <= 300)
+}
+
+/// Executable replay-slot expiration check proved identical to `gmk_replay_slot_expired`.
+fn gmk_slot_expired_check(slot_ts: u64, now_sec: u64) -> bool
+  ensures eq_spec: result == gmk_replay_slot_expired(slot_ts, now_sec)
+{
+  proof {
+    reveal gmk_replay_slot_expired
+  }
+  slot_ts > 0 and now_sec > slot_ts and now_sec - slot_ts > 300
+}
+
+/// Fill `out` with cryptographically secure random bytes from `getrandom` or `/dev/urandom`.
+fn gmk_os_csprng_bytes(mut out: Slice<u8>) -> bool ! IO {
+  let n = out.len
+  if n == 0 {
+    return true
+  }
+  var got: usize = 0
+  if not Sys.is_darwin() {
+    var attempts: usize = 0
+    let base_p = slice_mut_ptr(&out)
+    while got < n and attempts < 32
+        invariant hg: got <= n
+        decreases 32 - attempts {
+      let r = sys_getrandom(base_p +% (got as u64), n - got as u64, 0)
+      if r > 0 {
+        let adv = r as usize
+        got = if adv <= n - got { got + adv } else { n }
+      } else if r != SYS_EINTR {
+        attempts = 32
+      }
+      if attempts < 32 {
+        attempts = attempts + 1
+      }
+    }
+  }
+  if got < n {
+    let path_c: [u8; 13] =
+      [b'/', b'd', b'e', b'v', b'/', b'u', b'r', b'a', b'n', b'd', b'o', b'm', 0]
+    let fd_i = sys_openat(SYS_AT_FDCWD, slice_ptr(path_c), SYS_O_RDONLY, 0)
+    if fd_i >= 0 {
+      let fd_u = fd_i as u64
+      defer {
+        let _ = sys_close(fd_u)
+      }
+      let base_p2 = slice_mut_ptr(&out)
+      var tries: usize = 0
+      while got < n and tries < 32
+          invariant hg2: got <= n
+          decreases 32 - tries {
+        let r2 = sys_read(fd_u, base_p2 +% (got as u64), n - got as u64)
+        if r2 > 0 {
+          let adv2 = r2 as usize
+          got = if adv2 <= n - got { got + adv2 } else { n }
+        } else if r2 != SYS_EINTR {
+          tries = 32
+        }
+        if tries < 32 {
+          tries = tries + 1
+        }
+      }
+    }
+  }
+  got == n
+}
+
+impl GmkKeyEntry {
+  /// Deterministically derive a 256-bit AEAD key and 8-byte key ID from a bearer token via BLAKE3
+  /// KDF.
+  fn derive(token: Slice<u8>, scope: GmkAuthScope) -> GmkKeyEntry {
+    var aead_key: [u8; 32] = [0; 32]
+    var key_id: [u8; 8] = [0; 8]
+    Blake3.derive_key("godel-grob02-aead-key-v1".as_bytes, token, &aead_key[..])
+    Blake3.derive_key("godel-grob02-key-id-v1".as_bytes, token, &key_id[..])
+    { key_id, aead_key, scope }
+  }
+}
+
+impl GmkReplayWindow {
+  /// Allocate a zeroed 65,536-slot replay window seeded with a random per-process SipHash-style
+  /// BLAKE3 salt.
+  pub fn new() -> GmkReplayWindow ! {IO, Alloc} {
+    let empty: GmkReplaySlot = { ts_sec: 0, key_id: [0; 8], nonce: [0; 12] }
+    let slots = Vec.filled(GMK_REPLAY_CAP, empty)
+    var salt: [u8; 32] = [0; 32]
+    if not gmk_os_csprng_bytes(&salt[..]) {
+      var seed: [u8; 16] = [0; 16]
+      let t0 = clock_ns()
+      let t1 = Sandbox.tid()
+      for k in 0..8 {
+        let sh = k * 8 as u64
+        seed[k] = t0 >> sh as% u8
+        seed[8 + k] = t1 >> sh as% u8
+      }
+      salt = Blake3.hash(seed)
+    }
+    { slots, salt }
+  }
+
+  /// Compute the initial open-addressing slot index for `(key_id, nonce)`.
+  fn hash_index(salt: [u8; 32], key_id: [u8; 8], nonce: [u8; 12]) -> usize
+    ensures in_mask: result <= GMK_REPLAY_MASK
+  {
+    var buf: [u8; 52] = [0; 52]
+    for i in 0..32 {
+      buf[i] = salt[i]
+    }
+    for i in 0..8 {
+      buf[32 + i] = key_id[i]
+    }
+    for i in 0..12 {
+      buf[40 + i] = nonce[i]
+    }
+    let h = Blake3.hash(buf)
+    (h[0] as usize | ((h[1] as usize) << 8)) & GMK_REPLAY_MASK
+  }
+
+  /// Reject replayed `(key_id, nonce)` pairs and insert fresh entries into the replay table.
+  /// Evicts only expired slots; fails closed (`false`) if the probe chain has no empty or expired
+  /// slot.
+  fn check_and_insert(
+    mut self,
+    key_id: [u8; 8],
+    nonce: [u8; 12],
+    now_sec: u64,
+    req_ts: u64,
+  ) -> bool ! Alloc
+    ensures cap_preserved: self.slots.len == old(self.slots.len)
+  {
+    if not gmk_ts_fresh_check(req_ts, now_sec) or self.slots.len != GMK_REPLAY_CAP {
+      return false
+    }
+    let h0 = GmkReplayWindow.hash_index(self.salt, key_id, nonce)
+    var insert_idx: usize = GMK_REPLAY_CAP
+    var step: usize = 0
+    var hit_empty = false
+    while step < GMK_REPLAY_MAX_PROBE and not hit_empty
+        invariant hs: step <= GMK_REPLAY_MAX_PROBE
+        invariant hl: self.slots.len == GMK_REPLAY_CAP
+        invariant hins: insert_idx <= GMK_REPLAY_CAP
+        decreases GMK_REPLAY_MAX_PROBE - step {
+      let idx = (h0 +% step) & GMK_REPLAY_MASK
+      let sl = self.slots[idx]
+      if sl.ts_sec == 0 {
+        if insert_idx == GMK_REPLAY_CAP {
+          insert_idx = idx
+        }
+        hit_empty = true
+      } else if gmk_slot_expired_check(sl.ts_sec, now_sec) {
+        if insert_idx == GMK_REPLAY_CAP {
+          insert_idx = idx
+        }
+      } else if sl.key_id.eq(key_id) and sl.nonce.eq(nonce) {
+        return false
+      }
+      step = step + 1
+    }
+    if insert_idx >= GMK_REPLAY_CAP {
+      return false
+    }
+    self.slots[insert_idx] = { ts_sec: req_ts, key_id, nonce }
+    true
+  }
+}
+
+/// Allocate a fresh replay window.
+pub fn gmk_replay_window_new() -> GmkReplayWindow ! {IO, Alloc} = GmkReplayWindow.new()
+
+/// Parse comma-separated bearer tokens in `csv` and append derived `GmkKeyEntry` entries to `keys`.
+fn gmk_append_csv_keys(mut keys: Vec<GmkKeyEntry>, csv: Slice<u8>, scope: GmkAuthScope) ! Alloc {
+  csv
+    .split_byte(b',')
+    .fold(
+      (),
+      (_u, raw) => {
+        let tok = raw.trim_ascii
+        if not tok.is_empty { keys.push(GmkKeyEntry.derive(tok, scope)) }
+      },
+    )
+}
+
+impl GmkAuthConfig {
+  /// Disabled authentication configuration (unauthenticated legacy mode).
+  pub fn empty() -> GmkAuthConfig ! Alloc = { enabled: false, keys: Vec.new() }
+
+  /// Build an authentication policy from comma-separated read-only (`ac:read`) and read-write
+  /// (`ac:write`) tokens.
+  pub fn from_csv(read_csv: Slice<u8>, write_csv: Slice<u8>) -> GmkAuthConfig ! Alloc {
+    var keys: Vec<GmkKeyEntry> = Vec.new()
+    gmk_append_csv_keys(&keys, write_csv, ScopeWrite)
+    gmk_append_csv_keys(&keys, read_csv, ScopeRead)
+    { enabled: not keys.is_empty, keys }
+  }
+}
+
+/// Construct an empty (disabled) `GmkAuthConfig`.
+pub fn gmk_auth_config_empty() -> GmkAuthConfig ! Alloc = GmkAuthConfig.empty()
+
+/// Resolve a token source string: `@path` loads trimmed bytes from disk; otherwise returns trimmed
+/// literal.
+pub fn gmk_load_token_source(raw: Slice<u8>) -> String ! {IO, Alloc} {
+  let trimmed = Bytes.trim(raw)
+  if trimmed.len > 1 and trimmed[0] == b'@' {
+    if let Some(bs) = bzl_read_all_file(String.from_bytes(trimmed[1..trimmed.len])) {
+      String.from_bytes(Bytes.trim(bs))
+    } else {
+      String.new()
+    }
+  } else {
+    String.from_bytes(trimmed)
+  }
+}
+
+/// Load server authentication tokens from environment variables (defaults: `GMK_AUTH_READ_TOKENS`,
+/// `GMK_AUTH_WRITE_TOKENS`).
+pub fn gmk_auth_config_from_envs(
+  read_env: String,
+  write_env: String,
+) -> GmkAuthConfig ! {IO, Alloc} {
+  let r_name = if not read_env.is_empty {
+    read_env.as_bytes
+  } else {
+    "GMK_AUTH_READ_TOKENS".as_bytes
+  }
+  let w_name = if not write_env.is_empty {
+    write_env.as_bytes
+  } else {
+    "GMK_AUTH_WRITE_TOKENS".as_bytes
+  }
+  let r_val = if let Some(v) = Env.get_var_bytes(r_name) {
+    gmk_load_token_source(v)
+  } else {
+    String.new()
+  }
+  let w_val = if let Some(v) = Env.get_var_bytes(w_name) {
+    gmk_load_token_source(v)
+  } else {
+    String.new()
+  }
+  GmkAuthConfig.from_csv(r_val.as_bytes, w_val.as_bytes)
+}
+
+/// Fail-closed auth config loader: returns `Err` if `--auth-*-tokens-env` was explicitly set but
+/// loaded 0 keys.
+pub fn gmk_auth_config_from_envs_checked(
+  read_env: String,
+  write_env: String,
+) -> Result<GmkAuthConfig, String> ! {IO, Alloc} {
+  let cfg = gmk_auth_config_from_envs(read_env, write_env)
+  if (not read_env.is_empty or not write_env.is_empty) and cfg.keys.is_empty {
+    return Err(RemoteErr.AuthConfigEmpty.to_string())
+  }
+  Ok(cfg)
+}
+
+/// Formal specification: `1` iff a cached Cloud Run OIDC ID token is absent (`has_tok == 0`)
+/// or expires within `300` seconds (5 minutes) of `now_sec`.
+pub spec fn gmk_id_token_needs_refresh_spec(now_sec: Nat, exp_sec: Nat, has_tok: Nat) -> Nat {
+  if has_tok == 0 { 1 } else if now_sec + 300 >= exp_sec { 1 } else { 0 }
+}
+
+/// Proved 5-minute safety margin theorem: any cached ID token accepted without refresh
+/// is non-empty (`has_tok != 0`) and remains valid strictly longer than `300` seconds beyond
+/// `now_sec`.
+pub theorem gmk_id_token_cached_has_5min_margin(now_sec: Nat, exp_sec: Nat, has_tok: Nat)
+  requires h_fresh: gmk_id_token_needs_refresh_spec(now_sec, exp_sec, has_tok) == 0
+  ensures tok_present: has_tok != 0
+  ensures margin_gt_300: exp_sec > now_sec + 300
+{
+  let _s = gmk_id_token_needs_refresh_spec(now_sec, exp_sec, has_tok)
+  reveal gmk_id_token_needs_refresh_spec
+}
+
+/// Executable OIDC refresh check proved equivalent to `gmk_id_token_needs_refresh_spec`.
+fn gmk_id_token_needs_refresh(now_sec: u64, exp_sec: u64, has_tok: bool) -> bool
+  ensures eq_spec: now_sec <= 18446744073709551000 ==>
+    (result <==>
+      gmk_id_token_needs_refresh_spec(
+        now_sec as Nat,
+        exp_sec as Nat,
+        if has_tok { 1 } else { 0 },
+      ) == 1)
+{
+  proof {
+    let _s = gmk_id_token_needs_refresh_spec(
+      now_sec as Nat,
+      exp_sec as Nat,
+      if has_tok { 1 } else { 0 },
+    )
+    reveal gmk_id_token_needs_refresh_spec
+  }
+  if not has_tok {
+    true
+  } else if now_sec > 18446744073709551000 {
+    true
+  } else {
+    now_sec + 300 >= exp_sec
+  }
+}
+
+/// Persistent `0600` `~/.godel/remote.cfg` credentials and cached Cloud Run OIDC state.
+pub struct GmkRemoteCfg {
+  endpoint: String
+  token: String
+  audience: String
+  service_account: String
+  read_only: bool
+  id_token: String
+  id_token_exp: u64
+} deriving(Eq, Clone)
+
+/// Resolve the path to `~/.godel/remote.cfg` (or `$GODEL_HOME/remote.cfg`).
+pub fn gmk_remote_cfg_path() -> String ! {IO, Alloc} {
+  if let Some(gh) = Env.get_var("GODEL_HOME") {
+    let t = Bytes.trim(gh)
+    if t.len > 0 {
+      return String { bytes: Path.join(t, "remote.cfg".as_bytes) }
+    }
+  }
+  if let Some(hm) = Env.get_var("HOME") {
+    let t = Bytes.trim(hm)
+    if t.len > 0 {
+      let dir = Path.join(t, ".godel".as_bytes)
+      return String { bytes: Path.join(dir, "remote.cfg".as_bytes) }
+    }
+  }
+  ".godel/remote.cfg".to_string()
+}
+
+fn cstr_bytes(p: Slice<u8>) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(p.len +% 1)
+  out.extend_from_slice(p)
+  out.push(0)
+  out
+}
+
+fn write_all_fd(fd: u64, data: Slice<u8>) -> bool ! IO {
+  var off: usize = 0
+  var fuel: usize = data.len +% 64
+  while off < data.len and fuel > 0
+      invariant hoff: off <= data.len
+      decreases fuel {
+    fuel = fuel - 1
+    let rem = data.len - off
+    let nw = sys_write(fd, slice_ptr(data[off..data.len]), rem as u64)
+    if nw > 0 {
+      let step = nw as% usize
+      off = if step <= rem { off + step } else { data.len }
+    } else if nw != SYS_EINTR {
+      return false
+    }
+  }
+  off == data.len
+}
+
+/// Atomically write secret bytes to `dst_path` with mode `0600`.
+pub fn gmk_write_secret_0600(dst_path: String, data: Slice<u8>) -> bool ! {IO, Alloc} {
+  let dst_bs = dst_path.as_bytes
+  if dst_bs.is_empty or dst_bs.len >= 4000 {
+    return false
+  }
+  if let Some(parent) = Path.parent(dst_bs) {
+    if parent.len > 0 {
+      let _ = Sandbox.mkdir_p(parent)
+    }
+  }
+  let tid = Sandbox.tid()
+  let tmp_p = format(f"{dst_path}.tmp.{tid}")
+  let ctmp = cstr_bytes(tmp_p)
+  let cdst = cstr_bytes(dst_bs)
+  let _ = sys_unlinkat(SYS_AT_FDCWD, slice_ptr(ctmp), 0)
+  let flags = SYS_O_WRONLY | SYS_O_CREAT | SYS_O_EXCL | SYS_O_CLOEXEC
+  let fd_i = sys_openat(SYS_AT_FDCWD, slice_ptr(ctmp), flags, 0x180)
+  if fd_i < 0 {
+    return false
+  }
+  let fd = fd_i as% u64
+  let wrote_ok = write_all_fd(fd, data)
+  let close_ok = sys_close(fd) == 0
+  if not wrote_ok or not close_ok {
+    let _ = sys_unlinkat(SYS_AT_FDCWD, slice_ptr(ctmp), 0)
+    return false
+  }
+  if sys_renameat(SYS_AT_FDCWD, slice_ptr(ctmp), SYS_AT_FDCWD, slice_ptr(cdst)) == 0 {
+    return true
+  }
+  let _ = sys_unlinkat(SYS_AT_FDCWD, slice_ptr(ctmp), 0)
+  false
+}
+
+impl GmkRemoteCfg {
+  /// Serialize `self` into newline-delimited `key=value` configuration text.
+  pub fn format_text(self) -> String ! Alloc {
+    let ro = if self.read_only { "true" } else { "false" }
+    String {
+      bytes: format(
+        f"endpoint={self.endpoint}\ntoken={self.token}\naudience={self.audience}\nservice_account={self.service_account}\nread_only={ro}\nid_token={self.id_token}\nid_token_exp={self.id_token_exp}\n",
+      ),
+    }
+  }
+
+  /// Parse `key=value` configuration bytes into a `GmkRemoteCfg` using an `IndexMap`.
+  pub fn parse(raw: Slice<u8>) -> GmkRemoteCfg ! Alloc {
+    var kv: IndexMap<String, String> = IndexMap.new()
+    var i: usize = 0
+    while i < raw.len
+        invariant hi: i <= raw.len
+        decreases raw.len - i {
+      var e = i
+      while e < raw.len and raw[e] != b'\n'
+          invariant he: i <= e and e <= raw.len
+          decreases raw.len - e {
+        e = e + 1
+      }
+      let ln = Bytes.trim(raw[i..e])
+      if ln.len > 0 and ln[0] != b'#' {
+        if let Some(eq) = Bytes.find_byte(ln, b'=') {
+          if eq < ln.len {
+            let key = String.from_bytes(Bytes.trim(ln[0..eq]))
+            let val = String.from_bytes(Bytes.trim(ln[eq + 1..ln.len]))
+            let _ = kv.insert(key, val)
+          }
+        }
+      }
+      i = if e < raw.len { e + 1 } else { raw.len }
+    }
+    let endpoint = kv.get_clone("endpoint") ?: String.new()
+    let token = kv.get_clone("token") ?: String.new()
+    let audience = kv.get_clone("audience") ?: String.new()
+    let service_account = kv.get_clone("service_account") ?: String.new()
+    let read_only = if let Some(ro_v) = kv.get_clone("read_only") {
+      ro_v.eq_str("true") or ro_v.eq_str("1")
+    } else {
+      true
+    }
+    let id_token = kv.get_clone("id_token") ?: String.new()
+    let id_token_exp = if let Some(exp_v) = kv.get_clone("id_token_exp") {
+      exp_v.trim.parse_u64() ?: 0
+    } else {
+      0
+    }
+    { endpoint, token, audience, service_account, read_only, id_token, id_token_exp }
+  }
+}
+
+/// Load `~/.godel/remote.cfg` from disk if present.
+fn gmk_load_remote_cfg() -> GmkRemoteCfg? ! {IO, Alloc} {
+  let p = gmk_remote_cfg_path()
+  let bs = bzl_read_all_file(p)?
+  Some(GmkRemoteCfg.parse(bs))
+}
+
+/// Extract numeric `"exp"` from a JWT payload via `Base64Url.decode` and `std.json` (`Json.parse`),
+/// falling back to `now_sec + 3600` on malformed tokens.
+pub fn gmk_jwt_exp_or_default(jwt: Slice<u8>, now_sec: u64) -> u64 ! Alloc {
+  let fallback = now_sec +% 3600
+  let Some(d1) = Bytes.find_byte(jwt, b'.') else {
+    return fallback
+  }
+  if d1 >= jwt.len or d1 + 1 >= jwt.len {
+    return fallback
+  }
+  let rest = jwt[d1 + 1..jwt.len]
+  let Some(rel_d2) = Bytes.find_byte(rest, b'.') else {
+    return fallback
+  }
+  if rel_d2 == 0 or rel_d2 > rest.len {
+    return fallback
+  }
+  let Ok(payload) = Base64Url.decode(rest[0..rel_d2]) else {
+    return fallback
+  }
+  let Ok(val) = Json.parse(payload) else {
+    return fallback
+  }
+  match val {
+    JObj(kvs) => {
+      for i in 0..kvs.len {
+        let (k, v) = kvs[i]
+        if Bytes.eq_str(k, "exp") {
+          if let JInt(n) = v {
+            if n > 0 {
+              return n as% u64
+            }
+          }
+        }
+      }
+      fallback
+    }
+    _ => fallback
+  }
+}
+
+/// Locate the `gcloud` CLI binary via `$GBUILD_GCLOUD`, `$GMK_GCLOUD`, `$PATH`, or standard
+/// install paths.
+fn gmk_find_gcloud_bin() -> String ! {IO, Alloc} {
+  let gc_ev = env_nonempty_or("GBUILD_GCLOUD", "GMK_GCLOUD")
+  if let Some(gc) = gc_ev {
+    let t = Bytes.trim(gc)
+    if t.len > 0 {
+      return String.from_bytes(t)
+    }
+  }
+  if let Some(pv) = Env.get_var("PATH") {
+    if let Some(found) = bzl_find_in_path_env(String { bytes: pv }, "gcloud") {
+      return found
+    }
+  }
+  if file_size_b("/opt/homebrew/bin/gcloud".as_bytes) >= 0 {
+    return "/opt/homebrew/bin/gcloud".to_string()
+  }
+  if file_size_b("/usr/local/bin/gcloud".as_bytes) >= 0 {
+    return "/usr/local/bin/gcloud".to_string()
+  }
+  "/usr/bin/gcloud".to_string()
+}
+
+/// Execute `gcloud` with `args` and return trimmed stdout or an error message.
+pub fn gmk_run_gcloud_trimmed(args: Vec<String>) -> Result<String, String> ! {IO, Alloc} {
+  let gc_bin = gmk_find_gcloud_bin()
+  var cmd = Command.new_bytes(gc_bin.as_bytes)
+  for arg in args {
+    cmd = cmd.arg_bytes(arg.as_bytes)
+  }
+  match cmd.output() {
+    Err(_) => {
+      Err(String { bytes: format(f"gbuild login: failed to execute gcloud binary at {gc_bin}") })
+    }
+    Ok(po) => {
+      let out_t = Bytes.trim(po.stdout)
+      if po.status != 0 or out_t.len == 0 {
+        let err_t = Bytes.trim(po.stderr)
+        if err_t.len > 0 {
+          Err(String.from_bytes(err_t))
+        } else {
+          Err("gcloud command exited with non-zero status".to_string())
+        }
+      } else {
+        Ok(String.from_bytes(out_t))
+      }
+    }
+  }
+}
+
+/// Mint a Cloud Run OIDC identity token for `audience`, impersonating `sa` when non-empty.
+pub fn gmk_mint_gcloud_id_token(
+  sa: String,
+  audience: String,
+) -> Result<String, String> ! {IO, Alloc} {
+  let aud_arg = String { bytes: format(f"--audiences={audience}") }
+  if not sa.is_empty {
+    var imp_args: Vec<String> = Vec.new()
+    imp_args.push("auth".to_string())
+    imp_args.push("print-identity-token".to_string())
+    imp_args.push(String { bytes: format(f"--impersonate-service-account={sa}") })
+    imp_args.push(aud_arg.clone())
+    if let Ok(tok) = gmk_run_gcloud_trimmed(imp_args) {
+      return Ok(tok)
+    }
+  }
+  var plain_args: Vec<String> = Vec.new()
+  plain_args.push("auth".to_string())
+  plain_args.push("print-identity-token".to_string())
+  plain_args.push(aud_arg)
+  gmk_run_gcloud_trimmed(plain_args)
+}
+
+/// Return a valid Cloud Run OIDC ID token from `~/.godel/remote.cfg`, refreshing via `gcloud` when
+/// within 5 minutes of expiry.
+fn gmk_resolve_cfg_id_token() -> String ! {IO, Alloc} {
+  let Some(cfg0) = gmk_load_remote_cfg() else {
+    return String.new()
+  }
+  let now_s = gmk_realtime_sec()
+  if not gmk_id_token_needs_refresh(now_s, cfg0.id_token_exp, not cfg0.id_token.is_empty) {
+    return cfg0.id_token
+  }
+  if not cfg0.audience.is_empty {
+    if let Ok(fresh) = gmk_mint_gcloud_id_token(cfg0.service_account, cfg0.audience) {
+      let new_exp = gmk_jwt_exp_or_default(fresh.as_bytes, now_s)
+      let updated: GmkRemoteCfg = { ...cfg0, id_token: fresh.clone(), id_token_exp: new_exp }
+      let cfg_p = gmk_remote_cfg_path()
+      let enc = updated.format_text()
+      let _ = gmk_write_secret_0600(cfg_p, enc.as_bytes)
+      return fresh
+    }
+  }
+  if not cfg0.id_token.is_empty and cfg0.id_token_exp > now_s {
+    cfg0.id_token
+  } else {
+    String.new()
+  }
+}
+
+/// Return the persisted remote endpoint from `~/.godel/remote.cfg`, or empty if unset.
+pub fn gmk_cfg_endpoint_from_disk() -> String ! {IO, Alloc} {
+  gmk_load_remote_cfg()?.endpoint ?: String.new()
+}
+
+/// Look up `primary` env var if set and non-empty, else fall back to `legacy`.
+fn env_nonempty_or(primary: str, legacy: str) -> Vec<u8>? ! {IO, Alloc} {
+  if let Some(v) = Env.get_var(primary) {
+    if Bytes.trim(v).len > 0 {
+      return Some(v)
+    }
+  }
+  if let Some(v) = Env.get_var(legacy) {
+    if Bytes.trim(v).len > 0 {
+      return Some(v)
+    }
+  }
+  None
+}
+
+/// Resolve the client bearer token from `GBUILD_REMOTE_TOKEN`, `GMK_REMOTE_TOKEN`, or
+/// `~/.godel/remote.cfg`.
+pub fn gmk_client_token_from_env() -> String ! {IO, Alloc} {
+  if let Some(v) = env_nonempty_or("GBUILD_REMOTE_TOKEN", "GMK_REMOTE_TOKEN") {
+    return gmk_load_token_source(v)
+  }
+  if Env.get_var("GBUILD_REMOTE_TOKEN") is Some(_) or Env.get_var("GMK_REMOTE_TOKEN") is Some(_) {
+    return String.new()
+  }
+  gmk_load_remote_cfg()?.token ?: String.new()
+}
+
+/// Resolve the client OIDC ID token from `GBUILD_REMOTE_ID_TOKEN`, `GMK_REMOTE_ID_TOKEN`, or
+/// `~/.godel/remote.cfg`.
+pub fn gmk_client_id_token_from_env() -> String ! {IO, Alloc} {
+  if let Some(v) = env_nonempty_or("GBUILD_REMOTE_ID_TOKEN", "GMK_REMOTE_ID_TOKEN") {
+    return gmk_load_token_source(v)
+  }
+  if Env.get_var("GBUILD_REMOTE_ID_TOKEN") is Some(_) or
+    Env.get_var("GMK_REMOTE_ID_TOKEN") is Some(_) {
+    return String.new()
+  }
+  gmk_resolve_cfg_id_token()
+}
+
+/// Resolve read-only AC mode from `GBUILD_REMOTE_READ_ONLY`, `GMK_REMOTE_READ_ONLY`, or
+/// `~/.godel/remote.cfg`.
+pub fn gmk_client_read_only_from_env() -> bool ! {IO, Alloc} {
+  if let Some(v) = env_nonempty_or("GBUILD_REMOTE_READ_ONLY", "GMK_REMOTE_READ_ONLY") {
+    let t = Bytes.trim(v)
+    return Bytes.eq_str(t, "1") or Bytes.eq_str(t, "true") or Bytes.eq_str(t, "yes")
+  }
+  if env_nonempty_or("GBUILD_REMOTE_TOKEN", "GMK_REMOTE_TOKEN") is Some(_) {
+    return false
+  }
+  gmk_load_remote_cfg()?.read_only ?: false
+}
+
+/// Fail-closed 96-bit AEAD nonce generator backed by OS CSPRNG mixed with a monotonic per-thread
+/// counter via BLAKE3.
+pub fn gmk_random_nonce12(seq_hint: u64) -> Result<[u8; 12], String> ! {IO, Alloc} {
+  var os_rand: [u8; 32] = [0; 32]
+  if not gmk_os_csprng_bytes(&os_rand[..]) {
+    return Err(RemoteErr.CsprngUnavailable.to_string())
+  }
+  let tcb = tcb_self()
+  let ctr: u64 = if tcb != 0 {
+    atomic_fetch_add_u64(tcb +% GMK_TLS_NONCE_CTR, 1) +% 1
+  } else {
+    clock_ns() ^ Sandbox.tid()
+  }
+  var mix: [u8; 48] = [0; 48]
+  for i in 0..32 {
+    mix[i] = os_rand[i]
+  }
+  for i in 0..8 {
+    let sh = i * 8 as u64
+    mix[32 + i] = ctr >> sh as% u8
+    mix[40 + i] = seq_hint >> sh as% u8
+  }
+  var nonce: [u8; 12] = [0; 12]
+  Blake3.derive_key("godel-grob02-nonce-v1".as_bytes, mix, &nonce[..])
+  Secret.zeroize(&os_rand[..])
+  Secret.zeroize(&mix[..])
+  Ok(nonce)
+}
+
+/// Real Unix epoch seconds (`> 0`) on Linux (`CLOCK_REALTIME`) and Darwin.
+pub fn gmk_realtime_sec() -> u64 ! {IO, Alloc} {
+  if not Sys.is_darwin() {
+    var ts: [u64; 2] = [0, 0]
+    let r = sys_clock_gettime(SYS_CLOCK_REALTIME, slice_mut_ptr(&ts[..]))
+    return if r == 0 { ts[0] } else { 0 }
+  }
+  let tid = Sandbox.tid()
+  let tp = format(f"/tmp/.gmk_rt_{tid}")
+  let cp = cstr_bytes(tp)
+  let fd = sys_openat(SYS_AT_FDCWD, slice_ptr(cp), SYS_O_WR_CREAT_TRUNC, 384)
+  if fd < 0 {
+    return 0
+  }
+  let _ = sys_close(fd as u64)
+  defer Sandbox.unlink(tp)
+  if let Some(meta) = Sandbox.stat(tp) {
+    if meta.mtime_sec > 0 { meta.mtime_sec as% u64 } else { 0 }
+  } else {
+    0
+  }
+}
+
+fn resp_nonce_from_req(req_nonce: [u8; 12]) -> [u8; 12] {
+  var out = req_nonce
+  out[0] = out[0] ^ 0x80
+  out
+}
+
+fn build_req_aad(key_id: [u8; 8], nonce: [u8; 12]) -> [u8; 30] {
+  var aad: [u8; 30] = [
+    b'G', b'R', b'O', b'B', b'0', b'2', b'-', b'R', b'E', b'Q', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+  ]
+  for i in 0..8 {
+    aad[10 + i] = key_id[i]
+  }
+  for i in 0..12 {
+    aad[18 + i] = nonce[i]
+  }
+  aad
+}
+
+fn build_resp_aad(key_id: [u8; 8], req_nonce: [u8; 12]) -> [u8; 31] {
+  var aad: [u8; 31] = [
+    b'G', b'R', b'O', b'B', b'0', b'2', b'-', b'R', b'E', b'S', b'P', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+  ]
+  for i in 0..8 {
+    aad[11 + i] = key_id[i]
+  }
+  for i in 0..12 {
+    aad[19 + i] = req_nonce[i]
+  }
+  aad
+}
+
+/// Seal a `GROB01` request inside an authenticated, replay-protected `GROB02` ChaCha20-Poly1305
+/// frame.
+pub fn gmk_aead_seal_req(
+  token: Slice<u8>,
+  nonce: [u8; 12],
+  ts_sec: u64,
+  inner_req: Slice<u8>,
+) -> Vec<u8> ! Alloc
+  ensures frame_len: result.len == 50 + inner_req.len
+{
+  var ent = GmkKeyEntry.derive(token, ScopeNone)
+  let aad = build_req_aad(ent.key_id, nonce)
+  let pt_len = 8 + inner_req.len
+  var pt: Vec<u8> = Vec.with_capacity(pt_len)
+  rem_put_u64(&pt, ts_sec)
+  pt.extend_from_slice(inner_req)
+  var ct: Vec<u8> = Vec.filled(pt_len, 0)
+  var tag: [u8; 16] = [0; 16]
+  ChaCha20Poly1305.seal(ent.aead_key, nonce, aad, pt, &ct[..], &tag[..])
+  Secret.zeroize(&ent.aead_key[..])
+  let magic: [u8; 6] = [b'G', b'R', b'O', b'B', b'0', b'2']
+  var out: Vec<u8> = Vec.with_capacity(42 + pt_len)
+  out.extend_from_slice(magic)
+  out.extend_from_slice(ent.key_id)
+  out.extend_from_slice(nonce)
+  out.extend_from_slice(tag)
+  out.extend_from_slice(ct)
+  out
+}
+
+/// Seal a server response inside a `GROB02` ChaCha20-Poly1305 frame bound to `req_nonce`.
+pub fn gmk_aead_seal_resp(
+  aead_key: [u8; 32],
+  key_id: [u8; 8],
+  req_nonce: [u8; 12],
+  inner_resp: Slice<u8>,
+) -> Vec<u8> ! Alloc
+  ensures frame_len: result.len == 34 + inner_resp.len
+{
+  let resp_nonce = resp_nonce_from_req(req_nonce)
+  let aad = build_resp_aad(key_id, req_nonce)
+  let n = inner_resp.len
+  var ct: Vec<u8> = Vec.filled(n, 0)
+  var tag: [u8; 16] = [0; 16]
+  ChaCha20Poly1305.seal(aead_key, resp_nonce, aad, inner_resp, &ct[..], &tag[..])
+  let magic: [u8; 6] = [b'G', b'R', b'O', b'B', b'0', b'2']
+  var out: Vec<u8> = Vec.with_capacity(34 + n)
+  out.extend_from_slice(magic)
+  out.extend_from_slice(resp_nonce)
+  out.extend_from_slice(tag)
+  out.extend_from_slice(ct)
+  out
+}
+
+/// Open and authenticate a `GROB02` response frame bound to `req_nonce`.
+pub fn gmk_aead_open_resp(
+  token: Slice<u8>,
+  req_nonce: [u8; 12],
+  frame: Slice<u8>,
+) -> Vec<u8>? ! Alloc {
+  if frame.len < 34 or not frame.starts_with("GROB02".as_bytes) {
+    return None
+  }
+  let expected_rn = resp_nonce_from_req(req_nonce)
+  if not Secret.ct_eq_slice_declassify(frame[6..18], expected_rn) {
+    return None
+  }
+  var ent = GmkKeyEntry.derive(token, ScopeNone)
+  let aad = build_resp_aad(ent.key_id, req_nonce)
+  let tag = frame[18..34]
+  let ct = frame[34..frame.len]
+  var pt: Vec<u8> = Vec.filled(ct.len, 0)
+  let ok = ChaCha20Poly1305.open(ent.aead_key, expected_rn, aad, ct, tag, &pt[..])
+  Secret.zeroize(&ent.aead_key[..])
+  if ok is Some(_) { Some(pt) } else { None }
+}
+
+/// Verified, decrypted `GROB02` request frame returned by [`gmk_aead_open_req`].
+pub struct GmkOpenedAeadReq {
+  scope: GmkAuthScope
+  aead_key: [u8; 32]
+  key_id: [u8; 8]
+  nonce: [u8; 12]
+  payload: Vec<u8>
+}
+
+/// Authenticate, decrypt, freshness-check, and replay-check an incoming `GROB02` request frame.
+pub fn gmk_aead_open_req(
+  cfg: GmkAuthConfig,
+  mut rw: GmkReplayWindow,
+  now_sec: u64,
+  frame: Slice<u8>,
+) -> GmkOpenedAeadReq? ! Alloc {
+  if frame.len < 50 or not frame.starts_with("GROB02".as_bytes) {
+    return None
+  }
+  var key_id: [u8; 8] = [0; 8]
+  for i in 0..8 {
+    key_id[i] = frame[6 + i]
+  }
+  var nonce: [u8; 12] = [0; 12]
+  for i in 0..12 {
+    nonce[i] = frame[14 + i]
+  }
+  let tag = frame[26..42]
+  let ct = frame[42..frame.len]
+  let aad = build_req_aad(key_id, nonce)
+  for k in 0..cfg.keys.len {
+    let ent = cfg.keys[k]
+    if Secret.ct_eq_slice_declassify(ent.key_id, key_id) {
+      var pt: Vec<u8> = Vec.filled(ct.len, 0)
+      if ChaCha20Poly1305.open(ent.aead_key, nonce, aad, ct, tag, &pt[..]) is Some(_) {
+        if pt.len < 8 {
+          return None
+        }
+        let ts_sec = Wire.read_le64(pt, 0)
+        if not gmk_ts_fresh_check(ts_sec, now_sec) {
+          return None
+        }
+        if not rw.check_and_insert(key_id, nonce, now_sec, ts_sec) {
+          return None
+        }
+        return Some(GmkOpenedAeadReq {
+          scope: ent.scope,
+          aead_key: ent.aead_key,
+          key_id,
+          nonce,
+          payload: Vec.from_slice(pt[8..pt.len]),
+        })
+      }
+    }
+  }
+  None
+}
+
+test "GROB02 AEAD request/response seal, open, tamper rejection, and replay protection" {
+  let tok = "super-secret-write-token".as_bytes
+  let cfg = GmkAuthConfig.from_csv("pr-token".as_bytes, tok)
+  assert_eq(cfg.enabled, true)
+  assert_eq(cfg.keys.len, 2)
+  var rw = GmkReplayWindow.new()
+  let nonce: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+  let now_s: u64 = 1700000000
+  let sealed = gmk_aead_seal_req(tok, nonce, now_s, "GROB01\x01".as_bytes)
+  assert_eq(sealed.len, 57)
+  let open_req = gmk_aead_open_req(cfg, &rw, now_s, sealed)
+  assert_some(open_req)
+  if let Some(opened_req) = open_req {
+    assert_eq(opened_req.scope, ScopeWrite)
+    assert_eq(opened_req.nonce, nonce)
+    assert_eq(opened_req.payload.eq("GROB01\x01".as_bytes), true)
+    let sresp =
+      gmk_aead_seal_resp(opened_req.aead_key, opened_req.key_id, opened_req.nonce, "PONG".as_bytes)
+    let open_resp = gmk_aead_open_resp(tok, nonce, sresp)
+    assert_some(open_resp)
+    if let Some(opened) = open_resp { assert_eq(opened.eq("PONG".as_bytes), true) }
+    assert_none(gmk_aead_open_resp("wrong-token".as_bytes, nonce, sresp))
+  }
+  assert_none(gmk_aead_open_req(cfg, &rw, now_s, sealed))
+  let stale = gmk_aead_seal_req(tok, [9; 12], now_s - 400, "GROB01\x01".as_bytes)
+  assert_none(gmk_aead_open_req(cfg, &rw, now_s, stale))
+}
+
+test "JWT exp extraction via Base64Url and std.json" {
+  let now_s: u64 = 1700000000
+  let hdr = Base64Url.encode_no_pad("{\"alg\":\"RS256\"}".as_bytes)
+  let body = Base64Url.encode_no_pad("{\"sub\":\"ci\",\"exp\":1700009999}".as_bytes)
+  let h_s = String.from_bytes(hdr)
+  let b_s = String.from_bytes(body)
+  let jwt = format(f"{h_s}.{b_s}.sig")
+  assert_eq(gmk_jwt_exp_or_default(jwt, now_s), 1700009999 as u64)
+  let no_exp_body = Base64Url.encode_no_pad("{\"sub\":\"ci\"}".as_bytes)
+  let ne_s = String.from_bytes(no_exp_body)
+  let jwt2 = format(f"{h_s}.{ne_s}.sig")
+  assert_eq(gmk_jwt_exp_or_default(jwt2, now_s), now_s + 3600)
+  assert_eq(gmk_jwt_exp_or_default("not-a-jwt".as_bytes, now_s), now_s + 3600)
+}
+
+test "GmkRemoteCfg format and IndexMap parse round-trip" {
+  let cfg: GmkRemoteCfg = {
+    endpoint: "https://rbe.example.dev/grob".to_string(),
+    token: "tok123".to_string(),
+    audience: "https://rbe.example.dev".to_string(),
+    service_account: "ci@proj.iam.gserviceaccount.com".to_string(),
+    read_only: false,
+    id_token: "a.b.c".to_string(),
+    id_token_exp: 1700005555,
+  }
+  let enc = cfg.format_text()
+  let dec = GmkRemoteCfg.parse(enc.as_bytes)
+  assert_eq(dec, cfg)
+  assert_eq(gmk_id_token_needs_refresh(1700005300, 1700005555, true), true)
+  assert_eq(gmk_id_token_needs_refresh(1700005000, 1700005555, true), false)
+  assert_eq(gmk_id_token_needs_refresh(1700005000, 1700005555, false), true)
+}

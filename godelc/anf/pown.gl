@@ -1,0 +1,3187 @@
+//! Core ANF ownership, move, and drop-insertion pass (spec ch. 5.2).
+//!
+//! Runs after constant folding and inlining on every function with owned locals:
+//! 1. Dead-`.clone` erasure (`godelc.anf.pown_dce`) rewrites provably dead clones
+//!    into zero-cost `RMove`s.
+//! 2. `@[zero_clone]` enforcement (`godelc.anf.pown_zc`) rejects surviving live
+//!    clones and mutation-forced `> 64 B` implicit aggregate copies.
+//! 3. Pass 1 (`godelc.anf.pown_state`, `OP.collect`/`OP.solve`) solves which
+//!    owning locals must take ownership from their defining read.
+//! 4. Pass 2 (this module) tracks per-leaf initialization with `OwnState`,
+//!    rewrites consuming reads to `RMove`, diagnoses use-after-move and moved
+//!    borrows, and inserts `AeDrop` at scope exits, overwrites, and join edges.
+module godelc.anf.pown
+import std.classes
+import std.format.{format}
+import std.indexmap.{IndexMap}
+import std.seq
+import std.slice.*
+import std.smallstr.{SmallBytes}
+import std.text
+import std.trail.{TrailMark, TrailVec}
+import std.vec.*
+import godelc.anf.anf.{
+  AConst,
+  ALocal,
+  AeAssign,
+  AeCall,
+  AeDrop,
+  AeFixup,
+  AeIf,
+  AeJoin,
+  AeJump,
+  AeLet,
+  AeMatch,
+  AeRec,
+  AeSet,
+  AeTook,
+  AeTrap,
+  AeUnreach,
+  AeVal,
+  AjBlock,
+  AkCell,
+  AkVal,
+  AnfArm,
+  AnfBind,
+  AnfExpr,
+  AnfFn,
+  AnfJoin,
+  AnfKind,
+  AnfProgram,
+  Arg,
+  Atom,
+  FN_FLAG_CLONE,
+  FN_FLAG_ERASABLE_CLONE,
+  GMut,
+  GOwn,
+  GVal,
+  KBool,
+  KUnit,
+  LocalDecl,
+  LocalId,
+  Param,
+  PjDeref,
+  PjIndex,
+  PjRange,
+  Place,
+  Pos,
+  Proj,
+  RArray,
+  RCall,
+  RCtor,
+  RExt,
+  RMove,
+  RPrim,
+  RRead,
+  RRepeat,
+  RStatic,
+  RStruct,
+  RTuple,
+  RUse,
+  Rvalue,
+  anf_fn_empty,
+  anf_fn_is_erasable_clone,
+  anf_fn_is_large_copy,
+  anf_fn_is_zero_clone,
+  anf_wrap_drops,
+  lid,
+  take_at,
+}
+import godelc.anf.pown_dce.{pown_erase_dead_clones}
+import godelc.anf.pown_state.{
+  Edge,
+  Frame,
+  Moved,
+  OP,
+  OP_INHERENT,
+  OP_MUT_PARAM,
+  OP_OWNED,
+  OP_READ_PARAM,
+  OWN_INLINE,
+  OwnSlot,
+  OwnState,
+  PreBind,
+  append_own_help,
+  clone_state,
+  find,
+  flag_i,
+  is_static,
+  is_static_upto,
+  join_info,
+  meet_edges,
+  own_full_mask,
+  own_state_wf,
+  own_tv_checkpoint,
+  own_tv_rollback,
+  prim_consumes,
+  sels,
+}
+import godelc.anf.pown_zc.{pown_check_zero_clone}
+import godelc.anf.ptypes.{Sel, is_owned}
+import godelc.front.ty.{
+  TAdt,
+  TArray,
+  TBool,
+  TBox,
+  TChar,
+  TF32,
+  TF64,
+  TInt,
+  TNever,
+  TSimd,
+  TSlice,
+  TStr,
+  TTuple,
+  TUnit,
+  TVec,
+  Ty,
+  ty_text,
+}
+
+fn remove_moved(mut xs: Vec<Moved>, l: LocalId) {
+  var i: usize = 0usize
+  while i < xs.len
+      decreases xs.len - i {
+    if xs[i].l == l {
+      let last = xs.len - 1usize
+      if i < last {
+        xs[i] = xs[last]
+      }
+      let _ = xs.pop()
+    } else {
+      i = i + 1usize
+    }
+  }
+}
+
+fn record_last_move_name(mut op: OP, root: LocalId) ! Alloc {
+  op.last_move_name.clear()
+  let ri = root.raw as usize
+  if ri < op.locals.len {
+    op.last_move_name.extend_from_slice(op.locals[ri].name)
+  } else {
+    op.last_move_name.push(b'_')
+  }
+}
+
+fn declare(p: AnfProgram, mut op: OP, l: LocalId, mut st: OwnState, ghost d: usize) ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  if op.moved_at.len > 0 and st.has(l) { remove_moved(&op.moved_at, l) }
+  let n = op.leaves_len(p, l)
+  if op.scopes.len > 0 {
+    let k = op.scopes.len - 1
+    op.scopes[k].push(l)
+  }
+  if n <= 64 {
+    st.set_slot(
+      l.raw as usize,
+      OwnSlot { mask: own_full_mask(n as u32), start: OWN_INLINE, len: n as u32 },
+      d,
+    )
+  } else {
+    let start = st.push_bits(n, true, d)
+    if start < OWN_INLINE as usize {
+      st.set_slot(l.raw as usize, OwnSlot { mask: 0u64, start: start as u32, len: n as u32 }, d)
+    }
+  }
+}
+
+fn check_init(
+  p: AnfProgram,
+  mut op: OP,
+  root: LocalId,
+  path: Vec<Sel>,
+  st: OwnState,
+  pos: Pos?,
+) ! Alloc {
+  let ri = root.raw as usize
+  if ri >= st.slots.data.len or not st.slots.data[ri].is_active() {
+    return
+  }
+  let sl = st.slots.data[ri]
+  let ln = sl.len as usize
+  var hole = false
+  if path.is_empty {
+    hole = st.slot_has_hole(sl)
+  } else {
+    let idx = op.under(p, root, path)
+    for ii in idx {
+      if ii < ln and not st.bit(sl, ii) {
+        hole = true
+      }
+    }
+  }
+  if not hole {
+    return
+  }
+  let nm = op.name(root)
+  let first = op.first_move(root)
+  let same = match (first, pos) {
+    (Some(m), Some(u)) => m.line == u.line and m.col == u.col
+    _ => false
+  }
+  let at: (Vec<u8>, Pos)? = match (pos, first) {
+    (None, Some(m)) => Some((Vec.from_slice(nm), m))
+    (None, None) => {
+      if let Some(m) = op.last_move_at {
+        Some((Vec.from_slice(op.last_move_name), m))
+      } else {
+        None
+      }
+    }
+    _ => None
+  }
+  if let Some((moved, m)) = at {
+    let what = if moved.eq(nm) {
+      b"it is moved here".to_vec()
+    } else {
+      format(f"`{moved}`, a part of it, is moved here")
+    }
+    op.error(
+      p,
+      Some(m),
+      format(
+        f"`{nm}` is used after it was moved: {what} (a `match` guard only lends the names its patterns bind)",
+      ),
+    )
+  } else {
+    let by_same = if same { " by the same expression" } else { "" }
+    op.error(p, pos, format(f"`{nm}` is used after it was moved{by_same}"))
+    if let Some(m) = first {
+      if not same {
+        op.note(p, m, format(f"`{nm}` is moved here"))
+      }
+    }
+  }
+}
+
+fn check_place(p: AnfProgram, mut op: OP, pl: Place, st: OwnState, pos: Pos?) ! Alloc {
+  if op.owned_l(pl.root) {
+    check_init(p, &op, pl.root, sels(pl.projs, pl.projs.len), st, pos)
+  }
+}
+
+fn check_atom(p: AnfProgram, mut op: OP, a: Atom, st: OwnState, pos: Pos?) ! Alloc {
+  if let ALocal(l) = a {
+    if op.owned_l(l) { check_init(p, &op, l, Vec.new(), st, pos) }
+  }
+}
+
+fn report_double_move(p: AnfProgram, mut op: OP, root: LocalId, first: Pos?, pos: Pos?) ! Alloc {
+  let nm = op.name(root)
+  op.error(p, pos, format(f"`{nm}` is moved here after it was already moved"))
+  if let Some(m) = first {
+    let other = if let Some(u) = pos { u.line != m.line or u.col != m.col } else { true }
+    if other {
+      op.note(p, m, format(f"`{nm}` is first moved here"))
+    }
+  }
+}
+
+fn move_out_spilled(
+  p: AnfProgram,
+  mut op: OP,
+  root: LocalId,
+  path: Vec<Sel>,
+  sl: OwnSlot,
+  mut st: OwnState,
+  ghost d: usize,
+) -> bool ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  let lo = sl.start as usize
+  let ln = sl.len as usize
+  var before = false
+  if path.len == 0 {
+    for ii in 0usize..ln
+        invariant own_state_wf(st, d)
+        invariant old(st).slots.data.len <= st.slots.data.len and
+          old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+        invariant old(st).bits.data.len <= st.bits.data.len and
+          old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+        invariant old(st).active.data.len <= st.active.data.len and
+          old(st).active.undo_idx.len <= st.active.undo_idx.len {
+      let bi = lo +% ii
+      if bi < st.bits.data.len and not st.bits.data[bi] {
+        before = true
+      }
+      st.set_bit(bi, false, d)
+    }
+  } else {
+    let idx = op.under(p, root, path)
+    for i in 0usize..idx.len
+        invariant own_state_wf(st, d)
+        invariant old(st).slots.data.len <= st.slots.data.len and
+          old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+        invariant old(st).bits.data.len <= st.bits.data.len and
+          old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+        invariant old(st).active.data.len <= st.active.data.len and
+          old(st).active.undo_idx.len <= st.active.undo_idx.len {
+      let ii = idx[i]
+      if ii < ln {
+        if not st.bit(sl, ii) {
+          before = true
+        }
+        st.set_bit(lo +% ii, false, d)
+      }
+    }
+  }
+  before
+}
+
+fn move_out(
+  p: AnfProgram,
+  mut op: OP,
+  root: LocalId,
+  path: Vec<Sel>,
+  mut st: OwnState,
+  pos: Pos?,
+  ghost d: usize,
+) ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  let ri = root.raw as usize
+  if ri >= st.slots.data.len or not st.slots.data[ri].is_active() {
+    op.error(p, pos, format(f"`{op.name(root)}` is moved here, but it is borrowed, not owned"))
+    return
+  }
+  let sl = st.slots.data[ri]
+  let ln = sl.len as usize
+  let was_full_inline = sl.is_inline() and sl.mask == own_full_mask(sl.len)
+  var before = false
+  if sl.is_inline() {
+    if path.len == 0 {
+      before = not was_full_inline
+      st.set_slot(ri, OwnSlot { mask: 0u64, start: OWN_INLINE, len: sl.len }, d)
+    } else {
+      let idx = op.under(p, root, path)
+      var m = sl.mask
+      for ii in idx {
+        if ii < ln and ii < 64 {
+          let bit = 1u64 << (ii as u64)
+          if (m & bit) == 0u64 {
+            before = true
+          }
+          m = m & ~bit
+        }
+      }
+      st.set_slot(ri, OwnSlot { mask: m, start: OWN_INLINE, len: sl.len }, d)
+    }
+  } else {
+    before = move_out_spilled(p, &op, root, path, sl, &st, d)
+  }
+  let first = if was_full_inline and not before { None } else { op.first_move(root) }
+  if let (Some(q), None) = (pos, first) { op.moved_at.push(Moved { l: root, at: q }) }
+  if let Some(q) = pos {
+    record_last_move_name(&op, root)
+    op.last_move_at = Some(q)
+  }
+  if before { report_double_move(p, &op, root, first, pos) }
+}
+
+fn consume(p: AnfProgram, mut op: OP, a: Atom, mut st: OwnState, pos: Pos?, ghost d: usize) ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  if let ALocal(l) = a {
+    if op.owned_l(l) { move_out(p, &op, l, Vec.new(), &st, pos, d) }
+  }
+}
+
+fn consume_all(
+  p: AnfProgram,
+  mut op: OP,
+  xs: Vec<Atom>,
+  mut st: OwnState,
+  pos: Pos?,
+  ghost d: usize,
+) ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  for i in 0usize..xs.len
+      invariant own_state_wf(st, d)
+      invariant old(st).slots.data.len <= st.slots.data.len and
+        old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+      invariant old(st).bits.data.len <= st.bits.data.len and
+        old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+      invariant old(st).active.data.len <= st.active.data.len and
+        old(st).active.undo_idx.len <= st.active.undo_idx.len {
+    consume(p, &op, xs[i], &st, pos, d)
+  }
+}
+
+fn atom_uses(a: Atom, l: LocalId) -> bool {
+  if let ALocal(x) = a { x == l } else { false }
+}
+
+fn proj_uses(pj: Proj, l: LocalId) -> bool {
+  match pj {
+    PjIndex(a) => atom_uses(a, l)
+    PjRange(a, b) => atom_uses(a, l) or atom_uses(b, l)
+    _ => false
+  }
+}
+
+fn place_uses(pl: Place, l: LocalId) -> bool = pl.root == l or pl.projs.any(pj => proj_uses(pj, l))
+
+fn arg_uses(a: Arg, l: LocalId) -> bool {
+  match a {
+    GVal(x) | GOwn(x) => atom_uses(x, l)
+    GMut(pl) => place_uses(pl, l)
+  }
+}
+
+fn args_use(xs: Vec<Arg>, l: LocalId) -> bool = xs.any(a => arg_uses(a, l))
+
+fn rv_uses(rv: Rvalue, l: LocalId) -> bool {
+  match rv {
+    RUse(a) | RRepeat(a, _) => atom_uses(a, l)
+    RRead(pl) | RMove(pl) => place_uses(pl, l)
+    RPrim(_, xs) | RCall(_, xs) | RExt(_, xs) => args_use(xs, l)
+    RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => xs.any(a => atom_uses(a, l))
+    RStatic(_) => false
+  }
+}
+
+fn expr_uses(e: AnfExpr, l: LocalId) -> bool {
+  match e {
+    AeVal(a, _) => atom_uses(a, l)
+    AeLet(_, _, rv, _, b) => rv_uses(rv, l) or expr_uses(b, l)
+    AeCall(_, _, xs, _, b) => args_use(xs, l) or expr_uses(b, l)
+    AeAssign(r, a, _, b) => r == l or atom_uses(a, l) or expr_uses(b, l)
+    AeSet(pl, a, _, b) => place_uses(pl, l) or atom_uses(a, l) or expr_uses(b, l)
+    AeDrop(pl, b) => place_uses(pl, l) or expr_uses(b, l)
+    AeTook(r, _, b) => r == l or expr_uses(b, l)
+    AeFixup(_, b) => expr_uses(b, l)
+    AeIf(c, _, t, f) => atom_uses(c, l) or expr_uses(t, l) or expr_uses(f, l)
+    AeMatch(s, _, arms, d) => {
+      if atom_uses(s, l) {
+        return true
+      }
+      for k in 0usize..arms.len {
+        if expr_uses(arms[k].anf_body, l) {
+          return true
+        }
+      }
+      if let Some(de) = d { expr_uses(de, l) } else { false }
+    }
+    AeJoin(_, _, _, jbody, b) => expr_uses(jbody, l) or expr_uses(b, l)
+    AeRec(_, _, inits, _, b) => inits.any(a => atom_uses(a, l)) or expr_uses(b, l)
+    AeJump(_, xs, _, _) => xs.any(a => atom_uses(a, l))
+    AeTrap(_, _) | AeUnreach => false
+  }
+}
+
+fn reg_exit_drops(
+  p: AnfProgram,
+  mut op: OP,
+  depth: usize,
+  cont: AnfExpr,
+  mut st: OwnState,
+  ghost d: usize,
+) -> Vec<Place> ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  var drops: Vec<Place> = Vec.new()
+  var s = op.scopes.len
+  while s > depth
+      invariant own_state_wf(st, d)
+      invariant old(st).slots.data.len <= st.slots.data.len and
+        old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+      invariant old(st).bits.data.len <= st.bits.data.len and
+        old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+      invariant old(st).active.data.len <= st.active.data.len and
+        old(st).active.undo_idx.len <= st.active.undo_idx.len
+      decreases s {
+    s = s - 1
+    if s < op.scopes.len {
+      var j = op.scopes[s].len
+      while j > 0
+          invariant own_state_wf(st, d)
+          invariant old(st).slots.data.len <= st.slots.data.len and
+            old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+          invariant old(st).bits.data.len <= st.bits.data.len and
+            old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+          invariant old(st).active.data.len <= st.active.data.len and
+            old(st).active.undo_idx.len <= st.active.undo_idx.len
+          decreases j {
+        j = j - 1
+        if s < op.scopes.len and j < op.scopes[s].len {
+          let l = op.scopes[s][j]
+          let li = l.raw as usize
+          if not op.mut_param_l(l) and
+            not expr_uses(cont, l) and li < st.slots.data.len and st.slots.data[li].is_active() {
+            let sl = st.slots.data[li]
+            if st.slot_has_any(sl) {
+              drops = op.slot_drops(p, l, st, sl, drops)
+              st.clear_local(l, d)
+            }
+          }
+        }
+      }
+    }
+  }
+  drops
+}
+
+fn exit_drops(
+  p: AnfProgram,
+  mut op: OP,
+  depth: usize,
+  st: OwnState,
+  own out: Vec<Place>,
+) -> Vec<Place> ! Alloc {
+  var o = out
+  var s = op.scopes.len
+  while s > depth
+      decreases s {
+    s = s - 1
+    if s < op.scopes.len {
+      var j = op.scopes[s].len
+      while j > 0
+          decreases j {
+        j = j - 1
+        if s < op.scopes.len and j < op.scopes[s].len {
+          let l = op.scopes[s][j]
+          let li = l.raw as usize
+          if not op.mut_param_l(l) and li < st.slots.data.len and st.slots.data[li].is_active() {
+            o = op.slot_drops(p, l, st, st.slots.data[li], o)
+          }
+        }
+      }
+    }
+  }
+  o
+}
+
+fn wrap_pre(own pre: Vec<PreBind>, own e: AnfExpr) -> AnfExpr ! Alloc {
+  var work = pre
+  var acc = e
+  for _ in 0..work.len {
+    if let Some(pb) = work.pop() {
+      acc = AeLet(pb.l, AkVal, pb.rv, pb.pos, acc)
+    }
+  }
+  acc
+}
+
+fn push_arg(own a: Arg, own xs: Vec<Arg>) -> Vec<Arg> ! Alloc = xs.push(a)
+
+fn rv_is_owning(rv: Rvalue) -> bool {
+  match rv {
+    RUse(ALocal(_)) | RRead(_) => false
+    _ => true
+  }
+}
+
+fn last_is_deref(projs: Vec<Proj>) -> bool = not projs.is_empty and projs[projs.len - 1] is PjDeref
+
+fn projs_prefix(projs: Vec<Proj>, m: usize) -> Vec<Proj> ! Alloc {
+  projs.take(m).map(pj => pj.clone()).to_vec()
+}
+
+fn own_assign_whole(
+  p: AnfProgram,
+  mut op: OP,
+  root: LocalId,
+  ri: usize,
+  sl: OwnSlot,
+  mut st: OwnState,
+  ghost d: usize,
+) -> Vec<Place> ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  let drops = op.slot_drops(p, root, st, sl, Vec.new())
+  if sl.is_inline() {
+    st.set_slot(ri, OwnSlot { mask: own_full_mask(sl.len), start: OWN_INLINE, len: sl.len }, d)
+  } else {
+    let lo = sl.start as usize
+    let ln = sl.len as usize
+    for ii in 0usize..ln
+        invariant own_state_wf(st, d)
+        invariant old(st).slots.data.len <= st.slots.data.len and
+          old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+        invariant old(st).bits.data.len <= st.bits.data.len and
+          old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+        invariant old(st).active.data.len <= st.active.data.len and
+          old(st).active.undo_idx.len <= st.active.undo_idx.len { st.set_bit(lo +% ii, true, d) }
+  }
+  if op.moved_at.len > 0 { remove_moved(&op.moved_at, root) }
+  drops
+}
+
+fn own_assign_sub(
+  p: AnfProgram,
+  mut op: OP,
+  pl: Place,
+  ri: usize,
+  sl: OwnSlot,
+  mut st: OwnState,
+  ghost d: usize,
+) -> Vec<Place> ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  let lo = sl.start as usize
+  let ln = sl.len as usize
+  let idx = op.under(p, pl.root, sels(pl.projs, pl.projs.len))
+  var which = Vec.filled(ln, false)
+  for ii in idx {
+    if ii < ln and ii < which.len { which.set(ii, st.bit(sl, ii)) }
+  }
+  var drops: Vec<Place> = Vec.new()
+  if idx.len > 0 and idx.all(ii => flag_i(which, ii)) {
+    drops.push(pl.clone())
+  } else if which.any(b => b) {
+    drops = op.drops_of(p, pl.root, which, drops)
+  }
+  if sl.is_inline() {
+    let m = idx
+      .filter(ii => ii < ln and ii < 64)
+      .fold(sl.mask, (acc, ii) => acc | (1u64 << (ii as u64)))
+    st.set_slot(ri, OwnSlot { mask: m, start: OWN_INLINE, len: sl.len }, d)
+    if op.moved_at.len > 0 and m == own_full_mask(sl.len) { remove_moved(&op.moved_at, pl.root) }
+  } else {
+    for i in 0usize..idx.len
+        invariant own_state_wf(st, d)
+        invariant old(st).slots.data.len <= st.slots.data.len and
+          old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+        invariant old(st).bits.data.len <= st.bits.data.len and
+          old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+        invariant old(st).active.data.len <= st.active.data.len and
+          old(st).active.undo_idx.len <= st.active.undo_idx.len {
+      let ii = idx[i]
+      if ii < ln { st.set_bit(lo +% ii, true, d) }
+    }
+    if op.moved_at.len > 0 and st.slot_bits(sl).all(b => b) { remove_moved(&op.moved_at, pl.root) }
+  }
+  drops
+}
+
+fn own_assign(
+  p: AnfProgram,
+  mut op: OP,
+  own pl: Place,
+  own a: Atom,
+  pos: Pos?,
+  own body: AnfExpr,
+  mut st: OwnState,
+  d: usize,
+) -> AnfExpr ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+  decreases body.size + 1
+{
+  consume(p, &op, a, &st, pos, d)
+  if not op.atom_owned(p, a) {
+    let b2 = own_expr(p, &op, body, &st, d)
+    if pl.projs.len == 0 { AeAssign(pl.root, a, pos, b2) } else { AeSet(pl, a, pos, b2) }
+  } else if is_static(pl.projs) and st.has(pl.root) {
+    let ri = pl.root.raw as usize
+    let sl = st.slots.data[ri]
+    let drops = if pl.projs.len == 0 {
+      own_assign_whole(p, &op, pl.root, ri, sl, &st, d)
+    } else {
+      own_assign_sub(p, &op, pl, ri, sl, &st, d)
+    }
+    let b2 = own_expr(p, &op, body, &st, d)
+    let node = if pl.projs.len == 0 { AeAssign(pl.root, a, pos, b2) } else { AeSet(pl, a, pos, b2) }
+    anf_wrap_drops(drops, node)
+  } else {
+    let old_l = op.fresh(p, "old", op.atom_ty(a), false)
+    let b2 = own_expr(p, &op, body, &st, d)
+    AeLet(
+      old_l,
+      AkVal,
+      RPrim(Vec.from_slice("replace".as_bytes()), Vec.new().push(GMut(pl)) |> push_arg(GVal(a))),
+      pos,
+      AeDrop(Place { root: old_l, projs: Vec.new() }, b2),
+    )
+  }
+}
+
+fn own_jump_loop(
+  p: AnfProgram,
+  mut op: OP,
+  fi: usize,
+  j: usize,
+  own xs: Vec<Atom>,
+  fall: bool,
+  pos: Pos?,
+  mut st: OwnState,
+  d: usize,
+) -> AnfExpr ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  if not fall or fi >= op.frames.len {
+    return AeJump(j, xs, fall, pos)
+  }
+  let depth = op.frames[fi].depth
+  let entry = clone_state(op.frames[fi].entry_st)
+  let drops0 = exit_drops(p, &op, depth, st, Vec.new())
+  let snap = st.snap_excluding(op, depth, d)
+  for i in 0usize..entry.len {
+    if let Some(k) = find(snap, entry[i].l) {
+      if k < snap.len {
+        let lost = (0usize..entry[i].bits.len).any(b => {
+          b < snap[k].bits.len and flag_i(entry[i].bits, b) and not flag_i(snap[k].bits, b)
+        })
+        if lost {
+          let mpos = if let Some(m) = op.first_move(entry[i].l) { Some(m) } else { pos }
+          op.error(
+            p,
+            mpos,
+            format(
+              f"`{op.name(entry[i].l)}` is moved in the body of this loop and would be used again by the next round",
+            ),
+          )
+        }
+      }
+    }
+  }
+  let drops = op.diff_drops(p, snap, entry, drops0)
+  anf_wrap_drops(drops, AeJump(j, xs, fall, pos))
+}
+
+fn own_jump_block(
+  p: AnfProgram,
+  mut op: OP,
+  fi: usize,
+  j: usize,
+  own xs: Vec<Atom>,
+  fall: bool,
+  pos: Pos?,
+  mut st: OwnState,
+  d: usize,
+) -> AnfExpr ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  if fi >= op.frames.len {
+    return AeJump(j, xs, fall, pos)
+  }
+  let depth = op.frames[fi].depth
+  let owning_res = op.frames[fi].owning_result
+  if not fall and xs.len > 0 {
+    if owning_res {
+      consume(p, &op, xs[0], &st, pos, d)
+    } else {
+      check_atom(p, &op, xs[0], st, pos)
+    }
+  }
+  let edrops = exit_drops(p, &op, depth, st, Vec.new())
+  let snap = st.snap_excluding(op, depth, d)
+  let fix = op.fixups.len
+  op.fixups.push(Vec.new())
+  if fi < op.frames.len {
+    op.frames[fi].edges.push(Edge { fix, st: snap })
+  }
+  anf_wrap_drops(edrops, AeFixup(fix as u64, AeJump(j, xs, fall, pos)))
+}
+
+fn own_val(
+  p: AnfProgram,
+  mut op: OP,
+  own a: Atom,
+  pos: Pos?,
+  mut st: OwnState,
+  ghost d: usize,
+) -> AnfExpr ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  consume(p, &op, a, &st, pos, d)
+  let edrops = exit_drops(p, &op, 0usize, st, Vec.new())
+  for u in st.active.data {
+    let i = u as usize
+    if i < st.slots.data.len and st.slots.data[i].is_active() {
+      let l = lid(u)
+      if op.mut_param_l(l) and st.slot_has_hole(st.slots.data[i]) {
+        let mpos = if let Some(q) = pos { Some(q) } else { op.first_move(l) }
+        op.error(
+          p,
+          mpos,
+          format(
+            f"the `mut` parameter `{op.name(l)}` was moved out of and is not assigned again before the function returns",
+          ),
+        )
+      }
+    }
+  }
+  anf_wrap_drops(edrops, AeVal(a, pos))
+}
+
+fn own_state_rollback(
+  mut st: OwnState,
+  own mk_s: TrailMark<TrailVec<OwnSlot>>,
+  own mk_b: TrailMark<TrailVec<bool>>,
+  own mk_a: TrailMark<TrailVec<u32>>,
+  d: usize,
+)
+  requires own_state_wf(st, d + 1) and d < 65536
+  requires mk_s.vec_len <= st.slots.data.len and
+    mk_s.log_len <= st.slots.undo_idx.len and
+      mk_s.depth == d and mk_s.trail_id == 0 and (d == 0 ==> mk_s.log_len == 0)
+  requires mk_b.vec_len <= st.bits.data.len and
+    mk_b.log_len <= st.bits.undo_idx.len and
+      mk_b.depth == d and mk_b.trail_id == 0 and (d == 0 ==> mk_b.log_len == 0)
+  requires mk_a.vec_len <= st.active.data.len and
+    mk_a.log_len <= st.active.undo_idx.len and
+      mk_a.depth == d and mk_a.trail_id == 0 and (d == 0 ==> mk_a.log_len == 0)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_len: st.slots.data.len == mk_s.vec_len and st.slots.undo_idx.len == mk_s.log_len
+  ensures bt_len: st.bits.data.len == mk_b.vec_len and st.bits.undo_idx.len == mk_b.log_len
+  ensures ac_len: st.active.data.len == mk_a.vec_len and st.active.undo_idx.len == mk_a.log_len
+{
+  proof {
+    let _w = own_state_wf(st, d + 1)
+    reveal own_state_wf
+  }
+  var sl_tv = st.slots
+  var bt_tv = st.bits
+  var ac_tv = st.active
+  own_tv_rollback(&sl_tv, mk_s, d)
+  own_tv_rollback(&bt_tv, mk_b, d)
+  own_tv_rollback(&ac_tv, mk_a, d)
+  st.slots = sl_tv
+  st.bits = bt_tv
+  st.active = ac_tv
+  proof {
+    let _w1 = own_state_wf(st, d)
+    reveal own_state_wf
+  }
+}
+
+fn own_expr_scoped(
+  p: AnfProgram,
+  mut op: OP,
+  own e: AnfExpr,
+  mut st: OwnState,
+  d: usize,
+) -> AnfExpr ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+  decreases e.size + 1
+{
+  if d >= 65536 {
+    var st_copy = st.clone_fresh()
+    return own_expr(p, &op, e, &st_copy, 0usize)
+  }
+  proof {
+    let _w = own_state_wf(st, d)
+    reveal own_state_wf
+  }
+  var sl_tv = st.slots
+  var bt_tv = st.bits
+  var ac_tv = st.active
+  let mk_s = own_tv_checkpoint(&sl_tv, d)
+  let mk_b = own_tv_checkpoint(&bt_tv, d)
+  let mk_a = own_tv_checkpoint(&ac_tv, d)
+  st.slots = sl_tv
+  st.bits = bt_tv
+  st.active = ac_tv
+  proof {
+    let _w1 = own_state_wf(st, d + 1)
+    reveal own_state_wf
+  }
+  let res = own_expr(p, &op, e, &st, d + 1)
+  own_state_rollback(&st, mk_s, mk_b, mk_a, d)
+  res
+}
+
+fn own_match_arm_body(
+  p: AnfProgram,
+  mut op: OP,
+  scrut: Atom,
+  consume_s: bool,
+  own arm: AnfArm,
+  mut st: OwnState,
+  d: usize,
+) -> AnfArm ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+  decreases arm.anf_body.size + 1
+{
+  op.scopes.push(Vec.new())
+  if consume_s {
+    if let ALocal(s) = scrut { st.clear_local(s, d) }
+    for b in 0usize..arm.anf_binds.len
+        invariant own_state_wf(st, d)
+        invariant old(st).slots.data.len <= st.slots.data.len and
+          old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+        invariant old(st).bits.data.len <= st.bits.data.len and
+          old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+        invariant old(st).active.data.len <= st.active.data.len and
+          old(st).active.undo_idx.len <= st.active.undo_idx.len {
+      if op.owned_l(arm.anf_binds[b]) { declare(p, &op, arm.anf_binds[b], &st, d) }
+    }
+  }
+  let { anf_ctor, anf_binds, anf_body } = arm
+  let ab = own_expr(p, &op, anf_body, &st, d)
+  let _ = op.scopes.pop()
+  AnfArm { anf_ctor, anf_binds, anf_body: ab }
+}
+
+fn own_match_arm(
+  p: AnfProgram,
+  mut op: OP,
+  scrut: Atom,
+  consume_s: bool,
+  own arm: AnfArm,
+  mut st: OwnState,
+  d: usize,
+) -> AnfArm ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+  decreases arm.anf_body.size + 2
+{
+  if d >= 65536 {
+    var st_copy = st.clone_fresh()
+    return own_match_arm_body(p, &op, scrut, consume_s, arm, &st_copy, 0usize)
+  }
+  proof {
+    let _w = own_state_wf(st, d)
+    reveal own_state_wf
+  }
+  var sl_tv = st.slots
+  var bt_tv = st.bits
+  var ac_tv = st.active
+  let mk_s = own_tv_checkpoint(&sl_tv, d)
+  let mk_b = own_tv_checkpoint(&bt_tv, d)
+  let mk_a = own_tv_checkpoint(&ac_tv, d)
+  st.slots = sl_tv
+  st.bits = bt_tv
+  st.active = ac_tv
+  proof {
+    let _w1 = own_state_wf(st, d + 1)
+    reveal own_state_wf
+  }
+  let res = own_match_arm_body(p, &op, scrut, consume_s, arm, &st, d + 1)
+  own_state_rollback(&st, mk_s, mk_b, mk_a, d)
+  res
+}
+
+fn own_match_prepare(
+  p: AnfProgram,
+  mut op: OP,
+  own scrut0: Atom,
+  pos: Pos?,
+  arms: Vec<AnfArm>,
+  st: OwnState,
+) -> (Atom, bool, (LocalId, LocalId)?) ! Alloc {
+  var scrut = scrut0
+  var consume_s = false
+  var alias_opt: (LocalId, LocalId)? = None
+  if let ALocal(s) = scrut {
+    if op.owned_l(s) {
+      check_init(p, &op, s, Vec.new(), st, pos)
+      consume_s = arms.any(ar => ar.anf_binds.any(bl => op.owned_l(bl) and op.need_l(bl)))
+      if consume_s and not st.has(s) {
+        let nm = op.name(s)
+        op.error(
+          p,
+          pos,
+          format(
+            f"a part of `{nm}` is moved out by this `match`, but `{nm}` is borrowed, not owned",
+          ),
+        )
+        consume_s = false
+      } else if not consume_s and st.has(s) {
+        let si = s.raw as usize
+        let sty = if si < op.locals.len { op.locals[si].ty.clone() } else { TUnit }
+        let alias = op.fresh(p, "m", sty, false)
+        alias_opt = Some((alias, s))
+        scrut = ALocal(alias)
+      }
+    }
+  }
+  (scrut, consume_s, alias_opt)
+}
+
+fn own_let(
+  p: AnfProgram,
+  mut op: OP,
+  x: LocalId,
+  kind: AnfKind,
+  own rv: Rvalue,
+  pos: Pos?,
+  own body: AnfExpr,
+  mut st: OwnState,
+  d: usize,
+) -> AnfExpr ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+  decreases body.size + 1
+{
+  let xo = op.owned_l(x)
+  var pre: Vec<PreBind> = Vec.new()
+  let rv2 = rvalue(p, &op, x, rv, &st, &pre, pos, d)
+  if xo and rv_is_owning(rv2) { declare(p, &op, x, &st, d) }
+  let is_reg_enter = if let RExt(nm, _) = rv2 { nm.eq("region_enter".as_bytes()) } else { false }
+  let is_reg_exit = if let RExt(nm, _) = rv2 { nm.eq("region_exit".as_bytes()) } else { false }
+  if is_reg_enter {
+    op.reg_depths.push(op.scopes.len)
+    op.scopes.push(Vec.new())
+    let b2 = own_expr(p, &op, body, &st, d)
+    if op.scopes.len > 0 {
+      let _ = op.scopes.pop()
+    }
+    if op.reg_depths.len > 0 {
+      let _ = op.reg_depths.pop()
+    }
+    wrap_pre(pre, AeLet(x, kind, rv2, pos, b2))
+  } else if is_reg_exit and op.reg_depths.len > 0 {
+    let rd_top = op.reg_depths[op.reg_depths.len - 1]
+    let reg_drops = reg_exit_drops(p, &op, rd_top, body, &st, d)
+    let _ = op.reg_depths.pop()
+    let b2 = own_expr(p, &op, body, &st, d)
+    op.reg_depths.push(rd_top)
+    wrap_pre(pre, anf_wrap_drops(reg_drops, AeLet(x, kind, rv2, pos, b2)))
+  } else {
+    let b2 = own_expr(p, &op, body, &st, d)
+    wrap_pre(pre, AeLet(x, kind, rv2, pos, b2))
+  }
+}
+
+fn own_join_enter(mut op: OP, kind: AnfJoin, ps: Vec<AnfBind>) -> (bool, LocalId?, bool) ! Alloc {
+  let (is_blk, res_opt) = join_info(kind, ps)
+  let owning_result = if let Some(r) = res_opt { op.owned_l(r) and op.need_l(r) } else { false }
+  if let Some(r) = res_opt {
+    let ri = r.raw as usize
+    if op.owned_l(r) and not owning_result and ri < op.locals.len {
+      op.locals[ri].borrowed = true
+    }
+  }
+  op.frames.push(Frame { is_block: is_blk, depth: op.scopes.len, owning_result, .. })
+  if is_blk { op.scopes.push(Vec.new()) }
+  (is_blk, res_opt, owning_result)
+}
+
+fn own_join_merge(
+  p: AnfProgram,
+  mut op: OP,
+  edges: Vec<Edge>,
+  owning_result: bool,
+  res_opt: LocalId?,
+  mut st: OwnState,
+  ghost d: usize,
+) ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  let target = meet_edges(edges)
+  for i in 0usize..edges.len {
+    let drops = op.diff_drops(p, edges[i].st, target, Vec.new())
+    let fx = edges[i].fix
+    if fx < op.fixups.len { op.fixups.set(fx, drops) }
+  }
+  st.apply_target(target, d)
+  if owning_result {
+    if let Some(rl) = res_opt { declare(p, &op, rl, &st, d) }
+  }
+}
+
+fn own_match(
+  p: AnfProgram,
+  mut op: OP,
+  own scrut0: Atom,
+  pos: Pos?,
+  own arms: Vec<AnfArm>,
+  own def_arm: AnfExpr?,
+  mut st: OwnState,
+  d: usize,
+) -> AnfExpr ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+  decreases arms.size + def_arm.size + 1
+{
+  let (scrut, consume_s, alias_opt) = own_match_prepare(p, &op, scrut0, pos, arms, st)
+  var src = arms
+  var arms2: Vec<AnfArm> = Vec.with_capacity(src.len)
+  var k: usize = 0
+  while k < src.len
+      invariant hk: k <= src.len
+      invariant hlen: src.len == arms.len
+      invariant hrest: forall (j: usize) => k <= j and j < src.len ==> src[j] == arms[j]
+      invariant own_state_wf(st, d)
+      invariant old(st).slots.data.len <= st.slots.data.len and
+        old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+      invariant old(st).bits.data.len <= st.bits.data.len and
+        old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+      invariant old(st).active.data.len <= st.active.data.len and
+        old(st).active.undo_idx.len <= st.active.undo_idx.len
+      decreases src.len - k {
+    let arm = replace(
+      &src[k],
+      AnfArm { anf_ctor: 0usize, anf_binds: Vec.new(), anf_body: AeUnreach },
+    )
+    arms2.push(own_match_arm(p, &op, scrut, consume_s, arm, &st, d))
+    k = k + 1
+  }
+  let d2: AnfExpr? = if let Some(ds) = def_arm {
+    op.scopes.push(Vec.new())
+    let db = own_expr(p, &op, ds, &st, d)
+    let _ = op.scopes.pop()
+    Some(db)
+  } else {
+    None
+  }
+  let m = AeMatch(scrut, pos, arms2, d2)
+  if let Some((alias, s)) = alias_opt {
+    AeLet(alias, AkVal, RUse(ALocal(s)), None, m)
+  } else {
+    m
+  }
+}
+
+fn own_expr(
+  p: AnfProgram,
+  mut op: OP,
+  own e: AnfExpr,
+  mut st: OwnState,
+  d: usize,
+) -> AnfExpr ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+  decreases e.size
+{
+  match e {
+    AeLet(x, AkCell, RUse(a), pos, body) => {
+      consume(p, &op, a, &st, pos, d)
+      if op.owned_l(x) { declare(p, &op, x, &st, d) }
+      AeLet(x, AkCell, RUse(a), pos, own_expr(p, &op, body, &st, d))
+    }
+    AeLet(x, kind, rv, pos, body) => own_let(p, &op, x, kind, rv, pos, body, &st, d)
+    AeCall(x, g, xs, pos, body) => {
+      args(p, &op, xs, None, &st, pos, d)
+      if op.owned_l(x) { declare(p, &op, x, &st, d) }
+      AeCall(x, g, xs, pos, own_expr(p, &op, body, &st, d))
+    }
+    AeAssign(r, a, pos, body) => {
+      own_assign(p, &op, Place { root: r, projs: Vec.new() }, a, pos, body, &st, d)
+    }
+    AeSet(pl, a, pos, body) => own_assign(p, &op, pl, a, pos, body, &st, d)
+    AeDrop(pl, body) => {
+      if op.owned_l(pl.root) {
+        move_out(p, &op, pl.root, sels(pl.projs, pl.projs.len), &st, None, d)
+      }
+      AeDrop(pl, own_expr(p, &op, body, &st, d))
+    }
+    AeTook(r, pos, body) => AeTook(r, pos, own_expr(p, &op, body, &st, d))
+    AeFixup(id, body) => AeFixup(id, own_expr(p, &op, body, &st, d))
+    AeIf(c, pos, thn, els) => {
+      op.scopes.push(Vec.new())
+      let thn2 = own_expr_scoped(p, &op, thn, &st, d)
+      let _ = op.scopes.pop()
+      op.scopes.push(Vec.new())
+      let els2 = own_expr(p, &op, els, &st, d)
+      let _ = op.scopes.pop()
+      AeIf(c, pos, thn2, els2)
+    }
+    AeMatch(scrut0, pos, arms, def_arm) => own_match(p, &op, scrut0, pos, arms, def_arm, &st, d)
+    AeJoin(kind, ps, pos, jbody, body) => {
+      let (is_blk, res_opt, owning_result) = own_join_enter(&op, kind, ps)
+      let body2 = own_expr_scoped(p, &op, body, &st, d)
+      if is_blk {
+        let _ = op.scopes.pop()
+      }
+      let frame = op.frames.pop() ?: Frame { .. }
+      if frame.edges.len == 0 {
+        AeJoin(kind, ps, pos, AeUnreach, body2)
+      } else {
+        own_join_merge(p, &op, frame.edges, owning_result, res_opt, &st, d)
+        AeJoin(kind, ps, pos, own_expr(p, &op, jbody, &st, d), body2)
+      }
+    }
+    AeRec(lb, ps, inits, pos, body) => {
+      op.frames.push(Frame { is_loop: true, depth: op.scopes.len, entry_st: st.snap_all(), .. })
+      op.scopes.push(Vec.new())
+      let body2 = own_expr(p, &op, body, &st, d)
+      let _ = op.scopes.pop()
+      let _ = op.frames.pop()
+      AeRec(lb, ps, inits, pos, body2)
+    }
+    AeJump(j, xs, fall, pos) => {
+      if j >= op.frames.len {
+        AeJump(j, xs, fall, pos)
+      } else {
+        let fi = op.frames.len - 1 - j
+        if op.frames[fi].is_loop {
+          own_jump_loop(p, &op, fi, j, xs, fall, pos, &st, d)
+        } else {
+          own_jump_block(p, &op, fi, j, xs, fall, pos, &st, d)
+        }
+      }
+    }
+    AeVal(a, pos) => own_val(p, &op, a, pos, &st, d)
+    AeTrap(m, pos) => AeTrap(m, pos)
+    AeUnreach => AeUnreach
+  }
+}
+
+fn rvalue(
+  p: AnfProgram,
+  mut op: OP,
+  x: LocalId,
+  own rv: Rvalue,
+  mut st: OwnState,
+  mut pre: Vec<PreBind>,
+  pos: Pos?,
+  ghost d: usize,
+) -> Rvalue ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  let xo = op.owned_l(x)
+  let need = xo and op.need_l(x)
+  match rv {
+    RUse(a) => {
+      if let ALocal(y) = a {
+        if need {
+          move_out(p, &op, y, Vec.new(), &st, pos, d)
+          RMove(Place { root: y, projs: Vec.new() })
+        } else {
+          check_atom(p, &op, ALocal(y), st, pos)
+          RUse(ALocal(y))
+        }
+      } else {
+        RUse(a)
+      }
+    }
+    RStatic(c) => RStatic(c)
+    RRead(pl) => read_move(p, &op, x, pl, xo, need, false, &st, &pre, pos, d)
+    RMove(pl) => read_move(p, &op, x, pl, xo, need, true, &st, &pre, pos, d)
+    RTuple(xs) => {
+      consume_all(p, &op, xs, &st, pos, d)
+      RTuple(xs)
+    }
+    RArray(xs) => {
+      consume_all(p, &op, xs, &st, pos, d)
+      RArray(xs)
+    }
+    RStruct(t, xs) => {
+      consume_all(p, &op, xs, &st, pos, d)
+      RStruct(t, xs)
+    }
+    RCtor(t, i, xs) => {
+      consume_all(p, &op, xs, &st, pos, d)
+      RCtor(t, i, xs)
+    }
+    RRepeat(a, n) => {
+      check_atom(p, &op, a, st, pos)
+      RRepeat(a, n)
+    }
+    RCall(g, xs) => {
+      args(p, &op, xs, None, &st, pos, d)
+      RCall(g, xs)
+    }
+    RExt(n, xs) => {
+      args(p, &op, xs, None, &st, pos, d)
+      RExt(n, xs)
+    }
+    RPrim(n, xs) => {
+      args(p, &op, xs, Some(n[..]), &st, pos, d)
+      RPrim(n, xs)
+    }
+  }
+}
+
+fn read_move(
+  p: AnfProgram,
+  mut op: OP,
+  x: LocalId,
+  own pl: Place,
+  xo: bool,
+  need: bool,
+  was_move: bool,
+  mut st: OwnState,
+  mut pre: Vec<PreBind>,
+  pos: Pos?,
+  ghost d: usize,
+) -> Rvalue ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  if not xo or not was_move and not need {
+    check_place(p, &op, pl, st, pos)
+    RRead(pl)
+  } else if is_static(pl.projs) {
+    move_out(p, &op, pl.root, sels(pl.projs, pl.projs.len), &st, pos, d)
+    RMove(pl)
+  } else {
+    let n = pl.projs.len
+    if n > 0 and last_is_deref(pl.projs) and is_static_upto(pl.projs, n - 1) {
+      move_out(p, &op, pl.root, sels(pl.projs, n - 1), &st, pos, d)
+      if n == 1 {
+        RPrim(Vec.from_slice("unbox".as_bytes()), Vec.new().push(GVal(ALocal(pl.root))))
+      } else {
+        let xi = x.raw as usize
+        let xty = if xi < op.locals.len { op.locals[xi].ty.clone() } else { TUnit }
+        let b = op.fresh(p, "b", TBox(xty), false)
+        let pps = projs_prefix(pl.projs, n - 1)
+        pre.push(PreBind { l: b, rv: RMove(Place { root: pl.root, projs: pps }), pos })
+        RPrim(Vec.from_slice("unbox".as_bytes()), Vec.new().push(GVal(ALocal(b))))
+      }
+    } else {
+      op.error(
+        p,
+        pos,
+        format(
+          f"a value is moved out of an element of `{op.name(pl.root)}`; an element can be read or exchanged (`Vec.pop`, `swap`), not moved out",
+        ),
+      )
+      RRead(pl)
+    }
+  }
+}
+
+fn args(
+  p: AnfProgram,
+  mut op: OP,
+  xs: Vec<Arg>,
+  prim: Slice<u8>?,
+  mut st: OwnState,
+  pos: Pos?,
+  ghost d: usize,
+) ! Alloc
+  requires own_state_wf(st, d)
+  ensures wf: own_state_wf(st, d)
+  ensures sl_mono: old(st).slots.data.len <= st.slots.data.len and
+    old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+  ensures bt_mono: old(st).bits.data.len <= st.bits.data.len and
+    old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+  ensures ac_mono: old(st).active.data.len <= st.active.data.len and
+    old(st).active.undo_idx.len <= st.active.undo_idx.len
+{
+  for i in 0usize..xs.len {
+    let pc = if let Some(n) = prim { prim_consumes(n, i) } else { false }
+    match xs[i] {
+      GVal(a) => if not pc { check_atom(p, &op, a, st, pos) }
+      GMut(pl) => check_place(p, &op, pl, st, pos)
+      _ => ()
+    }
+  }
+  for i in 0usize..xs.len
+      invariant own_state_wf(st, d)
+      invariant old(st).slots.data.len <= st.slots.data.len and
+        old(st).slots.undo_idx.len <= st.slots.undo_idx.len
+      invariant old(st).bits.data.len <= st.bits.data.len and
+        old(st).bits.undo_idx.len <= st.bits.undo_idx.len
+      invariant old(st).active.data.len <= st.active.data.len and
+        old(st).active.undo_idx.len <= st.active.undo_idx.len {
+    let pc = if let Some(n) = prim { prim_consumes(n, i) } else { false }
+    match xs[i] {
+      GOwn(a) => consume(p, &op, a, &st, pos, d)
+      GVal(a) => if pc { consume(p, &op, a, &st, pos, d) }
+      _ => ()
+    }
+  }
+}
+
+fn apply_fixups(own e: AnfExpr, fixups: Vec<Vec<Place>>) -> AnfExpr ! Alloc
+  decreases e.size
+{
+  match e {
+    AeFixup(k, body) => {
+      let b2 = apply_fixups(body, fixups)
+      if k as usize < fixups.len { anf_wrap_drops(fixups[k as usize], b2) } else { b2 }
+    }
+    AeLet(l, k, rv, pos, body) => AeLet(l, k, rv, pos, apply_fixups(body, fixups))
+    AeCall(l, g, xs, pos, body) => AeCall(l, g, xs, pos, apply_fixups(body, fixups))
+    AeAssign(r, a, pos, body) => AeAssign(r, a, pos, apply_fixups(body, fixups))
+    AeSet(pl, a, pos, body) => AeSet(pl, a, pos, apply_fixups(body, fixups))
+    AeDrop(pl, body) => AeDrop(pl, apply_fixups(body, fixups))
+    AeTook(r, pos, body) => AeTook(r, pos, apply_fixups(body, fixups))
+    AeIf(a, pos, x, y) => AeIf(a, pos, apply_fixups(x, fixups), apply_fixups(y, fixups))
+    AeMatch(a, pos, arms, d) => {
+      var src = arms
+      var arms2: Vec<AnfArm> = Vec.with_capacity(src.len)
+      var k: usize = 0
+      while k < src.len
+          invariant hk: k <= src.len
+          invariant hlen: src.len == arms.len
+          invariant hrest: forall (j: usize) => k <= j and j < src.len ==> src[j] == arms[j]
+          decreases src.len - k {
+        let arm = replace(
+          &src[k],
+          AnfArm { anf_ctor: 0usize, anf_binds: Vec.new(), anf_body: AeUnreach },
+        )
+        arms2.push(AnfArm {
+          anf_ctor: arm.anf_ctor,
+          anf_binds: arm.anf_binds,
+          anf_body: apply_fixups(arm.anf_body, fixups),
+        })
+        k = k + 1
+      }
+      let d2 = if let Some(ds) = d { Some(apply_fixups(ds, fixups)) } else { None }
+      AeMatch(a, pos, arms2, d2)
+    }
+    AeJoin(kind, ps, pos, x, y) => {
+      AeJoin(kind, ps, pos, apply_fixups(x, fixups), apply_fixups(y, fixups))
+    }
+    AeRec(lb, ps, xs, pos, body) => AeRec(lb, ps, xs, pos, apply_fixups(body, fixups))
+    other => other
+  }
+}
+
+fn pown_ty_is_scalar_nonview(t: Ty) -> bool {
+  match t {
+    TInt(_) | TBool | TUnit | TChar | TF32 | TF64 | TNever | TSimd(_, _) => true
+    _ => false
+  }
+}
+
+fn pown_clone_arg_local(p: AnfProgram, g: usize, xs: Slice<Arg>) -> LocalId? {
+  if anf_fn_is_erasable_clone(p, g) and xs.len == 1usize {
+    if let GVal(ALocal(l)) = xs[0] { Some(l) } else { None }
+  } else {
+    None
+  }
+}
+
+fn pown_has_erasable_clone(p: AnfProgram, e: AnfExpr) -> bool {
+  match e {
+    AeCall(_, g, xs, _, body) => {
+      pown_clone_arg_local(p, g, xs) is Some(_) or pown_has_erasable_clone(p, body)
+    }
+    AeLet(_, AkVal, rv, _, body) => {
+      let hit = if let RCall(g, xs) = rv {
+        pown_clone_arg_local(p, g, xs) is Some(_)
+      } else {
+        false
+      }
+      hit or pown_has_erasable_clone(p, body)
+    }
+    AeLet(_, _, _, _, body) | AeAssign(_, _, _, body) | AeSet(_, _, _, body) | AeDrop(_, body) |
+    AeTook(_, _, body) | AeFixup(_, body) | AeRec(_, _, _, _, body) => {
+      pown_has_erasable_clone(p, body)
+    }
+    AeIf(_, _, a, b) | AeJoin(_, _, _, a, b) => {
+      pown_has_erasable_clone(p, a) or pown_has_erasable_clone(p, b)
+    }
+    AeMatch(_, _, arms, d) => {
+      for k in 0usize..arms.len {
+        if pown_has_erasable_clone(p, arms[k].anf_body) {
+          return true
+        }
+      }
+      if let Some(ds) = d { pown_has_erasable_clone(p, ds) } else { false }
+    }
+    _ => false
+  }
+}
+
+fn pown_args_readonly_only(xs: Slice<Arg>, prim: Slice<u8>?, target: LocalId) -> bool {
+  for i in 0usize..xs.len {
+    let pc = if let Some(nm) = prim { prim_consumes(nm, i) } else { false }
+    match xs[i] {
+      GVal(a) => {
+        if pc and atom_uses(a, target) {
+          return false
+        }
+      }
+      GOwn(a) => {
+        if atom_uses(a, target) {
+          return false
+        }
+      }
+      GMut(pl) => {
+        if place_uses(pl, target) {
+          return false
+        }
+      }
+    }
+  }
+  true
+}
+
+fn pown_local_is_scalar(f: AnfFn, l: LocalId) -> bool {
+  let li = l.raw as usize
+  li < f.locals.len and pown_ty_is_scalar_nonview(f.locals[li].ty)
+}
+
+fn pown_local_is_readonly_nonescaping(
+  f: AnfFn,
+  owned_flags: Slice<u8>,
+  e: AnfExpr,
+  target: LocalId,
+) -> bool {
+  match e {
+    AeVal(a, _) => not atom_uses(a, target)
+    AeJump(_, xs, _, _) => not xs.any(a => atom_uses(a, target))
+    AeLet(x, _, rv, _, body) => {
+      let ok = match rv {
+        RUse(a) | RRepeat(a, _) => not atom_uses(a, target)
+        RMove(pl) => not place_uses(pl, target)
+        RRead(pl) => {
+          if place_uses(pl, target) {
+            pl.root == target and pown_local_is_scalar(f, x)
+          } else {
+            true
+          }
+        }
+        RPrim(nm, xs) => {
+          if args_use(xs, target) {
+            pown_args_readonly_only(xs, Some(nm[..]), target) and pown_local_is_scalar(f, x)
+          } else {
+            true
+          }
+        }
+        RCall(_, xs) | RExt(_, xs) => {
+          if args_use(xs, target) {
+            pown_args_readonly_only(xs, None, target) and pown_local_is_scalar(f, x)
+          } else {
+            true
+          }
+        }
+        RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => {
+          not xs.any(a => atom_uses(a, target))
+        }
+        RStatic(_) => true
+      }
+      ok and pown_local_is_readonly_nonescaping(f, owned_flags, body, target)
+    }
+    AeCall(x, _, xs, _, body) => {
+      let ok = if args_use(xs, target) {
+        pown_args_readonly_only(xs, None, target) and pown_local_is_scalar(f, x)
+      } else {
+        true
+      }
+      ok and pown_local_is_readonly_nonescaping(f, owned_flags, body, target)
+    }
+    AeAssign(r, a, _, body) => {
+      r != target and
+        not atom_uses(a, target) and
+          pown_local_is_readonly_nonescaping(f, owned_flags, body, target)
+    }
+    AeSet(pl, a, _, body) => {
+      not place_uses(pl, target) and
+        not atom_uses(a, target) and
+          pown_local_is_readonly_nonescaping(f, owned_flags, body, target)
+    }
+    AeDrop(pl, body) => {
+      not place_uses(pl, target) and
+        pown_local_is_readonly_nonescaping(f, owned_flags, body, target)
+    }
+    AeTook(r, _, body) => {
+      r != target and pown_local_is_readonly_nonescaping(f, owned_flags, body, target)
+    }
+    AeFixup(_, body) => pown_local_is_readonly_nonescaping(f, owned_flags, body, target)
+    AeIf(c, _, a, b) => {
+      not atom_uses(c, target) and
+        pown_local_is_readonly_nonescaping(f, owned_flags, a, target) and
+          pown_local_is_readonly_nonescaping(f, owned_flags, b, target)
+    }
+    AeMatch(s, _, arms, d) => {
+      if atom_uses(s, target) {
+        for k in 0usize..arms.len {
+          for bl in arms[k].anf_binds {
+            let bi = bl.raw as usize
+            if bi < owned_flags.len and (owned_flags[bi] & OP_OWNED) != 0u8 {
+              return false
+            }
+            if not pown_local_is_scalar(f, bl) {
+              return false
+            }
+          }
+        }
+      }
+      for k in 0usize..arms.len {
+        if not pown_local_is_readonly_nonescaping(f, owned_flags, arms[k].anf_body, target) {
+          return false
+        }
+      }
+      if let Some(ds) = d {
+        pown_local_is_readonly_nonescaping(f, owned_flags, ds, target)
+      } else {
+        true
+      }
+    }
+    AeJoin(_, _, _, jb, b) => {
+      pown_local_is_readonly_nonescaping(f, owned_flags, jb, target) and
+        pown_local_is_readonly_nonescaping(f, owned_flags, b, target)
+    }
+    AeRec(_, _, inits, _, b) => {
+      not inits.any(a => atom_uses(a, target)) and
+        pown_local_is_readonly_nonescaping(f, owned_flags, b, target)
+    }
+    AeTrap(_, _) | AeUnreach => true
+  }
+}
+
+fn pown_local_unmodified_unconsumed(owned_flags: Slice<u8>, e: AnfExpr, target: LocalId) -> bool {
+  match e {
+    AeVal(a, _) => not atom_uses(a, target)
+    AeJump(_, xs, _, _) => not xs.any(a => atom_uses(a, target))
+    AeLet(x, _, rv, _, body) => {
+      let xi = x.raw as usize
+      let x_owned = xi >= owned_flags.len or (owned_flags[xi] & OP_OWNED) != 0u8
+      let ok = x != target and
+        (match rv {
+          RUse(a) | RRepeat(a, _) => not atom_uses(a, target)
+          RRead(pl) => not (x_owned and place_uses(pl, target))
+          RStatic(_) => true
+          RMove(pl) => not place_uses(pl, target)
+          RPrim(nm, xs) => pown_args_readonly_only(xs, Some(nm[..]), target)
+          RCall(_, xs) | RExt(_, xs) => pown_args_readonly_only(xs, None, target)
+          RTuple(xs) | RArray(xs) | RStruct(_, xs) | RCtor(_, _, xs) => {
+            not xs.any(a => atom_uses(a, target))
+          }
+        })
+      ok and pown_local_unmodified_unconsumed(owned_flags, body, target)
+    }
+    AeCall(_, _, xs, _, body) => {
+      pown_args_readonly_only(xs, None, target) and
+        pown_local_unmodified_unconsumed(owned_flags, body, target)
+    }
+    AeAssign(r, a, _, body) => {
+      r != target and
+        not atom_uses(a, target) and pown_local_unmodified_unconsumed(owned_flags, body, target)
+    }
+    AeSet(pl, a, _, body) => {
+      pl.root != target and
+        not atom_uses(a, target) and pown_local_unmodified_unconsumed(owned_flags, body, target)
+    }
+    AeDrop(pl, body) => {
+      pl.root != target and pown_local_unmodified_unconsumed(owned_flags, body, target)
+    }
+    AeTook(r, _, body) => {
+      r != target and pown_local_unmodified_unconsumed(owned_flags, body, target)
+    }
+    AeFixup(_, body) => pown_local_unmodified_unconsumed(owned_flags, body, target)
+    AeIf(_, _, a, b) => {
+      pown_local_unmodified_unconsumed(owned_flags, a, target) and
+        pown_local_unmodified_unconsumed(owned_flags, b, target)
+    }
+    AeMatch(s, _, arms, d) => {
+      if atom_uses(s, target) {
+        return false
+      }
+      for k in 0usize..arms.len {
+        if not pown_local_unmodified_unconsumed(owned_flags, arms[k].anf_body, target) {
+          return false
+        }
+      }
+      if let Some(ds) = d {
+        pown_local_unmodified_unconsumed(owned_flags, ds, target)
+      } else {
+        true
+      }
+    }
+    AeJoin(_, _, _, jb, b) => {
+      pown_local_unmodified_unconsumed(owned_flags, jb, target) and
+        pown_local_unmodified_unconsumed(owned_flags, b, target)
+    }
+    AeRec(_, _, inits, _, b) => {
+      not inits.any(a => atom_uses(a, target)) and
+        pown_local_unmodified_unconsumed(owned_flags, b, target)
+    }
+    AeTrap(_, _) | AeUnreach => true
+  }
+}
+
+fn pown_mark_borrow_defs(e: AnfExpr, mut is_bor: Vec<u8>) {
+  match e {
+    AeLet(x, AkVal, rv, _, body) => {
+      if rv is RUse(ALocal(_)) or rv is RRead(_) {
+        let xi = x.raw as usize
+        if xi < is_bor.len {
+          is_bor[xi] = 1u8
+        }
+      }
+      pown_mark_borrow_defs(body, &is_bor)
+    }
+    AeLet(_, _, _, _, body) | AeCall(_, _, _, _, body) | AeAssign(_, _, _, body) |
+    AeSet(_, _, _, body) | AeDrop(_, body) | AeTook(_, _, body) | AeFixup(_, body) |
+    AeRec(_, _, _, _, body) => pown_mark_borrow_defs(body, &is_bor)
+    AeIf(_, _, a, b) | AeJoin(_, _, _, a, b) => {
+      pown_mark_borrow_defs(a, &is_bor)
+      pown_mark_borrow_defs(b, &is_bor)
+    }
+    AeMatch(_, _, arms, d) => {
+      for k in 0usize..arms.len {
+        for bl in arms[k].anf_binds {
+          let bi = bl.raw as usize
+          if bi < is_bor.len {
+            is_bor[bi] = 1u8
+          }
+        }
+        pown_mark_borrow_defs(arms[k].anf_body, &is_bor)
+      }
+      if let Some(ds) = d { pown_mark_borrow_defs(ds, &is_bor) }
+    }
+    _ => ()
+  }
+}
+
+fn pown_can_promote_ro_clone(
+  f: AnfFn,
+  owned_flags: Slice<u8>,
+  is_bor: Slice<u8>,
+  y: LocalId,
+  arg: LocalId,
+  body: AnfExpr,
+) -> bool ! Alloc {
+  let yi = y.raw as usize
+  let ai = arg.raw as usize
+  if y == arg or yi >= f.locals.len or ai >= f.locals.len or yi >= owned_flags.len {
+    return false
+  }
+  if (owned_flags[yi] & OP_OWNED) == 0u8 {
+    return false
+  }
+  if ai < is_bor.len and is_bor[ai] != 0u8 {
+    return false
+  }
+  if not ty_text(Vec.new(), f.locals[yi].ty).eq(ty_text(Vec.new(), f.locals[ai].ty)) {
+    return false
+  }
+  pown_local_is_readonly_nonescaping(f, owned_flags, body, y) and
+    pown_local_unmodified_unconsumed(owned_flags, body, arg)
+}
+
+fn pown_wrap_sunk_clone(
+  is_call: bool,
+  promo: bool,
+  y: LocalId,
+  arg: LocalId,
+  g: usize,
+  own xs: Vec<Arg>,
+  pos: Pos?,
+  own body: AnfExpr,
+) -> AnfExpr ! Alloc {
+  if promo {
+    AeLet(y, AkVal, RUse(ALocal(arg)), pos, body)
+  } else if is_call {
+    AeCall(y, g, xs, pos, body)
+  } else {
+    AeLet(y, AkVal, RCall(g, xs), pos, body)
+  }
+}
+
+fn pown_sink_clone_if(
+  p: AnfProgram,
+  f: AnfFn,
+  owned_flags: Slice<u8>,
+  is_bor: Slice<u8>,
+  is_call: bool,
+  y: LocalId,
+  arg: LocalId,
+  g: usize,
+  own xs: Vec<Arg>,
+  pos: Pos?,
+  own c: Atom,
+  ipos: Pos?,
+  own thn: AnfExpr,
+  own els: AnfExpr,
+) -> AnfExpr ! Alloc
+  decreases thn.size + els.size + 1
+{
+  if not atom_uses(c, y) {
+    let ut = expr_uses(thn, y)
+    let ue = expr_uses(els, y)
+    if ut and not ue {
+      let promo_t = pown_can_promote_ro_clone(f, owned_flags, is_bor, y, arg, thn)
+      let thn2 = pown_rewrite_clones_expr(p, f, owned_flags, is_bor, thn)
+      let els2 = pown_rewrite_clones_expr(p, f, owned_flags, is_bor, els)
+      return AeIf(c, ipos, pown_wrap_sunk_clone(is_call, promo_t, y, arg, g, xs, pos, thn2), els2)
+    }
+    if ue and not ut {
+      let promo_e = pown_can_promote_ro_clone(f, owned_flags, is_bor, y, arg, els)
+      let thn2 = pown_rewrite_clones_expr(p, f, owned_flags, is_bor, thn)
+      let els2 = pown_rewrite_clones_expr(p, f, owned_flags, is_bor, els)
+      return AeIf(c, ipos, thn2, pown_wrap_sunk_clone(is_call, promo_e, y, arg, g, xs, pos, els2))
+    }
+  }
+  let thn2 = pown_rewrite_clones_expr(p, f, owned_flags, is_bor, thn)
+  let els2 = pown_rewrite_clones_expr(p, f, owned_flags, is_bor, els)
+  pown_wrap_sunk_clone(is_call, false, y, arg, g, xs, pos, AeIf(c, ipos, thn2, els2))
+}
+
+fn pown_sink_clone_match(
+  p: AnfProgram,
+  f: AnfFn,
+  owned_flags: Slice<u8>,
+  is_bor: Slice<u8>,
+  y: LocalId,
+  arg: LocalId,
+  g: usize,
+  own xs: Vec<Arg>,
+  pos: Pos?,
+  own s: Atom,
+  mpos: Pos?,
+  own arms: Vec<AnfArm>,
+  own dflt: AnfExpr?,
+) -> AnfExpr ! Alloc
+  decreases arms.size + dflt.size + 1
+{
+  var sink_arm: usize? = None
+  if not atom_uses(s, y) {
+    let ud = if let Some(ds) = dflt { expr_uses(ds, y) } else { false }
+    var hit_cnt: usize = 0usize
+    var hit_idx: usize = 0usize
+    for k in 0usize..arms.len {
+      if expr_uses(arms[k].anf_body, y) {
+        hit_cnt = hit_cnt +% 1usize
+        hit_idx = k
+      }
+    }
+    if not ud and hit_cnt == 1usize {
+      sink_arm = Some(hit_idx)
+    }
+  }
+  var src = arms
+  var a2: Vec<AnfArm> = Vec.with_capacity(src.len)
+  var k: usize = 0usize
+  while k < src.len
+      invariant k <= src.len
+      invariant src.len == arms.len
+      invariant forall (j: usize) => k <= j and j < src.len ==> src[j] == arms[j]
+      decreases src.len - k {
+    let arm = replace(
+      &src[k],
+      AnfArm { anf_ctor: 0usize, anf_binds: Vec.new(), anf_body: AeUnreach },
+    )
+    let is_target = if let Some(hi) = sink_arm { k == hi } else { false }
+    let promo_a =
+      is_target and pown_can_promote_ro_clone(f, owned_flags, is_bor, y, arg, arm.anf_body)
+    let ab = pown_rewrite_clones_expr(p, f, owned_flags, is_bor, arm.anf_body)
+    let ab2 = if is_target {
+      pown_wrap_sunk_clone(true, promo_a, y, arg, g, xs.clone(), pos, ab)
+    } else {
+      ab
+    }
+    a2.push(AnfArm { anf_ctor: arm.anf_ctor, anf_binds: arm.anf_binds, anf_body: ab2 })
+    k = k + 1usize
+  }
+  let d2 = if let Some(ds) = dflt {
+    Some(pown_rewrite_clones_expr(p, f, owned_flags, is_bor, ds))
+  } else {
+    None
+  }
+  let m = AeMatch(s, mpos, a2, d2)
+  if sink_arm is Some(_) { m } else { AeCall(y, g, xs, pos, m) }
+}
+
+fn pown_rewrite_call_clone(
+  p: AnfProgram,
+  f: AnfFn,
+  owned_flags: Slice<u8>,
+  is_bor: Slice<u8>,
+  y: LocalId,
+  g: usize,
+  own xs: Vec<Arg>,
+  pos: Pos?,
+  own body0: AnfExpr,
+) -> AnfExpr ! Alloc
+  decreases body0.size + 1
+{
+  if let Some(arg) = pown_clone_arg_local(p, g, xs) {
+    if not expr_uses(body0, y) {
+      return pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body0)
+    }
+    if pown_can_promote_ro_clone(f, owned_flags, is_bor, y, arg, body0) {
+      return AeLet(
+        y,
+        AkVal,
+        RUse(ALocal(arg)),
+        pos,
+        pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body0),
+      )
+    }
+    match body0 {
+      AeIf(c, ipos, thn, els) => {
+        return pown_sink_clone_if(
+          p,
+          f,
+          owned_flags,
+          is_bor,
+          true,
+          y,
+          arg,
+          g,
+          xs,
+          pos,
+          c,
+          ipos,
+          thn,
+          els,
+        )
+      }
+      AeMatch(s, mpos, arms, dflt) => {
+        return pown_sink_clone_match(
+          p,
+          f,
+          owned_flags,
+          is_bor,
+          y,
+          arg,
+          g,
+          xs,
+          pos,
+          s,
+          mpos,
+          arms,
+          dflt,
+        )
+      }
+      other => {
+        return AeCall(y, g, xs, pos, pown_rewrite_clones_expr(p, f, owned_flags, is_bor, other))
+      }
+    }
+  }
+  AeCall(y, g, xs, pos, pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body0))
+}
+
+fn pown_rewrite_let_clone(
+  p: AnfProgram,
+  f: AnfFn,
+  owned_flags: Slice<u8>,
+  is_bor: Slice<u8>,
+  y: LocalId,
+  k: AnfKind,
+  own rv: Rvalue,
+  pos: Pos?,
+  own body0: AnfExpr,
+) -> AnfExpr ! Alloc
+  decreases body0.size + 1
+{
+  if k is AkVal {
+    if let RCall(g, xs) = rv {
+      if let Some(arg) = pown_clone_arg_local(p, g, xs) {
+        if not expr_uses(body0, y) {
+          return pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body0)
+        }
+        if pown_can_promote_ro_clone(f, owned_flags, is_bor, y, arg, body0) {
+          return AeLet(
+            y,
+            AkVal,
+            RUse(ALocal(arg)),
+            pos,
+            pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body0),
+          )
+        }
+        match body0 {
+          AeIf(c, ipos, thn, els) => {
+            return pown_sink_clone_if(
+              p,
+              f,
+              owned_flags,
+              is_bor,
+              false,
+              y,
+              arg,
+              g,
+              xs,
+              pos,
+              c,
+              ipos,
+              thn,
+              els,
+            )
+          }
+          other => {
+            return AeLet(
+              y,
+              AkVal,
+              RCall(g, xs),
+              pos,
+              pown_rewrite_clones_expr(p, f, owned_flags, is_bor, other),
+            )
+          }
+        }
+      }
+      return AeLet(
+        y,
+        k,
+        RCall(g, xs),
+        pos,
+        pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body0),
+      )
+    }
+  }
+  AeLet(y, k, rv, pos, pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body0))
+}
+
+fn pown_rewrite_clones_expr(
+  p: AnfProgram,
+  f: AnfFn,
+  owned_flags: Slice<u8>,
+  is_bor: Slice<u8>,
+  own e: AnfExpr,
+) -> AnfExpr ! Alloc
+  decreases e.size
+{
+  match e {
+    AeCall(y, g, xs, pos, body0) => {
+      pown_rewrite_call_clone(p, f, owned_flags, is_bor, y, g, xs, pos, body0)
+    }
+    AeLet(y, k, rv, pos, body0) => {
+      pown_rewrite_let_clone(p, f, owned_flags, is_bor, y, k, rv, pos, body0)
+    }
+    AeAssign(r, a, pos, body) => {
+      AeAssign(r, a, pos, pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body))
+    }
+    AeSet(pl, a, pos, body) => {
+      AeSet(pl, a, pos, pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body))
+    }
+    AeDrop(pl, body) => AeDrop(pl, pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body))
+    AeTook(r, pos, body) => {
+      AeTook(r, pos, pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body))
+    }
+    AeFixup(id, body) => AeFixup(id, pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body))
+    AeIf(c, pos, x, y) => {
+      AeIf(
+        c,
+        pos,
+        pown_rewrite_clones_expr(p, f, owned_flags, is_bor, x),
+        pown_rewrite_clones_expr(p, f, owned_flags, is_bor, y),
+      )
+    }
+    AeMatch(a, pos, arms, d) => {
+      var src = arms
+      var arms2: Vec<AnfArm> = Vec.with_capacity(src.len)
+      var k: usize = 0usize
+      while k < src.len
+          invariant hk: k <= src.len
+          invariant hlen: src.len == arms.len
+          invariant hrest: forall (j: usize) => k <= j and j < src.len ==> src[j] == arms[j]
+          decreases src.len - k {
+        let arm = replace(
+          &src[k],
+          AnfArm { anf_ctor: 0usize, anf_binds: Vec.new(), anf_body: AeUnreach },
+        )
+        arms2.push(AnfArm {
+          anf_ctor: arm.anf_ctor,
+          anf_binds: arm.anf_binds,
+          anf_body: pown_rewrite_clones_expr(p, f, owned_flags, is_bor, arm.anf_body),
+        })
+        k = k + 1usize
+      }
+      let d2 = if let Some(ds) = d {
+        Some(pown_rewrite_clones_expr(p, f, owned_flags, is_bor, ds))
+      } else {
+        None
+      }
+      AeMatch(a, pos, arms2, d2)
+    }
+    AeJoin(kind, ps, pos, x, y) => {
+      AeJoin(
+        kind,
+        ps,
+        pos,
+        pown_rewrite_clones_expr(p, f, owned_flags, is_bor, x),
+        pown_rewrite_clones_expr(p, f, owned_flags, is_bor, y),
+      )
+    }
+    AeRec(lb, ps, xs, pos, body) => {
+      AeRec(lb, ps, xs, pos, pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body))
+    }
+    other => other
+  }
+}
+
+fn pown_is_root_wrapper(nm: Slice<u8>) -> bool {
+  if nm.starts_with("__glin_root_".as_bytes()) {
+    return true
+  }
+  let Some(rest) = nm.strip_prefix("root_".as_bytes()) else {
+    return false
+  }
+  rest.len > 0 and rest.all(c => c >= b'0' and c <= b'9')
+}
+
+fn pown_opt_clones(p: AnfProgram, mut f: AnfFn, owned_flags: Slice<u8>) ! Alloc {
+  if pown_is_root_wrapper(f.name) or not pown_has_erasable_clone(p, f.body) {
+    return
+  }
+  var is_bor: Vec<u8> = Vec.filled(f.locals.len, 0u8)
+  pown_mark_borrow_defs(f.body, &is_bor)
+  let body0 = replace(&f.body, AeUnreach)
+  f.body = pown_rewrite_clones_expr(p, f, owned_flags, is_bor, body0)
+}
+
+fn pown_needs_peephole(e: AnfExpr) -> bool {
+  match e {
+    AeLet(x, AkVal, RMove(_), _, AeDrop(pl2, cont)) => {
+      pl2.root == x and pl2.projs.is_empty and not expr_uses(cont, x) or pown_needs_peephole(cont)
+    }
+    AeLet(x, AkVal, RUse(ALocal(_)), _, body) => not expr_uses(body, x) or pown_needs_peephole(body)
+    AeLet(_, _, _, _, body) | AeCall(_, _, _, _, body) | AeAssign(_, _, _, body) |
+    AeSet(_, _, _, body) | AeDrop(_, body) | AeTook(_, _, body) | AeFixup(_, body) |
+    AeRec(_, _, _, _, body) => pown_needs_peephole(body)
+    AeIf(_, _, a, b) | AeJoin(_, _, _, a, b) => pown_needs_peephole(a) or pown_needs_peephole(b)
+    AeMatch(_, _, arms, d) => {
+      for k in 0usize..arms.len {
+        if pown_needs_peephole(arms[k].anf_body) {
+          return true
+        }
+      }
+      if let Some(ds) = d { pown_needs_peephole(ds) } else { false }
+    }
+    _ => false
+  }
+}
+
+fn pown_peephole_drops(own e: AnfExpr) -> AnfExpr ! Alloc
+  decreases e.size
+{
+  match e {
+    AeLet(x, AkVal, rv, pos, body0) => {
+      match rv {
+        RMove(pl) => {
+          let body = pown_peephole_drops(body0)
+          match body {
+            AeDrop(pl2, cont) => {
+              if pl2.root == x and pl2.projs.is_empty and not expr_uses(cont, x) {
+                AeDrop(pl, cont)
+              } else {
+                AeLet(x, AkVal, RMove(pl), pos, AeDrop(pl2, cont))
+              }
+            }
+            other => AeLet(x, AkVal, RMove(pl), pos, other)
+          }
+        }
+        RUse(ALocal(y)) => {
+          let body = pown_peephole_drops(body0)
+          if not expr_uses(body, x) { body } else { AeLet(x, AkVal, RUse(ALocal(y)), pos, body) }
+        }
+        other => AeLet(x, AkVal, other, pos, pown_peephole_drops(body0))
+      }
+    }
+    AeLet(x, k, rv, pos, body) => AeLet(x, k, rv, pos, pown_peephole_drops(body))
+    AeCall(x, g, xs, pos, body) => AeCall(x, g, xs, pos, pown_peephole_drops(body))
+    AeAssign(r, a, pos, body) => AeAssign(r, a, pos, pown_peephole_drops(body))
+    AeSet(pl, a, pos, body) => AeSet(pl, a, pos, pown_peephole_drops(body))
+    AeDrop(pl, body) => AeDrop(pl, pown_peephole_drops(body))
+    AeTook(r, pos, body) => AeTook(r, pos, pown_peephole_drops(body))
+    AeFixup(id, body) => AeFixup(id, pown_peephole_drops(body))
+    AeIf(a, pos, x, y) => AeIf(a, pos, pown_peephole_drops(x), pown_peephole_drops(y))
+    AeMatch(a, pos, arms, d) => {
+      var src = arms
+      var arms2: Vec<AnfArm> = Vec.with_capacity(src.len)
+      var k: usize = 0usize
+      while k < src.len
+          invariant hk: k <= src.len
+          invariant hlen: src.len == arms.len
+          invariant hrest: forall (j: usize) => k <= j and j < src.len ==> src[j] == arms[j]
+          decreases src.len - k {
+        let arm = replace(
+          &src[k],
+          AnfArm { anf_ctor: 0usize, anf_binds: Vec.new(), anf_body: AeUnreach },
+        )
+        arms2.push(AnfArm {
+          anf_ctor: arm.anf_ctor,
+          anf_binds: arm.anf_binds,
+          anf_body: pown_peephole_drops(arm.anf_body),
+        })
+        k = k + 1usize
+      }
+      let d2 = if let Some(ds) = d { Some(pown_peephole_drops(ds)) } else { None }
+      AeMatch(a, pos, arms2, d2)
+    }
+    AeJoin(kind, ps, pos, x, y) => {
+      AeJoin(kind, ps, pos, pown_peephole_drops(x), pown_peephole_drops(y))
+    }
+    AeRec(lb, ps, xs, pos, body) => AeRec(lb, ps, xs, pos, pown_peephole_drops(body))
+    other => other
+  }
+}
+
+fn function_with_scratch(
+  p: AnfProgram,
+  mut f: AnfFn,
+  mut op: OP,
+  mut st: OwnState,
+  is_zc: bool,
+  allow_lc: bool,
+) -> Vec<Vec<u8>> ! Alloc
+  requires own_state_wf(st, 0usize)
+  ensures wf: own_state_wf(st, 0usize)
+{
+  pown_opt_clones(p, &f, op.flags)
+  pown_erase_dead_clones(p, &f, op.flags)
+  var zc_errs: Vec<Vec<u8>> = if is_zc {
+    pown_check_zero_clone(p, f, op.flags, allow_lc)
+  } else {
+    Vec.new()
+  }
+  let n = f.locals.len
+  swap(&f.locals, &op.locals)
+  op.reset_for_fn(n, f.pos)
+  for pr in f.params {
+    if op.owned_l(pr.l) {
+      if pr.mode == 0u8 {
+        op.set_flag_bit(pr.l, OP_READ_PARAM)
+      } else if pr.mode == 2u8 {
+        op.set_flag_bit(pr.l, OP_INHERENT)
+      } else {
+        op.set_flag_bit(pr.l, OP_INHERENT | OP_MUT_PARAM)
+      }
+    }
+  }
+  op.collect(f.body)
+  op.solve(p)
+  st.reset(op.locals.len)
+  op.scopes.push(Vec.new())
+  for i in 0usize..f.params.len
+      invariant own_state_wf(st, 0usize) {
+    if op.owned_l(f.params[i].l) and f.params[i].mode != 0u8 {
+      declare(p, &op, f.params[i].l, &st, 0usize)
+    }
+  }
+  let body0 = replace(&f.body, AeUnreach)
+  let body1 = own_expr(p, &op, body0, &st, 0usize)
+  let _ = op.scopes.pop()
+  let body2 = if op.fixups.len > 0 { apply_fixups(body1, op.fixups) } else { body1 }
+  f.body = if pown_needs_peephole(body2) { pown_peephole_drops(body2) } else { body2 }
+  swap(&f.locals, &op.locals)
+  zc_errs.reverse()
+  for _ in 0..zc_errs.len {
+    if let Some(ze) = zc_errs.pop() { op.errors.push(ze) }
+  }
+  replace(&op.errors, Vec.new())
+}
+
+fn attach_own_help(own e: Vec<u8>) -> Vec<u8> ! Alloc {
+  let mark = ": error[own.moved]: `".as_bytes()
+  let Some(k) = e.find(mark) else {
+    return e
+  }
+  if e.contains_bytes("is moved out of an element of".as_bytes()) {
+    return e
+  }
+  if k > e.len or mark.len > e.len - k {
+    return e
+  }
+  let rest = e[k + mark.len..]
+  let nm = if let Some((head, _)) = rest.split_once(b'`') { head } else { rest }
+  if e.contains_bytes("borrowed parameter".as_bytes()) or
+    e.contains_bytes("borrowed, not owned".as_bytes()) {
+    let help = format(f"declare 'own {nm}' or copy with '.clone'")
+    append_own_help(e, help)
+  } else if e.contains_bytes("is moved in the body of this loop".as_bytes()) {
+    let help = format(f"copy '{nm}' with '.clone' inside the loop or borrow it instead of moving")
+    append_own_help(e, help)
+  } else if e.contains_bytes("used after it was moved".as_bytes()) or
+    e.contains_bytes("already moved".as_bytes()) {
+    let help = format(f"copy '{nm}' with '.clone' before moving, or pass it by borrow")
+    append_own_help(e, help)
+  } else {
+    e
+  }
+}
+
+fn merge_errors(own errs0: Vec<Vec<u8>>) -> Vec<Vec<u8>> ! Alloc {
+  var errs = errs0
+  let el = "is moved out of an element of".as_bytes()
+  if errs.any(e => e.contains_bytes(el)) {
+    let adv = "; declare it `own`".as_bytes()
+    for i in 0usize..errs.len {
+      if let Some(k) = errs[i].find(adv) { errs[i].truncate(k) }
+    }
+  }
+  var merged: Vec<Vec<u8>> = Vec.new()
+  let mark = ": error[own.moved]: `".as_bytes()
+  for i in 0usize..errs.len {
+    let e = errs[i]
+    let k_opt = e.find(mark)
+    if let Some(k) = k_opt {
+      if k >= 0 and k <= e.len and mark.len <= e.len - k {
+        let rest_start = k + mark.len
+        let rest = e[rest_start..]
+        let nm = if let Some((head, _)) = rest.split_once(b'`') { head } else { rest }
+        let whole_tail = format(
+          f"{nm}` is moved (stored, returned or passed to an `own` parameter), but it is a borrowed parameter",
+        )
+        let here = format(f"`{nm}` is moved here, but it is borrowed, not owned")
+        let here_any = errs.any(x => x.ends_with(here))
+        let whole_pat = format(f"`{whole_tail}")
+        let whole_any = errs.any(x => x.contains_bytes(whole_pat))
+        if rest.starts_with(whole_tail) and here_any {
+          ()
+        } else if e.ends_with(here) and whole_any and here.len <= e.len {
+          let advice = if e.contains_bytes(el) { "" } else { "; declare it `own`" }
+          let prefix = e[..e.len - here.len]
+          merged.push(
+            format(f"{prefix}`{nm}` is moved here, but it is a borrowed parameter{advice}"),
+          )
+        } else {
+          merged.push(Vec.from_slice(e))
+        }
+      } else {
+        merged.push(Vec.from_slice(e))
+      }
+    } else {
+      merged.push(Vec.from_slice(e))
+    }
+  }
+  merged.reverse()
+  var out: Vec<Vec<u8>> = Vec.new()
+  for _ in 0..merged.len {
+    if let Some(me) = merged.pop() {
+      let h = attach_own_help(me)
+      if out.is_empty or not out[out.len - 1].eq(h) { out.push(h) }
+    }
+  }
+  out
+}
+
+/// Reusable per-worker ownership-pass scratch buffers (`OP`, `OwnState`, `SmallBytes` memo, and
+/// ADT key buffer).
+pub struct PownScratch {
+  op: OP
+  st: OwnState
+  key_buf: Vec<u8>
+  memo: IndexMap<SmallBytes, bool>
+}
+
+/// Structural invariant on `PownScratch`: its `OwnState` is well-formed at checkpoint depth 0.
+pub spec fn pown_scratch_wf(sc: PownScratch) -> Prop = own_state_wf(sc.st, 0usize)
+
+impl PownScratch {
+  /// Allocate reusable ownership-pass scratch buffers for one worker thread.
+  pub fn new() -> PownScratch ! Alloc
+    ensures wf: pown_scratch_wf(result)
+  {
+    let sc = PownScratch {
+      op: OP.new_scratch(),
+      st: OwnState.new(0usize),
+      key_buf: Vec.with_capacity(64usize),
+      memo: IndexMap.new(),
+    }
+    proof {
+      reveal pown_scratch_wf
+    }
+    sc
+  }
+}
+
+fn ty_is_owned_adt(
+  q: AnfProgram,
+  ty: Ty,
+  adt_owned: Slice<u8>,
+  mut memo: IndexMap<SmallBytes, bool>,
+  mut key_buf: Vec<u8>,
+) -> bool ! Alloc
+  decreases ty.size
+{
+  match ty {
+    TVec(_) | TBox(_) => true
+    TInt(_) | TBool | TUnit | TChar | TF32 | TF64 | TStr | TNever | TSimd(_, _) | TSlice(_) => false
+    TTuple(ts) => {
+      for i in 0usize..ts.len {
+        if ty_is_owned_adt(q, ts[i], adt_owned, &memo, &key_buf) {
+          return true
+        }
+      }
+      false
+    }
+    TArray(e, _) => {
+      let r = ty_is_owned_adt(q, e, adt_owned, &memo, &key_buf)
+      r
+    }
+    TAdt(name, args) => {
+      if adt_owned.len == q.adts.len {
+        if args.is_empty {
+          if let Some(ai) = q.adt_keys.index_of(name) {
+            return ai < adt_owned.len and adt_owned[ai] != 0u8
+          }
+          return false
+        }
+        var kb = replace(&key_buf, Vec.new())
+        kb.clear()
+        kb = ty_text(kb, ty)
+        let hit = if let Some(ai) = q.adt_keys.index_of(kb) {
+          ai < adt_owned.len and adt_owned[ai] != 0u8
+        } else {
+          false
+        }
+        key_buf = kb
+        return hit
+      }
+      var kb = replace(&key_buf, Vec.new())
+      kb.clear()
+      kb = ty_text(kb, ty)
+      let res = if let Some(v) = memo.get(kb[..]) {
+        v
+      } else {
+        let v = is_owned(q, ty)
+        let _ = memo.insert(SmallBytes.from_slice(kb[..]), v)
+        v
+      }
+      key_buf = kb
+      res
+    }
+    _ => {
+      var kb = replace(&key_buf, Vec.new())
+      kb.clear()
+      kb = ty_text(kb, ty)
+      let res = if let Some(v) = memo.get(kb[..]) {
+        v
+      } else {
+        let v = is_owned(q, ty)
+        let _ = memo.insert(SmallBytes.from_slice(kb[..]), v)
+        v
+      }
+      key_buf = kb
+      res
+    }
+  }
+}
+
+fn classify_owned_flags_adt(
+  q: AnfProgram,
+  f: AnfFn,
+  adt_owned: Slice<u8>,
+  mut memo: IndexMap<SmallBytes, bool>,
+  mut key_buf: Vec<u8>,
+  mut flags: Vec<u8>,
+) -> bool ! Alloc {
+  flags.clear()
+  var any_ = false
+  for l in f.locals {
+    let b = ty_is_owned_adt(q, l.ty, adt_owned, &memo, &key_buf)
+    flags.push(if b { OP_OWNED } else { 0u8 })
+    if b {
+      any_ = true
+    }
+  }
+  any_
+}
+
+/// Per-function ownership pass operating on a single `AnfFn` with read-only `q`, precomputed
+/// `adt_owned` flags (falling back to `scratch.memo` when empty), and worker-reusable `scratch`.
+///
+/// Returns `true` iff zero ownership or `@[zero_clone]` errors were produced.
+pub fn pown_one_fn(
+  q: AnfProgram,
+  i: usize,
+  mut f: AnfFn,
+  adt_owned: Slice<u8>,
+  mut _memo: IndexMap<Vec<u8>, bool>,
+  mut scratch: PownScratch,
+) -> bool ! Alloc
+  requires pown_scratch_wf(scratch)
+  ensures wf: pown_scratch_wf(scratch)
+{
+  proof {
+    reveal pown_scratch_wf
+  }
+  let is_zc = anf_fn_is_zero_clone(q, i)
+  let allow_lc = anf_fn_is_large_copy(q, i)
+  let any_ = classify_owned_flags_adt(
+    q,
+    f,
+    adt_owned,
+    &scratch.memo,
+    &scratch.key_buf,
+    &scratch.op.flags,
+  )
+  if not any_ {
+    return if is_zc {
+      pown_check_zero_clone(q, f, scratch.op.flags, allow_lc).len == 0
+    } else {
+      true
+    }
+  }
+  function_with_scratch(q, &f, &scratch.op, &scratch.st, is_zc, allow_lc).is_empty
+}
+
+/// Make moves and drops explicit in every function of `p`.
+pub fn run_own(own p: AnfProgram) -> Result<AnfProgram, Vec<Vec<u8>>> ! Alloc {
+  var q = p
+  var errors: Vec<Vec<u8>> = Vec.new()
+  var memo: IndexMap<SmallBytes, bool> = IndexMap.new()
+  var op = OP.new_scratch()
+  var st = OwnState.new(0usize)
+  var key_buf: Vec<u8> = Vec.with_capacity(64usize)
+  let empty_adt: Vec<u8> = Vec.new()
+  for i in 0usize..q.fns.len
+      invariant own_state_wf(st, 0usize) {
+    let any_ = classify_owned_flags_adt(q, q.fns[i], empty_adt, &memo, &key_buf, &op.flags)
+    let is_zc = anf_fn_is_zero_clone(q, i)
+    let allow_lc = anf_fn_is_large_copy(q, i)
+    if any_ {
+      var f = take_at(&q.fns, i, anf_fn_empty())
+      let es = function_with_scratch(q, &f, &op, &st, is_zc, allow_lc)
+      q.fns.set(i, f)
+      var m = merge_errors(es)
+      m.reverse()
+      for _ in 0..m.len {
+        if let Some(e) = m.pop() { errors.push(e) }
+      }
+    } else if is_zc {
+      var es = pown_check_zero_clone(q, q.fns[i], op.flags, allow_lc)
+      es.reverse()
+      for _ in 0..es.len {
+        if let Some(e) = es.pop() { errors.push(e) }
+      }
+    }
+  }
+  if errors.is_empty { Ok(q) } else { Err(errors) }
+}
+
+fn test_make_prog(own f: AnfFn) -> AnfProgram ! Alloc {
+  AnfProgram {
+    main: 0usize,
+    files: Vec.new().push(b"t.gl".to_vec()),
+    adts: Vec.new(),
+    adt_keys: IndexMap.new(),
+    check_ids: Vec.new(),
+    consts: Vec.new(),
+    statics: Vec.new(),
+    aborts: Vec.new(),
+    tail_calls: Vec.new(),
+    fns: Vec.new().push(f),
+    copy_params: Vec.new(),
+    fn_flags: Vec.filled(1usize, 0u8),
+  }
+}
+
+test "run_own inserts drop for unmoved owned param and rewrites consuming use to move" {
+  let box_ty = TBox(TInt(4u8))
+  let pos0 = Pos { file: 0u32, line: 1u32, col: 1u32, start: 0u32, end: 0u32, ids: 0u32 }
+  var locs: Vec<LocalDecl> = Vec.new()
+  locs.push(LocalDecl { name: b"a".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"b".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  var params: Vec<Param> = Vec.new()
+  params.push(Param { l: lid(0u32), mode: 2u8 })
+  params.push(Param { l: lid(1u32), mode: 2u8 })
+  let f = AnfFn {
+    g: 0usize,
+    name: b"keep_a".to_vec(),
+    display: b"keep_a".to_vec(),
+    params,
+    ret: box_ty,
+    locals: locs,
+    pos: pos0,
+    consts: Vec.new(),
+    body: AeVal(ALocal(lid(0u32)), Some(pos0)),
+  }
+  let res = run_own(test_make_prog(f))
+  assert_ok(res)
+  if let Ok(out) = res {
+    let dropped_b = match out.fns[0].body {
+      AeDrop(pl, AeVal(ALocal(r), _)) => pl.root == lid(1u32) and r == lid(0u32)
+      _ => false
+    }
+    assert_eq(dropped_b, true)
+  }
+}
+
+test "run_own rejects use after move and moved borrowed parameter" {
+  let box_ty = TBox(TInt(4u8))
+  let pos1 = Pos { file: 0u32, line: 2u32, col: 3u32, start: 0u32, end: 0u32, ids: 0u32 }
+  let pos2 = Pos { file: 0u32, line: 3u32, col: 3u32, start: 0u32, end: 0u32, ids: 0u32 }
+  var locs1: Vec<LocalDecl> = Vec.new()
+  locs1.push(LocalDecl { name: b"x".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  locs1.push(LocalDecl { name: b"y".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  let body1 = AeLet(
+    lid(1u32),
+    AkVal,
+    RMove(Place { root: lid(0u32), projs: Vec.new() }),
+    Some(pos1),
+    AeVal(ALocal(lid(0u32)), Some(pos2)),
+  )
+  let f1 = AnfFn {
+    g: 0usize,
+    name: b"dbl".to_vec(),
+    display: b"dbl".to_vec(),
+    params: Vec.new().push(Param { l: lid(0u32), mode: 2u8 }),
+    ret: box_ty.clone(),
+    locals: locs1,
+    pos: pos1,
+    consts: Vec.new(),
+    body: body1,
+  }
+  let r1 = run_own(test_make_prog(f1))
+  assert_err(r1)
+  if let Err(es) = r1 {
+    assert_eq(es.len >= 1usize, true)
+    assert_eq(es[0].contains_bytes("already moved".as_bytes()), true)
+  }
+  let f2 = AnfFn {
+    g: 0usize,
+    name: b"bad_borrow".to_vec(),
+    display: b"bad_borrow".to_vec(),
+    params: Vec.new().push(Param { l: lid(0u32), mode: 0u8 }),
+    ret: box_ty.clone(),
+    locals: Vec.new().push(LocalDecl {
+      name: b"p".to_vec(),
+      ty: box_ty,
+      borrowed: false,
+      lent: None,
+    }),
+    pos: pos1,
+    consts: Vec.new(),
+    body: AeVal(ALocal(lid(0u32)), Some(pos2)),
+  }
+  let r2 = run_own(test_make_prog(f2))
+  assert_err(r2)
+  if let Err(es) = r2 {
+    assert_eq(es.len, 1usize)
+    assert_eq(es[0].contains_bytes("borrowed parameter".as_bytes()), true)
+    assert_eq(es[0].contains_bytes("declare 'own p'".as_bytes()), true)
+  }
+}
+
+test "run_own inserts join-edge fixup drop when branches disagree on move" {
+  let box_ty = TBox(TInt(4u8))
+  let pos0 = Pos { file: 0u32, line: 5u32, col: 1u32, start: 0u32, end: 0u32, ids: 0u32 }
+  var locs: Vec<LocalDecl> = Vec.new()
+  locs.push(LocalDecl { name: b"x".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"tmp".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  let thn = AeLet(
+    lid(1u32),
+    AkVal,
+    RMove(Place { root: lid(0u32), projs: Vec.new() }),
+    Some(pos0),
+    AeJump(0usize, Vec.new(), false, Some(pos0)),
+  )
+  let els = AeJump(0usize, Vec.new(), false, Some(pos0))
+  let jbody = AeVal(AConst(KBool(true), TInt(0u8)), Some(pos0))
+  let body = AeJoin(
+    AjBlock(0u32, false),
+    Vec.new(),
+    Some(pos0),
+    jbody,
+    AeIf(AConst(KBool(true), TInt(0u8)), Some(pos0), thn, els),
+  )
+  let f = AnfFn {
+    g: 0usize,
+    name: b"branch_drop".to_vec(),
+    display: b"branch_drop".to_vec(),
+    params: Vec.new().push(Param { l: lid(0u32), mode: 2u8 }),
+    ret: TInt(0u8),
+    locals: locs,
+    pos: pos0,
+    consts: Vec.new(),
+    body,
+  }
+  let res = run_own(test_make_prog(f))
+  assert_ok(res)
+  if let Ok(out) = res {
+    let has_els_drop = match out.fns[0].body {
+      AeJoin(_, _, _, _, AeIf(_, _, _, AeDrop(pl, AeJump(_, _, _, _)))) => pl.root == lid(0u32)
+      _ => false
+    }
+    assert_eq(has_els_drop, true)
+  }
+}
+
+test "pown_one_fn detects loop move of outer owned local and accepts clean functions" {
+  let box_ty = TBox(TInt(4u8))
+  let pos0 = Pos { file: 0u32, line: 8u32, col: 3u32, start: 0u32, end: 0u32, ids: 0u32 }
+  var locs: Vec<LocalDecl> = Vec.new()
+  locs.push(LocalDecl { name: b"x".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"y".to_vec(), ty: box_ty.clone(), borrowed: false, lent: None })
+  let loop_body = AeLet(
+    lid(1u32),
+    AkVal,
+    RMove(Place { root: lid(0u32), projs: Vec.new() }),
+    Some(pos0),
+    AeJump(0usize, Vec.new(), true, Some(pos0)),
+  )
+  let body = AeRec(0u32, Vec.new(), Vec.new(), Some(pos0), loop_body)
+  let f_bad = AnfFn {
+    g: 0usize,
+    name: b"loop_mv".to_vec(),
+    display: b"loop_mv".to_vec(),
+    params: Vec.new().push(Param { l: lid(0u32), mode: 2u8 }),
+    ret: TUnit,
+    locals: locs.clone(),
+    pos: pos0,
+    consts: Vec.new(),
+    body,
+  }
+  let prog_bad = test_make_prog(f_bad.clone())
+  var memo: IndexMap<Vec<u8>, bool> = IndexMap.new()
+  var scratch = PownScratch.new()
+  let empty_adt: Vec<u8> = Vec.new()
+  var f_bad_mut = f_bad.clone()
+  assert_eq(pown_one_fn(prog_bad, 0usize, &f_bad_mut, empty_adt, &memo, &scratch), false)
+  let err_res = run_own(test_make_prog(f_bad))
+  assert_err(err_res)
+  if let Err(es) = err_res {
+    assert_eq(es.len >= 1usize, true)
+    assert_eq(es[0].contains_bytes("in the body of this loop".as_bytes()), true)
+    assert_eq(es[0].contains_bytes("copy 'x' with '.clone' inside the loop".as_bytes()), true)
+  }
+  let f_ok = AnfFn {
+    g: 0usize,
+    name: b"id_i32".to_vec(),
+    display: b"id_i32".to_vec(),
+    params: Vec.new().push(Param { l: lid(0u32), mode: 0u8 }),
+    ret: TInt(4u8),
+    locals: Vec.new().push(LocalDecl {
+      name: b"n".to_vec(),
+      ty: TInt(4u8),
+      borrowed: false,
+      lent: None,
+    }),
+    pos: pos0,
+    consts: Vec.new(),
+    body: AeVal(ALocal(lid(0u32)), Some(pos0)),
+  }
+  let prog_ok = test_make_prog(f_ok.clone())
+  var f_ok_mut = f_ok
+  assert_eq(pown_one_fn(prog_ok, 0usize, &f_ok_mut, empty_adt, &memo, &scratch), true)
+  let arm_fx = AnfArm {
+    anf_ctor: 0usize,
+    anf_binds: Vec.new(),
+    anf_body: AeFixup(0u64, AeVal(ALocal(lid(0u32)), None)),
+  }
+  let m_fx = AeMatch(AConst(KBool(true), TInt(0u8)), None, Vec.new().push(arm_fx), None)
+  let fx_drops = Vec.new().push(Vec.new().push(Place { root: lid(1u32), projs: Vec.new() }))
+  let m_out = apply_fixups(m_fx, fx_drops)
+  let replaced_arm = match m_out {
+    AeMatch(_, _, arms, _) => {
+      if arms.len == 1 {
+        match arms[0].anf_body {
+          AeDrop(pl, AeVal(ALocal(r), _)) => pl.root == lid(1u32) and r == lid(0u32)
+          _ => false
+        }
+      } else {
+        false
+      }
+    }
+    _ => false
+  }
+  assert_eq(replaced_arm, true)
+}
+
+fn test_make_clone_prog(own f: AnfFn) -> AnfProgram ! Alloc {
+  let vec_ty = TVec(TInt(4u8))
+  let pos0 = Pos { file: 0u32, line: 1u32, col: 1u32, start: 0u32, end: 0u32, ids: 0u32 }
+  let clone_fn = AnfFn {
+    g: 1usize,
+    name: b"Vec_clone".to_vec(),
+    display: b"Vec.clone".to_vec(),
+    params: Vec.new().push(Param { l: lid(0u32), mode: 0u8 }),
+    ret: vec_ty.clone(),
+    locals: Vec.new().push(LocalDecl {
+      name: b"v".to_vec(),
+      ty: vec_ty,
+      borrowed: false,
+      lent: None,
+    }),
+    pos: pos0,
+    consts: Vec.new(),
+    body: AeUnreach,
+  }
+  AnfProgram {
+    main: 0usize,
+    files: Vec.new().push(b"t.gl".to_vec()),
+    adts: Vec.new(),
+    adt_keys: IndexMap.new(),
+    check_ids: Vec.new(),
+    consts: Vec.new(),
+    statics: Vec.new(),
+    aborts: Vec.new(),
+    tail_calls: Vec.new(),
+    fns: Vec.new().push(f).push(clone_fn),
+    copy_params: Vec.new(),
+    fn_flags: Vec.new().push(0u8).push(FN_FLAG_CLONE | FN_FLAG_ERASABLE_CLONE),
+  }
+}
+
+test "run_own eliminates dead erasable clone and promotes read-only clone to zero-cost borrow" {
+  let vec_ty = TVec(TInt(4u8))
+  let pos0 = Pos { file: 0u32, line: 10u32, col: 1u32, start: 0u32, end: 0u32, ids: 0u32 }
+  var locs: Vec<LocalDecl> = Vec.new()
+  locs.push(LocalDecl { name: b"x".to_vec(), ty: vec_ty.clone(), borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"y".to_vec(), ty: vec_ty.clone(), borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"n1".to_vec(), ty: TInt(4u8), borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"n2".to_vec(), ty: TInt(4u8), borrowed: false, lent: None })
+  let body = AeCall(
+    lid(1u32),
+    1usize,
+    Vec.new().push(GVal(ALocal(lid(0u32)))),
+    Some(pos0),
+    AeLet(
+      lid(2u32),
+      AkVal,
+      RPrim(b"len".to_vec(), Vec.new().push(GVal(ALocal(lid(1u32))))),
+      Some(pos0),
+      AeLet(
+        lid(3u32),
+        AkVal,
+        RPrim(b"len".to_vec(), Vec.new().push(GVal(ALocal(lid(0u32))))),
+        Some(pos0),
+        AeVal(ALocal(lid(2u32)), Some(pos0)),
+      ),
+    ),
+  )
+  let f = AnfFn {
+    g: 0usize,
+    name: b"ro_clone".to_vec(),
+    display: b"ro_clone".to_vec(),
+    params: Vec.new().push(Param { l: lid(0u32), mode: 0u8 }),
+    ret: TInt(4u8),
+    locals: locs,
+    pos: pos0,
+    consts: Vec.new(),
+    body,
+  }
+  let res = run_own(test_make_clone_prog(f))
+  assert_ok(res)
+  if let Ok(out) = res {
+    let promoted = match out.fns[0].body {
+      AeLet(y, AkVal, RUse(ALocal(x)), _, AeLet(_, _, RPrim(_, _), _, _)) => {
+        y == lid(1u32) and x == lid(0u32)
+      }
+      _ => false
+    }
+    assert_eq(promoted, true)
+  }
+}
+
+test "run_own sinks single-branch clone into AeIf and promotes taken branch to move" {
+  let vec_ty = TVec(TInt(4u8))
+  let pos0 = Pos { file: 0u32, line: 20u32, col: 1u32, start: 0u32, end: 0u32, ids: 0u32 }
+  var locs: Vec<LocalDecl> = Vec.new()
+  locs.push(LocalDecl { name: b"x".to_vec(), ty: vec_ty.clone(), borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"c".to_vec(), ty: TBool, borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"y".to_vec(), ty: vec_ty.clone(), borrowed: false, lent: None })
+  let body = AeCall(
+    lid(2u32),
+    1usize,
+    Vec.new().push(GVal(ALocal(lid(0u32)))),
+    Some(pos0),
+    AeIf(
+      ALocal(lid(1u32)),
+      Some(pos0),
+      AeVal(ALocal(lid(2u32)), Some(pos0)),
+      AeVal(ALocal(lid(0u32)), Some(pos0)),
+    ),
+  )
+  let f = AnfFn {
+    g: 0usize,
+    name: b"branch_sink".to_vec(),
+    display: b"branch_sink".to_vec(),
+    params: Vec.new()
+      .push(Param { l: lid(0u32), mode: 2u8 })
+      .push(Param { l: lid(1u32), mode: 0u8 }),
+    ret: vec_ty,
+    locals: locs,
+    pos: pos0,
+    consts: Vec.new(),
+    body,
+  }
+  let res = run_own(test_make_clone_prog(f))
+  assert_ok(res)
+  if let Ok(out) = res {
+    let no_clone_both = match out.fns[0].body {
+      AeIf(_, _, AeLet(y, AkVal, RMove(pl), _, AeVal(ALocal(r1), _)), AeVal(ALocal(r2), _)) => {
+        y == lid(2u32) and pl.root == lid(0u32) and r1 == lid(2u32) and r2 == lid(0u32)
+      }
+      _ => false
+    }
+    assert_eq(no_clone_both, true)
+  }
+}
+
+test "run_own preserves clone when source is mutated after clone and folds move-drop peephole" {
+  let vec_ty = TVec(TInt(4u8))
+  let pos0 = Pos { file: 0u32, line: 30u32, col: 1u32, start: 0u32, end: 0u32, ids: 0u32 }
+  var locs: Vec<LocalDecl> = Vec.new()
+  locs.push(LocalDecl { name: b"x".to_vec(), ty: vec_ty.clone(), borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"y".to_vec(), ty: vec_ty.clone(), borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"u".to_vec(), ty: TUnit, borrowed: false, lent: None })
+  locs.push(LocalDecl { name: b"n".to_vec(), ty: TInt(4u8), borrowed: false, lent: None })
+  let body = AeCall(
+    lid(1u32),
+    1usize,
+    Vec.new().push(GVal(ALocal(lid(0u32)))),
+    Some(pos0),
+    AeLet(
+      lid(2u32),
+      AkVal,
+      RPrim(
+        b"vec_clear".to_vec(),
+        Vec.new().push(GMut(Place { root: lid(0u32), projs: Vec.new() })),
+      ),
+      Some(pos0),
+      AeLet(
+        lid(3u32),
+        AkVal,
+        RPrim(b"len".to_vec(), Vec.new().push(GVal(ALocal(lid(1u32))))),
+        Some(pos0),
+        AeVal(ALocal(lid(3u32)), Some(pos0)),
+      ),
+    ),
+  )
+  let f = AnfFn {
+    g: 0usize,
+    name: b"mut_keeps_clone".to_vec(),
+    display: b"mut_keeps_clone".to_vec(),
+    params: Vec.new().push(Param { l: lid(0u32), mode: 1u8 }),
+    ret: TInt(4u8),
+    locals: locs,
+    pos: pos0,
+    consts: Vec.new(),
+    body,
+  }
+  let res = run_own(test_make_clone_prog(f))
+  assert_ok(res)
+  if let Ok(out) = res {
+    assert_eq(out.fns[0].body is AeCall(_, 1usize, _, _, _), true)
+  }
+  let mv_drop = AeLet(
+    lid(1u32),
+    AkVal,
+    RMove(Place { root: lid(0u32), projs: Vec.new() }),
+    None,
+    AeDrop(Place { root: lid(1u32), projs: Vec.new() }, AeVal(AConst(KUnit, TUnit), None)),
+  )
+  let folded = pown_peephole_drops(mv_drop)
+  let peep_ok = match folded {
+    AeDrop(pl, AeVal(AConst(KUnit, _), _)) => pl.root == lid(0u32)
+    _ => false
+  }
+  assert_eq(peep_ok, true)
+}
+
+test "run_own preserves clone when source is later moved via AkVal RUse or RRead" {
+  let vec_ty = TVec(TInt(4u8))
+  let pos0 = Pos { file: 0u32, line: 40u32, col: 1u32, start: 0u32, end: 0u32, ids: 0u32 }
+  for use_read in 0usize..2usize {
+    var locs: Vec<LocalDecl> = Vec.new()
+    locs.push(LocalDecl { name: b"v".to_vec(), ty: vec_ty.clone(), borrowed: false, lent: None })
+    locs.push(LocalDecl { name: b"snap".to_vec(), ty: vec_ty.clone(), borrowed: false, lent: None })
+    locs.push(LocalDecl { name: b"w".to_vec(), ty: vec_ty.clone(), borrowed: false, lent: None })
+    locs.push(LocalDecl { name: b"w2".to_vec(), ty: vec_ty.clone(), borrowed: false, lent: None })
+    locs.push(LocalDecl { name: b"u".to_vec(), ty: TUnit, borrowed: false, lent: None })
+    locs.push(LocalDecl { name: b"n".to_vec(), ty: TInt(4u8), borrowed: false, lent: None })
+    let bind_w = if use_read == 0usize {
+      RUse(ALocal(lid(0u32)))
+    } else {
+      RRead(Place { root: lid(0u32), projs: Vec.new() })
+    }
+    let body = AeCall(
+      lid(1u32),
+      1usize,
+      Vec.new().push(GVal(ALocal(lid(0u32)))),
+      Some(pos0),
+      AeLet(
+        lid(2u32),
+        AkVal,
+        bind_w,
+        Some(pos0),
+        AeLet(
+          lid(3u32),
+          AkCell,
+          RUse(ALocal(lid(2u32))),
+          Some(pos0),
+          AeLet(
+            lid(4u32),
+            AkVal,
+            RPrim(
+              b"vec_clear".to_vec(),
+              Vec.new().push(GMut(Place { root: lid(3u32), projs: Vec.new() })),
+            ),
+            Some(pos0),
+            AeLet(
+              lid(5u32),
+              AkVal,
+              RPrim(b"len".to_vec(), Vec.new().push(GVal(ALocal(lid(1u32))))),
+              Some(pos0),
+              AeVal(ALocal(lid(5u32)), Some(pos0)),
+            ),
+          ),
+        ),
+      ),
+    )
+    let f = AnfFn {
+      g: 0usize,
+      name: b"move_keeps_clone".to_vec(),
+      display: b"move_keeps_clone".to_vec(),
+      params: Vec.new().push(Param { l: lid(0u32), mode: 2u8 }),
+      ret: TInt(4u8),
+      locals: locs,
+      pos: pos0,
+      consts: Vec.new(),
+      body,
+    }
+    let res = run_own(test_make_clone_prog(f))
+    assert_ok(res)
+    if let Ok(out) = res {
+      let kept_and_moved = match out.fns[0].body {
+        AeCall(snap, 1usize, _, _, AeLet(w, AkVal, RMove(pl), _, _)) => {
+          snap == lid(1u32) and w == lid(2u32) and pl.root == lid(0u32)
+        }
+        _ => false
+      }
+      assert kept_and_moved
+    }
+  }
+}
+
+test "run_own preserves dead erasable clone calls inside SCC root wrappers" {
+  let vec_ty = TVec(TInt(4u8))
+  let pos0 = Pos { file: 0u32, line: 50u32, col: 1u32, start: 0u32, end: 0u32, ids: 0u32 }
+  for kind in 0usize..2usize {
+    let nm = if kind == 0usize { b"__glin_root_0".to_vec() } else { b"root_1".to_vec() }
+    var locs: Vec<LocalDecl> = Vec.new()
+    locs.push(LocalDecl { name: b"v".to_vec(), ty: vec_ty.clone(), borrowed: false, lent: None })
+    locs.push(LocalDecl { name: b"tmp".to_vec(), ty: vec_ty.clone(), borrowed: false, lent: None })
+    let body = AeCall(
+      lid(1u32),
+      1usize,
+      Vec.new().push(GVal(ALocal(lid(0u32)))),
+      Some(pos0),
+      AeVal(AConst(KUnit, TUnit), Some(pos0)),
+    )
+    let f = AnfFn {
+      g: 0usize,
+      name: nm.clone(),
+      display: nm,
+      params: Vec.new().push(Param { l: lid(0u32), mode: 0u8 }),
+      ret: TUnit,
+      locals: locs,
+      pos: pos0,
+      consts: Vec.new(),
+      body,
+    }
+    let res = run_own(test_make_clone_prog(f))
+    assert_ok(res)
+    if let Ok(out) = res {
+      assert out.fns[0].body is AeCall(_, 1usize, _, _, _)
+    }
+  }
+}

@@ -1,0 +1,1174 @@
+//! Blaze-style bootstrap seed toolchain resolver (`bootstrap_toolchain`), SHA-256 HTTPS fetcher,
+//!
+//! cross-OS `stat` with inode metadata, and `GPREP02` persistent disk cache for `BzlSccTargetPrep`.
+module gbuild.toolchain
+import std.bytes.{Bytes}
+import std.env.{Env}
+import std.format.{format}
+import std.fs.{Fs}
+import std.gbuild.{TargetArch, TargetOs}
+import std.https_client.{HttpsClient}
+import std.io.{IO, file_size_b}
+import std.path.{Path}
+import std.process.{Command}
+import std.sandbox.{Sandbox}
+import std.seq
+import std.sha256.{Sha256}
+import std.slice.*
+import std.string.*
+import std.sync.{clock_ns, linux_syscall6, slice_mut_ptr, slice_ptr, tcb_self}
+import std.sys.{
+  ArchAarch64,
+  ArchUnsupported,
+  ArchX86_64,
+  SYS_AT_FDCWD,
+  SYS_DARWIN_STAT,
+  SYS_ENOSYS,
+  Sys,
+}
+import gbuild.cas.{
+  BzlStagedInput,
+  bzl_hash_bytes,
+  bzl_hex_encode32,
+  bzl_join_path,
+  bzl_join_str,
+  bzl_read_all_file,
+  bzl_write_atomic,
+  has,
+}
+import gbuild.label.{bzl_is_label_ref}
+import gbuild.remote_wire.{
+  BzlOutArtifact,
+  rem_get_digest,
+  rem_get_string,
+  rem_get_strings,
+  rem_get_u32,
+  rem_get_u64,
+  rem_get_u8,
+  rem_put_bytes,
+  rem_put_digest,
+  rem_put_strings,
+  rem_put_u32,
+  rem_put_u64,
+  rem_put_u8,
+}
+import gbuild.scc_graph.{BzlModNode, BzlModScc, BzlSccGraph, bzl_is_gl_rel}
+import gbuild.target.{BzlBootstrapToolchain, BzlTarget, BzlWorkspaceCfg}
+
+const GMK_STATX_BASIC: u64 = 0x07ff
+
+/// Cross-OS file/directory metadata including inode (`st_ino`/`stx_ino`), size, nanosecond mtime,
+/// and mode bits.
+pub struct GmkStatMeta {
+  ino: u64
+  size: u64
+  mtime_sec: i64
+  mtime_nsec: u32
+  is_dir: bool
+  is_exec: bool
+} deriving(Copy, Eq, Clone)
+
+/// Discovered host file stat snapshot persisted inside `GPREP02` `.gprep` cache entries.
+pub struct BzlPrepFileStat {
+  host_path: String
+  ino: u64
+  size: u64
+  mtime_sec: i64
+  mtime_nsec: u32
+} deriving(Eq, Clone)
+
+fn stat_u16_le(buf: Slice<u8>, off: usize) -> u16
+  requires off + 2 <= buf.len
+{
+  buf[off] as u16 | ((buf[off + 1] as u16) << 8)
+}
+
+fn stat_u32_le(buf: Slice<u8>, off: usize) -> u32
+  requires off + 4 <= buf.len
+{
+  buf[off] as u32 | ((buf[off + 1] as u32) << 8) | ((buf[off + 2] as u32) << 16) |
+    ((buf[off + 3] as u32) << 24)
+}
+
+fn stat_u64_le(buf: Slice<u8>, off: usize) -> u64
+  requires off + 8 <= buf.len
+{
+  stat_u32_le(buf, off) as u64 | ((stat_u32_le(buf, off + 4) as u64) << 32)
+}
+
+fn stat_cstr(path: Slice<u8>) -> Vec<u8> ! Alloc
+  requires path.len > 0 and path.len < 4096
+{
+  var out: Vec<u8> = Vec.with_capacity(path.len + 1)
+  out.extend_from_slice(path)
+  out.push(0)
+  out
+}
+
+/// Probe host file or directory metadata including `st_ino`/`stx_ino`, size, and nanosecond mtime.
+///
+/// Uses 64-bit Darwin `stat64` offsets (`st_mode@4`, `st_ino@8`, `st_mtimespec@48/56`,
+/// `st_size@96`)
+/// on macOS and architecture-independent Linux `statx(2)` (`stx_mode@28`, `stx_ino@32`,
+/// `stx_size@40`,
+/// `stx_mtime@112/120` via NR `291` on `aarch64` / NR `332` on `x86_64`), falling back to
+/// `Sandbox.stat`.
+pub fn gmk_stat_meta(path: Slice<u8>) -> GmkStatMeta? ! {IO, Alloc} {
+  if path.is_empty or path.len >= 4096 {
+    return None
+  }
+  let cp = stat_cstr(path)
+  var stbuf: [u8; 256] = [0; 256]
+  let bp = slice_mut_ptr(&stbuf[..])
+  if Sys.is_darwin() {
+    if linux_syscall6(SYS_DARWIN_STAT, slice_ptr(cp), bp, 0, 0, 0, 0) == 0 {
+      let s = stbuf
+      let mode = stat_u16_le(s, 4)
+      return Some(GmkStatMeta {
+        ino: stat_u64_le(s, 8),
+        size: stat_u64_le(s, 96),
+        mtime_sec: stat_u64_le(s, 48) as% i64,
+        mtime_nsec: stat_u32_le(s, 56),
+        is_dir: (mode & 0xf000) == 0x4000,
+        is_exec: (mode & 0x49) != 0,
+      })
+    }
+    return None
+  }
+  let rc = match Sys.arch() {
+    ArchAarch64 => linux_syscall6(291, SYS_AT_FDCWD, slice_ptr(cp), 0, GMK_STATX_BASIC, bp, 0)
+    ArchX86_64 => linux_syscall6(332, SYS_AT_FDCWD, slice_ptr(cp), 0, GMK_STATX_BASIC, bp, 0)
+    ArchUnsupported => SYS_ENOSYS
+  }
+  if rc == 0 {
+    let s = stbuf
+    let mode = stat_u16_le(s, 28)
+    return Some(GmkStatMeta {
+      ino: stat_u64_le(s, 32),
+      size: stat_u64_le(s, 40),
+      mtime_sec: stat_u64_le(s, 112) as% i64,
+      mtime_nsec: stat_u32_le(s, 120),
+      is_dir: (mode & 0xf000) == 0x4000,
+      is_exec: (mode & 0x49) != 0,
+    })
+  }
+  if rc != SYS_ENOSYS {
+    return None
+  }
+  let st = Sandbox.stat(path)?
+  Some(GmkStatMeta {
+    ino: 0,
+    size: st.size,
+    mtime_sec: st.mtime_sec,
+    mtime_nsec: st.mtime_nsec,
+    is_dir: st.is_dir,
+    is_exec: st.is_exec,
+  })
+}
+
+fn find_host_tool(name: str) -> String ! {IO, Alloc} {
+  if let Some(pv) = Env.get_var("PATH") {
+    let pb = pv
+    var start: usize = 0
+    var i: usize = 0
+    while i <= pb.len
+        invariant hi: i <= pb.len + 1 and start <= i
+        decreases pb.len + 1 - i {
+      if i == pb.len or pb[i] == b':' {
+        if i > start {
+          let dir = String.from_bytes(pb[start..i])
+          let cand = bzl_join_str(dir, name)
+          if file_size_b(cand.as_bytes) >= 0 {
+            return cand
+          }
+        }
+        start = i + 1
+      }
+      i += 1
+    }
+  }
+  let std_dirs = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+  for d in std_dirs {
+    let cand = bzl_join_str(d.to_string(), name)
+    if file_size_b(cand.as_bytes) >= 0 {
+      return cand
+    }
+  }
+  name.to_string()
+}
+
+/// Detect the running host `(TargetOs, TargetArch)` across `aarch64`/`x86_64` on Linux and macOS.
+///
+/// Uses zero-overhead TLS `Sys.arch()` on native Linux and falls back to `uname -s`/`uname -m`
+/// on Darwin or interpreted backends so Intel Macs and Apple Silicon are distinguished accurately.
+pub fn detect_host_os_arch() -> (TargetOs, TargetArch) ! {IO, Alloc} {
+  match Sys.arch() {
+    ArchAarch64 => (TargetOs.Linux, TargetArch.Aarch64)
+    ArchX86_64 => (TargetOs.Linux, TargetArch.X86_64)
+    ArchUnsupported => {
+      let uname_p = find_host_tool("uname")
+      let os = if Sys.is_darwin() {
+        TargetOs.MacOs
+      } else {
+        match Command.new_bytes(uname_p.as_bytes).arg("-s").output {
+          Ok(po) => {
+            if po.status == 0 and po.stdout.starts_with("Darwin".as_bytes) {
+              TargetOs.MacOs
+            } else {
+              TargetOs.Linux
+            }
+          }
+          Err(_) => TargetOs.Linux
+        }
+      }
+      let arch = match Command.new_bytes(uname_p.as_bytes).arg("-m").output {
+        Ok(po) => {
+          if po.status == 0 and
+            (po.stdout.starts_with("x86_64".as_bytes) or po.stdout.starts_with("amd64".as_bytes)) {
+            TargetArch.X86_64
+          } else {
+            TargetArch.Aarch64
+          }
+        }
+        Err(_) => TargetArch.Aarch64
+      }
+      (os, arch)
+    }
+  }
+}
+
+fn seed_triple(os: TargetOs, arch: TargetArch) -> str {
+  match os {
+    TargetOs.MacOs => {
+      match arch {
+        TargetArch.Aarch64 => "aarch64-apple-darwin"
+        TargetArch.X86_64 => "x86_64-apple-darwin"
+      }
+    }
+    TargetOs.Linux => {
+      match arch {
+        TargetArch.Aarch64 => "aarch64-linux"
+        TargetArch.X86_64 => "x86_64-linux"
+      }
+    }
+  }
+}
+
+fn expected_seed_sha256(
+  bt: BzlBootstrapToolchain,
+  os: TargetOs,
+  arch: TargetArch,
+) -> String ! Alloc {
+  match os {
+    TargetOs.MacOs => {
+      match arch {
+        TargetArch.Aarch64 => bt.sha256_aarch64_macos.clone()
+        TargetArch.X86_64 => bt.sha256_x86_64_macos.clone()
+      }
+    }
+    TargetOs.Linux => {
+      match arch {
+        TargetArch.Aarch64 => bt.sha256_aarch64_linux.clone()
+        TargetArch.X86_64 => bt.sha256_x86_64_linux.clone()
+      }
+    }
+  }
+}
+
+fn is_valid_sha256_hex(bs: Slice<u8>) -> bool {
+  if bs.len != 64 {
+    return false
+  }
+  bs.all(c => c >= b'0' and c <= b'9' or c >= b'a' and c <= b'f' or c >= b'A' and c <= b'F')
+}
+
+fn bootstrap_seed_cache_path(
+  cas_root: String,
+  bt: BzlBootstrapToolchain,
+  triple: str,
+  want_sha: String,
+) -> String ! {IO, Alloc} {
+  let base = match Env.get_var("GODEL_CAS") {
+    Some(gc) => if gc.len > 0 { String { bytes: gc } } else { cas_root.clone() }
+    None => cas_root.clone()
+  }
+  let p1 = bzl_join_str(base, "toolchains")
+  let p2 = bzl_join_path(p1, bt.name)
+  let p3 = bzl_join_path(p2, bt.tag)
+  let p4 = bzl_join_path(p3, String { bytes: format(f"{triple}_{want_sha}") })
+  bzl_join_str(p4, "godel")
+}
+
+fn parse_github_release_url(url: Slice<u8>) -> (String, String, String)? ! Alloc {
+  let rest = url.strip_prefix("https://github.com/".as_bytes)?
+  let marker = "/releases/download/".as_bytes
+  let pos = Bytes.find(rest, marker)?
+  if pos == 0 or pos >= rest.len or marker.len >= rest.len - pos {
+    return None
+  }
+  let repo = rest[0..pos]
+  if not repo.contains(b'/') {
+    return None
+  }
+  let after = rest[pos + marker.len..rest.len]
+  let slash = after.index_of(b'/')?
+  if slash == 0 or slash >= after.len or after.len - slash <= 1 {
+    return None
+  }
+  let tag = after[0..slash]
+  let asset = after[slash + 1..after.len]
+  if asset.contains(b'/') {
+    return None
+  }
+  Some((String.from_bytes(repo), String.from_bytes(tag), String.from_bytes(asset)))
+}
+
+fn with_host_fetch_env(own cmd: Command) -> Command ! {IO, Alloc} {
+  var c = cmd
+  let keys = [
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "GH_TOKEN",
+    "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GH_HOST", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
+    "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "SECURITYSESSIONID",
+    "SSH_AUTH_SOCK",
+  ]
+  for k in keys {
+    if let Some(v) = Env.get_var(k) {
+      c = c.env_bytes(k.as_bytes, v)
+    }
+  }
+  c
+}
+
+fn download_https_archive(url: String) -> Result<Vec<u8>, String> ! {IO, Alloc} {
+  if let Some((repo, tag, asset)) = parse_github_release_url(url.as_bytes) {
+    if not tag.starts_with("-") and not asset.starts_with("-") {
+      let gh_p = find_host_tool("gh")
+      let tmp_base = match Env.get_var("TMPDIR") {
+        Some(td) => if td.len > 0 { String { bytes: td } } else { "/tmp".to_string() }
+        None => "/tmp".to_string()
+      }
+      let tmp_dir = bzl_join_path(
+        tmp_base,
+        String { bytes: format(f"gmk_gh_seed_{Sandbox.tid()}_{tcb_self()}_{clock_ns()}") },
+      )
+      let _ = Sandbox.mkdir_p(tmp_dir.as_bytes)
+      defer Sandbox.rm_rf(tmp_dir.as_bytes, 4)
+      let gh_cmd = with_host_fetch_env(
+        Command.new_bytes(gh_p.as_bytes)
+          .arg("release")
+          .arg("download")
+          .arg_bytes(tag.as_bytes)
+          .arg("--repo")
+          .arg_bytes(repo.as_bytes)
+          .arg("--pattern")
+          .arg_bytes(asset.as_bytes)
+          .arg("--dir")
+          .arg_bytes(tmp_dir.as_bytes)
+          .arg("--clobber"),
+      )
+      if let Ok(po) = gh_cmd.output {
+        if po.status == 0 {
+          let dl_path = bzl_join_path(tmp_dir, asset)
+          if let Some(raw) = bzl_read_all_file(dl_path) {
+            if raw.len > 0 {
+              return Ok(raw)
+            }
+          }
+        }
+      }
+    }
+  }
+  var cur_url = url.clone()
+  for _ in 0..6 {
+    match HttpsClient.get(cur_url.as_bytes) {
+      Ok(resp) => {
+        if resp.status >= 200 and resp.status < 300 {
+          return Ok(resp.body)
+        }
+        if resp.status == 301 or
+          resp.status == 302 or resp.status == 303 or resp.status == 307 or resp.status == 308 {
+          if let Some(loc) = resp.header("location".as_bytes) {
+            if loc.len > 0 {
+              cur_url = String { bytes: loc }
+              continue
+            }
+          }
+        }
+        break
+      }
+      Err(_) => {
+        break
+      }
+    }
+  }
+  let curl_p = find_host_tool("curl")
+  let curl_cmd =
+    with_host_fetch_env(Command.new_bytes(curl_p.as_bytes).arg("-fsSL").arg_bytes(url.as_bytes))
+  if let Ok(po) = curl_cmd.output {
+    if po.status == 0 and po.stdout.len > 0 {
+      return Ok(po.stdout)
+    }
+  }
+  Err(String {
+    bytes: format(
+      f"failed downloading bootstrap seed from {url} (for private GitHub repos ensure 'gh auth status' succeeds, or set GODEL_SEED=/path/to/godel)",
+    ),
+  })
+}
+
+fn decompress_seed_archive(
+  url_hint: Slice<u8>,
+  tmp_arc: String,
+  tmp_bin: String,
+  archive: Slice<u8>,
+  tc_name: String,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  if url_hint.ends_with(".zst".as_bytes) {
+    if not bzl_write_atomic(tmp_arc, archive, false) {
+      return Err(String {
+        bytes: format(f"bootstrap_toolchain('{tc_name}'): failed writing temp archive {tmp_arc}"),
+      })
+    }
+    let zstd_p = find_host_tool("zstd")
+    let ok = match Command.new_bytes(zstd_p.as_bytes)
+      .arg("-d")
+      .arg("-f")
+      .arg("-q")
+      .arg_bytes(tmp_arc.as_bytes)
+      .arg("-o")
+      .arg_bytes(tmp_bin.as_bytes)
+      .output {
+      Ok(po) => po.status == 0
+      Err(_) => false
+    }
+    if not ok {
+      return Err(String {
+        bytes: format(
+          f"bootstrap_toolchain('{tc_name}'): failed decompressing {tmp_arc} with zstd (set $GODEL_SEED to bypass)",
+        ),
+      })
+    }
+    return Ok()
+  }
+  if url_hint.ends_with(".gz".as_bytes) {
+    if not bzl_write_atomic(tmp_arc, archive, false) {
+      return Err(String {
+        bytes: format(f"bootstrap_toolchain('{tc_name}'): failed writing temp archive {tmp_arc}"),
+      })
+    }
+    let gzip_p = find_host_tool("gzip")
+    let gz_out = match Command.new_bytes(gzip_p.as_bytes)
+      .arg("-d")
+      .arg("-c")
+      .arg_bytes(tmp_arc.as_bytes)
+      .output {
+      Ok(po) => if po.status == 0 and po.stdout.len > 0 { Some(po.stdout) } else { None }
+      Err(_) => None
+    }
+    let Some(raw_bin) = gz_out else {
+      return Err(String {
+        bytes: format(
+          f"bootstrap_toolchain('{tc_name}'): failed decompressing {tmp_arc} with gzip (set $GODEL_SEED to bypass)",
+        ),
+      })
+    }
+    if not bzl_write_atomic(tmp_bin, raw_bin, true) {
+      return Err(String {
+        bytes: format(f"bootstrap_toolchain('{tc_name}'): failed staging {tmp_bin}"),
+      })
+    }
+    return Ok()
+  }
+  if not bzl_write_atomic(tmp_bin, archive, true) {
+    return Err(String {
+      bytes: format(f"bootstrap_toolchain('{tc_name}'): failed staging {tmp_bin}"),
+    })
+  }
+  Ok()
+}
+
+fn extract_and_install_seed_archive(
+  archive: Slice<u8>,
+  url_hint: Slice<u8>,
+  want_sha: String,
+  dest: String,
+  tc_name: String,
+) -> Result<String, String> ! {IO, Alloc} {
+  if not is_valid_sha256_hex(want_sha.as_bytes) {
+    return Err(String {
+      bytes: format(
+        f"bootstrap_toolchain('{tc_name}'): invalid or missing 64-hex SHA-256 digest for {url_hint}",
+      ),
+    })
+  }
+  let actual_sha = String { bytes: Sha256.hash_hex(archive) }
+  if not actual_sha.eq(want_sha) {
+    return Err(String {
+      bytes: format(
+        f"bootstrap_toolchain('{tc_name}'): SHA-256 mismatch for {url_hint} (expected {want_sha}, got {actual_sha})",
+      ),
+    })
+  }
+  let par = match Path.parent(dest.as_bytes) {
+    Some(p) => if p.len > 0 { String.from_bytes(p) } else { ".".to_string() }
+    None => ".".to_string()
+  }
+  let _ = Sandbox.mkdir_p(par.as_bytes)
+  let tid = Sandbox.tid()
+  let tcb = tcb_self()
+  let ns = clock_ns()
+  let tmp_arc = bzl_join_path(par, String { bytes: format(f".tmp_arc_{tid}_{tcb}_{ns}") })
+  let tmp_bin = bzl_join_path(par, String { bytes: format(f".tmp_{tid}_{tcb}_{ns}") })
+  var committed = false
+  defer {
+    Sandbox.unlink(tmp_arc.as_bytes)
+    if not committed { Sandbox.unlink(tmp_bin.as_bytes) }
+  }
+  decompress_seed_archive(url_hint, tmp_arc, tmp_bin, archive, tc_name)?
+  if not Sandbox.chmod(tmp_bin.as_bytes, 0x1ed) {
+    return Err(String {
+      bytes: format(f"bootstrap_toolchain('{tc_name}'): failed chmod 0755 on {tmp_bin}"),
+    })
+  }
+  if Sys.is_darwin() {
+    let xattr_p = find_host_tool("xattr")
+    Result.ignore(Command.new_bytes(xattr_p.as_bytes).arg("-c").arg_bytes(tmp_bin.as_bytes).output)
+    let cs_p = find_host_tool("codesign")
+    Result.ignore(
+      Command.new_bytes(cs_p.as_bytes)
+        .arg("-s")
+        .arg("-")
+        .arg("-i")
+        .arg("godel")
+        .arg("-f")
+        .arg_bytes(tmp_bin.as_bytes)
+        .output,
+    )
+  }
+  let ver_ok = match Command.new_bytes(tmp_bin.as_bytes).arg("--version").output {
+    Ok(po) => po.status == 0
+    Err(_) => false
+  }
+  if not ver_ok {
+    return Err(String {
+      bytes: format(
+        f"bootstrap_toolchain('{tc_name}'): extracted seed binary failed '--version' smoke check",
+      ),
+    })
+  }
+  if Fs.rename(tmp_bin.as_bytes, dest.as_bytes) is Err(_) {
+    if file_size_b(dest.as_bytes) > 0 {
+      return Ok(dest.clone())
+    }
+    return Err(String {
+      bytes: format(f"bootstrap_toolchain('{tc_name}'): failed atomically installing {dest}"),
+    })
+  }
+  committed = true
+  Ok(dest.clone())
+}
+
+/// Resolve (or HTTPS-fetch, SHA-256-verify, decompress, smoke-check, and atomically install
+/// into `$GODEL_CAS/toolchains/<name>/<tag>/<triple>_<sha>/godel`) the configured
+/// `bootstrap_toolchain` seed compiler for `(host_os, host_arch)`. Fails closed on missing
+/// `$GODEL_SEED`, invalid/missing 64-hex pinned SHA-256, download failure, hash mismatch,
+/// decompression error, or `--version` failure.
+pub fn resolve_bootstrap_seed_toolchain(
+  ws_cfg: BzlWorkspaceCfg,
+  cas_root: String,
+  host_os: TargetOs,
+  host_arch: TargetArch,
+) -> Result<String?, String> ! {IO, Alloc} {
+  if let Some(env_seed) = Env.get_var("GODEL_SEED") {
+    if env_seed.len > 0 {
+      let sp = String { bytes: env_seed }
+      if file_size_b(sp.as_bytes) <= 0 {
+        return Err(String { bytes: format(f"GODEL_SEED points to missing or empty binary '{sp}'") })
+      }
+      return Ok(Some(sp))
+    }
+  }
+  if ws_cfg.bootstrap_toolchains.len == 0 {
+    return Ok(None)
+  }
+  let bt = ws_cfg.bootstrap_toolchains[0]
+  let triple = seed_triple(host_os, host_arch)
+  let want_sha = expected_seed_sha256(bt, host_os, host_arch)
+  if not is_valid_sha256_hex(want_sha.as_bytes) {
+    return Err(String {
+      bytes: format(
+        f"bootstrap_toolchain('{bt.name}'): invalid or missing 64-hex SHA-256 digest for {triple}",
+      ),
+    })
+  }
+  let dest = bootstrap_seed_cache_path(cas_root, bt, triple, want_sha)
+  if file_size_b(dest.as_bytes) > 0 {
+    return Ok(Some(dest))
+  }
+  let repo = if bt.repo.is_empty { "riverai-org/godel".to_string() } else { bt.repo.clone() }
+  let url = String {
+    bytes: format(f"https://github.com/{repo}/releases/download/{bt.tag}/godel-{triple}.zst"),
+  }
+  let archive = download_https_archive(url)?
+  let installed = extract_and_install_seed_archive(archive, url.as_bytes, want_sha, dest, bt.name)?
+  Ok(Some(installed))
+}
+
+fn put_usize_vec(mut buf: Vec<u8>, xs: Vec<usize>) ! Alloc {
+  rem_put_u32(&buf, xs.len as% u32)
+  for x in xs { rem_put_u32(&buf, x as% u32) }
+}
+
+fn get_usize_vec(bs: Slice<u8>, mut pos: usize) -> Vec<usize>? ! Alloc {
+  let n = rem_get_u32(bs, &pos)? as usize
+  if n > 100000 {
+    return None
+  }
+  var out: Vec<usize> = Vec.with_capacity(n)
+  for _ in 0..n { out.push(rem_get_u32(bs, &pos)? as usize) }
+  Some(out)
+}
+
+fn put_staged_vec(mut buf: Vec<u8>, xs: Vec<BzlStagedInput>) ! Alloc {
+  rem_put_u32(&buf, xs.len as% u32)
+  for x in xs {
+    rem_put_bytes(&buf, x.rel_path.as_bytes)
+    rem_put_digest(&buf, x.digest)
+    rem_put_u8(&buf, if x.is_exec { 1 } else { 0 })
+  }
+}
+
+fn get_staged_vec(bs: Slice<u8>, mut pos: usize) -> Vec<BzlStagedInput>? ! Alloc {
+  let n = rem_get_u32(bs, &pos)? as usize
+  if n > 100000 {
+    return None
+  }
+  var out: Vec<BzlStagedInput> = Vec.with_capacity(n)
+  for _ in 0..n {
+    let rel_path = rem_get_string(bs, &pos)?
+    let digest = rem_get_digest(bs, &pos)?
+    let is_exec = rem_get_u8(bs, &pos)? != 0
+    out.push({ rel_path, digest, is_exec })
+  }
+  Some(out)
+}
+
+fn put_prep_file_stats(mut buf: Vec<u8>, xs: Vec<BzlPrepFileStat>) ! Alloc {
+  rem_put_u32(&buf, xs.len as% u32)
+  for f in xs {
+    rem_put_bytes(&buf, f.host_path.as_bytes)
+    rem_put_u64(&buf, f.ino)
+    rem_put_u64(&buf, f.size)
+    rem_put_u64(&buf, f.mtime_sec as% u64)
+    rem_put_u32(&buf, f.mtime_nsec)
+  }
+}
+
+fn get_prep_file_stats(bs: Slice<u8>, mut pos: usize) -> Vec<BzlPrepFileStat>? ! Alloc {
+  let n = rem_get_u32(bs, &pos)? as usize
+  if n > 100000 {
+    return None
+  }
+  var out: Vec<BzlPrepFileStat> = Vec.with_capacity(n)
+  for _ in 0..n {
+    let host_path = rem_get_string(bs, &pos)?
+    let ino = rem_get_u64(bs, &pos)?
+    let size = rem_get_u64(bs, &pos)?
+    let mtime_sec = rem_get_u64(bs, &pos)? as% i64
+    let mtime_nsec = rem_get_u32(bs, &pos)?
+    out.push(BzlPrepFileStat { host_path, ino, size, mtime_sec, mtime_nsec })
+  }
+  Some(out)
+}
+
+fn encode_scc_prep_blob(
+  own_srcs: Vec<BzlStagedInput>,
+  scc_g: BzlSccGraph,
+  discovered_files: Vec<BzlPrepFileStat>,
+) -> Vec<u8> ! Alloc {
+  var buf = format(f"GPREP02")
+  put_staged_vec(&buf, own_srcs)
+  let mods = scc_g.mods.as_slice
+  rem_put_u32(&buf, mods.len as% u32)
+  for m in mods {
+    rem_put_bytes(&buf, m.rel_path.as_bytes)
+    rem_put_bytes(&buf, m.mod_name.as_bytes)
+    rem_put_u8(&buf, if m.has_explicit_mod { 1 } else { 0 })
+    rem_put_bytes(&buf, m.path_mod.as_bytes)
+    rem_put_bytes(&buf, m.leaf_stem.as_bytes)
+    rem_put_digest(&buf, m.digest)
+    rem_put_u8(&buf, if m.is_exec { 1 } else { 0 })
+    rem_put_strings(&buf, m.imports)
+    put_usize_vec(&buf, m.dep_mods)
+    rem_put_u32(&buf, m.fn_count as% u32)
+  }
+  let sccs = scc_g.sccs.as_slice
+  rem_put_u32(&buf, sccs.len as% u32)
+  for s in sccs {
+    rem_put_u32(&buf, s.scc_id as% u32)
+    rem_put_bytes(&buf, s.scc_key.as_bytes)
+    rem_put_bytes(&buf, s.display_path.as_bytes)
+    rem_put_bytes(&buf, s.short_name.as_bytes)
+    rem_put_u32(&buf, s.fn_count as% u32)
+    put_usize_vec(&buf, s.mod_indices)
+    put_usize_vec(&buf, s.direct_deps)
+    put_usize_vec(&buf, s.trans_deps)
+    rem_put_bytes(&buf, s.rmeta_rel.as_bytes)
+    rem_put_bytes(&buf, s.obj_rel.as_bytes)
+    rem_put_bytes(&buf, s.prove_rel.as_bytes)
+    rem_put_u32(&buf, s.wave_idx as% u32)
+    rem_put_u8(&buf, if s.is_std_only { 1 } else { 0 })
+  }
+  rem_put_u32(&buf, scc_g.waves.len as% u32)
+  for w in scc_g.waves { put_usize_vec(&buf, w) }
+  match scc_g.entry_mod {
+    Some(em) => {
+      rem_put_u8(&buf, 1)
+      rem_put_u32(&buf, em as% u32)
+    }
+    None => rem_put_u8(&buf, 0)
+  }
+  rem_put_bytes(&buf, scc_g.entry_mod_name.as_bytes)
+  rem_put_u8(
+    &buf,
+    (if scc_g.has_sysroot_std { 1 } else { 0 }) | (if scc_g.has_sysroot_rt { 2 } else { 0 }),
+  )
+  put_staged_vec(&buf, scc_g.sysroot_inputs)
+  put_prep_file_stats(&buf, discovered_files)
+  buf
+}
+
+fn decode_scc_prep_blob(
+  bs: Slice<u8>,
+) -> (Vec<BzlStagedInput>, BzlSccGraph, Vec<BzlPrepFileStat>)? ! Alloc {
+  if not bs.starts_with("GPREP02".as_bytes) {
+    return None
+  }
+  var pos: usize = 7
+  let own_srcs = get_staged_vec(bs, &pos)?
+  let nm = rem_get_u32(bs, &pos)? as usize
+  if nm > 100000 {
+    return None
+  }
+  var mods: Vec<BzlModNode> = Vec.with_capacity(nm)
+  for _ in 0..nm {
+    let rel_path = rem_get_string(bs, &pos)?
+    let mod_name = rem_get_string(bs, &pos)?
+    let has_explicit_mod = rem_get_u8(bs, &pos)? != 0
+    let path_mod = rem_get_string(bs, &pos)?
+    let leaf_stem = rem_get_string(bs, &pos)?
+    let digest = rem_get_digest(bs, &pos)?
+    let is_exec = rem_get_u8(bs, &pos)? != 0
+    let imports = rem_get_strings(bs, &pos)?
+    let dep_mods = get_usize_vec(bs, &pos)?
+    let fn_count = rem_get_u32(bs, &pos)? as usize
+    mods.push(BzlModNode {
+      rel_path,
+      mod_name,
+      has_explicit_mod,
+      path_mod,
+      leaf_stem,
+      digest,
+      is_exec,
+      imports,
+      dep_mods,
+      fn_count,
+    })
+  }
+  let ns = rem_get_u32(bs, &pos)? as usize
+  if ns > 100000 {
+    return None
+  }
+  var sccs: Vec<BzlModScc> = Vec.with_capacity(ns)
+  for _ in 0..ns {
+    let scc_id = rem_get_u32(bs, &pos)? as usize
+    let scc_key = rem_get_string(bs, &pos)?
+    let display_path = rem_get_string(bs, &pos)?
+    let short_name = rem_get_string(bs, &pos)?
+    let fn_count = rem_get_u32(bs, &pos)? as usize
+    let mod_indices = get_usize_vec(bs, &pos)?
+    let direct_deps = get_usize_vec(bs, &pos)?
+    let trans_deps = get_usize_vec(bs, &pos)?
+    let rmeta_rel = rem_get_string(bs, &pos)?
+    let obj_rel = rem_get_string(bs, &pos)?
+    let prove_rel = rem_get_string(bs, &pos)?
+    let wave_idx = rem_get_u32(bs, &pos)? as usize
+    let is_std_only = rem_get_u8(bs, &pos)? != 0
+    sccs.push(BzlModScc {
+      scc_id,
+      scc_key,
+      display_path,
+      short_name,
+      fn_count,
+      mod_indices,
+      direct_deps,
+      trans_deps,
+      rmeta_rel,
+      obj_rel,
+      prove_rel,
+      wave_idx,
+      is_std_only,
+    })
+  }
+  let nw = rem_get_u32(bs, &pos)? as usize
+  if nw > 100000 {
+    return None
+  }
+  var waves: Vec<Vec<usize>> = Vec.with_capacity(nw)
+  for _ in 0..nw { waves.push(get_usize_vec(bs, &pos)?) }
+  let has_em = rem_get_u8(bs, &pos)? != 0
+  let entry_mod: usize? = if has_em { Some(rem_get_u32(bs, &pos)? as usize) } else { None }
+  let entry_mod_name = rem_get_string(bs, &pos)?
+  let sfl = rem_get_u8(bs, &pos)?
+  let sysroot_inputs = get_staged_vec(bs, &pos)?
+  let discovered_files = get_prep_file_stats(bs, &pos)?
+  if pos != bs.len {
+    return None
+  }
+  Some(
+    (
+      own_srcs,
+      BzlSccGraph.from_vecs(
+        mods,
+        sccs,
+        waves,
+        entry_mod,
+        entry_mod_name,
+        (sfl & 1) != 0,
+        (sfl & 2) != 0,
+        sysroot_inputs,
+      ),
+      discovered_files,
+    ),
+  )
+}
+
+/// Compute a fast `(ino, size, mtime_sec, mtime_nsec)`-validated persistent cache key for
+/// `BzlSccTargetPrep`, keying on compiler `salt`, `scc_enabled`, `hygiene_flags`, target
+/// config, source stats, upstream inputs/outputs, and sysroot inputs.
+pub fn compute_scc_prep_cache_key(
+  t: BzlTarget,
+  salt: String,
+  scc_enabled: bool,
+  hygiene_flags: u32,
+  obj_cfg_tag: String,
+  is_proved_elide: bool,
+  prune_to_entry: bool,
+  up_srcs: Vec<BzlStagedInput>,
+  up_outs: Vec<BzlOutArtifact>,
+  tc_sysroot_inputs: Vec<BzlStagedInput>,
+) -> String? ! {IO, Alloc} {
+  if t.label.is_ext {
+    return None
+  }
+  var kb = format(f"GPREPKEY02|")
+  rem_put_digest(&kb, t.def_digest)
+  rem_put_bytes(&kb, salt.as_bytes)
+  rem_put_u8(
+    &kb,
+    (if is_proved_elide { 1 } else { 0 }) | (if prune_to_entry { 2 } else { 0 }) |
+      (if scc_enabled { 4 } else { 0 }),
+  )
+  rem_put_u32(&kb, hygiene_flags)
+  rem_put_bytes(&kb, obj_cfg_tag.as_bytes)
+  rem_put_bytes(&kb, t.pkg_dir.as_bytes)
+  for src in t.srcs {
+    let host_p = bzl_join_path(t.pkg_dir, src)
+    let st = gmk_stat_meta(host_p.as_bytes)?
+    rem_put_bytes(&kb, src.as_bytes)
+    rem_put_u64(&kb, st.ino)
+    rem_put_u64(&kb, st.size)
+    rem_put_u64(&kb, st.mtime_sec as% u64)
+    rem_put_u32(&kb, st.mtime_nsec)
+  }
+  let mf = t.main_file
+  if not mf.is_empty and not bzl_is_label_ref(mf) {
+    let host_p = bzl_join_path(t.pkg_dir, mf)
+    let st = gmk_stat_meta(host_p.as_bytes)?
+    rem_put_bytes(&kb, mf.as_bytes)
+    rem_put_u64(&kb, st.ino)
+    rem_put_u64(&kb, st.size)
+    rem_put_u64(&kb, st.mtime_sec as% u64)
+    rem_put_u32(&kb, st.mtime_nsec)
+  }
+  rem_put_u32(&kb, up_srcs.len as% u32)
+  for u in up_srcs {
+    rem_put_bytes(&kb, u.rel_path.as_bytes)
+    rem_put_digest(&kb, u.digest)
+  }
+  for a in up_outs {
+    if bzl_is_gl_rel(a.rel_path) {
+      rem_put_bytes(&kb, a.rel_path.as_bytes)
+      rem_put_digest(&kb, a.digest)
+    }
+  }
+  rem_put_u32(&kb, tc_sysroot_inputs.len as% u32)
+  for si in tc_sysroot_inputs {
+    rem_put_bytes(&kb, si.rel_path.as_bytes)
+    rem_put_digest(&kb, si.digest)
+  }
+  let hex = bzl_hex_encode32(bzl_hash_bytes(kb))
+  Some(String.from_bytes(hex.bytes[0..32]))
+}
+
+fn prep_cache_path(cas_root: String, key: String) -> String ! Alloc {
+  let dir = bzl_join_str(cas_root, "prep_cache")
+  bzl_join_path(dir, String { bytes: format(f"{key}.gprep") })
+}
+
+fn prep_discovered_files_fresh(discovered_files: Vec<BzlPrepFileStat>) -> bool ! {IO, Alloc} {
+  for df in discovered_files {
+    let Some(st) = gmk_stat_meta(df.host_path.as_bytes) else {
+      return false
+    }
+    if st.ino != df.ino or
+      st.size != df.size or st.mtime_sec != df.mtime_sec or st.mtime_nsec != df.mtime_nsec {
+      return false
+    }
+  }
+  true
+}
+
+/// Load a cached `(own_srcs, scc_g)` from `<cas_root>/prep_cache/<key>.gprep` only if every
+/// discovered host file's `(ino, size, mtime_sec, mtime_nsec)` still matches disk and all
+/// staged blobs exist in `cas_root`.
+pub fn load_cached_scc_prep(
+  cas_root: String,
+  key: String,
+) -> (Vec<BzlStagedInput>, BzlSccGraph)? ! {IO, Alloc} {
+  let raw = bzl_read_all_file(prep_cache_path(cas_root, key))?
+  let (own_srcs, scc_g, discovered_files) = decode_scc_prep_blob(raw)?
+  if not prep_discovered_files_fresh(discovered_files) {
+    return None
+  }
+  if not own_srcs.all(s => has(cas_root, s.digest)) {
+    return None
+  }
+  if not scc_g.mods.as_slice.all(m => has(cas_root, m.digest)) {
+    return None
+  }
+  if not scc_g.sysroot_inputs.all(si => has(cas_root, si.digest)) {
+    return None
+  }
+  Some((own_srcs, scc_g))
+}
+
+/// Persist `(own_srcs, scc_g, discovered_files)` atomically to `<cas_root>/prep_cache/<key>.gprep`.
+pub fn save_cached_scc_prep(
+  cas_root: String,
+  key: String,
+  own_srcs: Vec<BzlStagedInput>,
+  scc_g: BzlSccGraph,
+  discovered_files: Vec<BzlPrepFileStat>,
+) ! {IO, Alloc} {
+  let enc = encode_scc_prep_blob(own_srcs, scc_g, discovered_files)
+  let _ = bzl_write_atomic(prep_cache_path(cas_root, key), enc, false)
+}
+
+test "seed_triple, expected_seed_sha256, and detect_host_os_arch cover all 4 platforms" {
+  assert_eq(seed_triple(TargetOs.Linux, TargetArch.Aarch64), "aarch64-linux")
+  assert_eq(seed_triple(TargetOs.Linux, TargetArch.X86_64), "x86_64-linux")
+  assert_eq(seed_triple(TargetOs.MacOs, TargetArch.Aarch64), "aarch64-apple-darwin")
+  assert_eq(seed_triple(TargetOs.MacOs, TargetArch.X86_64), "x86_64-apple-darwin")
+  let bt = BzlBootstrapToolchain {
+    name: "godel_seed".to_string(),
+    tag: "bootstrap-seed-v8".to_string(),
+    repo: "riverai-org/godel".to_string(),
+    sha256_aarch64_linux: "a64l".to_string(),
+    sha256_x86_64_linux: "x64l".to_string(),
+    sha256_aarch64_macos: "a64m".to_string(),
+    sha256_x86_64_macos: "x64m".to_string(),
+  }
+  assert_eq(expected_seed_sha256(bt, TargetOs.Linux, TargetArch.Aarch64), "a64l".to_string())
+  assert_eq(expected_seed_sha256(bt, TargetOs.Linux, TargetArch.X86_64), "x64l".to_string())
+  assert_eq(expected_seed_sha256(bt, TargetOs.MacOs, TargetArch.Aarch64), "a64m".to_string())
+  assert_eq(expected_seed_sha256(bt, TargetOs.MacOs, TargetArch.X86_64), "x64m".to_string())
+  let (hos, harch) = detect_host_os_arch()
+  assert_eq(not seed_triple(hos, harch).as_bytes.is_empty, true)
+}
+
+test "gmk_stat_meta, statx/darwin decoders, and seed SHA-256 validation" {
+  assert_eq(
+    is_valid_sha256_hex(
+      "baa8cd99e30c9973ea0d2f2376ca94300a6116c0733ef5b39c1eabefe58ee4a8".as_bytes,
+    ),
+    true,
+  )
+  assert_eq(is_valid_sha256_hex("0000badsha".as_bytes), false)
+  assert_eq(is_valid_sha256_hex("".as_bytes), false)
+  var stbuf: [u8; 128] = [0; 128]
+  stbuf[28] = 0xed
+  stbuf[29] = 0x81
+  stbuf[32] = 0x2a
+  stbuf[40] = 0x10
+  assert_eq(stat_u16_le(stbuf, 28), 0x81edu16)
+  assert_eq(stat_u64_le(stbuf, 32), 42u64)
+  assert_eq(stat_u64_le(stbuf, 40), 16u64)
+  assert_none(gmk_stat_meta("".as_bytes))
+  if Sys.is_linux_native() or Sys.is_darwin() {
+    let tmp_root = String { bytes: format(f"/tmp/gmk_stat_test_{Sandbox.tid()}_{clock_ns()}") }
+    let _ = Sandbox.mkdir_p(tmp_root.as_bytes)
+    defer Sandbox.rm_rf(tmp_root.as_bytes, 16)
+    let p = bzl_join_str(tmp_root, "probe.txt")
+    assert_eq(bzl_write_atomic(p, "hello".as_bytes, false), true)
+    let st1_opt = gmk_stat_meta(p.as_bytes)
+    assert_some(st1_opt)
+    if let Some(st1) = st1_opt {
+      assert_eq(st1.size, 5u64)
+      assert_eq(st1.is_dir, false)
+      assert_ne(st1.ino, 0u64)
+    }
+  }
+}
+
+test "extract_and_install_seed_archive rejects invalid/mismatched SHA-256 fail-closed and decompresses .zst natively" {
+  let dest = "/tmp/gmk_zst_fail_closed_unused/godel".to_string()
+  assert_err(
+    extract_and_install_seed_archive(
+      "payload".as_bytes,
+      "godel-test.zst".as_bytes,
+      "0000badsha".to_string(),
+      dest,
+      "godel_seed".to_string(),
+    ),
+  )
+  assert_err(
+    extract_and_install_seed_archive(
+      "payload".as_bytes,
+      "godel-test.zst".as_bytes,
+      "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+      dest,
+      "godel_seed".to_string(),
+    ),
+  )
+  assert_err(
+    extract_and_install_seed_archive(
+      "payload".as_bytes,
+      "godel-test.zst".as_bytes,
+      String.new(),
+      dest,
+      "godel_seed".to_string(),
+    ),
+  )
+  if Sys.is_linux_native() or Sys.is_darwin() {
+    let tmp_root = String { bytes: format(f"/tmp/gmk_zst_seed_{Sandbox.tid()}_{clock_ns()}") }
+    let _ = Sandbox.mkdir_p(tmp_root.as_bytes)
+    defer Sandbox.rm_rf(tmp_root.as_bytes, 16)
+    let raw_script = bzl_join_str(tmp_root, "seed_raw.sh")
+    let zst_path = bzl_join_str(tmp_root, "seed_raw.zst")
+    let script_bytes = "#!/bin/sh\necho 'godel 0.1.0-test'\nexit 0\n".as_bytes
+    assert_eq(bzl_write_atomic(raw_script, script_bytes, true), true)
+    let zstd_p = find_host_tool("zstd")
+    let zres = Command.new_bytes(zstd_p.as_bytes)
+      .arg("-q")
+      .arg("-f")
+      .arg_bytes(raw_script.as_bytes)
+      .arg("-o")
+      .arg_bytes(zst_path.as_bytes)
+      .output
+    assert_ok(zres)
+    if let Ok(po) = zres { assert_eq(po.status, 0) }
+    if let Some(zbytes) = bzl_read_all_file(zst_path) {
+      let good_sha = String { bytes: Sha256.hash_hex(zbytes) }
+      let ok_dest = bzl_join_str(tmp_root, "cas/toolchains/seed/good/godel")
+      assert_ok(
+        extract_and_install_seed_archive(
+          zbytes,
+          "godel-test.zst".as_bytes,
+          good_sha,
+          ok_dest,
+          "godel_seed".to_string(),
+        ),
+      )
+    }
+  }
+}
+
+test "GPREP02 encode/decode round-trip preserves discovered file stats and detects corruption" {
+  let dg = bzl_hash_bytes("module std.demo\npub fn f() -> u64 = 1\n".as_bytes)
+  var own_srcs: Vec<BzlStagedInput> = Vec.new()
+  own_srcs.push({ rel_path: "pkg/a.gl".to_string(), digest: dg, is_exec: false })
+  var mods: Vec<BzlModNode> = Vec.new()
+  mods.push(BzlModNode {
+    rel_path: "pkg/a.gl".to_string(),
+    mod_name: "pkg.a".to_string(),
+    has_explicit_mod: true,
+    path_mod: "pkg.a".to_string(),
+    leaf_stem: "a".to_string(),
+    digest: dg,
+    is_exec: false,
+    imports: Vec.new(),
+    dep_mods: Vec.new(),
+    fn_count: 1,
+  })
+  var sccs: Vec<BzlModScc> = Vec.new()
+  sccs.push(BzlModScc {
+    scc_id: 0,
+    scc_key: "pkg_a_1234".to_string(),
+    display_path: "pkg/a.gl".to_string(),
+    short_name: "a".to_string(),
+    fn_count: 1,
+    mod_indices: Vec.new().push(0),
+    direct_deps: Vec.new(),
+    trans_deps: Vec.new(),
+    rmeta_rel: "out/__scc/pkg_a_1234.grmeta".to_string(),
+    obj_rel: "out/__scc/pkg_a_1234.o".to_string(),
+    prove_rel: "out/__scc/pkg_a_1234.gprove".to_string(),
+    wave_idx: 0,
+    is_std_only: false,
+  })
+  let g = BzlSccGraph.from_vecs(
+    mods,
+    sccs,
+    Vec.new().push(Vec.new().push(0)),
+    Some(0),
+    "pkg.a".to_string(),
+    true,
+    true,
+    Vec.new(),
+  )
+  var dfiles: Vec<BzlPrepFileStat> = Vec.new()
+  dfiles.push(BzlPrepFileStat {
+    host_path: "/ws/std/demo.gl".to_string(),
+    ino: 777,
+    size: 36,
+    mtime_sec: 1700000000,
+    mtime_nsec: 99,
+  })
+  let enc = encode_scc_prep_blob(own_srcs, g, dfiles)
+  let dec = decode_scc_prep_blob(enc)
+  assert_some(dec)
+  if let Some((os2, g2, df2)) = dec {
+    assert_eq(os2.len, 1usize)
+    assert_eq(g2.sccs.len, 1usize)
+    assert_eq(df2.len, 1usize)
+    assert_eq(df2[0].host_path, "/ws/std/demo.gl".to_string())
+    assert_eq(df2[0].ino, 777u64)
+  }
+  assert_none(decode_scc_prep_blob("BAD".as_bytes))
+  assert_none(decode_scc_prep_blob("GPREP01".as_bytes))
+}
+
+test "parse_github_release_url extracts (repo, tag, asset) and rejects malformed URLs" {
+  let ok = parse_github_release_url(
+    "https://github.com/riverai-org/godel/releases/download/bootstrap-seed-v8/godel-aarch64-linux.zst".as_bytes,
+  )
+  assert_some(ok)
+  if let Some((repo, tag, asset)) = ok {
+    assert_eq(repo, "riverai-org/godel".to_string())
+    assert_eq(tag, "bootstrap-seed-v8".to_string())
+    assert_eq(asset, "godel-aarch64-linux.zst".to_string())
+  }
+  assert_none(
+    parse_github_release_url("https://example.com/a/b/releases/download/v1/x.zst".as_bytes),
+  )
+  assert_none(
+    parse_github_release_url("https://github.com/noslash/releases/download/v1/x.zst".as_bytes),
+  )
+  assert_none(
+    parse_github_release_url("https://github.com/org/repo/releases/download/v1/".as_bytes),
+  )
+  assert_none(
+    parse_github_release_url("https://github.com/org/repo/releases/download/v1/a/b".as_bytes),
+  )
+}

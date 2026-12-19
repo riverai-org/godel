@@ -1,0 +1,2206 @@
+//! Top-level `gbuild` CLI dispatcher, workspace commands (`build`, `test`, `prove`,
+//!
+//! `check`, `run`, `bench`, `install`, `query`, `affected`, `vendor`), and
+//! persistent `AF_UNIX` in-memory build daemon (`GBZLD01`).
+//!
+//! Shares warm `BzlServerState` caches across daemon requests and prints an
+//! always-on wall-clock & cache-hit summary (`[gbuild] N actions (C cached, E executed) in X.XXs`)
+//! at the end of `build`, `test`, and `prove` unless silenced with `-q`.
+module gbuild.engine
+import std.cli.{CliErr, CliHelp, CliOk, CliVersion, Parsed}
+import std.env.{Env}
+import std.format.{format}
+import std.gbuild.{Alloc, Env, IO, OptMode, TargetArch, TargetOs}
+import std.io.{IO, eprint_bytes, exit, file_size_b, print_bytes}
+import std.process.{Command}
+import std.sandbox as Sbx
+import std.seq
+import std.slice.*
+import std.sort
+import std.string.*
+import std.sync.{slice_ptr}
+import std.sys.{Sys, sys_nanosleep}
+import std.time.{Clock, now_ms}
+import gbuild.cas.{
+  bzl_file_name,
+  bzl_hash_bytes,
+  bzl_hash_tree,
+  bzl_hex_encode32,
+  bzl_join_path,
+  bzl_join_str,
+  bzl_read_all_file,
+  bzl_write_atomic,
+}
+import gbuild.cluster.{bzl_serve_objfs_loop, bzl_serve_scheduler_loop, bzl_serve_worker_loop}
+import gbuild.eval.{bzl_eval_workspace_file}
+import gbuild.gcs.{bzl_serve_gcs_emulator}
+import gbuild.graph.{
+  bzl_compute_affected_indices,
+  bzl_find_workspace_root,
+  bzl_load_effective_ws_cfg,
+  bzl_load_graph,
+  bzl_resolve_pkg_bin_specs,
+  bzl_run_query,
+  bzl_try_narrow_run_pkg_spec,
+}
+import gbuild.help.{gbuild_cli_app}
+import gbuild.label.{LtoMode}
+import gbuild.remote.{
+  GmkLoginOpts,
+  bzl_parse_endpoint,
+  bzl_remote_shutdown,
+  bzl_serve_remote_loop_ex,
+  gmk_run_login_opts,
+}
+import gbuild.remote_auth.{
+  gmk_auth_config_from_envs_checked,
+  gmk_cfg_endpoint_from_disk,
+  gmk_client_read_only_from_env,
+}
+import gbuild.remote_exec.{bzl_find_in_path_env, gmk_discover_sysroot, gmk_find_godel_compiler}
+import gbuild.remote_wire.{
+  rem_get_bytes,
+  rem_get_string,
+  rem_get_strings,
+  rem_get_u32,
+  rem_get_u8,
+  rem_put_bytes,
+  rem_put_strings,
+  rem_put_u32,
+  rem_put_u8,
+}
+import gbuild.sky_exec.{sky_execute_workspace_specs}
+import gbuild.state.{
+  BzlExecOpts,
+  BzlExecSummary,
+  BzlServerState,
+  RemoteDownloadMode,
+  SccMode,
+  ansi_green,
+  effective_remote_token,
+  env_remote_endpoint,
+  host_target_arch,
+  host_target_os,
+  opt_mode_banner_label,
+  opt_mode_code,
+  parse_usize_positive,
+  push_uniq_str,
+  split_lines_or_commas,
+  target_arch_code,
+  target_os_code,
+  with_slash,
+}
+import gbuild.target.{BzlPkgBinQuery}
+import gbuild.toolchain.{gmk_stat_meta}
+import godelc.cli.diag_render.{
+  ColorMode,
+  cargo_progress_is_tty,
+  dr_json_str,
+  render_cli_error,
+  stderr_color,
+  stdout_color,
+}
+import godelc.cli.doc.{DocEnv}
+import godelc.cli.pkg.{pkg_discover_godel_root, pkg_getcwd, pkg_readlinkat, pkg_self_exe_hint}
+import godelc.front.target as TGT
+
+fn clamp_gmk_jobs(n: usize) -> usize
+  ensures lo: result >= 1
+  ensures hi: result <= 64
+{
+  if n < 1 { 1 } else if n > 64 { 64 } else { n }
+}
+
+/// Resolve the default local action worker count from `$GBUILD_JOBS`, `$GMK_JOBS`, `$GODEL_JOBS`,
+/// or host CPU count.
+fn default_gmk_jobs() -> usize ! {IO, Alloc}
+  ensures lo: result >= 1
+  ensures hi: result <= 64
+{
+  if let Some(ev) = Env.get_var("GBUILD_JOBS") {
+    if let Some(j) = TGT.parse_positive_jobs_bytes(ev) {
+      return clamp_gmk_jobs(j)
+    }
+  }
+  if let Some(ev) = Env.get_var("GMK_JOBS") {
+    if let Some(j) = TGT.parse_positive_jobs_bytes(ev) {
+      return clamp_gmk_jobs(j)
+    }
+  }
+  if let Some(ev) = Env.get_var("GODEL_JOBS") {
+    if let Some(j) = TGT.parse_positive_jobs_bytes(ev) {
+      return clamp_gmk_jobs(j)
+    }
+  }
+  clamp_gmk_jobs(TGT.host_available_parallelism())
+}
+
+/// Convert a `Vec<Vec<u8>>` CLI byte-buffer list into `Vec<String>`.
+fn vecs_to_strings(xs: Vec<Vec<u8>>) -> Vec<String> ! Alloc {
+  xs.map((x: Vec<u8>) => String.from_bytes(x)).to_vec()
+}
+
+/// Extract a parsed CLI option as an owned `String`, falling back to `fallback`.
+fn opt_str(p: Parsed, name: str, fallback: str) -> String ! Alloc {
+  String.from_bytes(p.get_opt_or(name, fallback.as_bytes))
+}
+
+/// Return `true` iff workspace-relative path `p` is an ignored build cache or output directory.
+fn is_ignored_ws_rel(p: String) -> bool {
+  p.starts_with(".godel-cache/") or
+    p.starts_with("build-out/") or p.eq_str(".godel-cache") or p.eq_str("build-out")
+}
+
+/// Discover modified and untracked workspace files relative to `ws_root` using `git`.
+fn detect_git_changed_files(
+  ws_root: String,
+  base_ref: String,
+) -> Result<Vec<String>, String> ! {IO, Alloc} {
+  var out: Vec<String> = Vec.new()
+  let ref_s = if not base_ref.is_empty { base_ref.clone() } else { "HEAD".to_string() }
+  let cmd1 = Command.new("/usr/bin/git")
+    .arg("-C")
+    .arg_bytes(ws_root.as_bytes)
+    .arg("diff")
+    .arg("--name-only")
+    .arg_bytes(ref_s.as_bytes)
+  if let Ok(po) = cmd1.output {
+    if po.status == 0 {
+      let ls = split_lines_or_commas(po.stdout, b'\n')
+      ls.for_each(p => if not is_ignored_ws_rel(p) { push_uniq_str(&out, p) })
+    }
+  }
+  let cmd2 = Command.new("/usr/bin/git")
+    .arg("-C")
+    .arg_bytes(ws_root.as_bytes)
+    .arg("ls-files")
+    .arg("--others")
+    .arg("--exclude-standard")
+  if let Ok(po) = cmd2.output {
+    if po.status == 0 {
+      let ls = split_lines_or_commas(po.stdout, b'\n')
+      ls.for_each(p => if not is_ignored_ws_rel(p) { push_uniq_str(&out, p) })
+    }
+  }
+  Ok(out)
+}
+
+/// Materialize or verify `workspace.lock` BLAKE3 digests for vendored repositories.
+@[allow(loop_clone)]
+fn vendor_cmd(
+  doc_env: DocEnv,
+  mut st: BzlServerState,
+  ws_root: String,
+  verify_only: bool,
+  quiet: bool,
+  color: bool,
+) -> Result<String, String> ! {IO, Alloc} {
+  let ws_f = bzl_join_str(ws_root, "workspace.gl")
+  let cfg = bzl_eval_workspace_file(doc_env, &st.doc_cache, ws_f)?
+  let lock_p = bzl_join_str(ws_root, "workspace.lock")
+  var lock_out = format(f"# Auto-generated by `godel vendor` (BLAKE3 Merkle digests)\n")
+  var log_out: Vec<u8> = Vec.new()
+  for vr in cfg.repos {
+    let full_dir = if vr.path.starts_with("/") {
+      vr.path.clone()
+    } else {
+      bzl_join_path(ws_root, vr.path)
+    }
+    let (dg, n_files) = bzl_hash_tree(full_dir)?
+    let dhex = bzl_hex_encode32(dg)
+    if not vr.digest.is_empty and not vr.digest.eq(dhex) {
+      return Err(String {
+        bytes: format(
+          f"vendor digest mismatch for '@{vr.name}': expected {vr.digest}, computed {dhex}",
+        ),
+      })
+    }
+    lock_out.write(f"repo {vr.name} {dhex} {n_files} {vr.path}\n")
+    if not quiet {
+      var line = ansi_green(Vec.new(), color, "[vendor]")
+      let short_hex = dhex.bytes[0..16]
+      line.write(f" @{vr.name}  b3:{short_hex}..  ({n_files} files)\n")
+      log_out.extend_from_slice(line)
+    }
+  }
+  if verify_only {
+    let Some(existing) = bzl_read_all_file(lock_p) else {
+      return Err(
+        "vendor --verify: workspace.lock is missing (run `godel vendor` first)".to_string(),
+      )
+    }
+    if not existing.eq(lock_out) {
+      return Err(
+        "vendor --verify: workspace.lock is out of date with vendored directory contents".to_string(),
+      )
+    }
+  } else {
+    let _ = bzl_write_atomic(lock_p, lock_out, false)
+  }
+  Ok(String { bytes: log_out })
+}
+
+/// Deterministic `AF_UNIX` daemon socket path for `ws_root`.
+fn daemon_sock_path(ws_root: String) -> String ! Alloc {
+  let hex = bzl_hex_encode32(bzl_hash_bytes(ws_root.as_bytes))
+  let short_h = hex.bytes[0..16]
+  String { bytes: format(f"/tmp/godel-bzl-v2-{short_h}.sock") }
+}
+
+/// Typed CLI arguments parsed for workspace commands (`build`, `test`, `prove`, `query`,
+/// `affected`, `run`, ...).
+pub struct BzlParsedArgs {
+  specs: Vec<String>
+  packages: Vec<String>
+  bins: Vec<String>
+  run_args: Vec<String>
+  flag_keys: Vec<String>
+  flag_vals: Vec<String>
+  jobs: usize = 8
+  jobs_explicit: bool = false
+  no_cache: bool = false
+  no_daemon: bool = false
+  affected_only: bool = false
+  tests_only: bool = false
+  json_mode: bool = false
+  verify_only: bool = false
+  remote_ep: String = String.new()
+  remote_from_env: bool = false
+  remote_dl_mode: RemoteDownloadMode = RemoteDownloadMode.TopLevel
+  remote_dl_explicit: bool = false
+  remote_fallback_local: bool = true
+  remote_read_only: bool = false
+  remote_upload_local_results: bool = true
+  remote_token: String = String.new()
+  scc_mode: SccMode = SccMode.Auto
+  lto_mode: LtoMode = LtoMode.Auto
+  slow_vc_ms: u64 = 500
+  base_ref: String = String.new()
+  changed_csv: String = String.new()
+  install_root: String = String.new()
+  target_os: TargetOs = TargetOs.Linux
+  target_arch: TargetArch = TargetArch.Aarch64
+  profile: OptMode = OptMode.Fast
+}
+
+impl BzlParsedArgs {
+  fn apply_remote_download(mut self, val: String) -> Result<Unit, String> ! Alloc {
+    self.remote_dl_mode = RemoteDownloadMode.parse(val)?
+    self.remote_dl_explicit = true
+    Ok()
+  }
+
+  fn apply_remote_fallback(mut self, val: String) -> Result<Unit, String> ! Alloc {
+    if val.eq_str("local") {
+      self.remote_fallback_local = true
+      Ok()
+    } else if val.eq_str("error") {
+      self.remote_fallback_local = false
+      Ok()
+    } else {
+      Err(String {
+        bytes: format(f"invalid --remote-fallback value '{val}' (expected local or error)"),
+      })
+    }
+  }
+
+  fn apply_platform(mut self, pl: String) {
+    let mac_arm = [
+      "macos-aarch64", "aarch64-apple-darwin", "arm64-darwin", "arm64-apple-darwin", "darwin-arm64",
+      "darwin-aarch64", "macos-arm64",
+    ]
+    let mac_x64 = ["macos-x86_64", "x86_64-apple-darwin", "x86_64-darwin", "darwin-x86_64"]
+    let lin_x64 = ["linux-x86_64", "x86_64-linux"]
+    if mac_arm.any(s => pl.eq_str(s)) {
+      self.target_os = TargetOs.MacOs
+      self.target_arch = TargetArch.Aarch64
+    } else if mac_x64.any(s => pl.eq_str(s)) {
+      self.target_os = TargetOs.MacOs
+      self.target_arch = TargetArch.X86_64
+    } else if lin_x64.any(s => pl.eq_str(s)) {
+      self.target_os = TargetOs.Linux
+      self.target_arch = TargetArch.X86_64
+    } else {
+      self.target_os = TargetOs.Linux
+      self.target_arch = TargetArch.Aarch64
+    }
+  }
+
+  fn apply_lto(mut self, v: String) -> Result<Unit, String> ! Alloc {
+    self.lto_mode = LtoMode.parse(v)?
+    Ok()
+  }
+
+  fn push_kv_flag(mut self, kv: String) ! Alloc {
+    match kv.split_once("=") {
+      None => {
+        self.flag_keys.push(kv.clone())
+        self.flag_vals.push("true".to_string())
+      }
+      Some((k, v)) => {
+        self.flag_keys.push(String.from_bytes(k))
+        self.flag_vals.push(String.from_bytes(v))
+      }
+    }
+  }
+}
+
+/// Convert a `std.cli.Parsed` command result into typed `BzlParsedArgs`.
+fn parsed_to_args(p: Parsed) -> Result<BzlParsedArgs, String> ! Alloc {
+  var pa = BzlParsedArgs {
+    specs: vecs_to_strings(p.positionals),
+    packages: vecs_to_strings(p.get_all_opts("package")),
+    bins: vecs_to_strings(p.get_all_opts("bin")),
+    run_args: vecs_to_strings(p.rest),
+    flag_keys: Vec.new(),
+    flag_vals: Vec.new(),
+    no_cache: p.has_flag("no-cache"),
+    no_daemon: p.has_flag("no-daemon"),
+    affected_only: p.has_flag("affected"),
+    tests_only: p.has_flag("tests-only"),
+    json_mode: p.has_flag("json"),
+    verify_only: p.has_flag("verify"),
+    remote_from_env: p.has_flag("remote"),
+    remote_read_only: p.has_flag("remote-read-only"),
+    remote_upload_local_results: p.get_bool_opt("remote-upload-local-results", true),
+    install_root: opt_str(p, "root", ""),
+    target_os: host_target_os(),
+    target_arch: host_target_arch(),
+    ..
+  }
+  if pa.remote_read_only {
+    pa.remote_upload_local_results = false
+  }
+  if p.has_flag("release") {
+    pa.profile = OptMode.Release
+  }
+  if p.has_flag("debug") {
+    pa.profile = OptMode.Debug
+  }
+  if p.has_flag("scc-actions") {
+    pa.scc_mode = SccMode.ForceOn
+  }
+  if p.has_flag("no-scc-actions") {
+    pa.scc_mode = SccMode.ForceOff
+  }
+  if let Some(jv) = p.get_opt("jobs") {
+    pa.jobs = parse_usize_positive(jv, 8)
+    pa.jobs_explicit = true
+  }
+  if let Some(sv) = p.get_opt("slow-obligation-ms") {
+    pa.slow_vc_ms = parse_usize_positive(sv, 500) as u64
+  }
+  if let Some(pv) = p.get_opt("platform") { pa.apply_platform(String.from_bytes(pv)) }
+  if let Some(lv) = p.get_opt("lto") { pa.apply_lto(String.from_bytes(lv))? }
+  if let Some(ep) = p.get_opt("remote-endpoint") {
+    pa.remote_ep = String.from_bytes(ep)
+  }
+  if let Some(rt) = p.get_opt("remote-token") {
+    pa.remote_token = String.from_bytes(rt)
+  }
+  if let Some(dl) = p.get_opt("remote-download") {
+    pa.apply_remote_download(String.from_bytes(dl))?
+  }
+  if let Some(fb) = p.get_opt("remote-fallback") {
+    pa.apply_remote_fallback(String.from_bytes(fb))?
+  }
+  if let Some(br) = p.get_opt("base") {
+    pa.base_ref = String.from_bytes(br)
+  }
+  if let Some(cv) = p.get_opt("changed") {
+    pa.changed_csv = String.from_bytes(cv)
+  }
+  let defs = p.get_all_opts("define")
+  defs.for_each((d: Vec<u8>) => pa.push_kv_flag(String.from_bytes(d)))
+  Ok(pa)
+}
+
+/// Re-parse a subcommand and its raw arguments through `gbuild_cli_app()` inside the daemon.
+fn parse_cmd_via_cli(
+  subcmd: String,
+  raw_args: Vec<String>,
+  color: bool,
+) -> Result<BzlParsedArgs, Vec<u8>> ! Alloc {
+  var full: Vec<Vec<u8>> = Vec.with_capacity(raw_args.len +% 1)
+  full.push(Vec.from_slice(subcmd.as_bytes))
+  raw_args.for_each(a => full.push(Vec.from_slice(a.as_bytes)))
+  let app = gbuild_cli_app()
+  match app.parse_with_color(full, color) {
+    CliOk(p) => {
+      match parsed_to_args(p) {
+        Ok(pa) => Ok(pa)
+        Err(msg) => Err(render_cli_error(msg.into_bytes, None, None, color))
+      }
+    }
+    CliErr(em) => Err(em)
+    CliHelp(ht) => Err(ht)
+    CliVersion(vt) => Err(vt)
+  }
+}
+
+/// Terminal and stream context for a workspace command invocation.
+pub struct BzlCmdUiCtx {
+  ws_root: String = String.new()
+  cwd: String = String.new()
+  self_godel: String = String.new()
+  color: bool = false
+  verbose: bool = false
+  quiet: bool = false
+  is_tty: bool = false
+  stream_fd: i32 = -2
+}
+
+/// Render a list of target labels either as a JSON array or one label per line.
+fn format_label_list(lbls: Vec<String>, json_mode: bool) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.new()
+  if json_mode {
+    out.push(b'[')
+    var first = true
+    lbls.for_each(l => {
+      if not first { out.push(b',') }
+      first = false
+      out = dr_json_str(out, l.as_bytes)
+    })
+    out.write(f"]\n")
+  } else {
+    lbls.for_each(l => out.write(f"{l}\n"))
+  }
+  out
+}
+
+/// Load changed workspace paths from `--changed` CSV or `git diff` / `git ls-files`.
+fn load_changed_paths(
+  ws_root: String,
+  pa: BzlParsedArgs,
+) -> Result<Vec<String>, String> ! {IO, Alloc} {
+  if not pa.changed_csv.is_empty {
+    Ok(split_lines_or_commas(pa.changed_csv.as_bytes, b','))
+  } else {
+    detect_git_changed_files(ws_root, pa.base_ref)
+  }
+}
+
+/// Result of executing one `gmk` workspace command (exit code, captured streams, primary output).
+struct CmdOutcome {
+  status: i32
+  stdout: Vec<u8>
+  stderr: Vec<u8>
+  primary_out_path: String
+}
+
+/// Handle `gbuild query <expr>`.
+fn handle_query_cmd(
+  proj_env: DocEnv,
+  mut st: BzlServerState,
+  pa: BzlParsedArgs,
+  ui: BzlCmdUiCtx,
+) -> CmdOutcome ! {IO, Alloc} {
+  let qexpr = if not pa.specs.is_empty { pa.specs[0].clone() } else { "...".to_string() }
+  match bzl_run_query(
+    proj_env,
+    &st.doc_cache,
+    &st.ws_cache,
+    ui.ws_root,
+    ui.cwd,
+    &st.pkg_cache,
+    qexpr,
+    target_os_code(pa.target_os),
+    target_arch_code(pa.target_arch),
+    opt_mode_code(pa.profile),
+    pa.flag_keys,
+    pa.flag_vals,
+  ) {
+    Err(e) => {
+      CmdOutcome {
+        status: 1,
+        stdout: Vec.new(),
+        stderr: render_cli_error(e.into_bytes, None, None, ui.color),
+        primary_out_path: String.new(),
+      }
+    }
+    Ok(lbls) => {
+      CmdOutcome {
+        status: 0,
+        stdout: format_label_list(lbls, pa.json_mode),
+        stderr: Vec.new(),
+        primary_out_path: String.new(),
+      }
+    }
+  }
+}
+
+/// Handle `gmk affected`.
+fn handle_affected_cmd(
+  proj_env: DocEnv,
+  mut st: BzlServerState,
+  cache_root: String,
+  pa: BzlParsedArgs,
+  ui: BzlCmdUiCtx,
+) -> CmdOutcome ! {IO, Alloc} {
+  let g = match bzl_load_graph(
+    proj_env,
+    &st.doc_cache,
+    &st.ws_cache,
+    ui.ws_root,
+    ui.cwd,
+    &st.pkg_cache,
+    Vec.with_capacity(1).push("...".to_string()),
+    target_os_code(pa.target_os),
+    target_arch_code(pa.target_arch),
+    opt_mode_code(pa.profile),
+    pa.flag_keys,
+    pa.flag_vals,
+  ) {
+    Ok(v) => v
+    Err(e) => {
+      return CmdOutcome {
+        status: 1,
+        stdout: Vec.new(),
+        stderr: render_cli_error(e.into_bytes, None, None, ui.color),
+        primary_out_path: String.new(),
+      }
+    }
+  }
+  let changed = match load_changed_paths(ui.ws_root, pa) {
+    Ok(cs) => cs
+    Err(ge) => {
+      return CmdOutcome {
+        status: 1,
+        stdout: Vec.new(),
+        stderr: render_cli_error(ge.into_bytes, None, None, ui.color),
+        primary_out_path: String.new(),
+      }
+    }
+  }
+  let snap_p = bzl_join_str(cache_root, "last_defs.gdef")
+  let idxs = bzl_compute_affected_indices(g, changed, snap_p, pa.tests_only)
+  let tgts = g.targets.as_slice
+  var lbls = idxs
+    .filter_map(idx => if idx < tgts.len { Some(tgts[idx].label.format) } else { None })
+    .to_vec()
+  lbls.sort()
+  CmdOutcome {
+    status: 0,
+    stdout: format_label_list(lbls, pa.json_mode),
+    stderr: Vec.new(),
+    primary_out_path: String.new(),
+  }
+}
+
+/// Resolve CLI target specs, `--package`/`--bin` filters, `--affected`, and single-binary `run`
+/// narrowing.
+/// Returns `Ok(None)` when `--affected` finds zero affected targets.
+fn resolve_target_specs(
+  proj_env: DocEnv,
+  mut st: BzlServerState,
+  cache_root: String,
+  pa: BzlParsedArgs,
+  ui: BzlCmdUiCtx,
+  is_test: bool,
+  is_run: bool,
+) -> Result<Vec<String>?, String> ! {IO, Alloc} {
+  var specs = if not pa.packages.is_empty or not pa.bins.is_empty {
+    let pbq: BzlPkgBinQuery = {
+      doc_env: proj_env.clone(),
+      ws_root: ui.ws_root.clone(),
+      packages: pa.packages.clone(),
+      bins: pa.bins.clone(),
+      specs: pa.specs.clone(),
+      os_code: target_os_code(pa.target_os),
+      arch_code: target_arch_code(pa.target_arch),
+      mode_code: opt_mode_code(pa.profile),
+      flag_keys: pa.flag_keys.clone(),
+      flag_vals: pa.flag_vals.clone(),
+    }
+    bzl_resolve_pkg_bin_specs(pbq, &st.doc_cache, &st.ws_cache, &st.pkg_cache)?
+  } else {
+    pa.specs.clone()
+  }
+  if pa.affected_only {
+    let full_g = bzl_load_graph(
+      proj_env.clone(),
+      &st.doc_cache,
+      &st.ws_cache,
+      ui.ws_root,
+      ui.cwd,
+      &st.pkg_cache,
+      Vec.with_capacity(1).push("...".to_string()),
+      target_os_code(pa.target_os),
+      target_arch_code(pa.target_arch),
+      opt_mode_code(pa.profile),
+      pa.flag_keys,
+      pa.flag_vals,
+    )?
+    let changed = load_changed_paths(ui.ws_root, pa)?
+    let snap_p = bzl_join_str(cache_root, "last_defs.gdef")
+    let aff_idxs = bzl_compute_affected_indices(full_g, changed, snap_p, is_test)
+    if aff_idxs.len == 0 {
+      return Ok(None)
+    }
+    var aff_specs: Vec<String> = Vec.with_capacity(aff_idxs.len)
+    for idx in aff_idxs {
+      if idx < full_g.targets.len {
+        let lbl = full_g.targets.as_slice[idx].label.format
+        aff_specs.push(lbl)
+      }
+    }
+    specs = aff_specs
+  }
+  if is_run and pa.bins.is_empty and specs.len == 1 {
+    let nr_q: BzlPkgBinQuery = {
+      doc_env: proj_env.clone(),
+      ws_root: ui.ws_root.clone(),
+      packages: Vec.new(),
+      bins: Vec.new(),
+      specs: specs.clone(),
+      os_code: target_os_code(pa.target_os),
+      arch_code: target_arch_code(pa.target_arch),
+      mode_code: opt_mode_code(pa.profile),
+      flag_keys: pa.flag_keys.clone(),
+      flag_vals: pa.flag_vals.clone(),
+    }
+    if let Some(only_lbl) = bzl_try_narrow_run_pkg_spec(
+      nr_q,
+      ui.cwd,
+      &st.doc_cache,
+      &st.ws_cache,
+      &st.pkg_cache,
+    ) {
+      specs = Vec.with_capacity(1).push(only_lbl)
+    }
+  }
+  Ok(Some(specs))
+}
+
+/// Build `BzlExecOpts` from parsed arguments, workspace remote endpoint, environment, and terminal
+/// context.
+fn build_exec_opts_for_ws(
+  pa: BzlParsedArgs,
+  ws_remote_ep: String,
+  ui: BzlCmdUiCtx,
+  run_tests: bool,
+  prove_only: bool,
+  check_only: bool,
+  silent_exec: bool,
+) -> BzlExecOpts ! {IO, Alloc} {
+  let eff_dl_mode = if pa.remote_dl_explicit {
+    pa.remote_dl_mode
+  } else {
+    RemoteDownloadMode.TopLevel
+  }
+  let env_ep0 = env_remote_endpoint()
+  let eff_remote_ep = if not pa.remote_ep.is_empty {
+    pa.remote_ep.clone()
+  } else if pa.remote_from_env {
+    if not env_ep0.is_empty { env_ep0.clone() } else { gmk_cfg_endpoint_from_disk() }
+  } else {
+    String.new()
+  }
+  let has_any_remote =
+    not eff_remote_ep.is_empty or not ws_remote_ep.is_empty or not env_ep0.is_empty
+  let eff_token = if has_any_remote {
+    effective_remote_token(pa.remote_token)
+  } else {
+    String.new()
+  }
+  let eff_ro = pa.remote_read_only or
+    has_any_remote and pa.remote_token.is_empty and gmk_client_read_only_from_env()
+  let eff_upload = pa.remote_upload_local_results and not eff_ro
+  let eff_tty = ui.is_tty and not ui.quiet and not pa.json_mode
+  let eff_pipe_mods = not ui.is_tty and not ui.quiet and not pa.json_mode and not silent_exec
+  let eff_jobs = if pa.jobs_explicit { clamp_gmk_jobs(pa.jobs) } else { default_gmk_jobs() }
+  BzlExecOpts {
+    run_tests,
+    prove_only,
+    check_only,
+    release_mode: pa.profile is OptMode.Release,
+    no_cache: pa.no_cache,
+    jobs: eff_jobs,
+    target_os: pa.target_os,
+    target_arch: pa.target_arch,
+    remote_ep: eff_remote_ep,
+    remote_dl_mode: eff_dl_mode,
+    remote_fallback_local: pa.remote_fallback_local,
+    remote_read_only: eff_ro,
+    remote_upload_local_results: eff_upload,
+    remote_token: eff_token,
+    scc_mode: pa.scc_mode,
+    lto_mode: pa.lto_mode,
+    slow_vc_ms: pa.slow_vc_ms,
+    quiet: ui.quiet or silent_exec,
+    verbose: ui.verbose,
+    color: ui.color,
+    is_tty: eff_tty,
+    pipe_mod_lines: eff_pipe_mods,
+    stream_fd: ui.stream_fd,
+  }
+}
+
+/// Append a banner/summary payload to stdout (pipes) or stderr (interactive TTY).
+fn append_summary_bytes(
+  mut out: Vec<u8>,
+  mut err_out: Vec<u8>,
+  summary: Slice<u8>,
+  is_tty: bool,
+) ! Alloc {
+  if summary.is_empty {
+    return ()
+  }
+  if is_tty { err_out.extend_from_slice(summary) } else { out.extend_from_slice(summary) }
+}
+
+/// Shared `[gmk]` timing & cache-hit summary epilogue appended unless silenced by `-q`, `run`, or
+/// `bench`.
+fn append_gmk_epilogue(
+  mut out: Vec<u8>,
+  mut err_out: Vec<u8>,
+  sum: BzlExecSummary,
+  banner: String,
+  elapsed_ms: u64,
+  ui: BzlCmdUiCtx,
+  emit_summary: bool,
+) ! Alloc {
+  if ui.quiet or not emit_summary {
+    return ()
+  }
+  var summary: Vec<u8> = Vec.with_capacity(banner.len +% 64)
+  if not banner.is_empty { summary.extend_from_slice(banner.as_bytes) }
+  let gl = sum.format_gmk_summary(elapsed_ms)
+  summary.extend_from_slice(gl.as_bytes)
+  append_summary_bytes(&out, &err_out, summary, ui.is_tty)
+}
+
+/// Construct an empty `BzlExecSummary` (0 actions) for zero-affected or pre-execution error
+/// epilogues.
+fn empty_exec_summary(ok: bool) -> BzlExecSummary ! Alloc {
+  BzlExecSummary {
+    ok,
+    primary_out_path: String.new(),
+    stdout_buf: Vec.new(),
+    stderr_buf: Vec.new(),
+    ..
+  }
+}
+
+/// Handle `gmk prove` via Skyframe streaming discovery and reactive SCC proving.
+fn handle_prove_cmd_sky(
+  proj_env: DocEnv,
+  mut st: BzlServerState,
+  cache_root: String,
+  pa: BzlParsedArgs,
+  ui: BzlCmdUiCtx,
+  target_specs: Vec<String>,
+  ws_remote_ep: String,
+  t0: u64,
+) -> CmdOutcome ! {IO, Alloc, Clock} {
+  let opts = build_exec_opts_for_ws(pa, ws_remote_ep, ui, false, true, false, false)
+  match sky_execute_workspace_specs(
+    proj_env,
+    &st,
+    ui.ws_root.clone(),
+    ui.cwd.clone(),
+    cache_root.clone(),
+    ui.self_godel.clone(),
+    target_specs.clone(),
+    target_os_code(pa.target_os),
+    target_arch_code(pa.target_arch),
+    opt_mode_code(pa.profile),
+    pa.flag_keys.clone(),
+    pa.flag_vals.clone(),
+    opts,
+    false,
+  ) {
+    Err(e) => {
+      let elapsed = now_ms() -% t0
+      var out: Vec<u8> = Vec.new()
+      var err_out = render_cli_error(e.into_bytes, None, None, ui.color)
+      append_gmk_epilogue(
+        &out,
+        &err_out,
+        empty_exec_summary(false),
+        String.new(),
+        elapsed,
+        ui,
+        true,
+      )
+      CmdOutcome { status: 1, stdout: out, stderr: err_out, primary_out_path: String.new() }
+    }
+    Ok(sum) => {
+      let elapsed = now_ms() -% t0
+      let banner = if sum.ok and not ui.quiet {
+        sum.format_verified_banner(elapsed, ui.color)
+      } else {
+        String.new()
+      }
+      let rc: i32 = if sum.ok { 0 } else { 1 }
+      let sum_copy = BzlExecSummary {
+        ok: sum.ok,
+        built_count: sum.built_count,
+        cached_count: sum.cached_count,
+        remote_count: sum.remote_count,
+        tested_count: sum.tested_count,
+        test_cached_count: sum.test_cached_count,
+        primary_out_path: String.new(),
+        stdout_buf: Vec.new(),
+        stderr_buf: Vec.new(),
+      }
+      var out = sum.stdout_buf
+      var err_out = sum.stderr_buf
+      append_gmk_epilogue(&out, &err_out, sum_copy, banner, elapsed, ui, true)
+      CmdOutcome {
+        status: rc,
+        stdout: out,
+        stderr: err_out,
+        primary_out_path: sum.primary_out_path,
+      }
+    }
+  }
+}
+
+/// Install a built primary executable into `<root>/bin`, `$GODEL_HOME/bin`, or `$HOME/.godel/bin`.
+fn handle_install_artifact(
+  own sum: BzlExecSummary,
+  pa: BzlParsedArgs,
+  ui: BzlCmdUiCtx,
+) -> CmdOutcome ! {IO, Alloc} {
+  let bin_dir = if not pa.install_root.is_empty {
+    let r_abs = if pa.install_root.starts_with("/") {
+      pa.install_root.clone()
+    } else {
+      bzl_join_path(ui.cwd, pa.install_root)
+    }
+    bzl_join_str(r_abs, "bin")
+  } else if let Some(gh) = Env.get_var("GODEL_HOME") {
+    if gh.len > 0 { bzl_join_str(String { bytes: gh }, "bin") } else { ".godel/bin".to_string() }
+  } else if let Some(hm) = Env.get_var("HOME") {
+    bzl_join_str(String { bytes: hm }, ".godel/bin")
+  } else {
+    ".godel/bin".to_string()
+  }
+  let _ = Sbx.Sandbox.mkdir_p(bin_dir.as_bytes)
+  let bname = bzl_file_name(sum.primary_out_path)
+  let dst = bzl_join_path(bin_dir, bname)
+  let Some(bs) = bzl_read_all_file(sum.primary_out_path) else {
+    return CmdOutcome {
+      status: 1,
+      stdout: sum.stdout_buf,
+      stderr: render_cli_error(
+        format(f"failed reading built binary {sum.primary_out_path}"),
+        None,
+        None,
+        ui.color,
+      ),
+      primary_out_path: String.new(),
+    }
+  }
+  if not bzl_write_atomic(dst, bs, true) {
+    return CmdOutcome {
+      status: 1,
+      stdout: sum.stdout_buf,
+      stderr: render_cli_error(
+        format(f"failed writing installed binary to {dst}"),
+        None,
+        None,
+        ui.color,
+      ),
+      primary_out_path: String.new(),
+    }
+  }
+  var iout = sum.stdout_buf
+  iout.write(f"Installed {dst}\n")
+  CmdOutcome {
+    status: 0,
+    stdout: iout,
+    stderr: sum.stderr_buf,
+    primary_out_path: sum.primary_out_path,
+  }
+}
+
+/// Core in-memory workspace command handler shared by the persistent daemon and `--no-daemon`.
+fn run_vendor_outcome(
+  proj_env: DocEnv,
+  mut st: BzlServerState,
+  pa: BzlParsedArgs,
+  ui: BzlCmdUiCtx,
+) -> CmdOutcome ! {IO, Alloc, Clock} {
+  match vendor_cmd(proj_env, &st, ui.ws_root, pa.verify_only, ui.quiet, ui.color) {
+    Ok(out) => {
+      CmdOutcome {
+        status: 0,
+        stdout: out.into_bytes,
+        stderr: Vec.new(),
+        primary_out_path: String.new(),
+      }
+    }
+    Err(e) => {
+      CmdOutcome {
+        status: 1,
+        stdout: Vec.new(),
+        stderr: render_cli_error(e.into_bytes, None, None, ui.color),
+        primary_out_path: String.new(),
+      }
+    }
+  }
+}
+
+fn zero_targets_outcome(
+  t0: u64,
+  ui: BzlCmdUiCtx,
+  emit_summary: bool,
+) -> CmdOutcome ! {Alloc, Clock} {
+  let elapsed = now_ms() -% t0
+  var msg: Vec<u8> = Vec.new()
+  var err_out: Vec<u8> = Vec.new()
+  if not ui.quiet {
+    msg = ansi_green(msg, ui.color, "[ok]")
+    msg.write(f" 0 targets affected\n")
+  }
+  append_gmk_epilogue(
+    &msg,
+    &err_out,
+    empty_exec_summary(true),
+    String.new(),
+    elapsed,
+    ui,
+    emit_summary,
+  )
+  CmdOutcome { status: 0, stdout: msg, stderr: err_out, primary_out_path: String.new() }
+}
+
+fn run_bench_artifact(
+  sum: BzlExecSummary,
+  pa: BzlParsedArgs,
+  ui: BzlCmdUiCtx,
+) -> CmdOutcome ! {IO, Alloc} {
+  var bcmd = Command.new_bytes(sum.primary_out_path.as_bytes)
+  pa
+    .run_args
+    .for_each(ra => {
+      bcmd = bcmd.arg_bytes(ra.as_bytes)
+    })
+  match bcmd.output {
+    Ok(bo) => {
+      var b_out = sum.stdout_buf.clone()
+      b_out.extend_from_slice(bo.stdout)
+      var b_err = sum.stderr_buf.clone()
+      b_err.extend_from_slice(bo.stderr)
+      CmdOutcome {
+        status: bo.status,
+        stdout: b_out,
+        stderr: b_err,
+        primary_out_path: sum.primary_out_path.clone(),
+      }
+    }
+    Err(_) => {
+      CmdOutcome {
+        status: 1,
+        stdout: sum.stdout_buf.clone(),
+        stderr: render_cli_error(
+          format(f"failed to execute benchmark {sum.primary_out_path}"),
+          None,
+          None,
+          ui.color,
+        ),
+        primary_out_path: String.new(),
+      }
+    }
+  }
+}
+
+fn finish_workspace_exec_outcome(
+  own sum: BzlExecSummary,
+  pa: BzlParsedArgs,
+  ui: BzlCmdUiCtx,
+  is_test: bool,
+  is_bench: bool,
+  is_check_cmd: bool,
+  is_install_cmd: bool,
+  emit_summary: bool,
+  t0: u64,
+) -> CmdOutcome ! {IO, Alloc, Clock} {
+  if sum.ok and is_bench and not sum.primary_out_path.is_empty {
+    return run_bench_artifact(sum, pa, ui)
+  }
+  if sum.ok and is_install_cmd and not sum.primary_out_path.is_empty {
+    return handle_install_artifact(sum, pa, ui)
+  }
+  let elapsed = now_ms() -% t0
+  let banner = if sum.ok and not ui.quiet and emit_summary {
+    sum.format_finished_banner(
+      opt_mode_banner_label(pa.profile, is_check_cmd),
+      is_test,
+      elapsed,
+      ui.color,
+    )
+  } else {
+    String.new()
+  }
+  let rc: i32 = if sum.ok { 0 } else { 1 }
+  let sum_copy = BzlExecSummary {
+    ok: sum.ok,
+    built_count: sum.built_count,
+    cached_count: sum.cached_count,
+    remote_count: sum.remote_count,
+    tested_count: sum.tested_count,
+    test_cached_count: sum.test_cached_count,
+    primary_out_path: String.new(),
+    stdout_buf: Vec.new(),
+    stderr_buf: Vec.new(),
+  }
+  var out = sum.stdout_buf
+  var err_out = sum.stderr_buf
+  append_gmk_epilogue(&out, &err_out, sum_copy, banner, elapsed, ui, emit_summary)
+  CmdOutcome { status: rc, stdout: out, stderr: err_out, primary_out_path: sum.primary_out_path }
+}
+
+fn sky_exec_err_outcome(
+  own e: String,
+  is_run: bool,
+  t0: u64,
+  ui: BzlCmdUiCtx,
+  emit_summary: bool,
+) -> CmdOutcome ! {Alloc, Clock} {
+  let elapsed = now_ms() -% t0
+  let rc: i32 = if is_run and
+    (e.contains("expects exactly one runnable target") or e.contains("not an executable binary")) {
+    2
+  } else {
+    1
+  }
+  var out: Vec<u8> = Vec.new()
+  var err_out = render_cli_error(e.into_bytes, None, None, ui.color)
+  append_gmk_epilogue(
+    &out,
+    &err_out,
+    empty_exec_summary(false),
+    String.new(),
+    elapsed,
+    ui,
+    emit_summary,
+  )
+  CmdOutcome { status: rc, stdout: out, stderr: err_out, primary_out_path: String.new() }
+}
+
+fn make_ws_proj_env(doc_env: DocEnv, ws_root: String) -> DocEnv ! Alloc {
+  {
+    cwd: doc_env.cwd.clone(),
+    std_dir: doc_env.std_dir.clone(),
+    lib_dir: doc_env.lib_dir.clone(),
+    project: Vec.with_capacity(1).push(with_slash(ws_root).into_bytes),
+    no_lib: doc_env.no_lib,
+    rt: doc_env.rt.clone(),
+  }
+}
+
+fn err_cmd_outcome(own e: String, color: bool) -> CmdOutcome ! Alloc {
+  CmdOutcome {
+    status: 1,
+    stdout: Vec.new(),
+    stderr: render_cli_error(e.into_bytes, None, None, color),
+    primary_out_path: String.new(),
+  }
+}
+
+fn handle_workspace_cmd_stream(
+  doc_env: DocEnv,
+  mut st: BzlServerState,
+  subcmd: String,
+  pa: BzlParsedArgs,
+  ui: BzlCmdUiCtx,
+) -> CmdOutcome ! {IO, Alloc, Clock} {
+  let t0 = now_ms()
+  let cache_root = bzl_join_str(ui.ws_root, ".godel-cache/bzl")
+  let _ = Sbx.Sandbox.mkdir_p(cache_root.as_bytes)
+  let proj_env = make_ws_proj_env(doc_env, ui.ws_root)
+  if subcmd.eq_str("vendor") {
+    return run_vendor_outcome(proj_env, &st, pa, ui)
+  }
+  if subcmd.eq_str("query") {
+    return handle_query_cmd(proj_env, &st, pa, ui)
+  }
+  if subcmd.eq_str("affected") {
+    return handle_affected_cmd(proj_env, &st, cache_root, pa, ui)
+  }
+  let is_test = subcmd.eq_str("test")
+  let is_run = subcmd.eq_str("run")
+  let is_bench = subcmd.eq_str("bench")
+  let is_check_cmd = subcmd.eq_str("check")
+  let is_prove_cmd = subcmd.eq_str("prove")
+  let is_install_cmd = subcmd.eq_str("install")
+  let specs_opt = match resolve_target_specs(
+    proj_env.clone(),
+    &st,
+    cache_root,
+    pa,
+    ui,
+    is_test,
+    is_run,
+  ) {
+    Ok(v) => v
+    Err(e) => {
+      return err_cmd_outcome(e, ui.color)
+    }
+  }
+  let emit_summary = not is_run and not is_bench
+  let Some(target_specs) = specs_opt else {
+    return zero_targets_outcome(t0, ui, emit_summary)
+  }
+  let ws_cfg_hint = match bzl_load_effective_ws_cfg(
+    proj_env.clone(),
+    &st.doc_cache,
+    &st.ws_cache,
+    ui.ws_root,
+    &st.pkg_cache,
+    target_os_code(pa.target_os),
+    target_arch_code(pa.target_arch),
+    opt_mode_code(pa.profile),
+    pa.flag_keys,
+    pa.flag_vals,
+  ) {
+    Ok(c) => c
+    Err(e) => {
+      return err_cmd_outcome(e, ui.color)
+    }
+  }
+  if is_prove_cmd {
+    return handle_prove_cmd_sky(
+      proj_env,
+      &st,
+      cache_root,
+      pa,
+      ui,
+      target_specs,
+      ws_cfg_hint.remote_endpoint,
+      t0,
+    )
+  }
+  let opts = build_exec_opts_for_ws(
+    pa,
+    ws_cfg_hint.remote_endpoint,
+    ui,
+    is_test,
+    false,
+    is_check_cmd,
+    is_run or is_bench,
+  )
+  let sum = match sky_execute_workspace_specs(
+    proj_env,
+    &st,
+    ui.ws_root.clone(),
+    ui.cwd.clone(),
+    cache_root,
+    ui.self_godel.clone(),
+    target_specs.clone(),
+    target_os_code(pa.target_os),
+    target_arch_code(pa.target_arch),
+    opt_mode_code(pa.profile),
+    pa.flag_keys.clone(),
+    pa.flag_vals.clone(),
+    opts,
+    is_run,
+  ) {
+    Ok(s) => s
+    Err(e) => {
+      return sky_exec_err_outcome(e, is_run, t0, ui, emit_summary)
+    }
+  }
+  finish_workspace_exec_outcome(
+    sum,
+    pa,
+    ui,
+    is_test,
+    is_bench,
+    is_check_cmd,
+    is_install_cmd,
+    emit_summary,
+    t0,
+  )
+}
+
+/// Wire opcodes for the `GBZLD01` `AF_UNIX` workspace daemon protocol.
+pub enum DaemonOp {
+  Status
+  ExecBuffered
+  ExecStream
+  Stop
+} deriving(Copy, Eq, Clone, Show)
+
+impl DaemonOp {
+  /// Encode a daemon RPC opcode to its wire byte.
+  pub fn to_wire_u8(self) -> u8 {
+    match self {
+      DaemonOp.Status => 1
+      DaemonOp.ExecBuffered => 2
+      DaemonOp.ExecStream => 3
+      DaemonOp.Stop => 9
+    }
+  }
+
+  /// Decode a wire byte into a `DaemonOp` opcode.
+  pub fn from_wire_u8(code: u8) -> DaemonOp? {
+    if code == 1 {
+      Some(DaemonOp.Status)
+    } else if code == 2 {
+      Some(DaemonOp.ExecBuffered)
+    } else if code == 3 {
+      Some(DaemonOp.ExecStream)
+    } else if code == 9 {
+      Some(DaemonOp.Stop)
+    } else {
+      None
+    }
+  }
+}
+
+/// Query status from a running workspace daemon at `sock_path`.
+fn daemon_ping_status(sock_path: String) -> String? ! {IO, Alloc} {
+  let fd = Sbx.Sandbox.unix_connect(sock_path.as_bytes)
+  if fd < 0 {
+    return None
+  }
+  defer Sbx.Sandbox.sock_close(fd)
+  var req = format(f"GBZLD01")
+  rem_put_u8(&req, DaemonOp.Status.to_wire_u8)
+  if not Sbx.Sandbox.sock_write_frame(fd, req) {
+    return None
+  }
+  if let Some(resp) = Sbx.Sandbox.sock_read_frame(fd) { Some(String { bytes: resp }) } else { None }
+}
+
+/// Ask the workspace daemon at `sock_path` to shut down cleanly.
+fn daemon_send_stop(sock_path: String) -> bool ! {IO, Alloc} {
+  let fd = Sbx.Sandbox.unix_connect(sock_path.as_bytes)
+  if fd < 0 {
+    return false
+  }
+  defer Sbx.Sandbox.sock_close(fd)
+  var req = format(f"GBZLD01")
+  rem_put_u8(&req, DaemonOp.Stop.to_wire_u8)
+  let _ = Sbx.Sandbox.sock_write_frame(fd, req)
+  let _ = Sbx.Sandbox.sock_read_frame(fd)
+  true
+}
+
+/// Compute a fast stat-and-environment fingerprint of the `gmk`, `godel`, and toolchain/remote
+/// environment variables so a stale workspace daemon is automatically restarted whenever any
+/// change.
+fn daemon_tool_fingerprint(self_gmk: String) -> String ! {IO, Alloc} {
+  let gdl = gmk_find_godel_compiler(self_gmk)
+  let (gino, gsz, gms, gmn) = match gmk_stat_meta(self_gmk.as_bytes) {
+    Some(m) => (m.ino, m.size, m.mtime_sec as% u64, m.mtime_nsec)
+    None => (0u64, 0u64, 0u64, 0u32)
+  }
+  let (dino, dsz, dms, dmn) = match gmk_stat_meta(gdl.as_bytes) {
+    Some(m) => (m.ino, m.size, m.mtime_sec as% u64, m.mtime_nsec)
+    None => (0u64, 0u64, 0u64, 0u32)
+  }
+  var fp = format(
+    f"gbuild={self_gmk}:{gino}:{gsz}:{gms}:{gmn}|godel={gdl}:{dino}:{dsz}:{dms}:{dmn}",
+  )
+  let fp_vars = [
+    "GODEL", "GODEL_SEED", "GODEL_CAS", "GODEL_ROOT", "GBUILD_REMOTE", "GBUILD_REMOTE_READ_ONLY",
+    "GBUILD_REMOTE_PLATFORM", "GBUILD_SCC_ACTIONS", "GMK_REMOTE", "GMK_REMOTE_READ_ONLY",
+    "GMK_REMOTE_PLATFORM", "GMK_SCC_ACTIONS",
+  ]
+  for k in fp_vars {
+    let val = match Env.get_var(k) {
+      Some(v) => String { bytes: v }
+      None => String.new()
+    }
+    fp.write(f"|{k}={val}")
+  }
+  let tok_ev = match Env.get_var("GBUILD_REMOTE_TOKEN") {
+    Some(v) => if v.len > 0 { Some(v) } else { Env.get_var("GMK_REMOTE_TOKEN") }
+    None => Env.get_var("GMK_REMOTE_TOKEN")
+  }
+  let tok_h = match tok_ev {
+    Some(v) => {
+      if v.len > 0 {
+        String.from_bytes(bzl_hex_encode32(bzl_hash_bytes(v)).bytes[0..16])
+      } else {
+        String.new()
+      }
+    }
+    None => String.new()
+  }
+  let idtok_ev = match Env.get_var("GBUILD_REMOTE_ID_TOKEN") {
+    Some(v) => if v.len > 0 { Some(v) } else { Env.get_var("GMK_REMOTE_ID_TOKEN") }
+    None => Env.get_var("GMK_REMOTE_ID_TOKEN")
+  }
+  let idtok_h = match idtok_ev {
+    Some(v) => {
+      if v.len > 0 {
+        String.from_bytes(bzl_hex_encode32(bzl_hash_bytes(v)).bytes[0..16])
+      } else {
+        String.new()
+      }
+    }
+    None => String.new()
+  }
+  fp.write(f"|tok={tok_h}:{idtok_h}")
+  String { bytes: fp }
+}
+
+fn daemon_fp_path(sock_p: String) -> String ! Alloc = String { bytes: format(f"{sock_p}.fp") }
+
+/// Serve persistent in-memory `GBZLD01` RPC requests over the workspace `AF_UNIX` socket.
+@[allow(loop_clone)]
+fn serve_daemon_loop(
+  doc_env: DocEnv,
+  ws_root: String,
+  self_godel: String,
+) -> i32 ! {IO, Alloc, Clock} {
+  let sock_p = daemon_sock_path(ws_root)
+  let fp_p = daemon_fp_path(sock_p)
+  let start_fp = daemon_tool_fingerprint(self_godel)
+  let lfd = Sbx.Sandbox.unix_listen(sock_p.as_bytes)
+  if lfd < 0 {
+    return 1
+  }
+  let my_sock_ino: u64 = match gmk_stat_meta(sock_p.as_bytes) {
+    Some(m) => m.ino
+    None => 0u64
+  }
+  let _ = bzl_write_atomic(fp_p, start_fp.as_bytes, false)
+  defer {
+    Sbx.Sandbox.sock_close(lfd)
+    let still_mine = match gmk_stat_meta(sock_p.as_bytes) {
+      Some(m) => my_sock_ino == 0 or m.ino == my_sock_ino
+      None => false
+    }
+    if still_mine {
+      Sbx.Sandbox.unlink(sock_p.as_bytes)
+      Sbx.Sandbox.unlink(fp_p.as_bytes)
+    }
+  }
+  var st = BzlServerState.new()
+  var stop = false
+  var idle_ticks: usize = 0
+  for _ in 0usize..usize.max {
+    if stop or idle_ticks >= 3600 {
+      break
+    }
+    let cfd = Sbx.Sandbox.sock_accept(lfd, 1000)
+    if cfd == -2 {
+      if idle_ticks < 3600 {
+        idle_ticks += 1
+      }
+    } else if cfd < 0 {
+      stop = true
+    } else {
+      idle_ticks = 0
+      if let Some(req) = Sbx.Sandbox.sock_read_frame(cfd) {
+        if req.len >= 8 and req.starts_with("GBZLD01".as_bytes) {
+          if let Some(op) = DaemonOp.from_wire_u8(req[7]) {
+            match op {
+              DaemonOp.Status => {
+                let info = st.format_daemon_status
+                let _ = Sbx.Sandbox.sock_write_frame(cfd, info.as_bytes)
+              }
+              DaemonOp.Stop => {
+                let _ = Sbx.Sandbox.sock_write_frame(cfd, "stopped".as_bytes)
+                stop = true
+              }
+              DaemonOp.ExecBuffered | DaemonOp.ExecStream => {
+                let is_stream = op is DaemonOp.ExecStream
+                var pos: usize = 8
+                let subcmd_o = rem_get_string(req, &pos)
+                let cwd_o = rem_get_string(req, &pos)
+                let flags_o = rem_get_u8(req, &pos)
+                let raw_o = rem_get_strings(req, &pos)
+                if let (Some(sc), Some(cw), Some(fl), Some(rargs)) = (
+                  subcmd_o,
+                  cwd_o,
+                  flags_o,
+                  raw_o,
+                ) {
+                  let color = (fl & 1) != 0
+                  let ui_d = BzlCmdUiCtx {
+                    ws_root: ws_root.clone(),
+                    cwd: cw,
+                    self_godel: self_godel.clone(),
+                    color,
+                    verbose: (fl & 2) != 0,
+                    quiet: (fl & 4) != 0,
+                    is_tty: (fl & 8) != 0,
+                    stream_fd: if is_stream { cfd } else { -2 },
+                  }
+                  let outcome = match parse_cmd_via_cli(sc, rargs, color) {
+                    Err(pe_rendered) => {
+                      CmdOutcome {
+                        status: 2,
+                        stdout: Vec.new(),
+                        stderr: pe_rendered,
+                        primary_out_path: String.new(),
+                      }
+                    }
+                    Ok(pa) => handle_workspace_cmd_stream(doc_env, &st, sc, pa, ui_d)
+                  }
+                  var resp: Vec<u8> = Vec.with_capacity(
+                    outcome.stdout.len +% outcome.stderr.len +% outcome.primary_out_path.len +% 25,
+                  )
+                  if is_stream { resp.push(0) }
+                  rem_put_u32(&resp, outcome.status as% u32)
+                  rem_put_bytes(&resp, outcome.stdout)
+                  rem_put_bytes(&resp, outcome.stderr)
+                  rem_put_bytes(&resp, outcome.primary_out_path.as_bytes)
+                  let _ = Sbx.Sandbox.sock_write_frame(cfd, resp)
+                }
+              }
+            }
+          }
+        }
+      }
+      Sbx.Sandbox.sock_close(cfd)
+    }
+  }
+  0
+}
+
+/// Ensure the workspace build daemon is listening on `sock_p` with matching `gmk`/`godel` binaries,
+/// automatically stopping and restarting any stale daemon whose binary fingerprint changed.
+fn ensure_daemon_started(ws_root: String, self_godel: String, sock_p: String) -> i32 ! {IO, Alloc} {
+  let cur_fp = daemon_tool_fingerprint(self_godel)
+  let fp_p = daemon_fp_path(sock_p)
+  let fd0 = Sbx.Sandbox.unix_connect(sock_p.as_bytes)
+  if fd0 >= 0 {
+    Sbx.Sandbox.sock_close(fd0)
+    let fp_matches = match bzl_read_all_file(fp_p) {
+      Some(saved) => saved.eq(cur_fp.as_bytes)
+      None => false
+    }
+    if fp_matches {
+      return 0
+    }
+    let _ = daemon_send_stop(sock_p)
+    for _ in 0..20 {
+      if file_size_b(sock_p.as_bytes) < 0 {
+        break
+      }
+      var wait_ts = Sys.pack_timespec(0, 5000000)
+      let _ = sys_nanosleep(slice_ptr(wait_ts), 0)
+    }
+    Sbx.Sandbox.unlink(sock_p.as_bytes)
+    Sbx.Sandbox.unlink(fp_p.as_bytes)
+  }
+  if self_godel.is_empty {
+    return -1
+  }
+  var dargs: Vec<Vec<u8>> = Vec.with_capacity(3)
+  dargs.push(format(f"daemon"))
+  dargs.push(format(f"--serve-internal"))
+  dargs.push(Vec.from_slice(ws_root.as_bytes))
+  var denv: Vec<Vec<u8>> = Vec.new()
+  let fwd_vars = [
+    "PATH", "HOME", "GODEL", "GODEL_SEED", "GBUILD", "GMK", "GODEL_JOBS", "GBUILD_JOBS", "GMK_JOBS",
+    "GODEL_HOME", "GODEL_CAS", "GODEL_REGISTRY", "GBUILD_REMOTE", "GBUILD_REMOTE_TOKEN",
+    "GBUILD_REMOTE_ID_TOKEN", "GBUILD_REMOTE_READ_ONLY", "GBUILD_SCC_ACTIONS",
+    "GBUILD_REMOTE_PLATFORM", "GMK_REMOTE", "GMK_REMOTE_TOKEN", "GMK_REMOTE_ID_TOKEN",
+    "GMK_REMOTE_READ_ONLY", "GMK_SCC_ACTIONS", "GMK_REMOTE_PLATFORM",
+  ]
+  fwd_vars.for_each(k => {
+    if let Some(v) = Env.get_var(k) {
+      if v.len > 0 { denv.push(format(f"{k}={v}")) }
+    }
+  })
+  if let Some(gr) = Env.get_var("GODEL_ROOT") {
+    if gr.len > 0 { denv.push(format(f"GODEL_ROOT={gr}")) }
+  } else {
+    let g_bin = gmk_find_godel_compiler(self_godel)
+    if let Some(sr) = gmk_discover_sysroot(g_bin, self_godel) {
+      denv.push(format(f"GODEL_ROOT={sr}"))
+    }
+  }
+  if not Sbx.Sandbox.spawn_daemon(self_godel.as_bytes, dargs, denv, ws_root.as_bytes) {
+    return -1
+  }
+  for _ in 0..100 {
+    let cfd = Sbx.Sandbox.unix_connect(sock_p.as_bytes)
+    if cfd >= 0 {
+      Sbx.Sandbox.sock_close(cfd)
+      return 0
+    }
+    var ts = Sys.pack_timespec(0, 10000000)
+    let _ = sys_nanosleep(slice_ptr(ts), 0)
+  }
+  -1
+}
+
+/// Execute `subcmd` over the streaming `GBZLD01` daemon protocol, forwarding live stdout/stderr
+/// frames.
+fn rpc_via_daemon_stream(
+  ui: BzlCmdUiCtx,
+  subcmd: String,
+  raw_args: Vec<String>,
+) -> CmdOutcome? ! {IO, Alloc} {
+  let sock_p = daemon_sock_path(ui.ws_root)
+  if ensure_daemon_started(ui.ws_root, ui.self_godel, sock_p) != 0 {
+    return None
+  }
+  let fd = Sbx.Sandbox.unix_connect(sock_p.as_bytes)
+  if fd < 0 {
+    return None
+  }
+  defer Sbx.Sandbox.sock_close(fd)
+  var fl: u8 = if ui.color { 1 } else { 0 }
+  if ui.verbose {
+    fl = fl | 2
+  }
+  if ui.quiet {
+    fl = fl | 4
+  }
+  if ui.is_tty {
+    fl = fl | 8
+  }
+  var req = format(f"GBZLD01")
+  rem_put_u8(&req, DaemonOp.ExecStream.to_wire_u8)
+  rem_put_bytes(&req, subcmd.as_bytes)
+  rem_put_bytes(&req, ui.cwd.as_bytes)
+  rem_put_u8(&req, fl)
+  rem_put_strings(&req, raw_args)
+  if not Sbx.Sandbox.sock_write_frame(fd, req) {
+    return None
+  }
+  for _ in 0..500000 {
+    let Some(frame) = Sbx.Sandbox.sock_read_frame(fd) else {
+      return None
+    }
+    if frame.len > 0 and frame[0] == 1 {
+      print_bytes(frame[1..frame.len])
+    } else if frame.len > 0 and frame[0] == 2 {
+      eprint_bytes(frame[1..frame.len])
+    } else if frame.len >= 5 and frame[0] == 0 {
+      var pos: usize = 1
+      let rc_o = rem_get_u32(frame, &pos)
+      let out_o = rem_get_bytes(frame, &pos)
+      let err_o = rem_get_bytes(frame, &pos)
+      let prim_o = rem_get_string(frame, &pos)
+      return match (rc_o, out_o, err_o, prim_o) {
+        (Some(rc), Some(ob), Some(eb), Some(pp)) => {
+          Some(CmdOutcome { status: rc as% i32, stdout: ob, stderr: eb, primary_out_path: pp })
+        }
+        _ => None
+      }
+    }
+  }
+  None
+}
+
+/// Discover the absolute path to the currently running `gbuild` executable.
+pub fn bzl_discover_self_godel_exe() -> String ! {IO, Alloc} {
+  if let Some(p) = pkg_readlinkat(format(f"/proc/self/exe")) {
+    return String { bytes: p }
+  }
+  if let Some(gv) = Env.get_var("GBUILD") {
+    if gv.len > 0 and file_size_b(gv) >= 0 {
+      return String { bytes: gv }
+    }
+  }
+  if let Some(gv) = Env.get_var("GMK") {
+    if gv.len > 0 and file_size_b(gv) >= 0 {
+      return String { bytes: gv }
+    }
+  }
+  if let Some(h) = pkg_self_exe_hint() {
+    if file_size_b(h) >= 0 {
+      return String { bytes: h }
+    }
+  }
+  if let Some(pv) = Env.get_var("PATH") {
+    let pvs = String { bytes: pv }
+    if let Some(found) = bzl_find_in_path_env(pvs, "gbuild") {
+      return found
+    }
+    if let Some(found) = bzl_find_in_path_env(pvs, "gmk") {
+      return found
+    }
+  }
+  if let Some(hm) = Env.get_var("HOME") {
+    let hms = String { bytes: hm }
+    let hb = bzl_join_str(hms, ".godel/bin/gbuild")
+    if file_size_b(hb.as_bytes) >= 0 {
+      return hb
+    }
+    let hg = bzl_join_str(hms, ".godel/bin/gmk")
+    if file_size_b(hg.as_bytes) >= 0 {
+      return hg
+    }
+  }
+  if file_size_b("./bin/gbuild".as_bytes) >= 0 {
+    if let Some(cd) = pkg_getcwd() {
+      return bzl_join_str(String { bytes: cd }, "bin/gbuild")
+    }
+  }
+  if file_size_b("./bin/gmk".as_bytes) >= 0 {
+    if let Some(cd) = pkg_getcwd() {
+      return bzl_join_str(String { bytes: cd }, "bin/gmk")
+    }
+  }
+  "./bin/gbuild".to_string()
+}
+
+/// Construct a `DocEnv` backed by the Gödel stdlib and runtime sysroot at `godel_root`.
+fn make_doc_env(godel_root: String, cwd: String) -> Result<DocEnv, String> ! {IO, Alloc} {
+  let std_dir0 = if godel_root.is_empty {
+    "std".to_string()
+  } else {
+    bzl_join_str(godel_root, "std")
+  }
+  let std_dir = with_slash(std_dir0)
+  let rt_path = if godel_root.is_empty {
+    "godelc/codegen/rt.gl".to_string()
+  } else {
+    bzl_join_str(godel_root, "godelc/codegen/rt.gl")
+  }
+  let Some(rt_bytes) = bzl_read_all_file(rt_path) else {
+    return Err(String { bytes: format(f"cannot read runtime sysroot file {rt_path}") })
+  }
+  Ok({
+    cwd: Vec.from_slice(cwd.as_bytes),
+    std_dir: std_dir.into_bytes,
+    lib_dir: Vec.new(),
+    project: Vec.new(),
+    no_lib: false,
+    rt: rt_bytes,
+  })
+}
+
+/// Parsed options for `remote-server`, `objfs-server`, `worker-server`, `scheduler-server`, and
+/// `gcs-emulator`.
+pub struct BzlClusterSrvOpts {
+  listen_s: String = String.new()
+  store_s: String = String.new()
+  port_file: String = String.new()
+  stop_ep: String = String.new()
+  shards_csv: String = String.new()
+  self_idx: usize = 0
+  objfs_csv: String = String.new()
+  workers_csv: String = String.new()
+  gcs_bucket: String = String.new()
+  gcs_endpoint: String = String.new()
+  gcs_prefix: String = String.new()
+  auth_read_env: String = String.new()
+  auth_write_env: String = String.new()
+  max_reqs: usize = 0
+}
+
+/// Parse cluster server options for `cmd` from `std.cli.Parsed`.
+fn cluster_srv_opts_from_parsed(
+  cmd: String,
+  p: Parsed,
+) -> Result<BzlClusterSrvOpts, String> ! Alloc {
+  if p.positionals.len > 0 {
+    let bad = p.positionals[0]
+    return Err(String { bytes: format(f"cluster server: unexpected argument '{bad}'") })
+  }
+  let def_listen = if cmd.eq_str("scheduler-server") {
+    "0.0.0.0:9090"
+  } else if cmd.eq_str("worker-server") {
+    "0.0.0.0:9092"
+  } else if cmd.eq_str("gcs-emulator") {
+    "0.0.0.0:9099"
+  } else {
+    "127.0.0.1:9091"
+  }
+  let self_i = match p.get_opt("self-index") {
+    Some(v) => {
+      let Some(n) = v.parse_u64() else {
+        return Err(String { bytes: format(f"invalid --self-index: '{v}'") })
+      }
+      n as% usize
+    }
+    None => 0
+  }
+  let max_r = match p.get_opt("max-requests") {
+    Some(v) => {
+      let Some(n) = v.parse_u64() else {
+        return Err(String { bytes: format(f"invalid --max-requests: '{v}'") })
+      }
+      n as% usize
+    }
+    None => 0
+  }
+  Ok(BzlClusterSrvOpts {
+    listen_s: opt_str(p, "listen", def_listen),
+    store_s: opt_str(p, "store", ""),
+    port_file: opt_str(p, "port-file", ""),
+    stop_ep: opt_str(p, "stop", ""),
+    shards_csv: opt_str(p, "shards", ""),
+    self_idx: self_i,
+    objfs_csv: opt_str(p, "objfs", ""),
+    workers_csv: opt_str(p, "workers", ""),
+    gcs_bucket: opt_str(p, "gcs-bucket", ""),
+    gcs_endpoint: opt_str(p, "gcs-endpoint", ""),
+    gcs_prefix: opt_str(p, "gcs-prefix", ""),
+    auth_read_env: opt_str(p, "auth-read-tokens-env", ""),
+    auth_write_env: opt_str(p, "auth-write-tokens-env", ""),
+    max_reqs: max_r,
+  })
+}
+
+/// Remove the first occurrence of subcommand token `cmd` from `argv`.
+fn strip_first_cmd_tok(argv: Vec<String>, cmd: String) -> Vec<String> ! Alloc {
+  var stripped = false
+  argv
+    .filter_map(a => {
+      if not stripped and a.eq(cmd) {
+        stripped = true
+        None
+      } else {
+        Some(a.clone())
+      }
+    })
+    .to_vec()
+}
+
+/// Handle `gbuild login`.
+fn handle_login_cmd(parsed: Parsed, quiet: bool, err_col: bool) ! {IO, Alloc} {
+  if parsed.positionals.len > 0 {
+    let bad = parsed.positionals[0]
+    eprint_bytes(
+      render_cli_error(format(f"unexpected positional argument '{bad}'"), None, None, err_col),
+    )
+    exit(2)
+    return ()
+  }
+  let default_proj = match Env.get_var("GODEL_RBE_PROJECT") {
+    Some(v) => String { bytes: v }
+    None => String.new()
+  }
+  let cli_proj = opt_str(parsed, "project", "")
+  let lo: GmkLoginOpts = {
+    write_mode: parsed.has_flag("write"),
+    verify_conn: not parsed.has_flag("no-verify"),
+    project: if not cli_proj.is_empty { cli_proj } else { default_proj },
+    bucket: opt_str(parsed, "bucket", ""),
+    audience: opt_str(parsed, "audience", ""),
+    service_account: opt_str(parsed, "service-account", ""),
+  }
+  match gmk_run_login_opts(lo, quiet) {
+    Ok(lout) => {
+      if not lout.is_empty { print_bytes(lout.as_bytes) }
+      exit(0)
+    }
+    Err(le) => {
+      eprint_bytes(render_cli_error(le.into_bytes, None, None, err_col))
+      exit(1)
+    }
+  }
+}
+
+/// Handle `remote-server`, `objfs-server`, `worker-server`, `scheduler-server`, and `gcs-emulator`.
+fn handle_cluster_server_cmd(
+  cmd: String,
+  parsed: Parsed,
+  cwd: String,
+  self_godel: String,
+  quiet: bool,
+  err_col: bool,
+) ! {IO, Alloc} {
+  var so = match cluster_srv_opts_from_parsed(cmd, parsed) {
+    Ok(s) => s
+    Err(re) => {
+      eprint_bytes(render_cli_error(re.into_bytes, None, None, err_col))
+      exit(2)
+      return ()
+    }
+  }
+  if not so.stop_ep.is_empty {
+    match bzl_parse_endpoint(so.stop_ep) {
+      Err(e) => {
+        eprint_bytes(render_cli_error(e.into_bytes, None, None, err_col))
+        exit(2)
+      }
+      Ok((ip_be, port)) => exit(if bzl_remote_shutdown(ip_be, port) { 0 } else { 1 })
+    }
+    return ()
+  }
+  if so.store_s.is_empty {
+    so.store_s = bzl_join_str(cwd, ".godel-cache/remote-store")
+  }
+  let (ip_be, port) = match bzl_parse_endpoint(so.listen_s) {
+    Ok(ep) => ep
+    Err(e) => {
+      eprint_bytes(render_cli_error(e.into_bytes, None, None, err_col))
+      exit(2)
+      return ()
+    }
+  }
+  let srv_res = if cmd.eq_str("objfs-server") {
+    bzl_serve_objfs_loop(
+      ip_be,
+      port,
+      so.store_s,
+      so.shards_csv,
+      so.self_idx,
+      so.gcs_bucket,
+      so.gcs_endpoint,
+      so.gcs_prefix,
+      so.port_file,
+      so.max_reqs,
+      quiet,
+    )
+  } else if cmd.eq_str("worker-server") {
+    bzl_serve_worker_loop(
+      ip_be,
+      port,
+      so.store_s,
+      so.objfs_csv,
+      self_godel,
+      so.port_file,
+      so.max_reqs,
+      quiet,
+    )
+  } else if cmd.eq_str("scheduler-server") {
+    bzl_serve_scheduler_loop(
+      ip_be,
+      port,
+      so.objfs_csv,
+      so.workers_csv,
+      so.port_file,
+      so.max_reqs,
+      quiet,
+    )
+  } else if cmd.eq_str("gcs-emulator") {
+    bzl_serve_gcs_emulator(ip_be, port, so.store_s, so.port_file, so.max_reqs)
+  } else {
+    match gmk_auth_config_from_envs_checked(so.auth_read_env, so.auth_write_env) {
+      Err(ae) => Err(ae)
+      Ok(acfg) => {
+        bzl_serve_remote_loop_ex(
+          ip_be,
+          port,
+          so.store_s,
+          self_godel,
+          acfg,
+          so.port_file,
+          so.max_reqs,
+          quiet,
+        )
+      }
+    }
+  }
+  match srv_res {
+    Ok(_) => exit(0)
+    Err(e) => {
+      eprint_bytes(render_cli_error(e.into_bytes, None, None, err_col))
+      exit(1)
+    }
+  }
+}
+
+/// Handle `gmk daemon <start|stop|status|--serve-internal>`.
+fn handle_daemon_cmd(
+  doc_env: DocEnv,
+  parsed: Parsed,
+  cwd: String,
+  self_godel: String,
+  quiet: bool,
+  out_col: bool,
+  err_col: bool,
+) ! {IO, Alloc, Clock} {
+  if parsed.has_flag("serve-internal") and parsed.positionals.len >= 1 {
+    let rc = serve_daemon_loop(doc_env, String.from_bytes(parsed.positionals[0]), self_godel)
+    exit(rc as% u8)
+    return ()
+  }
+  let ws_root = bzl_find_workspace_root(cwd) ?: cwd.clone()
+  let sock_p = daemon_sock_path(ws_root)
+  let sub = if parsed.positionals.len > 0 {
+    String.from_bytes(parsed.positionals[0])
+  } else {
+    "status".to_string()
+  }
+  if sub.eq_str("start") {
+    if ensure_daemon_started(ws_root, self_godel, sock_p) == 0 {
+      if not quiet {
+        var m = ansi_green(Vec.new(), out_col, "[daemon]")
+        m.write(f" listening on {sock_p}\n")
+        print_bytes(m)
+      }
+      exit(0)
+      return ()
+    }
+    eprint_bytes(
+      render_cli_error(format(f"failed to start local build daemon"), None, None, err_col),
+    )
+    exit(1)
+  } else if sub.eq_str("stop") {
+    let stopped = daemon_send_stop(sock_p)
+    Sbx.Sandbox.unlink(sock_p.as_bytes)
+    if not quiet {
+      var m = ansi_green(Vec.new(), out_col, "[daemon]")
+      let st_msg = if stopped { " stopped\n" } else { " not running\n" }
+      m.write(f"{st_msg}")
+      print_bytes(m)
+    }
+    exit(0)
+  } else if sub.eq_str("status") {
+    if let Some(st_line) = daemon_ping_status(sock_p) {
+      var m = ansi_green(Vec.new(), out_col, "[daemon]")
+      m.write(f" {st_line}\n")
+      print_bytes(m)
+    } else {
+      print_bytes("[daemon] stopped\n".as_bytes)
+    }
+    exit(0)
+  } else {
+    eprint_bytes(
+      render_cli_error(
+        format(f"daemon: expected start|stop|status, got '{sub}'"),
+        None,
+        None,
+        err_col,
+      ),
+    )
+    exit(2)
+  }
+}
+
+fn run_materialized_exe(
+  prim_path: String,
+  run_args: Vec<String>,
+  cwd: String,
+  err_col: bool,
+) ! {IO, Alloc} {
+  if prim_path.is_empty {
+    eprint_bytes(
+      render_cli_error(
+        format(f"godel run: target did not materialize an executable path"),
+        None,
+        None,
+        err_col,
+      ),
+    )
+    exit(1)
+  }
+  let run_arg_bytes = run_args.map(a => Vec.from_slice(a.as_bytes)).to_vec()
+  let job = Sbx.Sandbox.prepare_job(
+    "/".as_bytes,
+    cwd.as_bytes,
+    "".as_bytes,
+    prim_path.as_bytes,
+    run_arg_bytes,
+    Vec.new(),
+    false,
+  )
+  let run_out = Sbx.Sandbox.run_one(job)
+  if run_out.stdout.len > 0 { print_bytes(run_out.stdout) }
+  if run_out.stderr.len > 0 { eprint_bytes(run_out.stderr) }
+  exit(run_out.status as% u8)
+}
+
+/// Top-level entrypoint for `std.cli`-parsed `gmk` commands.
+pub fn cli_cmd_bzl_parsed(
+  parsed: Parsed,
+  raw_argv: Vec<Vec<u8>>,
+  cwd: String,
+  color_mode: ColorMode,
+) ! {IO, Alloc, Clock} {
+  let cmd = match parsed.command {
+    Some(c) => String.from_bytes(c)
+    None => "help".to_string()
+  }
+  let quiet = parsed.has_flag("quiet")
+  let verbose = parsed.has_flag("verbose")
+  let out_col = stdout_color(color_mode)
+  let err_col = stderr_color(color_mode)
+  let self_godel = bzl_discover_self_godel_exe()
+  if cmd.eq_str("login") {
+    handle_login_cmd(parsed, quiet, err_col)
+    return ()
+  }
+  let srv_cmds =
+    ["remote-server", "objfs-server", "worker-server", "scheduler-server", "gcs-emulator"]
+  if srv_cmds.any(s => cmd.eq_str(s)) {
+    handle_cluster_server_cmd(cmd, parsed, cwd, self_godel, quiet, err_col)
+    return ()
+  }
+  let godel_root0 = pkg_discover_godel_root(Vec.from_slice(cwd.as_bytes))
+  let godel_root = if godel_root0.len > 0 {
+    String { bytes: godel_root0 }
+  } else {
+    let g_bin = gmk_find_godel_compiler(self_godel)
+    gmk_discover_sysroot(g_bin, self_godel) ?: String.new()
+  }
+  let doc_env = match make_doc_env(godel_root, cwd) {
+    Ok(de) => de
+    Err(e) => {
+      eprint_bytes(render_cli_error(e.into_bytes, None, None, err_col))
+      exit(1)
+      return ()
+    }
+  }
+  if cmd.eq_str("daemon") {
+    handle_daemon_cmd(doc_env, parsed, cwd, self_godel, quiet, out_col, err_col)
+    return ()
+  }
+  let Some(ws_root) = bzl_find_workspace_root(cwd) else {
+    eprint_bytes(
+      render_cli_error(
+        format(f"could not find 'workspace.gl' or 'build.gl' in '.' or any parent directory"),
+        None,
+        None,
+        err_col,
+      ),
+    )
+    exit(1)
+    return ()
+  }
+  let pa = match parsed_to_args(parsed) {
+    Ok(p) => p
+    Err(pe) => {
+      eprint_bytes(render_cli_error(pe.into_bytes, None, None, err_col))
+      exit(2)
+      return ()
+    }
+  }
+  let raw_sub_args = strip_first_cmd_tok(vecs_to_strings(raw_argv), cmd)
+  let is_tty = cargo_progress_is_tty(color_mode, quiet, pa.json_mode)
+  let eff_col = if is_tty { err_col } else { out_col }
+  let ui_cli = BzlCmdUiCtx {
+    ws_root: ws_root.clone(),
+    cwd: cwd.clone(),
+    self_godel: self_godel.clone(),
+    color: eff_col,
+    verbose,
+    quiet,
+    is_tty,
+    stream_fd: -1,
+  }
+  let outcome = if not pa.no_daemon {
+    match rpc_via_daemon_stream(ui_cli, cmd, raw_sub_args) {
+      Some(res) => res
+      None => {
+        var one_st = BzlServerState.new()
+        handle_workspace_cmd_stream(doc_env, &one_st, cmd, pa, ui_cli)
+      }
+    }
+  } else {
+    var one_st = BzlServerState.new()
+    handle_workspace_cmd_stream(doc_env, &one_st, cmd, pa, ui_cli)
+  }
+  if outcome.stdout.len > 0 { print_bytes(outcome.stdout) }
+  if outcome.stderr.len > 0 { eprint_bytes(outcome.stderr) }
+  if outcome.status != 0 { exit(outcome.status as% u8) }
+  if cmd.eq_str("run") {
+    run_materialized_exe(outcome.primary_out_path, pa.run_args, cwd, err_col)
+  }
+  exit(0)
+}
+
+test "is_ignored_ws_rel, daemon_sock_path, and strip_first_cmd_tok" {
+  assert_eq(is_ignored_ws_rel(".godel-cache/bzl/x".to_string()), true)
+  assert_eq(is_ignored_ws_rel("build-out/gmk/gmk".to_string()), true)
+  assert_eq(is_ignored_ws_rel("gmk/engine.gl".to_string()), false)
+  let s1 = daemon_sock_path("/ws/a".to_string())
+  let s2 = daemon_sock_path("/ws/a".to_string())
+  let s3 = daemon_sock_path("/ws/b".to_string())
+  assert_eq(s1, s2)
+  assert_ne(s1, s3)
+  var argv: Vec<String> = Vec.new()
+  argv.push("build".to_string())
+  argv.push("gbuild:gbuild".to_string())
+  argv.push("build".to_string())
+  let stripped = strip_first_cmd_tok(argv, "build".to_string())
+  assert_eq(stripped.len, 2)
+  assert_eq(stripped[0], "gbuild:gbuild".to_string())
+  assert_eq(stripped[1], "build".to_string())
+}
+
+test "BzlParsedArgs enum parsing, kv flags, and validation" {
+  var pa = BzlParsedArgs {
+    specs: Vec.new(),
+    packages: Vec.new(),
+    bins: Vec.new(),
+    run_args: Vec.new(),
+    flag_keys: Vec.new(),
+    flag_vals: Vec.new(),
+    ..
+  }
+  assert_ok(pa.apply_remote_download("minimal".to_string()))
+  assert_eq(pa.remote_dl_mode, RemoteDownloadMode.Minimal)
+  assert_eq(pa.remote_dl_explicit, true)
+  assert_err(pa.apply_remote_download("invalid".to_string()))
+  assert_ok(pa.apply_remote_fallback("error".to_string()))
+  assert_eq(pa.remote_fallback_local, false)
+  assert_err(pa.apply_remote_fallback("nope".to_string()))
+  pa.apply_platform("aarch64-apple-darwin".to_string())
+  assert_eq(pa.target_os, TargetOs.MacOs)
+  assert_eq(pa.target_arch, TargetArch.Aarch64)
+  assert_ok(pa.apply_lto("thin".to_string()))
+  assert_eq(pa.lto_mode, LtoMode.Thin)
+  assert_err(pa.apply_lto("ultra".to_string()))
+  pa.push_kv_flag("feature_a".to_string())
+  pa.push_kv_flag("mode=fast=1".to_string())
+  assert_eq(pa.flag_keys.len, 2)
+  assert_eq(pa.flag_keys[0], "feature_a".to_string())
+  assert_eq(pa.flag_vals[0], "true".to_string())
+  assert_eq(pa.flag_keys[1], "mode".to_string())
+  assert_eq(pa.flag_vals[1], "fast=1".to_string())
+}
+
+test "DaemonOp wire round-trip and append_gmk_epilogue behavior" {
+  assert_eq(DaemonOp.from_wire_u8(DaemonOp.Status.to_wire_u8), Some(DaemonOp.Status))
+  assert_eq(DaemonOp.from_wire_u8(DaemonOp.ExecBuffered.to_wire_u8), Some(DaemonOp.ExecBuffered))
+  assert_eq(DaemonOp.from_wire_u8(DaemonOp.ExecStream.to_wire_u8), Some(DaemonOp.ExecStream))
+  assert_eq(DaemonOp.from_wire_u8(DaemonOp.Stop.to_wire_u8), Some(DaemonOp.Stop))
+  assert_none(DaemonOp.from_wire_u8(42))
+  let ui_pipe = BzlCmdUiCtx { .. }
+  var out1: Vec<u8> = Vec.new()
+  var err1: Vec<u8> = Vec.new()
+  append_gmk_epilogue(&out1, &err1, empty_exec_summary(true), String.new(), 120, ui_pipe, true)
+  assert_eq(out1.eq("[gbuild] 0 actions (0 cached, 0 executed) in 0.12s\n".as_bytes), true)
+  assert_eq(err1.len, 0)
+  let ui_quiet = BzlCmdUiCtx { quiet: true, .. }
+  var out2: Vec<u8> = Vec.new()
+  var err2: Vec<u8> = Vec.new()
+  append_gmk_epilogue(&out2, &err2, empty_exec_summary(false), String.new(), 120, ui_quiet, true)
+  assert_eq(out2.len, 0)
+  assert_eq(err2.len, 0)
+}
+
+test "cluster_srv_opts_from_parsed parses strict integer options and rejects invalid or overflowing values" {
+  var p_zero = Parsed.empty()
+  p_zero.options.push({ name: b"self-index".to_vec(), value: b"0".to_vec() })
+  p_zero.options.push({ name: b"max-requests".to_vec(), value: b"0".to_vec() })
+  let r_zero = cluster_srv_opts_from_parsed("objfs-server".to_string(), p_zero)
+  assert_ok(r_zero)
+  if let Ok(o) = r_zero {
+    assert_eq(o.self_idx, 0)
+    assert_eq(o.max_reqs, 0)
+    assert_eq(o.listen_s, "127.0.0.1:9091".to_string())
+  }
+  var p_ok = Parsed.empty()
+  p_ok.options.push({ name: b"self-index".to_vec(), value: b"3".to_vec() })
+  p_ok.options.push({ name: b"max-requests".to_vec(), value: b"100".to_vec() })
+  let r_ok = cluster_srv_opts_from_parsed("scheduler-server".to_string(), p_ok)
+  assert_ok(r_ok)
+  if let Ok(o) = r_ok {
+    assert_eq(o.self_idx, 3)
+    assert_eq(o.max_reqs, 100)
+    assert_eq(o.listen_s, "0.0.0.0:9090".to_string())
+  }
+  var p_bad_idx = Parsed.empty()
+  p_bad_idx.options.push({ name: b"self-index".to_vec(), value: b"abc".to_vec() })
+  assert_err(cluster_srv_opts_from_parsed("objfs-server".to_string(), p_bad_idx))
+  var p_ovf_idx = Parsed.empty()
+  p_ovf_idx.options.push({ name: b"self-index".to_vec(), value: b"18446744073709551616".to_vec() })
+  assert_err(cluster_srv_opts_from_parsed("objfs-server".to_string(), p_ovf_idx))
+  var p_bad_max = Parsed.empty()
+  p_bad_max.options.push({ name: b"max-requests".to_vec(), value: b"-1".to_vec() })
+  assert_err(cluster_srv_opts_from_parsed("worker-server".to_string(), p_bad_max))
+  var p_ovf_max = Parsed.empty()
+  p_ovf_max
+    .options
+    .push({ name: b"max-requests".to_vec(), value: b"99999999999999999999999".to_vec() })
+  assert_err(cluster_srv_opts_from_parsed("worker-server".to_string(), p_ovf_max))
+}
+
+test "default_gmk_jobs and clamp_gmk_jobs stay within valid local pool bounds" {
+  assert_eq(clamp_gmk_jobs(0), 1 as usize)
+  assert_eq(clamp_gmk_jobs(14), 14 as usize)
+  assert_eq(clamp_gmk_jobs(256), 64 as usize)
+  let dj = default_gmk_jobs()
+  assert_eq(dj >= 1 and dj <= 64, true)
+}

@@ -1,0 +1,1468 @@
+//! SIMT uniformity verification and GPU IR optimization passes (`godelc.lin.vec.simt_pass`).
+//!
+//! Implements the static monotone-fixpoint SIMT uniformity and barrier-divergence
+//! verifier together with the GPU IR simplification pipeline (`Gpu.*` call
+//! lowering, hardware-coordinate modulo folding, intra-block scalar/vector FMA
+//! fusion, `SFor` lifting, and 16-byte `TVec` vectorization). Re-exported by
+//! `godelc.lin.vec.simt`.
+module godelc.lin.vec.simt_pass
+import std.classes
+import std.format.{format}
+import std.idx.{Id, IndexVec}
+import std.slice.*
+import std.trail.{TrailVec}
+import std.vec.*
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.util as U
+import godelc.lin.scalar.opt as LO
+import godelc.lin.vec.sfor as SFOR
+
+const SU_UNIFORM: u8 = 0
+const SU_VARYING: u8 = 2
+const SU_TGT_NONE: u64 = 0
+const SU_TGT_YIELD: u64 = 2000001
+const SU_TGT_CONT_BASE: u64 = 1000001
+const GPU_TAG_NONE: u8 = 0
+const GPU_TAG_TID_X: u8 = 1
+const GPU_TAG_TID_Y: u8 = 2
+const GPU_TAG_BID_X: u8 = 3
+const GPU_TAG_BID_Y: u8 = 4
+const GPU_TAG_BDIM_X: u8 = 5
+const GPU_TAG_BDIM_Y: u8 = 6
+const GPU_TAG_GDIM_X: u8 = 7
+const GPU_TAG_LANE_ID: u8 = 8
+const GPU_TAG_SHFL_XOR: u8 = 9
+const GPU_TAG_RSQRT: u8 = 10
+const GPU_TAG_EXP2: u8 = 11
+
+fn div_err(detail: str) -> Vec<u8> ! Alloc = format(f"error[simt-divergence]: {detail}")
+
+fn su_join_u8(a: u8, b: u8) -> u8
+  ensures ge_a: result >= a
+  ensures ge_b: result >= b
+{
+  if a >= b { a } else { b }
+}
+
+struct SimtForFrame {
+  param_vids: Vec<usize>
+  out_vids: Vec<usize>
+  div_yield: bool = false
+}
+
+struct SimtUnifState {
+  var_unif: Vec<u8>
+  lbl_ctrl: Vec<u8>
+  lbl_params: Vec<Vec<usize>>
+  const_full_mask: Vec<u8>
+  changed: bool = true
+}
+
+impl SimtUnifState {
+  fn new(nv: usize, nl: usize) -> SimtUnifState ! Alloc {
+    var lbl_params: Vec<Vec<usize>> = Vec.with_capacity(nl)
+    for _ in 0..nl { lbl_params.push(Vec.new()) }
+    SimtUnifState {
+      var_unif: Vec.filled(nv, SU_UNIFORM),
+      lbl_ctrl: Vec.filled(nl, SU_UNIFORM),
+      lbl_params,
+      const_full_mask: Vec.filled(nv, 0u8),
+      ..
+    }
+  }
+
+  fn var_get(self, v: L.VarId) -> u8 {
+    let vi = U.lin_var_idx(v)
+    if vi < self.var_unif.len { self.var_unif[vi] } else { SU_VARYING }
+  }
+
+  fn var_join_idx(mut self, vi: usize, u: u8) -> Result<Unit, Vec<u8>> ! Alloc {
+    if vi >= self.var_unif.len {
+      return Err(div_err("variable index exceeds uniformity table bounds"))
+    }
+    let old = self.var_unif[vi]
+    let nu = su_join_u8(old, u)
+    if nu > old {
+      self.var_unif[vi] = nu
+      self.changed = true
+    }
+    Ok()
+  }
+
+  fn var_join(mut self, v: L.VarId, u: u8) -> Result<Unit, Vec<u8>> ! Alloc {
+    self.var_join_idx(U.lin_var_idx(v), u)
+  }
+
+  fn lbl_join(mut self, lbl: L.LabelId, u: u8) -> Result<Unit, Vec<u8>> ! Alloc {
+    let li = lbl.raw as usize
+    if li >= self.lbl_ctrl.len {
+      return Err(div_err("label index exceeds uniformity table bounds"))
+    }
+    let old = self.lbl_ctrl[li]
+    let nu = su_join_u8(old, u)
+    if nu > old {
+      self.lbl_ctrl[li] = nu
+      self.changed = true
+    }
+    Ok()
+  }
+
+  fn atom_unif(self, a: L.Atom) -> u8 {
+    match a {
+      .AVar(v) => self.var_get(v)
+      .ALit(_) => SU_UNIFORM
+    }
+  }
+
+  fn place_unif(self, pl: L.Place) -> u8 {
+    var u = self.var_get(pl.root)
+    for proj in pl.projs {
+      match proj {
+        .PIndex(a, _) => {
+          u = su_join_u8(u, self.atom_unif(a))
+        }
+        .PRange(a, b, _) => {
+          u = su_join_u8(u, su_join_u8(self.atom_unif(a), self.atom_unif(b)))
+        }
+        _ => ()
+      }
+    }
+    u
+  }
+
+  fn args_unif(self, args: Slice<L.Arg>) -> u8 {
+    var u: u8 = SU_UNIFORM
+    for arg in args {
+      let au = match arg {
+        .ArgRead(a) | .ArgOwn(a) => self.atom_unif(a)
+        .ArgMut(pl) => self.place_unif(pl)
+      }
+      u = su_join_u8(u, au)
+    }
+    u
+  }
+
+  fn rhs_unif(self, rhs: L.Rhs) -> u8 {
+    match rhs {
+      .RRead(pl) | .RMove(pl) => self.place_unif(pl)
+      .RLit(_) | .RStatic(_) => SU_UNIFORM
+      .RPrim(_, xs) => {
+        var u: u8 = SU_UNIFORM
+        for x in xs {
+          let xu = match x {
+            .OAtom(a) => self.atom_unif(a)
+            .OMut(pl) => self.place_unif(pl)
+          }
+          u = su_join_u8(u, xu)
+        }
+        u
+      }
+      .RCall(_, args) => self.args_unif(args)
+      .RExt(op, args) => {
+        match op {
+          .XSimtThreadIdx | .XSimtLaneId | .XSimtAtomicAdd => SU_VARYING
+          .XSimtBlockIdx | .XSimtBlockDim | .XSimtGridDim => SU_UNIFORM
+          .XSimtSyncthreads | .XSimtClusterSync => SU_UNIFORM
+          _ => self.args_unif(args)
+        }
+      }
+      .RTuple(xs) | .RArray(xs) | .RStruct(_, xs) | .RCtor(_, _, xs) => {
+        var u: u8 = SU_UNIFORM
+        for a in xs {
+          u = su_join_u8(u, self.atom_unif(a))
+        }
+        u
+      }
+      .RRepeat(a, _) => self.atom_unif(a)
+    }
+  }
+
+  fn taint_rhs_muts(mut self, rhs: L.Rhs, u: u8) -> Result<Unit, Vec<u8>> ! Alloc {
+    match rhs {
+      .RPrim(_, xs) => {
+        for x in xs {
+          if let .OMut(pl) = x { self.var_join(pl.root, u)? }
+        }
+        Ok()
+      }
+      .RCall(_, args) | .RExt(_, args) => {
+        for arg in args {
+          if let .ArgMut(pl) = arg { self.var_join(pl.root, u)? }
+        }
+        Ok()
+      }
+      _ => Ok()
+    }
+  }
+
+  fn atom_is_full_mask(self, a: L.Atom) -> bool {
+    match a {
+      .ALit(.LitInt(_, z)) => not z.neg and z.mag == 4294967295u64
+      .AVar(v) => {
+        let vi = U.lin_var_idx(v)
+        vi < self.const_full_mask.len and self.const_full_mask[vi] != 0u8
+      }
+      _ => false
+    }
+  }
+
+  fn arg_is_full_mask(self, arg: L.Arg) -> bool {
+    match arg {
+      .ArgRead(a) | .ArgOwn(a) => self.atom_is_full_mask(a)
+      .ArgMut(_) => false
+    }
+  }
+
+  fn check_rhs_collectives(self, ctrl: u8, rhs: L.Rhs) -> Result<Unit, Vec<u8>> ! Alloc {
+    if ctrl == SU_UNIFORM {
+      return Ok()
+    }
+    match rhs {
+      .RExt(.XSimtSyncthreads, _) => {
+        Err(div_err("simt_syncthreads reachable under non-uniform control flow"))
+      }
+      .RExt(.XSimtClusterSync, _) => {
+        Err(div_err("simt_cluster_sync (Cluster.sync) reachable under non-uniform control flow"))
+      }
+      .RExt(.XSimtWarpShflXor, args) => {
+        if args.len >= 1 and self.arg_is_full_mask(args[0]) {
+          return Err(
+            div_err(
+              "full-warp simt_warp_shfl_xor (mask 0xffffffff) reachable under non-uniform control flow",
+            ),
+          )
+        }
+        Ok()
+      }
+      .RExt(.XSimtWarpReduce, args) => {
+        if args.len >= 2 and self.arg_is_full_mask(args[1]) {
+          return Err(
+            div_err(
+              "full-warp simt_warp_reduce (mask 0xffffffff) reachable under non-uniform control flow",
+            ),
+          )
+        }
+        Ok()
+      }
+      _ => Ok()
+    }
+  }
+
+  fn register_label_params(
+    mut self,
+    lbl: L.LabelId,
+    ps: Slice<L.JoinParam>,
+    lbl_msg: str,
+    param_msg: str,
+  ) -> Result<Unit, Vec<u8>> ! Alloc {
+    let li = lbl.raw as usize
+    if li >= self.lbl_params.len {
+      return Err(div_err(lbl_msg))
+    }
+    var pv: Vec<usize> = Vec.with_capacity(ps.len)
+    for p in ps {
+      let vi = U.lin_var_idx(p.v)
+      if vi >= self.var_unif.len {
+        return Err(div_err(param_msg))
+      }
+      pv.push(vi)
+    }
+    self.lbl_params[li] = pv
+    Ok()
+  }
+
+  fn propagate_jump_target(
+    mut self,
+    lbl: L.LabelId,
+    args: Slice<L.Atom>,
+    my_tgt: u64,
+    ctrl: u8,
+    reconv_tgt: u64,
+    reconv_ctrl: u8,
+    err_msg: str,
+  ) -> Result<Unit, Vec<u8>> ! Alloc {
+    let li = lbl.raw as usize
+    if li >= self.lbl_ctrl.len or li >= self.lbl_params.len {
+      return Err(div_err(err_msg))
+    }
+    let eff_ctrl: u8 = if reconv_tgt == my_tgt { reconv_ctrl } else { ctrl }
+    self.lbl_join(lbl, eff_ctrl)?
+    let n = self.lbl_params[li].len
+    for k in 0..n {
+      let au = if k < args.len { su_join_u8(ctrl, self.atom_unif(args[k])) } else { ctrl }
+      let pv = self.lbl_params[li][k]
+      self.var_join_idx(pv, au)?
+    }
+    Ok()
+  }
+
+  fn enter_loop(
+    mut self,
+    lbl: L.LabelId,
+    ps: Slice<L.JoinParam>,
+    inits: Slice<L.Atom>,
+    ctrl: u8,
+  ) -> Result<u8, Vec<u8>> ! Alloc {
+    let li = lbl.raw as usize
+    if li >= self.lbl_ctrl.len {
+      return Err(div_err("loop label index exceeds uniformity table bounds"))
+    }
+    self.lbl_join(lbl, ctrl)?
+    for k in 0..ps.len {
+      let iu = if k < inits.len { su_join_u8(ctrl, self.atom_unif(inits[k])) } else { ctrl }
+      self.var_join(ps[k].v, iu)?
+    }
+    let lctrl = su_join_u8(ctrl, self.lbl_ctrl[li])
+    for p in ps { self.var_join(p.v, lctrl)? }
+    Ok(lctrl)
+  }
+}
+
+fn su_case_is_exhaustive(arms: Slice<L.Arm>, def_: L.Block?) -> bool {
+  if def_ is Some(_) {
+    return true
+  }
+  var has_t = false
+  var has_f = false
+  for arm in arms {
+    match arm.pat {
+      .PatBool(true) => {
+        has_t = true
+      }
+      .PatBool(false) => {
+        has_f = true
+      }
+      _ => ()
+    }
+  }
+  has_t and has_f
+}
+
+fn su_arms_common_target(arms: Vec<L.Arm>, def_: L.Block?) -> u64
+  decreases arms.size + def_.size
+{
+  if not su_case_is_exhaustive(arms, def_) {
+    return SU_TGT_NONE
+  }
+  var common: u64 = SU_TGT_NONE
+  var has_any = false
+  for k in 0..arms.len {
+    let tk = su_block_target(arms[k].body)
+    if tk == SU_TGT_NONE {
+      return SU_TGT_NONE
+    }
+    if not has_any {
+      common = tk
+      has_any = true
+    } else if common != tk {
+      return SU_TGT_NONE
+    }
+  }
+  if let Some(db) = def_ {
+    let td = su_block_target(db)
+    if td == SU_TGT_NONE {
+      return SU_TGT_NONE
+    }
+    if not has_any {
+      common = td
+      has_any = true
+    } else if common != td {
+      return SU_TGT_NONE
+    }
+  }
+  if has_any { common } else { SU_TGT_NONE }
+}
+
+fn su_block_target(b: L.Block) -> u64
+  decreases b.size
+{
+  let raw_t: u64 = match b.term {
+    .TJump(lbl, _) => 1u64 +% (lbl.raw as u64)
+    .TContinue(lbl, _) => SU_TGT_CONT_BASE +% (lbl.raw as u64)
+    .TYield(_) => SU_TGT_YIELD
+    .TCase(_, arms, def_) => {
+      let r = su_arms_common_target(arms, def_)
+      r
+    }
+    .TRet(_) | .TTrap(_, _) | .TLoop(_, _, _, _) => SU_TGT_NONE
+  }
+  if raw_t >= 1u64 and raw_t < SU_TGT_CONT_BASE {
+    let target_li = raw_t - 1u64
+    for i in 0..b.stmts.len {
+      if let .SJoin(jl, _, jb) = b.stmts[i] {
+        if jl.raw as u64 == target_li {
+          let r = su_block_target(jb)
+          return r
+        }
+      }
+    }
+  }
+  raw_t
+}
+
+fn su_collect_const_mask(
+  mut st: SimtUnifState,
+  dst: L.VarId?,
+  rhs: L.Rhs,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  let Some(dv) = dst else {
+    return Ok()
+  }
+  let vi = U.lin_var_idx(dv)
+  if vi >= st.const_full_mask.len {
+    return Err(div_err("variable index exceeds uniformity table bounds"))
+  }
+  let is_fm = match rhs {
+    .RLit(.LitInt(_, z)) => not z.neg and z.mag == 4294967295u64
+    .RRead(pl) | .RMove(pl) => {
+      if pl.projs.len == 0 {
+        let ri = U.lin_var_idx(pl.root)
+        ri < st.const_full_mask.len and st.const_full_mask[ri] != 0u8
+      } else {
+        false
+      }
+    }
+    _ => false
+  }
+  if is_fm {
+    st.const_full_mask[vi] = 1u8
+  }
+  Ok()
+}
+
+fn su_clear_const_mask(mut st: SimtUnifState, v: L.VarId) -> Result<Unit, Vec<u8>> ! Alloc {
+  let vi = U.lin_var_idx(v)
+  if vi >= st.const_full_mask.len {
+    return Err(div_err("variable index exceeds uniformity table bounds"))
+  }
+  st.const_full_mask[vi] = 0u8
+  Ok()
+}
+
+fn su_collect_labels(mut st: SimtUnifState, b: L.Block) -> Result<Unit, Vec<u8>> ! Alloc
+  decreases b.size
+{
+  for i in 0..b.stmts.len {
+    match b.stmts[i] {
+      .SLet(dst, rhs, _) => su_collect_const_mask(&st, dst, rhs)?
+      .SVar(v, _, _) => su_clear_const_mask(&st, v)?
+      .SStore(pl, _, _) => su_clear_const_mask(&st, pl.root)?
+      .SDrop(_) => ()
+      .SJoin(lbl, ps, jb) => {
+        st.register_label_params(
+          lbl,
+          ps,
+          "label index exceeds uniformity table bounds",
+          "join param variable index exceeds uniformity table bounds",
+        )?
+        let _ = su_collect_labels(&st, jb)?
+      }
+      .SFor(_, _, _, _, _, fb) => {
+        let _ = su_collect_labels(&st, fb)?
+      }
+    }
+  }
+  match b.term {
+    .TCase(_, arms, def_) => {
+      for k in 0..arms.len {
+        let _ = su_collect_labels(&st, arms[k].body)?
+      }
+      if let Some(db) = def_ {
+        let r = su_collect_labels(&st, db)
+        r
+      } else {
+        Ok()
+      }
+    }
+    .TLoop(lbl, ps, _, lb) => {
+      st.register_label_params(
+        lbl,
+        ps,
+        "loop label index exceeds uniformity table bounds",
+        "loop param variable index exceeds uniformity table bounds",
+      )?
+      let r = su_collect_labels(&st, lb)
+      r
+    }
+    _ => Ok()
+  }
+}
+
+fn su_walk_leaf_stmt(
+  mut st: SimtUnifState,
+  ctrl: u8,
+  check_mode: bool,
+  stmt: L.Stmt,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  match stmt {
+    .SLet(dst, rhs, _) => {
+      if check_mode { st.check_rhs_collectives(ctrl, rhs)? }
+      let u = su_join_u8(ctrl, st.rhs_unif(rhs))
+      st.taint_rhs_muts(rhs, u)?
+      if let Some(dv) = dst { st.var_join(dv, u)? }
+      Ok()
+    }
+    .SVar(v, rhs, _) => {
+      if check_mode { st.check_rhs_collectives(ctrl, rhs)? }
+      let u = su_join_u8(ctrl, st.rhs_unif(rhs))
+      st.taint_rhs_muts(rhs, u)?
+      st.var_join(v, u)
+    }
+    .SStore(pl, a, _) => {
+      let u = su_join_u8(ctrl, su_join_u8(st.place_unif(pl), st.atom_unif(a)))
+      st.var_join(pl.root, u)
+    }
+    _ => Ok()
+  }
+}
+
+fn su_sfor_push_frame(
+  mut st: SimtUnifState,
+  mut for_stack: Vec<SimtForFrame>,
+  iv: L.VarId,
+  args: Slice<L.ForArg>,
+  lctrl0: u8,
+  div_yield: bool,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  var pvids: Vec<usize> = Vec.with_capacity(args.len)
+  var ovids: Vec<usize> = Vec.with_capacity(args.len)
+  for arg in args {
+    let pvi = U.lin_var_idx(arg.param.v)
+    let ovi = U.lin_var_idx(arg.out)
+    if pvi >= st.var_unif.len or ovi >= st.var_unif.len {
+      return Err(div_err("SFor variable index exceeds uniformity table bounds"))
+    }
+    pvids.push(pvi)
+    ovids.push(ovi)
+    st.var_join_idx(pvi, su_join_u8(lctrl0, st.atom_unif(arg.init)))?
+  }
+  st.var_join(iv, lctrl0)?
+  for_stack.push(SimtForFrame { param_vids: pvids, out_vids: ovids, div_yield })
+  Ok()
+}
+
+fn su_sfor_finish_outs(
+  mut st: SimtUnifState,
+  args: Slice<L.ForArg>,
+  lctrl_eff: u8,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  for arg in args {
+    let pvi = U.lin_var_idx(arg.param.v)
+    let pu = if pvi < st.var_unif.len { st.var_unif[pvi] } else { SU_VARYING }
+    st.var_join(arg.out, su_join_u8(lctrl_eff, pu))?
+  }
+  Ok()
+}
+
+fn su_walk_yield(
+  mut st: SimtUnifState,
+  mut for_stack: Vec<SimtForFrame>,
+  args: Slice<L.Atom>,
+  ctrl: u8,
+  reconv_tgt: u64,
+  reconv_ctrl: u8,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  if for_stack.is_empty {
+    return Ok()
+  }
+  let fi = for_stack.len - 1
+  let eff_ctrl: u8 = if reconv_tgt == SU_TGT_YIELD { reconv_ctrl } else { ctrl }
+  if eff_ctrl != SU_UNIFORM {
+    for_stack[fi].div_yield = true
+  }
+  let np = for_stack[fi].param_vids.len
+  let no = for_stack[fi].out_vids.len
+  for k in 0..np {
+    let au = if k < args.len { su_join_u8(ctrl, st.atom_unif(args[k])) } else { ctrl }
+    st.var_join_idx(for_stack[fi].param_vids[k], au)?
+    if k < no {
+      st.var_join_idx(for_stack[fi].out_vids[k], au)?
+    }
+  }
+  Ok()
+}
+
+fn su_case_reconv(
+  arms: Vec<L.Arm>,
+  def_: L.Block?,
+  ctrl: u8,
+  cctrl: u8,
+  reconv_tgt: u64,
+  reconv_ctrl: u8,
+) -> (u64, u8) {
+  if cctrl == ctrl {
+    return (reconv_tgt, reconv_ctrl)
+  }
+  let rt = su_arms_common_target(arms, def_)
+  if rt == SU_TGT_NONE {
+    return (SU_TGT_NONE, cctrl)
+  }
+  if reconv_tgt != SU_TGT_NONE and reconv_tgt == rt {
+    (reconv_tgt, reconv_ctrl)
+  } else {
+    (rt, ctrl)
+  }
+}
+
+fn simt_unif_walk(
+  mut st: SimtUnifState,
+  mut for_stack: Vec<SimtForFrame>,
+  ctrl: u8,
+  reconv_tgt: u64,
+  reconv_ctrl: u8,
+  check_mode: bool,
+  b: L.Block,
+) -> Result<Unit, Vec<u8>> ! Alloc
+  decreases b.size
+{
+  for i in 0..b.stmts.len {
+    match b.stmts[i] {
+      .SLet(_, _, _) | .SVar(_, _, _) | .SStore(_, _, _) => {
+        su_walk_leaf_stmt(&st, ctrl, check_mode, b.stmts[i])?
+      }
+      .SDrop(_) => ()
+      .SJoin(lbl, ps, jb) => {
+        let li = lbl.raw as usize
+        if li >= st.lbl_ctrl.len {
+          return Err(div_err("join label index exceeds uniformity table bounds"))
+        }
+        let jctrl = su_join_u8(ctrl, st.lbl_ctrl[li])
+        for p in ps { st.var_join(p.v, jctrl)? }
+        let _ = simt_unif_walk(&st, &for_stack, jctrl, reconv_tgt, reconv_ctrl, check_mode, jb)?
+      }
+      .SFor(iv, lo, hi, step, args, fb) => {
+        let lctrl0 = su_join_u8(
+          ctrl,
+          su_join_u8(st.atom_unif(lo), su_join_u8(st.atom_unif(hi), st.atom_unif(step))),
+        )
+        let body_always_yield = su_block_target(fb) == SU_TGT_YIELD
+        su_sfor_push_frame(&st, &for_stack, iv, args, lctrl0, not body_always_yield)?
+        let lctrl_eff = if not body_always_yield { su_join_u8(lctrl0, SU_VARYING) } else { lctrl0 }
+        let _ = simt_unif_walk(&st, &for_stack, lctrl_eff, SU_TGT_NONE, lctrl_eff, check_mode, fb)?
+        let popped_div = if let Some(fr) = for_stack.pop() { fr.div_yield } else { false }
+        if popped_div and body_always_yield {
+          st.var_join(iv, SU_VARYING)?
+          for_stack.push(SimtForFrame {
+            param_vids: Vec.new(),
+            out_vids: Vec.new(),
+            div_yield: true,
+          })
+          let _ = simt_unif_walk(
+            &st,
+            &for_stack,
+            SU_VARYING,
+            SU_TGT_NONE,
+            SU_VARYING,
+            check_mode,
+            fb,
+          )?
+          let _ = for_stack.pop()
+        }
+        su_sfor_finish_outs(&st, args, lctrl_eff)?
+      }
+    }
+  }
+  match b.term {
+    .TCase(scrut, arms, def_) => {
+      let cctrl = su_join_u8(ctrl, st.atom_unif(scrut))
+      let (next_rtgt, next_rctrl) = su_case_reconv(arms, def_, ctrl, cctrl, reconv_tgt, reconv_ctrl)
+      for k in 0..arms.len {
+        let _ = simt_unif_walk(
+          &st,
+          &for_stack,
+          cctrl,
+          next_rtgt,
+          next_rctrl,
+          check_mode,
+          arms[k].body,
+        )?
+      }
+      if let Some(db) = def_ {
+        let r = simt_unif_walk(&st, &for_stack, cctrl, next_rtgt, next_rctrl, check_mode, db)
+        r
+      } else {
+        Ok()
+      }
+    }
+    .TLoop(lbl, ps, inits, lb) => {
+      let lctrl = st.enter_loop(lbl, ps, inits, ctrl)?
+      let r = simt_unif_walk(&st, &for_stack, lctrl, SU_TGT_NONE, lctrl, check_mode, lb)
+      r
+    }
+    .TJump(lbl, args) => {
+      st.propagate_jump_target(
+        lbl,
+        args,
+        1u64 +% (lbl.raw as u64),
+        ctrl,
+        reconv_tgt,
+        reconv_ctrl,
+        "jump target label exceeds uniformity table bounds",
+      )
+    }
+    .TContinue(lbl, args) => {
+      st.propagate_jump_target(
+        lbl,
+        args,
+        SU_TGT_CONT_BASE +% (lbl.raw as u64),
+        ctrl,
+        reconv_tgt,
+        reconv_ctrl,
+        "continue target label exceeds uniformity table bounds",
+      )
+    }
+    .TYield(args) => su_walk_yield(&st, &for_stack, args, ctrl, reconv_tgt, reconv_ctrl)
+    .TRet(_) | .TTrap(_, _) => Ok()
+  }
+}
+
+/// Statically verify barrier and full-warp collective convergence on a `LinIR` GPU kernel function.
+pub fn simt_check_fn_uniformity(f: L.Function) -> Result<Unit, Vec<u8>> ! Alloc {
+  let nv = f.vars.elems.len
+  let nl = f.labels.len
+  var st = SimtUnifState.new(nv, nl)
+  su_collect_labels(&st, f.body)?
+  let lim: usize = usize.max / 4
+  var iters: usize = if nv <= lim and nl <= lim { 2 * nv + 2 * nl + 2 } else { usize.max }
+  while st.changed and iters > 0
+      decreases iters {
+    iters = iters - 1
+    st.changed = false
+    var fstack: Vec<SimtForFrame> = Vec.new()
+    simt_unif_walk(&st, &fstack, SU_UNIFORM, SU_TGT_NONE, SU_UNIFORM, false, f.body)?
+  }
+  if st.changed {
+    return Err(div_err("uniformity fixpoint did not converge within lattice bound"))
+  }
+  var fstack_chk: Vec<SimtForFrame> = Vec.new()
+  simt_unif_walk(&st, &fstack_chk, SU_UNIFORM, SU_TGT_NONE, SU_UNIFORM, true, f.body)
+}
+
+/// Statically verify barrier convergence across every function in `prog`.
+pub fn simt_check_program_uniformity(prog: L.Program) -> Result<Unit, Vec<u8>> ! Alloc {
+  for f in prog.fns.elems { simt_check_fn_uniformity(f)? }
+  Ok()
+}
+
+// SIMT hardware-invariant simplifier, `Gpu.*` call lowering, and FMA fusion.
+fn simt_lit_u64(a: L.Atom) -> u64? {
+  match a {
+    .ALit(.LitInt(_, z)) => if not z.neg { Some(z.mag) } else { None }
+    _ => None
+  }
+}
+
+fn simt_is_float_var(vars: Slice<L.VarDecl>, v: L.VarId) -> bool {
+  let vi = U.lin_var_idx(v)
+  vi < vars.len and vars[vi].ty is .TyFloat(_)
+}
+
+fn simt_is_float_vec_var(vars: Slice<L.VarDecl>, v: L.VarId) -> bool {
+  let vi = U.lin_var_idx(v)
+  if vi >= vars.len {
+    return false
+  }
+  match vars[vi].ty {
+    .TVec(.VeF32, _) | .TVec(.VeF64, _) => true
+    _ => false
+  }
+}
+
+/// Hardware-bound limit for `TrailVec<u8>` tags (`1 = tid < 1024`, `2 = ctaid < 65536`,
+/// `3 = lane < 32`).
+fn simt_hw_bound_for_tag(tag: u8) -> u64 {
+  if tag == 1u8 {
+    1024u64
+  } else if tag == 2u8 {
+    65536u64
+  } else if tag == 3u8 {
+    32u64
+  } else {
+    0u64
+  }
+}
+
+struct SimtMulDef {
+  dst: L.VarId
+  is_vec: bool
+  a: L.Operand
+  b: L.Operand
+}
+
+fn simt_find_mul_def(defs: Slice<SimtMulDef>, v: L.VarId, want_vec: bool) -> usize? {
+  var i: usize = defs.len
+  while i > 0
+      invariant i <= defs.len
+      decreases i {
+    i = i - 1
+    if defs[i].dst == v and defs[i].is_vec == want_vec {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn simt_try_fuse_pair(
+  mdefs: Slice<SimtMulDef>,
+  lhs: L.Operand,
+  rhs_op: L.Operand,
+  want_vec: bool,
+  fma_op: L.PrimOp,
+) -> L.Rhs? ! Alloc {
+  if let .OAtom(.AVar(u)) = lhs {
+    if let Some(mi) = simt_find_mul_def(mdefs, u, want_vec) {
+      if mi < mdefs.len {
+        var ops: Vec<L.Operand> = Vec.with_capacity(3)
+        ops.push(mdefs[mi].a.clone())
+        ops.push(mdefs[mi].b.clone())
+        ops.push(rhs_op.clone())
+        return Some(L.Rhs.RPrim(fma_op, ops))
+      }
+    }
+  }
+  if let .OAtom(.AVar(u)) = rhs_op {
+    if let Some(mi) = simt_find_mul_def(mdefs, u, want_vec) {
+      if mi < mdefs.len {
+        var ops: Vec<L.Operand> = Vec.with_capacity(3)
+        ops.push(mdefs[mi].a.clone())
+        ops.push(mdefs[mi].b.clone())
+        ops.push(lhs.clone())
+        return Some(L.Rhs.RPrim(fma_op, ops))
+      }
+    }
+  }
+  None
+}
+
+fn simt_try_fuse_add(
+  vars: Slice<L.VarDecl>,
+  mdefs: Slice<SimtMulDef>,
+  dst: L.VarId?,
+  rhs: L.Rhs,
+  allow_vec_fma: bool,
+) -> L.Rhs? ! Alloc {
+  let Some(rv) = dst else {
+    return None
+  }
+  match rhs {
+    .RPrim(.OpAdd, axs) => {
+      if axs.len == 2 and simt_is_float_var(vars, rv) {
+        simt_try_fuse_pair(mdefs, axs[0], axs[1], false, L.PrimOp.OpFma)
+      } else {
+        None
+      }
+    }
+    .RPrim(.OpVecBin, axs) => {
+      if allow_vec_fma and axs.len == 3 and simt_is_float_vec_var(vars, rv) {
+        let is_add = match axs[0] {
+          .OAtom(.ALit(.LitInt(_, z))) => not z.neg and z.mag == L.VEC_BIN_ADD as u64
+          _ => false
+        }
+        if is_add {
+          return simt_try_fuse_pair(mdefs, axs[1], axs[2], true, L.PrimOp.OpVecFma)
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn simt_record_mul_def(
+  vars: Slice<L.VarDecl>,
+  mut mdefs: Vec<SimtMulDef>,
+  dst: L.VarId?,
+  rhs: L.Rhs,
+) ! Alloc {
+  let Some(dv) = dst else {
+    return ()
+  }
+  match rhs {
+    .RPrim(.OpMul, mxs) => {
+      if mxs.len == 2 and simt_is_float_var(vars, dv) {
+        mdefs.push(SimtMulDef { dst: dv, is_vec: false, a: mxs[0].clone(), b: mxs[1].clone() })
+      }
+    }
+    .RPrim(.OpVecBin, mxs) => {
+      if mxs.len == 3 and simt_is_float_vec_var(vars, dv) {
+        let is_mul = match mxs[0] {
+          .OAtom(.ALit(.LitInt(_, z))) => not z.neg and z.mag == L.VEC_BIN_MUL as u64
+          _ => false
+        }
+        if is_mul {
+          mdefs.push(SimtMulDef { dst: dv, is_vec: true, a: mxs[1].clone(), b: mxs[2].clone() })
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn simt_classify_gpu_call(nm: Vec<u8>) -> u8 {
+  if U.name_matches_lit(nm, b"Gpu.thread_x") or U.name_matches_lit(nm, b"thread_x") {
+    return GPU_TAG_TID_X
+  }
+  if U.name_matches_lit(nm, b"Gpu.thread_y") or U.name_matches_lit(nm, b"thread_y") {
+    return GPU_TAG_TID_Y
+  }
+  if U.name_matches_lit(nm, b"Gpu.block_x") or U.name_matches_lit(nm, b"block_x") {
+    return GPU_TAG_BID_X
+  }
+  if U.name_matches_lit(nm, b"Gpu.block_y") or U.name_matches_lit(nm, b"block_y") {
+    return GPU_TAG_BID_Y
+  }
+  if U.name_matches_lit(nm, b"Gpu.block_dim_x") or U.name_matches_lit(nm, b"block_dim_x") {
+    return GPU_TAG_BDIM_X
+  }
+  if U.name_matches_lit(nm, b"Gpu.block_dim_y") or U.name_matches_lit(nm, b"block_dim_y") {
+    return GPU_TAG_BDIM_Y
+  }
+  if U.name_matches_lit(nm, b"Gpu.grid_dim_x") or U.name_matches_lit(nm, b"grid_dim_x") {
+    return GPU_TAG_GDIM_X
+  }
+  if U.name_matches_lit(nm, b"Gpu.lane_id") or U.name_matches_lit(nm, b"lane_id") {
+    return GPU_TAG_LANE_ID
+  }
+  if U.name_matches_lit(nm, b"Gpu.warp_shfl_xor_f32") {
+    return GPU_TAG_SHFL_XOR
+  }
+  if U.name_matches_lit(nm, b"Gpu.fast_rsqrt_f32") {
+    return GPU_TAG_RSQRT
+  }
+  if U.name_matches_lit(nm, b"Gpu.fast_exp2_f32") {
+    return GPU_TAG_EXP2
+  }
+  GPU_TAG_NONE
+}
+
+fn simt_build_gpu_tags(prog: L.Program) -> Vec<u8> ! Alloc {
+  var tags: Vec<u8> = Vec.with_capacity(prog.fns.elems.len)
+  for f in prog.fns.elems { tags.push(simt_classify_gpu_call(f.name)) }
+  tags
+}
+
+fn simt_axis_ext(op: L.ExtOp, axis: u64) -> L.Rhs ! Alloc {
+  var xs: Vec<L.Arg> = Vec.with_capacity(1)
+  xs.push(L.Arg.ArgRead(L.Atom.ALit(L.Lit.LitInt(L.IntTy.TU8, L.Z.of(axis)))))
+  L.Rhs.RExt(op, xs)
+}
+
+fn simt_rewrite_gpu_call(gpu_tags: Slice<u8>, fid: L.FnId, own args: Vec<L.Arg>) -> L.Rhs ! Alloc {
+  let fi = fid.raw as usize
+  if fi >= gpu_tags.len {
+    return L.Rhs.RCall(fid, args)
+  }
+  let tag = gpu_tags[fi]
+  if tag == GPU_TAG_TID_X {
+    return simt_axis_ext(L.ExtOp.XSimtThreadIdx, 0u64)
+  }
+  if tag == GPU_TAG_TID_Y {
+    return simt_axis_ext(L.ExtOp.XSimtThreadIdx, 1u64)
+  }
+  if tag == GPU_TAG_BID_X {
+    return simt_axis_ext(L.ExtOp.XSimtBlockIdx, 0u64)
+  }
+  if tag == GPU_TAG_BID_Y {
+    return simt_axis_ext(L.ExtOp.XSimtBlockIdx, 1u64)
+  }
+  if tag == GPU_TAG_BDIM_X {
+    return simt_axis_ext(L.ExtOp.XSimtBlockDim, 0u64)
+  }
+  if tag == GPU_TAG_BDIM_Y {
+    return simt_axis_ext(L.ExtOp.XSimtBlockDim, 1u64)
+  }
+  if tag == GPU_TAG_GDIM_X {
+    return simt_axis_ext(L.ExtOp.XSimtGridDim, 0u64)
+  }
+  if tag == GPU_TAG_LANE_ID {
+    return L.Rhs.RExt(L.ExtOp.XSimtLaneId, Vec.new())
+  }
+  if tag == GPU_TAG_SHFL_XOR and args.len == 3 {
+    return L.Rhs.RExt(L.ExtOp.XSimtWarpShflXor, args)
+  }
+  if tag == GPU_TAG_RSQRT and args.len == 1 {
+    return L.Rhs.RExt(L.ExtOp.XSimtRsqrt, args)
+  }
+  if tag == GPU_TAG_EXP2 and args.len == 1 {
+    return L.Rhs.RExt(L.ExtOp.XSimtExp2, args)
+  }
+  L.Rhs.RCall(fid, args)
+}
+
+fn simt_hw_set_dst(mut hw: TrailVec<u8>, dst: L.VarId?, tag: u8) ! Alloc
+  requires hw.wf
+  ensures hw.wf and
+    hw.depth == old(hw).depth and
+      hw.trail_id == old(hw).trail_id and
+        old(hw).data.len <= hw.data.len and old(hw).undo_idx.len <= hw.undo_idx.len
+{
+  if let Some(dv) = dst {
+    let di = U.lin_var_idx(dv)
+    if di < hw.len { hw.set(di, tag) }
+  }
+}
+
+fn simt_match_hw_rem(hw: TrailVec<u8>, xs: Slice<L.Operand>) -> (L.VarId, u8)? {
+  if xs.len != 2 {
+    return None
+  }
+  let (.OAtom(.AVar(xv)), .OAtom(ma)) = (xs[0], xs[1]) else {
+    return None
+  }
+  let xi = U.lin_var_idx(xv)
+  let sl = hw.as_slice()
+  let tag: u8 = if xi < sl.len { sl[xi] } else { 0u8 }
+  let hb = simt_hw_bound_for_tag(tag)
+  let Some(m) = simt_lit_u64(ma) else {
+    return None
+  }
+  if hb > 0u64 and m == hb { Some((xv, tag)) } else { None }
+}
+
+fn simt_simplify_let(
+  gpu_tags: Slice<u8>,
+  mut hw: TrailVec<u8>,
+  dst: L.VarId?,
+  own rhs: L.Rhs,
+  pos: L.Pos?,
+) -> L.Stmt ! Alloc
+  requires hw.wf
+  ensures hw.wf and
+    hw.depth == old(hw).depth and
+      hw.trail_id == old(hw).trail_id and
+        old(hw).data.len <= hw.data.len and old(hw).undo_idx.len <= hw.undo_idx.len
+{
+  var new_rhs = match rhs {
+    .RCall(fid, args) => simt_rewrite_gpu_call(gpu_tags, fid, args)
+    other => other
+  }
+  match new_rhs {
+    .RExt(.XSimtThreadIdx, _) => simt_hw_set_dst(&hw, dst, 1u8)
+    .RExt(.XSimtBlockIdx, _) => simt_hw_set_dst(&hw, dst, 2u8)
+    .RExt(.XSimtLaneId, _) => simt_hw_set_dst(&hw, dst, 3u8)
+    .RPrim(.OpRem, xs) => {
+      if let Some((xv, tag)) = simt_match_hw_rem(hw, xs) {
+        new_rhs = L.Rhs.RRead(L.Place { root: xv, projs: Vec.new() })
+        simt_hw_set_dst(&hw, dst, tag)
+      }
+    }
+    _ => ()
+  }
+  L.Stmt.SLet(dst, new_rhs, pos)
+}
+
+fn simt_simplify_block_own(
+  gpu_tags: Slice<u8>,
+  vars: Slice<L.VarDecl>,
+  allow_vec_fma: bool,
+  mut hw: TrailVec<u8>,
+  own b: L.Block,
+) -> L.Block ! Alloc
+  requires hw.wf
+  ensures hw.wf and
+    hw.depth == old(hw).depth and
+      hw.trail_id == old(hw).trail_id and
+        old(hw).data.len <= hw.data.len and old(hw).undo_idx.len <= hw.undo_idx.len
+  decreases b.size
+{
+  if hw.depth == usize.max {
+    return b
+  }
+  let d0 = hw.depth
+  let tid0 = hw.trail_id
+  let dl0 = hw.data.len
+  let ul0 = hw.undo_idx.len
+  var src = b.stmts
+  var out_stmts: Vec<L.Stmt> = Vec.with_capacity(src.len)
+  var mdefs: Vec<SimtMulDef> = Vec.new()
+  var i: usize = 0
+  while i < src.len
+      invariant i <= src.len
+      invariant src.len == b.stmts.len
+      invariant forall (j: usize) => i <= j and j < src.len ==> src[j] == b.stmts[j]
+      invariant hw.wf and
+        hw.depth == d0 and hw.trail_id == tid0 and dl0 <= hw.data.len and ul0 <= hw.undo_idx.len
+      decreases src.len - i {
+    let stmt = replace(&src[i], .SDrop({ root: Id.of(0), projs: Vec.new() }))
+    match stmt {
+      .SLet(dst, rhs, pos) => {
+        if let Some(fma_rhs) = simt_try_fuse_add(vars, mdefs, dst, rhs, allow_vec_fma) {
+          out_stmts.push(L.Stmt.SLet(dst, fma_rhs, pos))
+        } else {
+          simt_record_mul_def(vars, &mdefs, dst, rhs)
+          out_stmts.push(simt_simplify_let(gpu_tags, &hw, dst, rhs, pos))
+        }
+      }
+      .SJoin(lbl, ps, jb) => {
+        let mk = hw.checkpoint()
+        let njb = simt_simplify_block_own(gpu_tags, vars, allow_vec_fma, &hw, jb)
+        hw.rollback(mk)
+        out_stmts.push(L.Stmt.SJoin(lbl, ps, njb))
+      }
+      .SFor(iv, lo, hi, step, args, fb) => {
+        let mk = hw.checkpoint()
+        let nfb = simt_simplify_block_own(gpu_tags, vars, allow_vec_fma, &hw, fb)
+        hw.rollback(mk)
+        out_stmts.push(L.Stmt.SFor(iv, lo, hi, step, args, nfb))
+      }
+      other => {
+        mdefs = Vec.new()
+        out_stmts.push(other)
+      }
+    }
+    i = i + 1
+  }
+  let nterm = match b.term {
+    .TCase(sc, arms, def_) => {
+      var asrc = arms
+      var narms: Vec<L.Arm> = Vec.with_capacity(asrc.len)
+      var ai: usize = 0
+      while ai < asrc.len
+          invariant ai <= asrc.len
+          invariant asrc.len == arms.len
+          invariant forall (j: usize) => ai <= j and j < asrc.len ==> asrc[j] == arms[j]
+          invariant hw.wf and
+            hw.depth == d0 and hw.trail_id == tid0 and dl0 <= hw.data.len and ul0 <= hw.undo_idx.len
+          decreases asrc.len - ai {
+        let arm = replace(
+          &asrc[ai],
+          { pat: .PatBool(false), body: { stmts: Vec.new(), term: .TTrap(Vec.new(), None) } },
+        )
+        let mk = hw.checkpoint()
+        let nb = simt_simplify_block_own(gpu_tags, vars, allow_vec_fma, &hw, arm.body)
+        hw.rollback(mk)
+        narms.push(L.Arm { pat: arm.pat, body: nb })
+        ai = ai + 1
+      }
+      let ndef: L.Block? = if let Some(db) = def_ {
+        let mk = hw.checkpoint()
+        let nb = simt_simplify_block_own(gpu_tags, vars, allow_vec_fma, &hw, db)
+        hw.rollback(mk)
+        Some(nb)
+      } else {
+        None
+      }
+      L.Term.TCase(sc, narms, ndef)
+    }
+    .TLoop(lbl, ps, inits, lb) => {
+      let mk = hw.checkpoint()
+      let nlb = simt_simplify_block_own(gpu_tags, vars, allow_vec_fma, &hw, lb)
+      hw.rollback(mk)
+      L.Term.TLoop(lbl, ps, inits, nlb)
+    }
+    other => other
+  }
+  L.Block { stmts: out_stmts, term: nterm }
+}
+
+fn simt_simplify_fn_own(
+  gpu_tags: Slice<u8>,
+  allow_vec_fma: bool,
+  own f: L.Function,
+) -> L.Function ! Alloc {
+  var hw: TrailVec<u8> = TrailVec.from_vec(Vec.filled(f.vars.elems.len, 0u8))
+  let nb = simt_simplify_block_own(gpu_tags, f.vars.elems, allow_vec_fma, &hw, f.body)
+  L.Function {
+    name: f.name,
+    params: f.params,
+    ret: f.ret,
+    vars: f.vars,
+    labels: f.labels,
+    body: nb,
+    no_inline: f.no_inline,
+    musttail_pos: f.musttail_pos,
+  }
+}
+
+/// Apply SIMT hardware-invariant simplification, FMA fusion, and `Gpu.*` call lowering to one
+/// function.
+pub fn simt_simplify_fn(prog: L.Program, own f: L.Function) -> L.Function ! Alloc {
+  let gpu_tags = simt_build_gpu_tags(prog)
+  simt_simplify_fn_own(gpu_tags, true, f)
+}
+
+/// Run the GPU optimization pipeline (`SFor` lifting, 16-byte `TVec` vectorization,
+/// hardware-range simplification, FMA fusion, and `Gpu.*` lowering) while preserving
+/// `SFor`, `TVec`, `OpFma`, `SimtOp`, and `prog.proved`.
+pub fn lin_simt_optimize_program(own prog0: L.Program, checked: bool) -> L.Program ! Alloc {
+  let caps = L.caps_gpu_v4()
+  let p_lifted = SFOR.lift_sfor_program(prog0)
+  let p_vec = SFOR.vectorize_sfor_program(p_lifted, caps)
+  let gpu_tags = simt_build_gpu_tags(p_vec)
+  var rev_fns = p_vec.fns.elems
+  rev_fns.reverse()
+  var fns: IndexVec<L.FnTag, L.Function> = IndexVec.new()
+  while rev_fns.len > 0
+      decreases rev_fns.len {
+    if let Some(f) = rev_fns.pop() {
+      fns.elems.push(simt_simplify_fn_own(gpu_tags, caps.has_fma, f))
+    }
+  }
+  L.Program {
+    files: p_vec.files,
+    types: p_vec.types,
+    statics: p_vec.statics,
+    fns,
+    proved: p_vec.proved,
+  }
+}
+
+/// Run full `lin_opt` (inlining, SROA, CSE, `lin_proved_elide`) followed by
+/// `lin_simt_optimize_program`.
+pub fn lin_simt_full_opt_program(own prog0: L.Program, checked: bool) -> L.Program ! Alloc {
+  let p_opt = LO.opt_lin_program(prog0, checked)
+  lin_simt_optimize_program(p_opt, checked)
+}
+
+test "uniformity verifier accepts uniform and reconvergent barriers, rejects divergent barrier" {
+  let v0: L.VarId = Id.of(0)
+  let v1: L.VarId = Id.of(1)
+  let l0: L.LabelId = Id.of(0)
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  vars.elems.push(L.VarDecl { name: b"tx".to_vec(), ty: L.Ty.TyInt(L.IntTy.TU32) })
+  vars.elems.push(L.VarDecl { name: b"c".to_vec(), ty: L.Ty.TyBool })
+  var tid_args: Vec<L.Arg> = Vec.new()
+  tid_args.push(L.Arg.ArgRead(L.Atom.ALit(L.Lit.LitInt(L.IntTy.TU8, L.Z.of(0u64)))))
+  var cmp_ops: Vec<L.Operand> = Vec.new()
+  cmp_ops.push(L.Operand.OAtom(L.Atom.AVar(v0)))
+  cmp_ops.push(L.Operand.OAtom(L.Atom.ALit(L.Lit.LitInt(L.IntTy.TU32, L.Z.of(16u64)))))
+  var bad_arm_stmts: Vec<L.Stmt> = Vec.new()
+  bad_arm_stmts.push(L.Stmt.SLet(None, L.Rhs.RExt(L.ExtOp.XSimtSyncthreads, Vec.new()), None))
+  var bad_arms: Vec<L.Arm> = Vec.new()
+  bad_arms.push(L.Arm {
+    pat: L.Pat.PatBool(true),
+    body: L.Block { stmts: bad_arm_stmts, term: L.Term.TRet(L.Atom.ALit(L.Lit.LitUnit)) },
+  })
+  bad_arms.push(L.Arm {
+    pat: L.Pat.PatBool(false),
+    body: L.Block { stmts: Vec.new(), term: L.Term.TRet(L.Atom.ALit(L.Lit.LitUnit)) },
+  })
+  var bad_stmts: Vec<L.Stmt> = Vec.new()
+  bad_stmts.push(L.Stmt.SLet(Some(v0), L.Rhs.RExt(L.ExtOp.XSimtThreadIdx, tid_args), None))
+  bad_stmts.push(L.Stmt.SLet(Some(v1), L.Rhs.RPrim(L.PrimOp.OpLt, cmp_ops), None))
+  let bad_fn = L.Function {
+    name: b"bad_bar".to_vec(),
+    params: Vec.new(),
+    ret: L.Ty.TyUnit,
+    vars: IndexVec { elems: vars.elems.clone() },
+    labels: Vec.new(),
+    body: L.Block { stmts: bad_stmts, term: L.Term.TCase(L.Atom.AVar(v1), bad_arms, None) },
+  }
+  assert_err(simt_check_fn_uniformity(bad_fn))
+  var tid_args2: Vec<L.Arg> = Vec.new()
+  tid_args2.push(L.Arg.ArgRead(L.Atom.ALit(L.Lit.LitInt(L.IntTy.TU8, L.Z.of(0u64)))))
+  var cmp_ops2: Vec<L.Operand> = Vec.new()
+  cmp_ops2.push(L.Operand.OAtom(L.Atom.AVar(v0)))
+  cmp_ops2.push(L.Operand.OAtom(L.Atom.ALit(L.Lit.LitInt(L.IntTy.TU32, L.Z.of(16u64)))))
+  var join_stmts: Vec<L.Stmt> = Vec.new()
+  join_stmts.push(L.Stmt.SLet(None, L.Rhs.RExt(L.ExtOp.XSimtSyncthreads, Vec.new()), None))
+  var ok_arms: Vec<L.Arm> = Vec.new()
+  ok_arms.push(L.Arm {
+    pat: L.Pat.PatBool(true),
+    body: L.Block { stmts: Vec.new(), term: L.Term.TJump(l0, Vec.new()) },
+  })
+  ok_arms.push(L.Arm {
+    pat: L.Pat.PatBool(false),
+    body: L.Block { stmts: Vec.new(), term: L.Term.TJump(l0, Vec.new()) },
+  })
+  var ok_stmts: Vec<L.Stmt> = Vec.new()
+  ok_stmts.push(L.Stmt.SLet(Some(v0), L.Rhs.RExt(L.ExtOp.XSimtThreadIdx, tid_args2), None))
+  ok_stmts.push(L.Stmt.SLet(Some(v1), L.Rhs.RPrim(L.PrimOp.OpLt, cmp_ops2), None))
+  ok_stmts.push(
+    L.Stmt.SJoin(
+      l0,
+      Vec.new(),
+      L.Block { stmts: join_stmts, term: L.Term.TRet(L.Atom.ALit(L.Lit.LitUnit)) },
+    ),
+  )
+  var labels: Vec<Vec<u8>> = Vec.new()
+  labels.push(b"after".to_vec())
+  let ok_fn = L.Function {
+    name: b"ok_bar".to_vec(),
+    params: Vec.new(),
+    ret: L.Ty.TyUnit,
+    vars,
+    labels,
+    body: L.Block { stmts: ok_stmts, term: L.Term.TCase(L.Atom.AVar(v1), ok_arms, None) },
+  }
+  assert_ok(simt_check_fn_uniformity(ok_fn))
+}
+
+test "simplifier folds hardware tid modulo and fuses float mul+add into fma" {
+  let v_tx: L.VarId = Id.of(0)
+  let v_rem: L.VarId = Id.of(1)
+  let v_a: L.VarId = Id.of(2)
+  let v_b: L.VarId = Id.of(3)
+  let v_c: L.VarId = Id.of(4)
+  let v_p: L.VarId = Id.of(5)
+  let v_r: L.VarId = Id.of(6)
+  var vars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  vars.elems.push(L.VarDecl { name: b"tx".to_vec(), ty: L.Ty.TyInt(L.IntTy.TU32) })
+  vars.elems.push(L.VarDecl { name: b"rem".to_vec(), ty: L.Ty.TyInt(L.IntTy.TU32) })
+  vars.elems.push(L.VarDecl { name: b"a".to_vec(), ty: L.Ty.TyFloat(L.FloatTy.TF32) })
+  vars.elems.push(L.VarDecl { name: b"b".to_vec(), ty: L.Ty.TyFloat(L.FloatTy.TF32) })
+  vars.elems.push(L.VarDecl { name: b"c".to_vec(), ty: L.Ty.TyFloat(L.FloatTy.TF32) })
+  vars.elems.push(L.VarDecl { name: b"p".to_vec(), ty: L.Ty.TyFloat(L.FloatTy.TF32) })
+  vars.elems.push(L.VarDecl { name: b"r".to_vec(), ty: L.Ty.TyFloat(L.FloatTy.TF32) })
+  var tid_args: Vec<L.Arg> = Vec.new()
+  tid_args.push(L.Arg.ArgRead(L.Atom.ALit(L.Lit.LitInt(L.IntTy.TU8, L.Z.of(0u64)))))
+  var rem_ops: Vec<L.Operand> = Vec.new()
+  rem_ops.push(L.Operand.OAtom(L.Atom.AVar(v_tx)))
+  rem_ops.push(L.Operand.OAtom(L.Atom.ALit(L.Lit.LitInt(L.IntTy.TU32, L.Z.of(1024u64)))))
+  var mul_ops: Vec<L.Operand> = Vec.new()
+  mul_ops.push(L.Operand.OAtom(L.Atom.AVar(v_a)))
+  mul_ops.push(L.Operand.OAtom(L.Atom.AVar(v_b)))
+  var add_ops: Vec<L.Operand> = Vec.new()
+  add_ops.push(L.Operand.OAtom(L.Atom.AVar(v_c)))
+  add_ops.push(L.Operand.OAtom(L.Atom.AVar(v_p)))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(L.Stmt.SLet(Some(v_tx), L.Rhs.RExt(L.ExtOp.XSimtThreadIdx, tid_args), None))
+  stmts.push(L.Stmt.SLet(Some(v_rem), L.Rhs.RPrim(L.PrimOp.OpRem, rem_ops), None))
+  stmts.push(L.Stmt.SLet(Some(v_p), L.Rhs.RPrim(L.PrimOp.OpMul, mul_ops), None))
+  stmts.push(L.Stmt.SLet(Some(v_r), L.Rhs.RPrim(L.PrimOp.OpAdd, add_ops), None))
+  let f = L.Function {
+    name: b"k".to_vec(),
+    params: Vec.new(),
+    ret: L.Ty.TyUnit,
+    vars,
+    labels: Vec.new(),
+    body: L.Block { stmts, term: L.Term.TRet(L.Atom.ALit(L.Lit.LitUnit)) },
+  }
+  let prog = L.Program {
+    files: Vec.new(),
+    types: IndexVec.new(),
+    statics: IndexVec.new(),
+    fns: IndexVec.new(),
+    proved: None,
+  }
+  let out = simt_simplify_fn(prog, f)
+  assert_eq(out.body.stmts.len, 4usize)
+  assert_eq(out.body.stmts[1] is .SLet(_, .RRead(_), _), true)
+  assert_eq(out.body.stmts[3] is .SLet(_, .RPrim(.OpFma, _), _), true)
+}
+
+test "lin_simt_simplify_fn preserves inner TTrap through depth-2048 nested TCase" {
+  var b = L.Block { stmts: Vec.new(), term: L.Term.TTrap(b"inner_trap".to_vec(), None) }
+  for _ in 0..2048 {
+    var arms: Vec<L.Arm> = Vec.with_capacity(1)
+    arms.push(L.Arm { pat: L.Pat.PatBool(true), body: b })
+    b = L.Block {
+      stmts: Vec.new(),
+      term: L.Term.TCase(L.Atom.ALit(L.Lit.LitBool(true)), arms, None),
+    }
+  }
+  let f = L.Function {
+    name: b"deep_case".to_vec(),
+    params: Vec.new(),
+    ret: L.Ty.TyUnit,
+    vars: IndexVec.new(),
+    labels: Vec.new(),
+    body: b,
+  }
+  let prog = L.Program {
+    files: Vec.new(),
+    types: IndexVec.new(),
+    statics: IndexVec.new(),
+    fns: IndexVec.new(),
+    proved: None,
+  }
+  var cur = simt_simplify_fn(prog, f).body
+  var depth: usize = 0
+  while depth < 2048
+      decreases 2048 - depth {
+    if not cur.term is .TCase(_, _, _) {
+      break
+    }
+    let prev = replace(
+      &cur,
+      L.Block { stmts: Vec.new(), term: L.Term.TRet(L.Atom.ALit(L.Lit.LitUnit)) },
+    )
+    let .TCase(_, arms, _) = prev.term else {
+      break
+    }
+    var rev = arms
+    let Some(arm) = rev.pop() else {
+      break
+    }
+    cur = arm.body
+    depth = depth + 1
+  }
+  assert_eq(depth, 2048usize)
+  assert_eq(cur.term is .TTrap(_, _), true)
+  if let .TTrap(msg, _) = cur.term { assert_eq(msg.eq(b"inner_trap"), true) }
+}
+
+test "simt_simplify_fn_own gates OpVecFma on allow_vec_fma and float TVec types" {
+  let va: L.VarId = Id.of(0)
+  let vb: L.VarId = Id.of(1)
+  let vc: L.VarId = Id.of(2)
+  let vp: L.VarId = Id.of(3)
+  let vr: L.VarId = Id.of(4)
+  var fvars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let vf_ty = L.Ty.TVec(L.VecElem.VeF32, 4u16)
+  fvars.elems.push(L.VarDecl { name: b"a".to_vec(), ty: vf_ty.clone() })
+  fvars.elems.push(L.VarDecl { name: b"b".to_vec(), ty: vf_ty.clone() })
+  fvars.elems.push(L.VarDecl { name: b"c".to_vec(), ty: vf_ty.clone() })
+  fvars.elems.push(L.VarDecl { name: b"p".to_vec(), ty: vf_ty.clone() })
+  fvars.elems.push(L.VarDecl { name: b"r".to_vec(), ty: vf_ty })
+  var mul_ops: Vec<L.Operand> = Vec.new()
+  mul_ops.push(
+    L.Operand.OAtom(L.Atom.ALit(L.Lit.LitInt(L.IntTy.TU8, L.Z.of(L.VEC_BIN_MUL as u64)))),
+  )
+  mul_ops.push(L.Operand.OAtom(L.Atom.AVar(va)))
+  mul_ops.push(L.Operand.OAtom(L.Atom.AVar(vb)))
+  var add_ops: Vec<L.Operand> = Vec.new()
+  add_ops.push(
+    L.Operand.OAtom(L.Atom.ALit(L.Lit.LitInt(L.IntTy.TU8, L.Z.of(L.VEC_BIN_ADD as u64)))),
+  )
+  add_ops.push(L.Operand.OAtom(L.Atom.AVar(vp)))
+  add_ops.push(L.Operand.OAtom(L.Atom.AVar(vc)))
+  var stmts: Vec<L.Stmt> = Vec.new()
+  stmts.push(L.Stmt.SLet(Some(vp), L.Rhs.RPrim(L.PrimOp.OpVecBin, mul_ops), None))
+  stmts.push(L.Stmt.SLet(Some(vr), L.Rhs.RPrim(L.PrimOp.OpVecBin, add_ops), None))
+  let f_float = L.Function {
+    name: b"vfma".to_vec(),
+    params: Vec.new(),
+    ret: L.Ty.TyUnit,
+    vars: fvars,
+    labels: Vec.new(),
+    body: L.Block { stmts, term: L.Term.TRet(L.Atom.ALit(L.Lit.LitUnit)) },
+  }
+  let empty_tags: Vec<u8> = Vec.new()
+  let out_fma = simt_simplify_fn_own(empty_tags[..], true, f_float.clone())
+  assert_eq(out_fma.body.stmts[1] is .SLet(_, .RPrim(.OpVecFma, _), _), true)
+  let out_nofma = simt_simplify_fn_own(empty_tags[..], false, f_float)
+  assert_eq(out_nofma.body.stmts[1] is .SLet(_, .RPrim(.OpVecBin, _), _), true)
+  var ivars: IndexVec<L.VarTag, L.VarDecl> = IndexVec.new()
+  let vi_ty = L.Ty.TVec(L.VecElem.VeU32, 4u16)
+  ivars.elems.push(L.VarDecl { name: b"a".to_vec(), ty: vi_ty.clone() })
+  ivars.elems.push(L.VarDecl { name: b"b".to_vec(), ty: vi_ty.clone() })
+  ivars.elems.push(L.VarDecl { name: b"c".to_vec(), ty: vi_ty.clone() })
+  ivars.elems.push(L.VarDecl { name: b"p".to_vec(), ty: vi_ty.clone() })
+  ivars.elems.push(L.VarDecl { name: b"r".to_vec(), ty: vi_ty })
+  var imul_ops: Vec<L.Operand> = Vec.new()
+  imul_ops.push(
+    L.Operand.OAtom(L.Atom.ALit(L.Lit.LitInt(L.IntTy.TU8, L.Z.of(L.VEC_BIN_MUL as u64)))),
+  )
+  imul_ops.push(L.Operand.OAtom(L.Atom.AVar(va)))
+  imul_ops.push(L.Operand.OAtom(L.Atom.AVar(vb)))
+  var iadd_ops: Vec<L.Operand> = Vec.new()
+  iadd_ops.push(
+    L.Operand.OAtom(L.Atom.ALit(L.Lit.LitInt(L.IntTy.TU8, L.Z.of(L.VEC_BIN_ADD as u64)))),
+  )
+  iadd_ops.push(L.Operand.OAtom(L.Atom.AVar(vp)))
+  iadd_ops.push(L.Operand.OAtom(L.Atom.AVar(vc)))
+  var istmts: Vec<L.Stmt> = Vec.new()
+  istmts.push(L.Stmt.SLet(Some(vp), L.Rhs.RPrim(L.PrimOp.OpVecBin, imul_ops), None))
+  istmts.push(L.Stmt.SLet(Some(vr), L.Rhs.RPrim(L.PrimOp.OpVecBin, iadd_ops), None))
+  let f_int = L.Function {
+    name: b"vima".to_vec(),
+    params: Vec.new(),
+    ret: L.Ty.TyUnit,
+    vars: ivars,
+    labels: Vec.new(),
+    body: L.Block { stmts: istmts, term: L.Term.TRet(L.Atom.ALit(L.Lit.LitUnit)) },
+  }
+  let out_int = simt_simplify_fn_own(empty_tags[..], true, f_int)
+  assert_eq(out_int.body.stmts[1] is .SLet(_, .RPrim(.OpVecBin, _), _), true)
+}

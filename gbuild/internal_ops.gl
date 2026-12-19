@@ -1,0 +1,571 @@
+//! Zero-`godelc`-dependency internal sandbox action runners and cluster server CLI dispatcher.
+//!
+//! Shared by both `gbuild` and the lightweight `gbuild-cluster` binary:
+//! - Internal actions (`__gbuild-lib`, `__gbuild-bin-proved`, `__gbuild-test-exec`, `__gbuild-oci-pack`)
+//!   run compiler checks, proofs, builds, test executables, and deterministic OCI image packs
+//!   without spawning `/bin/sh`.
+//! - Cluster server dispatch parses shared CLI flags and launches `remote-server`,
+//!   `objfs-server`, `worker-server`, `scheduler-server`, or `gcs-emulator`.
+module gbuild.internal_ops
+import std.env.{Env}
+import std.format.{eprintln, format}
+import std.fs.{Fs}
+import std.io.{IO, eprint_bytes, print_bytes}
+import std.path.{Path}
+import std.sandbox.{Sandbox}
+import std.seq
+import std.slice.*
+import std.string.*
+import std.text.*
+import std.vec
+import gbuild.cas.{bzl_join_str, bzl_parent_dir, bzl_write_atomic}
+import gbuild.oci.{OciLayerFile, bzl_build_oci_image_tar}
+import gbuild.remote_exec.{gmk_find_godel_compiler}
+
+/// Parse an unsigned base-10 integer strictly, returning `None` on empty,
+/// malformed, or overflowing input (`> usize.max`).
+fn parse_usize_strict(bs: Slice<u8>) -> usize?
+  ensures empty_none: bs.len == 0 ==> result == None
+{
+  if bs.len == 0 {
+    return None
+  }
+  if let Some(n) = bs.parse_u64 {
+    if n <= usize.max as u64 { Some(n as% usize) } else { None }
+  } else {
+    None
+  }
+}
+
+/// Parse an unsigned base-10 integer from `bs`, returning `fallback` on empty,
+/// malformed, or overflowing input.
+fn parse_usize_or(bs: Slice<u8>, fallback: usize) -> usize
+  ensures empty_fallback: bs.len == 0 ==> result == fallback
+{
+  if bs.len == 0 {
+    return fallback
+  }
+  parse_usize_strict(bs) ?: fallback
+}
+
+/// Convert a slice of string literals into owned `String` arguments via `std.seq`.
+fn str_args(items: Slice<str>) -> Vec<String> ! Alloc = items.map(s => s.to_string()).to_vec()
+
+/// Append owned copies of `src` onto `dst` via `std.seq`.
+fn append_args(mut dst: Vec<String>, src: Slice<String>) ! Alloc {
+  src.for_each(arg => dst.push(arg.clone()))
+}
+
+/// Append `--path <dir>` pairs for each entry in `paths` via `std.seq`.
+fn append_path_flags(mut dst: Vec<String>, paths: Slice<String>) ! Alloc {
+  paths.for_each(p => {
+    dst.push("--path".to_string())
+    dst.push(p.clone())
+  })
+}
+
+/// Forward the toolchain environment variables needed by internal sandbox subprocesses.
+fn forward_env() -> Vec<Vec<u8>> ! {IO, Alloc} {
+  let keys: [str; 8] =
+    ["GODEL_ROOT", "GODEL", "GBUILD", "GMK", "PYTHONPATH", "GODEL_JOBS", "GBUILD_JOBS", "GMK_JOBS"]
+  var ev: Vec<Vec<u8>> = Vec.new()
+  for key in keys {
+    if let Some(val) = Env.get_var(key) { ev.push(format(f"{key}={val}")) }
+  }
+  ev
+}
+
+/// Run `prog` with `args` under a prepared sandbox job, relay stdout/stderr, and return exit code.
+fn run_and_relay(prog: String, args: Vec<String>) -> i32 ! {IO, Alloc} {
+  let tmp_d = Env.get_var("TMPDIR") ?: b"tmp".to_vec()
+  let _ = Sandbox.mkdir_p(tmp_d)
+  let argv_b = args.map(a => a.bytes.clone()).to_vec()
+  let job = Sandbox.prepare_job(
+    tmp_d,
+    ".".as_bytes,
+    "".as_bytes,
+    prog.as_bytes,
+    argv_b,
+    forward_env(),
+    false,
+  )
+  let out = Sandbox.run_one(job)
+  if out.stdout.len > 0 { print_bytes(out.stdout) }
+  if out.stderr.len > 0 { eprint_bytes(out.stderr) }
+  out.status
+}
+
+/// Write `stamp_bytes` atomically to `stamp_out`, returning exit status `0` or `1`.
+fn write_stamp(stamp_out: String, stamp_bytes: Slice<u8>) -> i32 ! {IO, Alloc} {
+  if bzl_write_atomic(stamp_out, stamp_bytes, false) { 0 } else { 1 }
+}
+
+/// Monotonic cursor over length-prefixed sections encoded in internal CLI argv.
+struct ArgCursor {
+  pos: usize
+} deriving(Copy, Eq, Clone, Show)
+
+impl ArgCursor {
+  fn at(pos: usize) -> ArgCursor = ArgCursor { pos }
+
+  fn take_section(mut self, args: Slice<String>) -> Vec<String> ! Alloc
+    requires self.pos <= args.len
+    ensures bound: self.pos <= args.len
+    ensures mono: old(self).pos <= self.pos
+  {
+    if self.pos >= args.len {
+      return Vec.new()
+    }
+    let count = parse_usize_or(args[self.pos].as_bytes, 0)
+    self.pos = self.pos + 1
+    let avail = args.len - self.pos
+    let take_n = if count < avail { count } else { avail }
+    let start = self.pos
+    self.pos = start + take_n
+    args[start..self.pos].map(arg => arg.clone()).to_vec()
+  }
+}
+
+/// Resolve an OCI binary spec (`$GODEL`, `$GBUILD_CLUSTER`, `$GBUILD`, legacy
+/// `$GMK_CLUSTER`/`$GMK`,
+/// or a path) into `(src_path, tar_leaf)`.
+fn resolve_oci_binary(
+  bspec: String,
+  godel_bin: String,
+  self_gmk: String,
+) -> (String, String) ! {IO, Alloc} {
+  if bspec.eq_str("$GODEL") {
+    return (godel_bin.clone(), "godel".to_string())
+  }
+  if bspec.eq_str("$GBUILD_CLUSTER") or bspec.eq_str("$GMK_CLUSTER") {
+    let par = bzl_parent_dir(self_gmk)
+    let sib_c = if not par.is_empty {
+      bzl_join_str(par, "gbuild-cluster")
+    } else {
+      "bin/gbuild-cluster".to_string()
+    }
+    let src = if Fs.file_exists(sib_c.as_bytes) { sib_c } else { self_gmk.clone() }
+    let leaf = if bspec.eq_str("$GMK_CLUSTER") {
+      "gmk-cluster".to_string()
+    } else {
+      "gbuild-cluster".to_string()
+    }
+    return (src, leaf)
+  }
+  if bspec.eq_str("$GBUILD") {
+    return (self_gmk.clone(), "gbuild".to_string())
+  }
+  if bspec.eq_str("$GMK") {
+    return (self_gmk.clone(), "gmk".to_string())
+  }
+  let leaf = if let Some(nm) = Path.file_name(bspec.as_bytes) {
+    String.from_bytes(nm)
+  } else {
+    bspec.clone()
+  }
+  (bspec.clone(), leaf)
+}
+
+/// Execute `__gmk-lib <stamp_out> <proved:0|1> <entry.gl> [extra_args...]`.
+fn run_internal_lib(raw_args: Vec<String>, self_gmk: String) -> i32 ! {IO, Alloc} {
+  if raw_args.len < 3 {
+    return 2
+  }
+  let godel_bin = gmk_find_godel_compiler(self_gmk)
+  if godel_bin.is_empty {
+    return 2
+  }
+  let stamp_out = raw_args[0]
+  let proved = raw_args[1].eq_str("1")
+  let entry_gl = raw_args[2]
+  let extra = raw_args[3..raw_args.len]
+  var c_args = str_args(["check"])
+  c_args.push(entry_gl.clone())
+  append_args(&c_args, extra)
+  let rc1 = run_and_relay(godel_bin, c_args)
+  if rc1 != 0 {
+    return rc1
+  }
+  if proved {
+    var p_args = str_args(["prove", "--no-cache"])
+    p_args.push(entry_gl.clone())
+    append_args(&p_args, extra)
+    let rc2 = run_and_relay(godel_bin, p_args)
+    if rc2 != 0 {
+      return rc2
+    }
+  }
+  write_stamp(stamp_out, "ok\n".as_bytes)
+}
+
+/// Execute `__gmk-bin-proved <out_bin> <unchecked:0|1> <entry.gl> <n_paths> [paths...] [extra...]`.
+fn run_internal_bin_proved(raw_args: Vec<String>, self_gmk: String) -> i32 ! {IO, Alloc} {
+  if raw_args.len < 4 {
+    return 2
+  }
+  let n_paths = parse_usize_or(raw_args[3].as_bytes, 0)
+  if n_paths > raw_args.len - 4 {
+    return 2
+  }
+  let godel_bin = gmk_find_godel_compiler(self_gmk)
+  if godel_bin.is_empty {
+    return 2
+  }
+  let out_bin = raw_args[0]
+  let unchk = raw_args[1].eq_str("1")
+  let entry_gl = raw_args[2]
+  let path_args = raw_args[4..4 + n_paths]
+  let extra_args = raw_args[4 + n_paths..raw_args.len]
+  var p_args = str_args(["prove", "--no-cache", "-q"])
+  p_args.push(entry_gl.clone())
+  append_path_flags(&p_args, path_args)
+  let rc_p = run_and_relay(godel_bin, p_args)
+  if rc_p != 0 {
+    return rc_p
+  }
+  var b_args = str_args(["build"])
+  b_args.push(entry_gl.clone())
+  append_args(&b_args, extra_args)
+  b_args.push("-q".to_string())
+  b_args.push("-o".to_string())
+  b_args.push(out_bin.clone())
+  append_path_flags(&b_args, path_args)
+  if unchk { b_args.push("--unchecked".to_string()) }
+  run_and_relay(godel_bin, b_args)
+}
+
+/// Execute `__gmk-test-exec <stamp_out> <prog> [args...]`.
+fn run_internal_test_exec(raw_args: Vec<String>) -> i32 ! {IO, Alloc} {
+  if raw_args.len < 2 {
+    return 2
+  }
+  let t_args = raw_args[2..raw_args.len].map(arg => arg.clone()).to_vec()
+  let rc = run_and_relay(raw_args[1], t_args)
+  if rc != 0 {
+    return rc
+  }
+  write_stamp(raw_args[0], "pass\n".as_bytes)
+}
+
+/// Execute
+/// `__gmk-oci-pack <out_tar> <tag> <arch> <base_tar> <ep...> <env...> <bins...> <files...>`.
+fn run_internal_oci_pack(raw_args: Vec<String>, self_gmk: String) -> i32 ! {IO, Alloc} {
+  if raw_args.len < 8 {
+    return 2
+  }
+  let godel_bin = gmk_find_godel_compiler(self_gmk)
+  let out_tar = raw_args[0]
+  let tag = raw_args[1]
+  let arch_b = raw_args[2]
+  let base_rel = raw_args[3]
+  var cur = ArgCursor.at(4)
+  let ep_v = cur.take_section(raw_args)
+  let env_v = cur.take_section(raw_args)
+  let bin_specs = cur.take_section(raw_args)
+  let file_specs = cur.take_section(raw_args)
+  var layer_files: Vec<OciLayerFile> = Vec.new()
+  for bspec in bin_specs {
+    let (src_p, leaf) = resolve_oci_binary(bspec, godel_bin, self_gmk)
+    let Ok(bdata) = Fs.read_bytes(src_p.as_bytes) else {
+      eprintln(f"oci_image: cannot read binary {src_p}")
+      return 1
+    }
+    layer_files.push({ tar_path: leaf, data: bdata, mode: 0x1ed })
+  }
+  for frel in file_specs {
+    let Ok(fdata) = Fs.read_bytes(frel.as_bytes) else {
+      eprintln(f"oci_image: cannot read file {frel}")
+      return 1
+    }
+    layer_files.push({ tar_path: frel.clone(), data: fdata, mode: 0x1a4 })
+  }
+  let base_bytes = if not base_rel.is_empty {
+    let Ok(bb) = Fs.read_bytes(base_rel.as_bytes) else {
+      eprintln(f"oci_image: cannot read base_tar {base_rel}")
+      return 1
+    }
+    bb
+  } else {
+    Vec.new()
+  }
+  let arch_s = if arch_b.eq_str("amd64") { "amd64" } else { "arm64" }
+  let img_bytes = bzl_build_oci_image_tar(tag, arch_s, ep_v, env_v, base_bytes, layer_files)
+  write_stamp(out_tar, img_bytes)
+}
+
+/// Execute zero-`/bin/sh` internal sandbox actions (`__gbuild-lib`, `__gbuild-bin-proved`,
+/// `__gbuild-test-exec`, `__gbuild-oci-pack`, plus legacy `__gmk-*` aliases). Returns `2` on
+/// unknown command or invalid arity.
+pub fn gmk_run_internal_action(
+  cmd: String,
+  raw_args: Vec<String>,
+  self_gmk: String,
+) -> i32 ! {IO, Alloc} {
+  if cmd.eq_str("__gbuild-lib") or cmd.eq_str("__gmk-lib") {
+    run_internal_lib(raw_args, self_gmk)
+  } else if cmd.eq_str("__gbuild-bin-proved") or cmd.eq_str("__gmk-bin-proved") {
+    run_internal_bin_proved(raw_args, self_gmk)
+  } else if cmd.eq_str("__gbuild-test-exec") or cmd.eq_str("__gmk-test-exec") {
+    run_internal_test_exec(raw_args)
+  } else if cmd.eq_str("__gbuild-oci-pack") or cmd.eq_str("__gmk-oci-pack") {
+    run_internal_oci_pack(raw_args, self_gmk)
+  } else {
+    2
+  }
+}
+
+/// Cluster server subcommand dispatched by `gmk` and `gmk-cluster`.
+enum ServerKind {
+  Objfs
+  Worker
+  Scheduler
+  GcsEmulator
+  Remote
+} deriving(Copy, Eq, Clone, Show)
+
+impl ServerKind {
+  fn from_cmd(cmd: String) -> ServerKind {
+    if cmd.eq_str("objfs-server") {
+      ServerKind.Objfs
+    } else if cmd.eq_str("worker-server") {
+      ServerKind.Worker
+    } else if cmd.eq_str("scheduler-server") {
+      ServerKind.Scheduler
+    } else if cmd.eq_str("gcs-emulator") {
+      ServerKind.GcsEmulator
+    } else {
+      ServerKind.Remote
+    }
+  }
+
+  fn default_listen(self) -> str {
+    match self {
+      ServerKind.Scheduler => "0.0.0.0:9090"
+      ServerKind.Worker => "0.0.0.0:9092"
+      ServerKind.GcsEmulator => "0.0.0.0:9099"
+      ServerKind.Objfs | ServerKind.Remote => "127.0.0.1:9091"
+    }
+  }
+}
+
+/// Format a missing-argument CLI diagnostic for `gbuild cluster server`.
+fn cli_missing_value_err(flag: String) -> String ! Alloc {
+  String { bytes: format(f"gbuild cluster server: missing value after {flag}") }
+}
+
+/// Format an unknown-argument CLI diagnostic for `gbuild cluster server`.
+fn cli_unknown_arg_err(flag: String) -> String ! Alloc {
+  String { bytes: format(f"gbuild cluster server: unknown argument '{flag}'") }
+}
+
+/// Format an invalid-integer CLI diagnostic for `gbuild cluster server`.
+fn cli_invalid_int_err(flag: String, value: String) -> String ! Alloc {
+  String { bytes: format(f"gbuild cluster server: invalid integer for {flag}: '{value}'") }
+}
+
+/// Parsed CLI options shared across all cluster server roles.
+struct ClusterSrvOpts {
+  listen: String = String.new()
+  store: String = String.new()
+  port_file: String = String.new()
+  stop_ep: String = String.new()
+  shards_csv: String = String.new()
+  self_idx: usize = 0
+  objfs_csv: String = String.new()
+  workers_csv: String = String.new()
+  gcs_bucket: String = String.new()
+  gcs_endpoint: String = String.new()
+  gcs_prefix: String = String.new()
+  max_reqs: usize = 0
+  quiet: bool = false
+} deriving(Eq, Clone, Show)
+
+impl ClusterSrvOpts {
+  fn for_server(kind: ServerKind, quiet_default: bool) -> ClusterSrvOpts ! Alloc {
+    ClusterSrvOpts { listen: String.from(kind.default_listen), quiet: quiet_default, .. }
+  }
+
+  fn apply_kv(mut self, flag: String, own value: String) -> Result<Unit, String> ! Alloc {
+    if flag.eq_str("--listen") {
+      self.listen = value
+    } else if flag.eq_str("--store") or flag.eq_str("--cache") {
+      self.store = value
+    } else if flag.eq_str("--port-file") {
+      self.port_file = value
+    } else if flag.eq_str("--stop") {
+      self.stop_ep = value
+    } else if flag.eq_str("--shards") {
+      self.shards_csv = value
+    } else if flag.eq_str("--self-index") {
+      let Some(idx) = parse_usize_strict(value.as_bytes) else {
+        return Err(cli_invalid_int_err(flag, value))
+      }
+      self.self_idx = idx
+    } else if flag.eq_str("--objfs") {
+      self.objfs_csv = value
+    } else if flag.eq_str("--workers") {
+      self.workers_csv = value
+    } else if flag.eq_str("--gcs-bucket") {
+      self.gcs_bucket = value
+    } else if flag.eq_str("--gcs-endpoint") {
+      self.gcs_endpoint = value
+    } else if flag.eq_str("--gcs-prefix") {
+      self.gcs_prefix = value
+    } else if flag.eq_str("--max-requests") {
+      let Some(n) = parse_usize_strict(value.as_bytes) else {
+        return Err(cli_invalid_int_err(flag, value))
+      }
+      self.max_reqs = n
+    } else {
+      return Err(cli_unknown_arg_err(flag))
+    }
+    Ok()
+  }
+
+  fn parse_step(mut self, raw_args: Slice<String>, mut i: usize) -> Result<Unit, String> ! Alloc
+    requires i < raw_args.len
+    ensures step_ok: match result {
+      Ok(_) => old(i) < i and i <= raw_args.len
+      Err(_) => true
+    }
+  {
+    let flag = raw_args[i]
+    if flag.eq_str("-q") or flag.eq_str("--quiet") {
+      self.quiet = true
+      i = i + 1
+      return Ok()
+    }
+    if i + 1 >= raw_args.len {
+      return Err(cli_missing_value_err(flag))
+    }
+    self.apply_kv(flag, raw_args[i + 1].clone())?
+    i = i + 2
+    Ok()
+  }
+
+  fn parse_args(mut self, raw_args: Slice<String>) -> Result<Unit, String> ! Alloc {
+    var i: usize = 0
+    while i < raw_args.len
+        decreases raw_args.len - i { self.parse_step(raw_args, &i)? }
+    Ok()
+  }
+}
+
+test "parse_usize_or parses decimal digits and falls back on invalid input" {
+  assert_eq(parse_usize_or("".as_bytes, 7), 7)
+  assert_eq(parse_usize_or("0".as_bytes, 7), 0)
+  assert_eq(parse_usize_or("42".as_bytes, 7), 42)
+  assert_eq(parse_usize_or("12x".as_bytes, 9), 9)
+  assert_eq(parse_usize_or("-5".as_bytes, 3), 3)
+  assert_eq(parse_usize_or("999999999999999999999999".as_bytes, 11), 11)
+}
+
+test "ArgCursor parses length-prefixed sections and clamps truncated input" {
+  let args = str_args(["2", "alpha", "beta", "0", "9", "tail"])
+  var cur = ArgCursor.at(0)
+  let s1 = cur.take_section(args)
+  assert_eq(s1.len, 2)
+  assert_eq(s1[0], "alpha".to_string())
+  assert_eq(s1[1], "beta".to_string())
+  assert_eq(cur.take_section(args).len, 0)
+  let s3 = cur.take_section(args)
+  assert_eq(s3.len, 1)
+  assert_eq(s3[0], "tail".to_string())
+  assert_eq(cur.take_section(args).len, 0)
+}
+
+test "resolve_oci_binary resolves placeholders and nested paths" {
+  let gdl = "/opt/godel".to_string()
+  let gb = "/opt/gbuild".to_string()
+  let (g_src, g_leaf) = resolve_oci_binary("$GODEL".to_string(), gdl, gb)
+  assert_eq(g_src, "/opt/godel".to_string())
+  assert_eq(g_leaf, "godel".to_string())
+  let (m_src, m_leaf) = resolve_oci_binary("$GBUILD".to_string(), gdl, gb)
+  assert_eq(m_src, "/opt/gbuild".to_string())
+  assert_eq(m_leaf, "gbuild".to_string())
+  let (p_src, p_leaf) = resolve_oci_binary("build/out/tool".to_string(), gdl, gb)
+  assert_eq(p_src, "build/out/tool".to_string())
+  assert_eq(p_leaf, "tool".to_string())
+  let (b_src, b_leaf) = resolve_oci_binary("plain".to_string(), gdl, gb)
+  assert_eq(b_src, "plain".to_string())
+  assert_eq(b_leaf, "plain".to_string())
+}
+
+test "ServerKind maps command names to default listen endpoints" {
+  assert_eq(ServerKind.from_cmd("scheduler-server".to_string()), ServerKind.Scheduler)
+  assert_eq(ServerKind.Scheduler.default_listen, "0.0.0.0:9090")
+  assert_eq(ServerKind.from_cmd("worker-server".to_string()), ServerKind.Worker)
+  assert_eq(ServerKind.Worker.default_listen, "0.0.0.0:9092")
+  assert_eq(ServerKind.from_cmd("gcs-emulator".to_string()), ServerKind.GcsEmulator)
+  assert_eq(ServerKind.GcsEmulator.default_listen, "0.0.0.0:9099")
+  assert_eq(ServerKind.from_cmd("objfs-server".to_string()), ServerKind.Objfs)
+  assert_eq(ServerKind.Objfs.default_listen, "127.0.0.1:9091")
+  assert_eq(ServerKind.from_cmd("remote-server".to_string()), ServerKind.Remote)
+  assert_eq(ServerKind.Remote.default_listen, "127.0.0.1:9091")
+}
+
+test "ClusterSrvOpts parses valid flags and rejects malformed input" {
+  let ok_args = str_args([
+    "--listen", "127.0.0.1:19091", "--cache", "/tmp/c", "--store", "/tmp/s", "--port-file",
+    "/tmp/p", "--stop", "127.0.0.1:9", "--shards", "a,b", "--self-index", "3", "--objfs", "o1",
+    "--workers", "w1", "--gcs-bucket", "bkt", "--gcs-endpoint", "http://gcs", "--gcs-prefix",
+    "pfx", "--max-requests", "12", "-q", "--quiet",
+  ])
+  var opts = ClusterSrvOpts.for_server(ServerKind.Objfs, false)
+  assert_ok(opts.parse_args(ok_args))
+  assert_eq(opts.listen, "127.0.0.1:19091".to_string())
+  assert_eq(opts.store, "/tmp/s".to_string())
+  assert_eq(opts.port_file, "/tmp/p".to_string())
+  assert_eq(opts.stop_ep, "127.0.0.1:9".to_string())
+  assert_eq(opts.shards_csv, "a,b".to_string())
+  assert_eq(opts.self_idx, 3)
+  assert_eq(opts.objfs_csv, "o1".to_string())
+  assert_eq(opts.workers_csv, "w1".to_string())
+  assert_eq(opts.gcs_bucket, "bkt".to_string())
+  assert_eq(opts.gcs_endpoint, "http://gcs".to_string())
+  assert_eq(opts.gcs_prefix, "pfx".to_string())
+  assert_eq(opts.max_reqs, 12)
+  assert_eq(opts.quiet, true)
+  var o2 = ClusterSrvOpts.for_server(ServerKind.Remote, false)
+  assert_err(o2.parse_args(str_args(["--listen"])))
+  var o3 = ClusterSrvOpts.for_server(ServerKind.Remote, false)
+  assert_err(o3.parse_args(str_args(["--bogus", "1"])))
+  var o4 = ClusterSrvOpts.for_server(ServerKind.Remote, false)
+  assert_err(o4.parse_args(str_args(["--max-requests", "18446744073709551616"])))
+  var o5 = ClusterSrvOpts.for_server(ServerKind.Remote, false)
+  assert_err(o5.parse_args(str_args(["--max-requests", "notanumber"])))
+  var o6 = ClusterSrvOpts.for_server(ServerKind.Objfs, false)
+  assert_err(o6.parse_args(str_args(["--self-index", "999999999999999999999999"])))
+  var o7 = ClusterSrvOpts.for_server(ServerKind.Objfs, false)
+  assert_err(o7.parse_args(str_args(["--self-index", "-1"])))
+}
+
+test "append_args and append_path_flags extend via std.seq" {
+  var out = str_args(["build"])
+  append_args(&out, str_args(["a.gl", "b.gl"]))
+  append_path_flags(&out, str_args(["dir1", "dir2"]))
+  assert_eq(out.len, 7)
+  assert_eq(out[0], "build".to_string())
+  assert_eq(out[2], "b.gl".to_string())
+  assert_eq(out[3], "--path".to_string())
+  assert_eq(out[4], "dir1".to_string())
+  assert_eq(out[5], "--path".to_string())
+  assert_eq(out[6], "dir2".to_string())
+}
+
+test "gmk_run_internal_action rejects unknown commands and invalid arg lists" {
+  let empty: Vec<String> = Vec.new()
+  assert_eq(gmk_run_internal_action("__gbuild-unknown".to_string(), empty, String.new()), 2)
+  assert_eq(gmk_run_internal_action("__gbuild-lib".to_string(), empty, String.new()), 2)
+  assert_eq(gmk_run_internal_action("__gbuild-bin-proved".to_string(), empty, String.new()), 2)
+  assert_eq(
+    gmk_run_internal_action(
+      "__gbuild-bin-proved".to_string(),
+      str_args(["out", "0", "main.gl", "5"]),
+      String.new(),
+    ),
+    2,
+  )
+  assert_eq(gmk_run_internal_action("__gbuild-test-exec".to_string(), empty, String.new()), 2)
+  assert_eq(gmk_run_internal_action("__gbuild-oci-pack".to_string(), empty, String.new()), 2)
+}

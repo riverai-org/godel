@@ -1,0 +1,1766 @@
+//! Hardware PMU counter, `SIGPROF` flamegraph profiler (`godel profile`), and debug ELF64 builder.
+//!
+//! Instruments target programs with an async-signal-safe AArch64 Mach-IR profiler:
+//! - Opens Linux `perf_event_open` (syscall 241) counters for `cycles`, `instructions`,
+//!   `branches`, `branch-misses`, and `cache-misses` when permitted,
+//! - Falls back cleanly to `clock_gettime(CLOCK_THREAD_CPUTIME_ID)` + `setitimer(ITIMER_PROF)`
+//!   `SIGPROF` (`x29` frame-pointer unwinding) plus `getrusage` RSS/fault/ctx-switch metrics,
+//! - Resolves sampled PCs via `godelc.codegen.dwarf` (`GLSY01`) into flat/inclusive hotness
+//!   tables and a zero-dependency interactive warm-amber `.svg` Flamegraph.
+module godelc.cli.profile
+import std.format.{format}
+import std.fs.{Fs}
+import std.indexmap.{IndexMap}
+import std.io.{IO, eprint_bytes, eprint_str}
+import std.ord
+import std.process.{
+  Command,
+  Proc,
+  ProcEmptyProgram,
+  ProcErr,
+  ProcExecFailed,
+  ProcExecNotFound,
+  ProcExecPermissionDenied,
+  ProcForkFailed,
+}
+import std.seq
+import std.sha256.{Sha256}
+import std.slice.*
+import std.sort
+import std.string.*
+import std.sync.{clock_ns, linux_syscall6}
+import std.text.*
+import std.time.{Clock}
+import std.vec.*
+import godelc.anf.anf
+import godelc.anf.passes.{run_passes}
+import godelc.cli.diag_render.{ansi_bold, ansi_bytes, ansi_dim, render_cli_error, render_diag_list}
+import godelc.cli.pkg.{pkg_as_dir, pkg_dir_of, pkg_discover_godel_root, pkg_discover_workspace_ctx}
+import godelc.codegen.dwarf as DW
+import godelc.codegen.pipeline.{anf_to_linir}
+import godelc.elab.check.xel.{elaborate_begin_ctabs, finish_program}
+import godelc.elab.ctx.xgen.{check_generic_notes_of}
+import godelc.elab.load.eload.{
+  LSource,
+  compute_block_words_and_chars,
+  eload_collect_argv,
+  eload_fast_fp128,
+  eload_mkdir_p,
+  eload_self_exe_fp,
+  load_units_with_cache,
+}
+import godelc.elab.load.gmeta.{gmeta_cache_dir}
+import godelc.elab.spec.ealias
+import godelc.elab.spec.spck.{sp_check_program_sum}
+import godelc.front.lex
+import godelc.front.parse
+import godelc.front.syn.{File}
+import godelc.mach.ir.mach.{
+  FnBuild,
+  MFunc,
+  MI64,
+  MInst,
+  MProgram,
+  MbAdd,
+  MbAnd,
+  MbMul,
+  MbOr,
+  MbShl,
+  MbSub,
+  McEq,
+  McNe,
+  McSge,
+  McUge,
+  McUgt,
+  McUle,
+  McUlt,
+  McalFn,
+  MdBss,
+  MdRodata,
+  MiBin,
+  MiCall,
+  MlI64,
+  MoImm,
+  MoReg,
+  MsI32,
+  MsI64,
+  MtBr,
+  MtJmp,
+  MtRet,
+  fb_bin,
+  fb_block,
+  fb_call0,
+  fb_copy,
+  fb_emit,
+  fb_end,
+  fb_faddr,
+  fb_finish,
+  fb_gaddr,
+  fb_imm,
+  fb_load,
+  fb_new,
+  fb_param,
+  fb_start,
+  fb_store,
+  fb_sys,
+  fb_vreg,
+  maddr_reg,
+  maddr_reg_idx,
+}
+import godelc.mach.isel.back_lower as BL
+import godelc.mach.opt.opt as MO
+import godelc.prove.front.{pf_load_unit_sources, prove_opts_default}
+
+const PROF_BUF_BYTES: u64 = 524288
+const PROF_STATE_BYTES: u64 = 1024
+const PROF_HDR_OFF: i64 = 512
+const PROF_HDR_BYTES: i64 = 192
+const PROF_MAGIC: u64 = 0x0000313046504c47
+
+/// True iff byte vector `a` begins with ASCII/UTF-8 prefix `b`.
+@[allow(unused_pub)]
+pub fn prof_s_starts(a: Vec<u8>, b: str) -> bool = a.starts_with(b.as_bytes)
+
+/// Read all bytes of `path`, returning `None` on I/O or invalid-path errors.
+@[allow(unused_pub)]
+pub fn prof_read_file(path: Vec<u8>) -> Vec<u8>? ! {IO, Alloc} {
+  match Fs.read_bytes(path) {
+    Ok(bs) => Some(bs)
+    Err(_) => None
+  }
+}
+
+/// Write `data` to `path` with mode `0755` (`exec`) or `0644`, returning `true` on success.
+@[allow(unused_pub)]
+pub fn prof_write_file(path: Vec<u8>, mut data: Vec<u8>, exec: bool) -> bool ! {IO, Alloc} {
+  Fs.write_mode(path, data, exec) is Ok(_)
+}
+
+fn prof_spawn_status(r: Result<i32, ProcErr>) -> i32 {
+  match r {
+    Ok(rc) => rc
+    Err(ProcExecNotFound) | Err(ProcExecPermissionDenied) | Err(ProcExecFailed(_)) => 127
+    Err(_) => -1
+  }
+}
+
+fn prof_spawn_and_wait(bin_path: Vec<u8>, prog_args: Vec<Vec<u8>>) -> i32 ! {IO, Alloc} {
+  var cmd = Command.new_bytes(bin_path)
+  for a in prog_args {
+    cmd = cmd.arg_bytes(a)
+  }
+  prof_spawn_status(cmd.status_inherit)
+}
+
+/// Render compiler diagnostic lists into a single formatted error message.
+@[allow(unused_pub)]
+pub fn prof_diag_res(
+  own r: Result<a, Vec<Vec<u8>>>,
+  color: bool,
+) -> Result<a, Vec<u8>> ! {IO, Alloc} {
+  match r {
+    Ok(v) => Ok(v)
+    Err(es) => Err(render_diag_list(es, Vec.new(), color))
+  }
+}
+
+fn prof_rt_path(groot: Vec<u8>) -> Vec<u8> ! Alloc {
+  if groot.is_empty {
+    b"godelc/codegen/rt.gl".to_vec()
+  } else {
+    format(f"{groot}godelc/codegen/rt.gl")
+  }
+}
+
+@[allow(loop_clone)]
+fn prof_compile_to_mach_units(
+  src_path: Vec<u8>,
+  checked: bool,
+  color: bool,
+) -> Result<(MProgram, Vec<DW.FnSourceLoc>, Vec<Vec<u8>>, Vec<(Vec<u8>, bool, Vec<u8>)>), Vec<u8>> ! {IO, Alloc} {
+  let Some(entry_src) = prof_read_file(src_path) else {
+    return Err(format(f"godel profile: cannot read '{src_path}'"))
+  }
+  let hint = pkg_dir_of(src_path)
+  let groot = pkg_discover_godel_root(hint)
+  let Some(rt) = prof_read_file(prof_rt_path(groot)) else {
+    return Err(b"godel profile: cannot read godelc/codegen/rt.gl".to_vec())
+  }
+  var popts = prove_opts_default()
+  popts.root = groot.clone()
+  popts.std_dir = format(f"{groot}std/")
+  popts.lib_dir = format(f"{groot}std/")
+  popts.project.push(pkg_as_dir(hint))
+  popts.no_lib = false
+  popts.cache_enabled = false
+  popts.emit_cache = false
+  popts.run_elab = true
+  let units =
+    prof_diag_res(pf_load_unit_sources(popts, src_path.clone(), entry_src.clone()), color)?
+  let srcs: Vec<LSource> =
+    units.map(u => { label: u.0.clone(), text: u.2.clone(), lib: u.1 }).to_vec()
+  let (chars, words) = compute_block_words_and_chars(srcs)
+  var cached_in: Vec<File?> = Vec.with_capacity(srcs.len)
+  var skip_ck: Vec<bool> = Vec.with_capacity(srcs.len)
+  for k in 0..srcs.len {
+    cached_in.push(None)
+    let lbl = srcs[k].label
+    skip_ck.push(
+      k + 1 < srcs.len and
+        (lbl.starts_with("std/".as_bytes) or lbl.contains_bytes("/std/".as_bytes)),
+    )
+  }
+  let (l, _) =
+    prof_diag_res(load_units_with_cache(srcs, chars, words, cached_in, skip_ck, rt, true), color)?
+  let (se, _) = sp_check_program_sum(l)
+  if se.len > 0 {
+    return Err(render_diag_list(se, Vec.new(), color))
+  }
+  let (el0, wrapper, re0) = prof_diag_res(elaborate_begin_ctabs(l, None, true, false), color)?
+  var re = re0
+  let (ge2, _, _, _) = check_generic_notes_of(l, el0.roots_generic_names)
+  for e in ge2 { re.push(e.clone()) }
+  let (prog, _, _, _, _) = prof_diag_res(finish_program(l, el0, wrapper, re, None), color)?
+  let passed = prof_diag_res(run_passes(prog), color)?
+  let (files, locs) = DW.collect_anf_source_locs(passed)
+  let lprog = anf_to_linir(passed)?
+  let mp0 = BL.lower_lin_program_raw(lprog, checked)
+  let mp = MO.opt_program(mp0)
+  Ok((mp, locs, files, units))
+}
+
+fn prof_cache_dir() -> Vec<u8> ! {IO, Alloc} {
+  let base: Vec<u8> = match pkg_discover_workspace_ctx(b".".to_vec()) {
+    Ok(Some(ctx)) => ctx.ws_root
+    _ => Vec.new()
+  }
+  gmeta_cache_dir(base, b"debug")
+}
+
+fn prof_no_cache_flag() -> bool ! {IO, Alloc} {
+  let argv = eload_collect_argv()
+  argv.any(a => a.eq("--no-cache".as_bytes))
+}
+
+fn prof_verify_dep_line(line: Slice<u8>) -> bool ! {IO, Alloc} {
+  if line.len < 4 or line[0] != b'D' or line[1] != b' ' {
+    return false
+  }
+  let rest = line[2..line.len]
+  var it = rest.split_byte(b' ')
+  let Some(s_len) = it.next() else {
+    return false
+  }
+  let Some(s_h0) = it.next() else {
+    return false
+  }
+  let Some(s_h1) = it.next() else {
+    return false
+  }
+  if it.done or it.pos >= rest.len {
+    return false
+  }
+  let dpath = rest[it.pos..rest.len]
+  let Some(dlen) = s_len.parse_u64 else {
+    return false
+  }
+  let Some(dh0) = s_h0.parse_u64 else {
+    return false
+  }
+  let Some(dh1) = s_h1.parse_u64 else {
+    return false
+  }
+  let Ok(txt) = Fs.read_bytes(dpath) else {
+    return false
+  }
+  if txt.len as u64 != dlen {
+    return false
+  }
+  let (ch0, ch1) = eload_fast_fp128(txt, 0, txt.len)
+  ch0 == dh0 and ch1 == dh1
+}
+
+fn prof_push_dep_lines(mut buf: Vec<u8>, units: Vec<(Vec<u8>, bool, Vec<u8>)>) ! Alloc {
+  for unit in units {
+    let txt = unit.2
+    let (h0, h1) = eload_fast_fp128(txt, 0, txt.len)
+    let ulen = txt.len as u64
+    let upath = unit.0
+    buf.write(f"D {ulen} {h0} {h1} {upath}\n")
+  }
+}
+
+fn prof_dbg_cache_key(
+  magic: str,
+  eh0: u64,
+  eh1: u64,
+  esz: u64,
+  checked: bool,
+  extra_u64: u64,
+  rt: Vec<u8>,
+  src_path: Vec<u8>,
+  entry_src: Vec<u8>,
+) -> Vec<u8> ! Alloc {
+  let (rth0, rth1) = eload_fast_fp128(rt, 0, rt.len)
+  let (sh0, sh1) = eload_fast_fp128(entry_src, 0, entry_src.len)
+  let chk: u64 = if checked { 1 } else { 0 }
+  let rt_len = rt.len as u64
+  let src_len = entry_src.len as u64
+  let payload = format(
+    f"{magic}\n{eh0}:{eh1}:{esz}\n{chk}:{extra_u64}\n{rth0}:{rth1}:{rt_len}\n{src_path}\n{sh0}:{sh1}:{src_len}\n",
+  )
+  Sha256.hash_hex(payload)
+}
+
+fn prof_dbg_cache_lookup(cdir: Vec<u8>, key: Vec<u8>) -> Vec<u8>? ! {IO, Alloc} {
+  let mpath = format(f"{cdir}{key}.gdbg")
+  let epath = format(f"{cdir}{key}.elf")
+  let raw = prof_read_file(mpath)?
+  var it = raw.split_byte(b'\n')
+  let hdr = it.next()?
+  let kline = it.next()?
+  if not hdr.eq("GDBG01".as_bytes) or not kline.eq(key) {
+    return None
+  }
+  let deps_ok = it.fold(true, (ok, ln) => ok and (ln.len == 0 or prof_verify_dep_line(ln)))
+  if not deps_ok {
+    return None
+  }
+  prof_read_file(epath)
+}
+
+fn prof_dbg_cache_store(
+  cdir: Vec<u8>,
+  key: Vec<u8>,
+  mut elf: Vec<u8>,
+  units: Vec<(Vec<u8>, bool, Vec<u8>)>,
+) ! {IO, Alloc} {
+  eload_mkdir_p(cdir)
+  let mpath = format(f"{cdir}{key}.gdbg")
+  let epath = format(f"{cdir}{key}.elf")
+  if not prof_write_file(epath, &elf, true) {
+    return ()
+  }
+  var buf = format(f"GDBG01\n{key}\n")
+  prof_push_dep_lines(&buf, units)
+  let _ = prof_write_file(mpath, &buf, false)
+}
+
+fn prof_parse_range_line(line: Slice<u8>) -> DW.PcRange? {
+  if line.len < 4 or line[0] != b'R' or line[1] != b' ' {
+    return None
+  }
+  var it = line[2..line.len].split_byte(b' ')
+  let p0 = it.next()?
+  let p1 = it.next()?
+  let p2 = it.next()?
+  let p3 = it.next()?
+  let p4 = it.next()?
+  let p5 = it.next()?
+  let p6 = it.next()?
+  if not it.done {
+    return None
+  }
+  let lo = p0.parse_u64?
+  let hi = p1.parse_u64?
+  let no = p2.parse_u64?
+  let fo = p3.parse_u64?
+  let ln = p4.parse_u64?
+  let nl = p5.parse_u64?
+  let fl = p6.parse_u64?
+  Some({
+    lo_pc: lo,
+    hi_pc: hi,
+    name_off: if no <= 0xffffffff { no as u32 } else { 0 },
+    file_off: if fo <= 0xffffffff { fo as u32 } else { 0 },
+    line: if ln <= 0xffffffff { ln as u32 } else { 0 },
+    name_len: if nl <= 65535 { nl as u16 } else { 0 },
+    file_len: if fl <= 65535 { fl as u16 } else { 0 },
+  })
+}
+
+fn prof_profile_cache_lookup(
+  cdir: Vec<u8>,
+  key: Vec<u8>,
+) -> (Vec<u8>, Vec<DW.PcRange>, Vec<u8>)? ! {IO, Alloc} {
+  let mpath = format(f"{cdir}{key}.gprof")
+  let epath = format(f"{cdir}{key}.pelf")
+  let spath = format(f"{cdir}{key}.pstr")
+  let raw = prof_read_file(mpath)?
+  var it = raw.split_byte(b'\n')
+  let hdr = it.next()?
+  let kline = it.next()?
+  if not hdr.eq("GPROF01".as_bytes) or not kline.eq(key) {
+    return None
+  }
+  let (ok, ranges) = it.fold(
+    (true, Vec.new()),
+    (acc, ln) => {
+      let (valid, rs0) = acc
+      var rs = rs0
+      if not valid or ln.len == 0 {
+        (valid, rs)
+      } else if ln[0] == b'D' {
+        (prof_verify_dep_line(ln), rs)
+      } else if ln[0] == b'R' {
+        match prof_parse_range_line(ln) {
+          Some(r) => {
+            rs.push(r)
+            (true, rs)
+          }
+          None => (false, rs)
+        }
+      } else {
+        (false, rs)
+      }
+    },
+  )
+  if not ok {
+    return None
+  }
+  let elf = prof_read_file(epath)?
+  let strs = prof_read_file(spath)?
+  Some((elf, ranges, strs))
+}
+
+fn prof_profile_cache_store(
+  cdir: Vec<u8>,
+  key: Vec<u8>,
+  mut elf: Vec<u8>,
+  ranges: Vec<DW.PcRange>,
+  mut strs: Vec<u8>,
+  units: Vec<(Vec<u8>, bool, Vec<u8>)>,
+) ! {IO, Alloc} {
+  eload_mkdir_p(cdir)
+  let mpath = format(f"{cdir}{key}.gprof")
+  let epath = format(f"{cdir}{key}.pelf")
+  let spath = format(f"{cdir}{key}.pstr")
+  if not prof_write_file(epath, &elf, true) or not prof_write_file(spath, &strs, false) {
+    return ()
+  }
+  var buf = format(f"GPROF01\n{key}\n")
+  prof_push_dep_lines(&buf, units)
+  for r in ranges {
+    buf.write(
+      f"R {r.lo_pc} {r.hi_pc} {r.name_off} {r.file_off} {r.line} {r.name_len} {r.file_len}\n",
+    )
+  }
+  let _ = prof_write_file(mpath, &buf, false)
+}
+
+fn prof_make_dump_path_fixed(pid: u64, stamp: u64) -> Vec<u8> ! Alloc {
+  let p16 = pid & 0xffff
+  format(f"/tmp/godel_prof_{p16:04x}{stamp:016x}.glpf")
+}
+
+fn prof_patch_dump_path(mut elf: Vec<u8>, placeholder: Slice<u8>, actual: Slice<u8>) -> bool
+  ensures len_eq: elf.len == old(elf).len
+{
+  if placeholder.len == 0 or placeholder.len != actual.len or elf.len < placeholder.len {
+    return false
+  }
+  let Some(idx) = elf.find(placeholder) else {
+    return false
+  }
+  if idx > elf.len or actual.len > elf.len - idx {
+    return false
+  }
+  Slice.copy_from(&elf[idx..idx + actual.len], actual)
+  true
+}
+
+fn prof_try_cache_key(
+  magic: str,
+  src_path: Vec<u8>,
+  checked: bool,
+  extra_u64: u64,
+) -> (Vec<u8>, Vec<u8>)? ! {IO, Alloc} {
+  let hint = pkg_dir_of(src_path)
+  let groot = pkg_discover_godel_root(hint)
+  let entry_src = prof_read_file(src_path)?
+  let rt = prof_read_file(prof_rt_path(groot))?
+  let (eh0, eh1, esz) = eload_self_exe_fp()
+  let cdir = prof_cache_dir()
+  let ckey = prof_dbg_cache_key(magic, eh0, eh1, esz, checked, extra_u64, rt, src_path, entry_src)
+  Some((cdir, ckey))
+}
+
+/// Compile `src_path` to a standalone AArch64 ELF64 binary with full `.symtab`,
+/// DWARF v5 `.debug_line`, and embedded `GLSY01` runtime trap backtraces.
+/// Backed by `target/cache/debug/` (`GDBG01`, via `gmeta_target_root`) unless `--no-cache` is
+/// passed.
+pub fn build_debug_elf_file(
+  src_path: Vec<u8>,
+  out_path: Vec<u8>,
+  checked: bool,
+  color: bool,
+) -> i32 ! {IO, Alloc} {
+  let use_cache = not prof_no_cache_flag()
+  var cdir: Vec<u8> = Vec.new()
+  var ckey: Vec<u8> = Vec.new()
+  if use_cache {
+    if let Some((d, k)) = prof_try_cache_key("GDBG01", src_path, checked, 0) {
+      cdir = d
+      ckey = k
+      if let Some(cached_elf0) = prof_dbg_cache_lookup(cdir, ckey) {
+        var cached_elf = cached_elf0
+        if not prof_write_file(out_path, &cached_elf, true) {
+          eprint_str("godel: failed to write debug ELF output\n")
+          return 1
+        }
+        return 0
+      }
+    }
+  }
+  let (mp, locs, files, units) = match prof_compile_to_mach_units(src_path, checked, color) {
+    Ok(v) => v
+    Err(e) => {
+      eprint_bytes(e)
+      eprint_str("\n")
+      return 1
+    }
+  }
+  let built = match DW.emit_program_elf64_debug(mp, locs, files) {
+    Ok(v) => v
+    Err(e) => {
+      eprint_bytes(e)
+      eprint_str("\n")
+      return 1
+    }
+  }
+  var elf = built.elf
+  if not prof_write_file(out_path, &elf, true) {
+    eprint_str("godel: failed to write debug ELF output\n")
+    return 1
+  }
+  if use_cache and not ckey.is_empty {
+    prof_dbg_cache_store(cdir, ckey, &elf, units)
+  }
+  0
+}
+
+fn build_prof_handler(d_buf: u32, d_pos: u32, d_samples: u32) -> MFunc ! Alloc {
+  var fb = fb_new(b"prof.handler".to_vec(), Vec.new())
+  let _sig = fb_param(&fb, MI64)
+  let _info = fb_param(&fb, MI64)
+  let uctx = fb_param(&fb, MI64)
+  let pos_p = fb_gaddr(&fb, d_pos, 0)
+  let pos = fb_load(&fb, MlI64, MI64, maddr_reg(pos_p, 0))
+  let limit = fb_imm(&fb, MI64, 65500)
+  let b_ok = fb_block(&fb)
+  let b_lp = fb_block(&fb)
+  let b_fp1 = fb_block(&fb)
+  let b_fp2 = fb_block(&fb)
+  let b_uw = fb_block(&fb)
+  let b_gt = fb_block(&fb)
+  let b_z0 = fb_block(&fb)
+  let b_st = fb_block(&fb)
+  let b_done = fb_block(&fb)
+  let b_ret = fb_block(&fb)
+  fb_end(&fb, MtBr(McUge, pos, MoReg(limit), b_ret, b_ok))
+  fb_start(&fb, b_ok)
+  let buf = fb_gaddr(&fb, d_buf, 0)
+  let pc = fb_load(&fb, MlI64, MI64, maddr_reg(uctx, 440))
+  let fp0 = fb_load(&fb, MlI64, MI64, maddr_reg(uctx, 416))
+  let cfp = fb_vreg(&fb, MI64)
+  fb_copy(&fb, cfp, MoReg(fp0))
+  let w1 = fb_bin(&fb, MbAdd, MI64, pos, MoImm(1))
+  fb_store(&fb, MsI64, MoReg(pc), maddr_reg_idx(buf, w1, 3, 0))
+  let depth = fb_imm(&fb, MI64, 1)
+  fb_end(&fb, MtJmp(b_lp))
+  fb_start(&fb, b_lp)
+  fb_end(&fb, MtBr(McUge, depth, MoImm(32), b_done, b_fp1))
+  fb_start(&fb, b_fp1)
+  fb_end(&fb, MtBr(McUle, cfp, MoImm(65536), b_done, b_fp2))
+  fb_start(&fb, b_fp2)
+  fb_end(&fb, MtBr(McNe, fb_bin(&fb, MbAnd, MI64, cfp, MoImm(7)), MoImm(0), b_done, b_uw))
+  fb_start(&fb, b_uw)
+  let nfp = fb_load(&fb, MlI64, MI64, maddr_reg(cfp, 0))
+  let nlr = fb_load(&fb, MlI64, MI64, maddr_reg(cfp, 8))
+  let b_rec = fb_block(&fb)
+  fb_end(&fb, MtBr(McUle, nlr, MoImm(4), b_done, b_rec))
+  fb_start(&fb, b_rec)
+  let slot_w = fb_bin(&fb, MbAdd, MI64, pos, MoReg(depth))
+  let slot_w1 = fb_bin(&fb, MbAdd, MI64, slot_w, MoImm(1))
+  fb_store(
+    &fb,
+    MsI64,
+    MoReg(fb_bin(&fb, MbSub, MI64, nlr, MoImm(4))),
+    maddr_reg_idx(buf, slot_w1, 3, 0),
+  )
+  fb_emit(&fb, MiBin(MbAdd, depth, depth, MoImm(1)))
+  fb_end(&fb, MtBr(McEq, nfp, MoImm(0), b_z0, b_gt))
+  fb_start(&fb, b_z0)
+  fb_copy(&fb, cfp, MoImm(0))
+  fb_end(&fb, MtJmp(b_done))
+  fb_start(&fb, b_gt)
+  let span = fb_bin(&fb, MbSub, MI64, nfp, MoReg(cfp))
+  let b_span = fb_block(&fb)
+  fb_end(&fb, MtBr(McUgt, nfp, MoReg(cfp), b_span, b_done))
+  fb_start(&fb, b_span)
+  fb_end(&fb, MtBr(McUlt, span, MoImm(16777216), b_st, b_done))
+  fb_start(&fb, b_st)
+  fb_copy(&fb, cfp, MoReg(nfp))
+  fb_end(&fb, MtJmp(b_lp))
+  fb_start(&fb, b_done)
+  fb_store(&fb, MsI64, MoReg(depth), maddr_reg_idx(buf, pos, 3, 0))
+  let next_pos = fb_bin(&fb, MbAdd, MI64, fb_bin(&fb, MbAdd, MI64, pos, MoReg(depth)), MoImm(1))
+  fb_store(&fb, MsI64, MoReg(next_pos), maddr_reg(pos_p, 0))
+  let sp = fb_gaddr(&fb, d_samples, 0)
+  let sc = fb_load(&fb, MlI64, MI64, maddr_reg(sp, 0))
+  fb_store(&fb, MsI64, MoReg(fb_bin(&fb, MbAdd, MI64, sc, MoImm(1))), maddr_reg(sp, 0))
+  fb_end(&fb, MtJmp(b_ret))
+  fb_start(&fb, b_ret)
+  fb_end(&fb, MtRet(Vec.new()))
+  fb_finish(fb)
+}
+
+fn prof_emit_open_pmu(mut fb: FnBuild, st: u32, idx: i64, cfg: i64) ! Alloc
+  requires idx_ok: idx >= 0 and idx < 8
+{
+  let attr = fb_bin(&fb, MbAdd, MI64, st, MoImm(224))
+  fb_store(&fb, MsI32, MoImm(0), maddr_reg(attr, 0))
+  fb_store(&fb, MsI32, MoImm(136), maddr_reg(attr, 4))
+  fb_store(&fb, MsI64, MoImm(cfg), maddr_reg(attr, 8))
+  fb_store(&fb, MsI64, MoImm(0x61), maddr_reg(attr, 40))
+  let nr = fb_imm(&fb, MI64, 241)
+  let z = fb_imm(&fb, MI64, 0)
+  let neg1 = fb_imm(&fb, MI64, -1)
+  let fd = fb_sys(&fb, nr, attr, z, neg1, neg1, z, z)
+  let b_ok = fb_block(&fb)
+  let b_no = fb_block(&fb)
+  let b_after = fb_block(&fb)
+  fb_end(&fb, MtBr(McSge, fd, MoImm(0), b_ok, b_no))
+  fb_start(&fb, b_ok)
+  fb_store(&fb, MsI64, MoReg(fd), maddr_reg(st, 80 + idx * 8))
+  let mask0 = fb_load(&fb, MlI64, MI64, maddr_reg(st, 72))
+  let bit: i64 = (1: i64) << (idx as u64)
+  fb_store(&fb, MsI64, MoReg(fb_bin(&fb, MbOr, MI64, mask0, MoImm(bit))), maddr_reg(st, 72))
+  let nr_io = fb_imm(&fb, MI64, 29)
+  let _ = fb_sys(&fb, nr_io, fd, fb_imm(&fb, MI64, 0x2403), z, z, z, z)
+  let _ = fb_sys(&fb, nr_io, fd, fb_imm(&fb, MI64, 0x2400), z, z, z, z)
+  fb_end(&fb, MtJmp(b_after))
+  fb_start(&fb, b_no)
+  fb_store(&fb, MsI64, MoImm(-1), maddr_reg(st, 80 + idx * 8))
+  fb_end(&fb, MtJmp(b_after))
+  fb_start(&fb, b_after)
+}
+
+fn build_prof_start(d_state: u32, fn_handler: u32, period_us: i64) -> MFunc ! Alloc {
+  var fb = fb_new(b"prof.start".to_vec(), Vec.new())
+  let st = fb_gaddr(&fb, d_state, 0)
+  let z = fb_imm(&fb, MI64, 0)
+  prof_emit_open_pmu(&fb, st, 0, 0)
+  prof_emit_open_pmu(&fb, st, 1, 1)
+  prof_emit_open_pmu(&fb, st, 2, 4)
+  prof_emit_open_pmu(&fb, st, 3, 5)
+  prof_emit_open_pmu(&fb, st, 4, 3)
+  let nr_clk = fb_imm(&fb, MI64, 113)
+  let _ = fb_sys(
+    &fb,
+    nr_clk,
+    fb_imm(&fb, MI64, 1),
+    fb_bin(&fb, MbAdd, MI64, st, MoImm(8)),
+    z,
+    z,
+    z,
+    z,
+  )
+  let _ = fb_sys(
+    &fb,
+    nr_clk,
+    fb_imm(&fb, MI64, 3),
+    fb_bin(&fb, MbAdd, MI64, st, MoImm(24)),
+    z,
+    z,
+    z,
+    z,
+  )
+  let sa = fb_bin(&fb, MbAdd, MI64, st, MoImm(160))
+  fb_store(&fb, MsI64, MoReg(fb_faddr(&fb, fn_handler)), maddr_reg(sa, 0))
+  fb_store(&fb, MsI64, MoImm(0x10000004), maddr_reg(sa, 8))
+  fb_store(&fb, MsI64, MoImm(0), maddr_reg(sa, 16))
+  fb_store(&fb, MsI64, MoImm(0), maddr_reg(sa, 24))
+  let _ = fb_sys(
+    &fb,
+    fb_imm(&fb, MI64, 134),
+    fb_imm(&fb, MI64, 27),
+    sa,
+    z,
+    fb_imm(&fb, MI64, 8),
+    z,
+    z,
+  )
+  let itv = fb_bin(&fb, MbAdd, MI64, st, MoImm(192))
+  fb_store(&fb, MsI64, MoImm(0), maddr_reg(itv, 0))
+  fb_store(&fb, MsI64, MoImm(period_us), maddr_reg(itv, 8))
+  fb_store(&fb, MsI64, MoImm(0), maddr_reg(itv, 16))
+  fb_store(&fb, MsI64, MoImm(period_us), maddr_reg(itv, 24))
+  let _ = fb_sys(&fb, fb_imm(&fb, MI64, 103), fb_imm(&fb, MI64, 2), itv, z, z, z, z)
+  fb_end(&fb, MtRet(Vec.new()))
+  fb_finish(fb)
+}
+
+fn prof_emit_read_pmu(mut fb: FnBuild, st: u32, idx: i64) ! Alloc
+  requires idx_ok: idx >= 0 and idx < 8
+{
+  let fd = fb_load(&fb, MlI64, MI64, maddr_reg(st, 80 + idx * 8))
+  let b_ok = fb_block(&fb)
+  let b_done = fb_block(&fb)
+  fb_end(&fb, MtBr(McSge, fd, MoImm(0), b_ok, b_done))
+  fb_start(&fb, b_ok)
+  let z = fb_imm(&fb, MI64, 0)
+  let _ = fb_sys(&fb, fb_imm(&fb, MI64, 29), fd, fb_imm(&fb, MI64, 0x2401), z, z, z, z)
+  let vp = fb_bin(&fb, MbAdd, MI64, st, MoImm(120 + idx * 8))
+  let _ = fb_sys(&fb, fb_imm(&fb, MI64, 63), fd, vp, fb_imm(&fb, MI64, 8), z, z, z)
+  let _ = fb_sys(&fb, fb_imm(&fb, MI64, 57), fd, z, z, z, z, z)
+  fb_end(&fb, MtJmp(b_done))
+  fb_start(&fb, b_done)
+}
+
+fn prof_ts_diff_ns(mut fb: FnBuild, st: u32, s_off: i64, e_off: i64) -> u32 ! Alloc
+  requires off_ok: s_off >= 0 and s_off <= 1024 and e_off >= 0 and e_off <= 1024
+{
+  let s0 = fb_load(&fb, MlI64, MI64, maddr_reg(st, s_off))
+  let n0 = fb_load(&fb, MlI64, MI64, maddr_reg(st, s_off + 8))
+  let s1 = fb_load(&fb, MlI64, MI64, maddr_reg(st, e_off))
+  let n1 = fb_load(&fb, MlI64, MI64, maddr_reg(st, e_off + 8))
+  let ds = fb_bin(&fb, MbSub, MI64, s1, MoReg(s0))
+  let dn = fb_bin(&fb, MbSub, MI64, n1, MoReg(n0))
+  let bil = fb_imm(&fb, MI64, 1000000000)
+  fb_bin(&fb, MbAdd, MI64, fb_bin(&fb, MbMul, MI64, ds, MoReg(bil)), MoReg(dn))
+}
+
+fn build_prof_finish(
+  d_state: u32,
+  d_buf: u32,
+  d_pos: u32,
+  d_samples: u32,
+  d_path: u32,
+  fn_write_all: u32,
+) -> MFunc ! Alloc {
+  var fb = fb_new(b"prof.finish".to_vec(), Vec.new())
+  let st = fb_gaddr(&fb, d_state, 0)
+  let z = fb_imm(&fb, MI64, 0)
+  let done = fb_load(&fb, MlI64, MI64, maddr_reg(st, 0))
+  let b_go = fb_block(&fb)
+  let b_ret = fb_block(&fb)
+  fb_end(&fb, MtBr(McNe, done, MoImm(0), b_ret, b_go))
+  fb_start(&fb, b_go)
+  fb_store(&fb, MsI64, MoImm(1), maddr_reg(st, 0))
+  let itv = fb_bin(&fb, MbAdd, MI64, st, MoImm(192))
+  for off_i in 0..4 {
+    fb_store(&fb, MsI64, MoImm(0), maddr_reg(itv, (off_i as i64) * 8))
+  }
+  let _ = fb_sys(&fb, fb_imm(&fb, MI64, 103), fb_imm(&fb, MI64, 2), itv, z, z, z, z)
+  let nr_clk = fb_imm(&fb, MI64, 113)
+  let _ = fb_sys(
+    &fb,
+    nr_clk,
+    fb_imm(&fb, MI64, 1),
+    fb_bin(&fb, MbAdd, MI64, st, MoImm(40)),
+    z,
+    z,
+    z,
+    z,
+  )
+  let _ = fb_sys(
+    &fb,
+    nr_clk,
+    fb_imm(&fb, MI64, 3),
+    fb_bin(&fb, MbAdd, MI64, st, MoImm(56)),
+    z,
+    z,
+    z,
+    z,
+  )
+  let ru = fb_bin(&fb, MbAdd, MI64, st, MoImm(368))
+  let _ = fb_sys(&fb, fb_imm(&fb, MI64, 165), z, ru, z, z, z, z)
+  for k in 0..5 { prof_emit_read_pmu(&fb, st, k as i64) }
+  let hdr = fb_bin(&fb, MbAdd, MI64, st, MoImm(PROF_HDR_OFF))
+  fb_store(&fb, MsI64, MoReg(fb_imm(&fb, MI64, PROF_MAGIC as% i64)), maddr_reg(hdr, 0))
+  fb_store(&fb, MsI64, MoReg(prof_ts_diff_ns(&fb, st, 8, 40)), maddr_reg(hdr, 8))
+  fb_store(&fb, MsI64, MoReg(prof_ts_diff_ns(&fb, st, 24, 56)), maddr_reg(hdr, 16))
+  fb_store(&fb, MsI64, MoReg(fb_load(&fb, MlI64, MI64, maddr_reg(st, 72))), maddr_reg(hdr, 24))
+  for k in 0..5 {
+    let off: i64 = (k as i64) * 8
+    fb_store(
+      &fb,
+      MsI64,
+      MoReg(fb_load(&fb, MlI64, MI64, maddr_reg(st, 120 + off))),
+      maddr_reg(hdr, 32 + off),
+    )
+  }
+  let mil = fb_imm(&fb, MI64, 1000000)
+  let ut = fb_bin(
+    &fb,
+    MbAdd,
+    MI64,
+    fb_bin(&fb, MbMul, MI64, fb_load(&fb, MlI64, MI64, maddr_reg(ru, 0)), MoReg(mil)),
+    MoReg(fb_load(&fb, MlI64, MI64, maddr_reg(ru, 8))),
+  )
+  let st_us = fb_bin(
+    &fb,
+    MbAdd,
+    MI64,
+    fb_bin(&fb, MbMul, MI64, fb_load(&fb, MlI64, MI64, maddr_reg(ru, 16)), MoReg(mil)),
+    MoReg(fb_load(&fb, MlI64, MI64, maddr_reg(ru, 24))),
+  )
+  fb_store(&fb, MsI64, MoReg(ut), maddr_reg(hdr, 72))
+  fb_store(&fb, MsI64, MoReg(st_us), maddr_reg(hdr, 80))
+  fb_store(&fb, MsI64, MoReg(fb_load(&fb, MlI64, MI64, maddr_reg(ru, 32))), maddr_reg(hdr, 88))
+  fb_store(&fb, MsI64, MoReg(fb_load(&fb, MlI64, MI64, maddr_reg(ru, 64))), maddr_reg(hdr, 96))
+  fb_store(&fb, MsI64, MoReg(fb_load(&fb, MlI64, MI64, maddr_reg(ru, 72))), maddr_reg(hdr, 104))
+  fb_store(&fb, MsI64, MoReg(fb_load(&fb, MlI64, MI64, maddr_reg(ru, 128))), maddr_reg(hdr, 112))
+  fb_store(&fb, MsI64, MoReg(fb_load(&fb, MlI64, MI64, maddr_reg(ru, 136))), maddr_reg(hdr, 120))
+  let sc = fb_load(&fb, MlI64, MI64, maddr_reg(fb_gaddr(&fb, d_samples, 0), 0))
+  let bw = fb_load(&fb, MlI64, MI64, maddr_reg(fb_gaddr(&fb, d_pos, 0), 0))
+  fb_store(&fb, MsI64, MoReg(sc), maddr_reg(hdr, 128))
+  fb_store(&fb, MsI64, MoReg(bw), maddr_reg(hdr, 136))
+  let path_p = fb_gaddr(&fb, d_path, 0)
+  let fd = fb_sys(
+    &fb,
+    fb_imm(&fb, MI64, 56),
+    fb_imm(&fb, MI64, -100),
+    path_p,
+    fb_imm(&fb, MI64, 0x241),
+    fb_imm(&fb, MI64, 420),
+    z,
+    z,
+  )
+  let b_wr = fb_block(&fb)
+  fb_end(&fb, MtBr(McSge, fd, MoImm(0), b_wr, b_ret))
+  fb_start(&fb, b_wr)
+  fb_call0(&fb, fn_write_all, Vec.new().push(fd).push(hdr).push(fb_imm(&fb, MI64, PROF_HDR_BYTES)))
+  let bbytes = fb_bin(&fb, MbShl, MI64, bw, MoImm(3))
+  fb_call0(&fb, fn_write_all, Vec.new().push(fd).push(fb_gaddr(&fb, d_buf, 0)).push(bbytes))
+  let _ = fb_sys(&fb, fb_imm(&fb, MI64, 57), fd, z, z, z, z, z)
+  fb_end(&fb, MtJmp(b_ret))
+  fb_start(&fb, b_ret)
+  fb_end(&fb, MtRet(Vec.new()))
+  fb_finish(fb)
+}
+
+@[allow(loop_clone)]
+fn prof_rewrite_insts(mut insts: Vec<MInst>, main_fn: u32, fn_wrap: u32) ! Alloc {
+  for i in 0..insts.len {
+    if let MiCall(ds, McalFn(fid), args) = insts[i] {
+      if fid == main_fn {
+        insts[i] = MiCall(ds.clone(), McalFn(fn_wrap), args.clone())
+      }
+    }
+  }
+}
+
+fn prof_rewrite_start_calls(mut mp: MProgram, si: usize, main_fn: u32, fn_wrap: u32) ! Alloc {
+  if si >= mp.funcs.len {
+    return ()
+  }
+  let nb = mp.funcs[si].blocks.len
+  for bi in 0..nb {
+    if si < mp.funcs.len and bi < mp.funcs[si].blocks.len {
+      prof_rewrite_insts(&mp.funcs[si].blocks[bi].insts, main_fn, fn_wrap)
+    }
+  }
+}
+
+fn prof_instrument_mprogram(mut mp: MProgram, dump_path: Vec<u8>, freq_hz: u64) ! Alloc {
+  var fn_write_all: u32 = 0xffffffff
+  for fi in 0..mp.funcs.len {
+    if mp.funcs[fi].name.eq("rt.write_all".as_bytes) {
+      fn_write_all = fi as% u32
+    }
+  }
+  if fn_write_all == 0xffffffff {
+    return ()
+  }
+  let d_state: u32 = mp.datas.len as% u32
+  mp.datas.push({ name: b"prof.state".to_vec(), align: 16, kind: MdBss(PROF_STATE_BYTES) })
+  let d_buf: u32 = mp.datas.len as% u32
+  mp.datas.push({ name: b"prof.buf".to_vec(), align: 16, kind: MdBss(PROF_BUF_BYTES) })
+  let d_pos: u32 = mp.datas.len as% u32
+  mp.datas.push({ name: b"prof.pos".to_vec(), align: 8, kind: MdBss(8) })
+  let d_samples: u32 = mp.datas.len as% u32
+  mp.datas.push({ name: b"prof.samples".to_vec(), align: 8, kind: MdBss(8) })
+  let path_cstr = match Proc.validate_cstr(dump_path, true) {
+    Ok(_) => Proc.encode_cstr(dump_path)
+    Err(_) => {
+      var c = dump_path.filter(b => b != 0).to_vec()
+      c.push(0)
+      c
+    }
+  }
+  let d_path: u32 = mp.datas.len as% u32
+  mp.datas.push({ name: b"prof.path".to_vec(), align: 1, kind: MdRodata(path_cstr) })
+  let period_us: i64 = if freq_hz == 0 {
+    1000
+  } else {
+    let p = 1000000 / freq_hz
+    if p < 100 { 100 } else { p as i64 }
+  }
+  let fn_handler: u32 = mp.funcs.len as% u32
+  mp.funcs.push(build_prof_handler(d_buf, d_pos, d_samples))
+  let fn_start: u32 = mp.funcs.len as% u32
+  mp.funcs.push(build_prof_start(d_state, fn_handler, period_us))
+  let fn_finish: u32 = mp.funcs.len as% u32
+  mp.funcs.push(build_prof_finish(d_state, d_buf, d_pos, d_samples, d_path, fn_write_all))
+  let fn_wrap: u32 = mp.funcs.len as% u32
+  var fb = fb_new(b"prof.main_wrap".to_vec(), Vec.new())
+  fb_call0(&fb, fn_start, Vec.new())
+  fb_call0(&fb, mp.main_fn, Vec.new())
+  fb_call0(&fb, fn_finish, Vec.new())
+  fb_end(&fb, MtRet(Vec.new()))
+  mp.funcs.push(fb_finish(fb))
+  let si: usize = mp.start_fn as usize
+  let main_fn: u32 = mp.main_fn
+  prof_rewrite_start_calls(&mp, si, main_fn, fn_wrap)
+}
+
+/// Decoded `GLPF01` binary profile header (wall/CPU time, PMU counters, and `getrusage`).
+@[large_copy]
+struct ProfStats {
+  wall_ns: u64
+  cpu_ns: u64
+  pmu_mask: u64
+  cycles: u64
+  instructions: u64
+  branches: u64
+  branch_misses: u64
+  cache_misses: u64
+  utime_us: u64
+  stime_us: u64
+  maxrss_kb: u64
+  minflt: u64
+  majflt: u64
+  nvcsw: u64
+  nivcsw: u64
+  total_samples: u64
+  buf_words: u64
+} deriving(Copy, Eq, Clone, Show)
+
+impl ProfStats {
+  fn parse_hdr(blob: Slice<u8>) -> ProfStats?
+    ensures short_none: blob.len < 192 ==> result == None
+  {
+    if blob.len < 192 or DW.dw_r64(blob, 0) != PROF_MAGIC {
+      return None
+    }
+    Some({
+      wall_ns: DW.dw_r64(blob, 8),
+      cpu_ns: DW.dw_r64(blob, 16),
+      pmu_mask: DW.dw_r64(blob, 24),
+      cycles: DW.dw_r64(blob, 32),
+      instructions: DW.dw_r64(blob, 40),
+      branches: DW.dw_r64(blob, 48),
+      branch_misses: DW.dw_r64(blob, 56),
+      cache_misses: DW.dw_r64(blob, 64),
+      utime_us: DW.dw_r64(blob, 72),
+      stime_us: DW.dw_r64(blob, 80),
+      maxrss_kb: DW.dw_r64(blob, 88),
+      minflt: DW.dw_r64(blob, 96),
+      majflt: DW.dw_r64(blob, 104),
+      nvcsw: DW.dw_r64(blob, 112),
+      nivcsw: DW.dw_r64(blob, 120),
+      total_samples: DW.dw_r64(blob, 128),
+      buf_words: DW.dw_r64(blob, 136),
+    })
+  }
+}
+
+/// Aggregated sample counts for a resolved `(name, file, line)` function entry.
+struct FnHot {
+  name: Vec<u8>
+  file: Vec<u8>
+  line: u32
+  order: usize
+  self_cnt: u64
+  total_cnt: u64
+} deriving(Eq, Clone)
+
+impl Ord<FnHot> {
+  fn lt(x, y) = {
+    x.self_cnt > y.self_cnt or
+      x.self_cnt == y.self_cnt and
+        (x.total_cnt > y.total_cnt or x.total_cnt == y.total_cnt and x.order < y.order)
+  }
+  fn irrefl(x) = ()
+  fn trans(x, y, z) = ()
+  fn neg_trans(x, y, z) = ()
+}
+
+/// Root-to-leaf call stack with its observed sample count.
+struct FoldedStack {
+  frames: Vec<usize>
+  count: u64
+} deriving(Eq, Clone)
+
+impl Ord<FoldedStack> {
+  fn lt(x, y) = Slice.lex_lt_by((p: usize, q: usize) => p < q, x.frames, y.frames)
+  fn irrefl(x) = ()
+  fn trans(x, y, z) = ()
+  fn neg_trans(x, y, z) = ()
+}
+
+struct FnKey {
+  name: String
+  line: u32
+} deriving(Eq, Hash)
+
+struct ProfileAgg {
+  fns: Vec<FnHot>
+  fn_idx: IndexMap<FnKey, usize>
+  stacks: Vec<FoldedStack>
+}
+
+impl ProfileAgg {
+  fn new() -> ProfileAgg = { fns: Vec.new(), fn_idx: IndexMap.new(), stacks: Vec.new() }
+
+  fn intern_fn(mut self, name: Vec<u8>, file: Vec<u8>, line: u32) -> usize ! Alloc {
+    let key: FnKey = { name: String.from_bytes(name), line }
+    if let Some(idx) = self.fn_idx.get(key) {
+      return idx
+    }
+    let idx = self.fns.len
+    self
+      .fns
+      .push({ name: name.clone(), file: file.clone(), line, order: idx, self_cnt: 0, total_cnt: 0 })
+    let _ = self.fn_idx.insert(key, idx)
+    idx
+  }
+
+  fn record_sample(mut self, leaf_to_root: Vec<usize>) ! Alloc {
+    if leaf_to_root.is_empty {
+      return ()
+    }
+    let leaf = leaf_to_root[0]
+    if leaf < self.fns.len {
+      self.fns[leaf].self_cnt = self.fns[leaf].self_cnt +% 1
+    }
+    var seen: Vec<usize> = Vec.with_capacity(leaf_to_root.len)
+    for fid in leaf_to_root {
+      if not seen.contains(fid) {
+        seen.push(fid)
+        if fid < self.fns.len {
+          self.fns[fid].total_cnt = self.fns[fid].total_cnt +% 1
+        }
+      }
+    }
+    let root_to_leaf = leaf_to_root.rev().to_vec()
+    for si in 0..self.stacks.len {
+      if self.stacks[si].frames.eq(root_to_leaf) {
+        self.stacks[si].count = self.stacks[si].count +% 1
+        return ()
+      }
+    }
+    self.stacks.push({ frames: root_to_leaf, count: 1 })
+  }
+}
+
+fn prof_calc_max_words(blob_len: usize, buf_words: u64) -> usize
+  ensures bound: result * 8 <= (if blob_len >= 192 { blob_len - 192 } else { 0 })
+{
+  if blob_len < 192 {
+    return 0
+  }
+  let avail = (blob_len - 192) / 8
+  let bw = buf_words as usize
+  if bw <= avail { bw } else { avail }
+}
+
+fn prof_collect_frames(
+  blob: Slice<u8>,
+  w: usize,
+  depth: usize,
+  ranges: Slice<DW.PcRange>,
+  strings: Slice<u8>,
+  mut agg: ProfileAgg,
+) -> Vec<usize> ! Alloc {
+  var leaf_to_root: Vec<usize> = Vec.with_capacity(depth)
+  for d in 0..depth {
+    let pc = DW.dw_r64(blob, 192 +% (w +% d) *% 8)
+    if let Some((nm, fp, ln)) = DW.glsy_resolve_pc(ranges, strings, pc) {
+      if not nm.starts_with("prof.".as_bytes) and not nm.eq("rt.start".as_bytes) {
+        leaf_to_root.push(agg.intern_fn(nm, fp, ln))
+      }
+    }
+  }
+  leaf_to_root
+}
+
+fn prof_aggregate(
+  blob: Slice<u8>,
+  st: ProfStats,
+  ranges: Slice<DW.PcRange>,
+  strings: Slice<u8>,
+) -> (Vec<FnHot>, Vec<FoldedStack>, u64) ! Alloc {
+  var agg = ProfileAgg.new()
+  var resolved_samples: u64 = 0
+  let max_words: usize = prof_calc_max_words(blob.len, st.buf_words)
+  var w: usize = 0
+  while w < max_words
+      invariant w <= max_words
+      decreases max_words - w {
+    let depth: usize = DW.dw_r64(blob, 192 +% w *% 8) as usize
+    let next_w = w + 1
+    if depth > 0 and depth <= 32 and depth <= max_words - next_w {
+      let leaf_to_root = prof_collect_frames(blob, next_w, depth, ranges, strings, &agg)
+      w = next_w + depth
+      if leaf_to_root.len > 0 {
+        resolved_samples = resolved_samples +% 1
+        agg.record_sample(leaf_to_root)
+      }
+    } else {
+      w = max_words
+    }
+  }
+  (agg.fns, agg.stacks, resolved_samples)
+}
+
+fn prof_fmt_pct1(num: u64, den: u64) -> Vec<u8> ! Alloc {
+  let d: u64 = if den == 0 { 1 } else { den }
+  let x10: u64 = num *% 1000 / d
+  let whole = x10 / 10
+  let tenths = x10 % 10
+  format(f"{whole}.{tenths}%")
+}
+
+fn prof_fmt_dec2(num: u64, den: u64) -> Vec<u8> ! Alloc {
+  let d: u64 = if den == 0 { 1 } else { den }
+  let x100: u64 = num *% 100 / d
+  let whole = x100 / 100
+  let frac = x100 % 100
+  format(f"{whole}.{frac:02}")
+}
+
+fn prof_xml_escape(s: Slice<u8>) -> Vec<u8> ! Alloc {
+  var o: Vec<u8> = Vec.with_capacity(s.len)
+  for c in s {
+    if c == b'&' {
+      o.extend_from_slice("&amp;".as_bytes)
+    } else if c == b'<' {
+      o.extend_from_slice("&lt;".as_bytes)
+    } else if c == b'>' {
+      o.extend_from_slice("&gt;".as_bytes)
+    } else if c == b'"' {
+      o.extend_from_slice("&quot;".as_bytes)
+    } else if c == b'\'' {
+      o.extend_from_slice("&#39;".as_bytes)
+    } else {
+      o.push(c)
+    }
+  }
+  o
+}
+
+fn prof_amber_color(name: Slice<u8>) -> str {
+  let h = name.fold(2166136261 as u64, (acc, c) => (acc ^ (c as u64)) *% 16777619)
+  match h % 8 {
+    0 => "#d97706"
+    1 => "#ea580c"
+    2 => "#b45309"
+    3 => "#c2410c"
+    4 => "#e07a14"
+    5 => "#cb6218"
+    6 => "#9a3412"
+    _ => "#de6b1c"
+  }
+}
+
+fn prof_emit_fg_bar(
+  mut o: Vec<u8>,
+  fh: FnHot,
+  run_start: u64,
+  run_cnt: u64,
+  ry: u64,
+  tot_d: u64,
+) ! Alloc
+  requires tot_d > 0
+{
+  let pad_x: u64 = 20
+  let plot_w: u64 = 1160
+  let x: u64 = pad_x +% run_start *% plot_w / tot_d
+  let x2: u64 = pad_x +% (run_start +% run_cnt) *% plot_w / tot_d
+  let rw: u64 = if x2 > x { x2 -% x } else { 1 }
+  let esc_name = prof_xml_escape(fh.name)
+  let esc_file = prof_xml_escape(fh.file)
+  let pct = prof_fmt_pct1(run_cnt, tot_d)
+  let tip = format(f"{esc_name} ({esc_file}:{fh.line}) — {run_cnt} samples ({pct})")
+  let fill = prof_amber_color(fh.name)
+  o.write(
+    f"<g class=\"fg\" onmouseover=\"fgShow('{tip}')\"><title>{tip}</title><rect x=\"{x}\" y=\"{ry}\" width=\"{rw}\" height=\"22\" rx=\"2\" fill=\"{fill}\"/>",
+  )
+  if rw >= 28 {
+    let max_ch: usize = (rw -% 10) / 7 as usize
+    var lbl: Vec<u8> = if fh.name.len > max_ch and max_ch > 2 {
+      var cut = Vec.from_slice(fh.name[0..max_ch - 1])
+      cut.push(b'~')
+      cut
+    } else {
+      fh.name.clone()
+    }
+    let esc_lbl = prof_xml_escape(lbl)
+    let tx = x +% 5
+    let ty = ry +% 15
+    o.write(
+      f"<text x=\"{tx}\" y=\"{ty}\" fill=\"#ffffff\" font-size=\"12\" font-weight=\"700\">{esc_lbl}</text>",
+    )
+  }
+  o.extend_from_slice("</g>\n".as_bytes)
+}
+
+fn prof_emit_fg_rows(
+  mut o: Vec<u8>,
+  fns: Vec<FnHot>,
+  stacks: Vec<FoldedStack>,
+  max_depth: usize,
+  base_y: u64,
+  tot_d: u64,
+) ! Alloc
+  requires tot_d > 0
+  requires base_y >= (max_depth as u64) * 24
+{
+  let row_h: u64 = 24
+  for lv in 0..max_depth {
+    let ry: u64 = base_y - (lv as u64 + 1) * row_h
+    var cur_off: u64 = 0
+    var run_fn: usize = 0
+    var run_active = false
+    var run_start: u64 = 0
+    var run_cnt: u64 = 0
+    for si in 0..stacks.len + 1 {
+      var has_f = false
+      var fid: usize = 0
+      var scnt: u64 = 0
+      if si < stacks.len {
+        scnt = stacks[si].count
+        if lv < stacks[si].frames.len {
+          has_f = true
+          fid = stacks[si].frames[lv]
+        }
+      }
+      if has_f and run_active and fid == run_fn {
+        run_cnt = run_cnt +% scnt
+      } else {
+        if run_active and run_cnt > 0 and run_fn < fns.len {
+          prof_emit_fg_bar(&o, fns[run_fn], run_start, run_cnt, ry, tot_d)
+        }
+        if has_f {
+          run_active = true
+          run_fn = fid
+          run_start = cur_off
+          run_cnt = scnt
+        } else {
+          run_active = false
+          run_cnt = 0
+        }
+      }
+      cur_off = cur_off +% scnt
+    }
+  }
+}
+
+/// Build a zero-dependency interactive warm-amber / bold-white SVG Flamegraph.
+fn build_flamegraph_svg(
+  title: Vec<u8>,
+  fns: Vec<FnHot>,
+  stacks0: Vec<FoldedStack>,
+  total: u64,
+  st: ProfStats,
+) -> Vec<u8> ! Alloc {
+  var stacks = stacks0.clone()
+  stacks.sort
+  let raw_depth: usize =
+    stacks.fold(1 as usize, (mx, s) => if s.frames.len > mx { s.frames.len } else { mx })
+  let max_depth: usize = if raw_depth < 1 { 1 } else if raw_depth > 4096 { 4096 } else { raw_depth }
+  let svg_w: u64 = 1200
+  let row_h: u64 = 24
+  let top_h: u64 = 64
+  let bot_h: u64 = 40
+  let svg_h: u64 = top_h + (max_depth as u64 + 1) * row_h + bot_h
+  let esc_title = prof_xml_escape(title)
+  let wall_ms = prof_fmt_dec2(st.wall_ns, 1000000)
+  let cpu_ms = prof_fmt_dec2(st.cpu_ns, 1000000)
+  var o: Vec<u8> = Vec.with_capacity(2048)
+  o.write(
+    f"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{svg_w}\" height=\"{svg_h}\" viewBox=\"0 0 {svg_w} {svg_h}\">\n",
+  )
+  o.extend_from_slice(
+    "<style>text{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}.fg rect{stroke:#141210;stroke-width:0.8;cursor:pointer}.fg:hover rect{stroke:#ffffff;stroke-width:1.4}</style>\n".as_bytes,
+  )
+  o.extend_from_slice(
+    "<script><![CDATA[function fgShow(t){var e=document.getElementById('fg-status');if(e)e.textContent=t;}]]></script>\n".as_bytes,
+  )
+  o.write(
+    f"<rect width=\"100%\" height=\"100%\" fill=\"#141210\"/>\n<text x=\"20\" y=\"28\" fill=\"#ffffff\" font-size=\"17\" font-weight=\"700\">Godel Flamegraph — {esc_title}</text>\n<text x=\"20\" y=\"48\" fill=\"#d6d3d1\" font-size=\"12\">samples={total} | wall={wall_ms} ms | cpu={cpu_ms} ms",
+  )
+  if (st.pmu_mask & 3) == 3 and st.cycles > 0 {
+    let ipc = prof_fmt_dec2(st.instructions, st.cycles)
+    o.write(f" | IPC={ipc}")
+  }
+  let tot_d: u64 = if total == 0 { 1 } else { total }
+  let base_y: u64 = top_h + (max_depth as u64) * row_h
+  let base_ty: u64 = base_y +% 15
+  let status_y: u64 = svg_h -% 14
+  o.write(
+    f"</text>\n<g class=\"fg\" onmouseover=\"fgShow('all (100.0%)')\"><title>all — {total} samples (100.0%)</title><rect x=\"20\" y=\"{base_y}\" width=\"1160\" height=\"22\" rx=\"2\" fill=\"#78350f\"/><text x=\"26\" y=\"{base_ty}\" fill=\"#ffffff\" font-size=\"12\" font-weight=\"700\">all ({total} samples)</text></g>\n",
+  )
+  prof_emit_fg_rows(&o, fns, stacks, max_depth, base_y, tot_d)
+  o.write(
+    f"<text id=\"fg-status\" x=\"20\" y=\"{status_y}\" fill=\"#fbbf24\" font-size=\"12\">Hover any frame for function, file:line, samples, and %</text>\n</svg>\n",
+  )
+  o
+}
+
+fn prof_render_report(
+  src_path: Vec<u8>,
+  st: ProfStats,
+  fns: Vec<FnHot>,
+  total: u64,
+  svg_path: Vec<u8>?,
+  color: bool,
+) -> Vec<u8> ! Alloc {
+  var o: Vec<u8> = Vec.with_capacity(2048)
+  o = ansi_bold(o, color, "Godel Profile Report")
+  let wall_ms = prof_fmt_dec2(st.wall_ns, 1000000)
+  let cpu_ms = prof_fmt_dec2(st.cpu_ns, 1000000)
+  let u_ms = prof_fmt_dec2(st.utime_us, 1000)
+  let s_ms = prof_fmt_dec2(st.stime_us, 1000)
+  let ctxsw = st.nvcsw +% st.nivcsw
+  o.write(
+    f"  {src_path}\n  Wall time:       {wall_ms} ms ({st.wall_ns} ns)\n  Thread CPU time: {cpu_ms} ms ({st.cpu_ns} ns)\n  rusage:          user={u_ms} ms | sys={s_ms} ms | maxrss={st.maxrss_kb} KiB | minflt={st.minflt} | majflt={st.majflt} | ctxsw={ctxsw}\n",
+  )
+  if st.pmu_mask != 0 {
+    o = ansi_bold(o, color, "  Hardware PMU:")
+    o.write(f"    cycles={st.cycles} | instructions={st.instructions}")
+    if st.cycles > 0 {
+      let ipc = prof_fmt_dec2(st.instructions, st.cycles)
+      o.write(f" | IPC={ipc}")
+    }
+    o.write(
+      f"\n                   branches={st.branches} | branch-misses={st.branch_misses} | cache-misses={st.cache_misses}\n",
+    )
+  } else {
+    o = ansi_dim(o, color, "  Hardware PMU:    unavailable (using SIGPROF sampling)\n")
+  }
+  o.write(f"  Stack samples:   {total} resolved ({st.total_samples} captured)\n\n")
+  o = ansi_bold(
+    o,
+    color,
+    "Top Hot Functions:  self%   | total%  | samples | function (source file:line)",
+  )
+  o.extend_from_slice(
+    "\n--------------------------------------------------------------------------------\n".as_bytes,
+  )
+  var sorted_fns = fns.clone()
+  sorted_fns.sort
+  let show_n = if sorted_fns.len < 20 { sorted_fns.len } else { 20 }
+  for k in 0..show_n {
+    let f = sorted_fns[k]
+    let sp = prof_fmt_pct1(f.self_cnt, total)
+    let tp = prof_fmt_pct1(f.total_cnt, total)
+    o.write(f"  {sp:>7} | {tp:>7} | {f.self_cnt:>7} | ")
+    o = ansi_bytes(o, color, "1", f.name)
+    let lmeta = format(f" ({f.file}:{f.line})")
+    o = ansi_bytes(o, color, "2", lmeta)
+    o.push(b'\n')
+  }
+  if let Some(sp) = svg_path { o.write(f"\nFlamegraph SVG written: {sp}\n") }
+  o
+}
+
+struct ProfileArgs {
+  src: Vec<u8>?
+  svg: Vec<u8>?
+  bin_out: Vec<u8>?
+  freq_hz: u64 = 1000
+  checked: bool = true
+  use_cache: bool = true
+  prog_args: Vec<Vec<u8>>
+}
+
+impl ProfileArgs {
+  @[allow(loop_clone)]
+  fn parse(args: Vec<Vec<u8>>) -> ProfileArgs ! Alloc {
+    var out = ProfileArgs { src: None, svg: None, bin_out: None, prog_args: Vec.new(), .. }
+    var after_dd = false
+    var i: usize = 0
+    while i < args.len
+        invariant i <= args.len
+        decreases args.len - i {
+      let a = args[i]
+      let step: usize = if after_dd {
+        out.prog_args.push(a.clone())
+        1
+      } else if a.eq("--".as_bytes) {
+        after_dd = true
+        1
+      } else if a.eq("--svg".as_bytes) and i + 1 < args.len {
+        out.svg = Some(args[i + 1].clone())
+        2
+      } else if a.eq("--out".as_bytes) and i + 1 < args.len {
+        out.bin_out = Some(args[i + 1].clone())
+        2
+      } else if a.eq("--freq".as_bytes) and i + 1 < args.len {
+        if let Some(f) = args[i + 1].parse_u64 {
+          if f >= 50 and f <= 4000 {
+            out.freq_hz = f
+          }
+        }
+        2
+      } else if a.eq("--unchecked".as_bytes) {
+        out.checked = false
+        1
+      } else if a.eq("--no-cache".as_bytes) {
+        out.use_cache = false
+        1
+      } else if out.src == None {
+        out.src = Some(a.clone())
+        1
+      } else {
+        out.prog_args.push(a.clone())
+        1
+      }
+      if step == 2 and i + 1 < args.len {
+        i = i + 2
+      } else {
+        i = i + 1
+      }
+    }
+    out
+  }
+}
+
+fn prof_build_instrumented_elf(
+  src_path: Vec<u8>,
+  checked: bool,
+  freq_hz: u64,
+  use_cache: bool,
+  placeholder: Slice<u8>,
+  dump_path: Slice<u8>,
+  color: bool,
+) -> Result<(Vec<u8>, Vec<DW.PcRange>, Vec<u8>), Vec<u8>> ! {IO, Alloc} {
+  var cdir: Vec<u8> = Vec.new()
+  var ckey: Vec<u8> = Vec.new()
+  if use_cache {
+    if let Some((d, k)) = prof_try_cache_key("GPROF01", src_path, checked, freq_hz) {
+      cdir = d
+      ckey = k
+      if let Some((c_elf, c_ranges, c_strs)) = prof_profile_cache_lookup(cdir, ckey) {
+        var elf = c_elf
+        if prof_patch_dump_path(&elf, placeholder, dump_path) {
+          return Ok((elf, c_ranges, c_strs))
+        }
+      }
+    }
+  }
+  let (mp0, locs, files, units) = prof_compile_to_mach_units(src_path, checked, color)?
+  var mp = mp0
+  prof_instrument_mprogram(&mp, Vec.from_slice(placeholder), freq_hz)
+  let built = DW.emit_program_elf64_debug(mp, locs, files)?
+  var elf = built.elf
+  let ranges = built.ranges
+  let strings = built.strings
+  if use_cache and not ckey.is_empty {
+    var elf_store = elf.clone()
+    var str_store = strings.clone()
+    prof_profile_cache_store(cdir, ckey, &elf_store, ranges, &str_store, units)
+  }
+  let _ = prof_patch_dump_path(&elf, placeholder, dump_path)
+  Ok((elf, ranges, strings))
+}
+
+/// Entry point for `godel profile FILE.gl [--svg OUT.svg] [--out BIN] [--freq HZ] [--unchecked] [--no-cache] [-- ARGS..]`.
+pub fn run_cli_profile(args: Vec<Vec<u8>>, color: bool) -> i32 ! {IO, Alloc, Clock} {
+  let opts = ProfileArgs.parse(args)
+  let Some(src_path) = opts.src else {
+    let em = render_cli_error(
+      b"missing required <FILE> argument for 'godel profile'".to_vec(),
+      Some(
+        b"usage: godel profile FILE.gl [--svg OUT.svg] [--out BIN] [--freq HZ] [--unchecked] [--no-cache] [-- ARGS..]".to_vec(),
+      ),
+      None,
+      color,
+    )
+    eprint_bytes(em)
+    return 2
+  }
+  let pid = (linux_syscall6(172, 0, 0, 0, 0, 0, 0) as% u64) & 0xffff
+  let stamp = clock_ns() & 0x7fffffffffffffff
+  let placeholder = "/tmp/godel_prof_XXXXXXXXXXXXXXXXXXXX.glpf".as_bytes
+  let dump_path = prof_make_dump_path_fixed(pid, stamp)
+  let keep_bin = opts.bin_out is Some(_)
+  let bin_path = match opts.bin_out {
+    Some(bp) => bp.clone()
+    None => format(f"/tmp/godel_prof_{pid}_{stamp}.bin")
+  }
+  let (elf0, ranges, strings) = match prof_build_instrumented_elf(
+    src_path,
+    opts.checked,
+    opts.freq_hz,
+    opts.use_cache,
+    placeholder,
+    dump_path,
+    color,
+  ) {
+    Ok(v) => v
+    Err(e) => {
+      eprint_bytes(e)
+      eprint_str("\n")
+      return 1
+    }
+  }
+  var elf = elf0
+  if not prof_write_file(bin_path, &elf, true) {
+    eprint_str("godel profile: failed to write profiled binary\n")
+    return 1
+  }
+  defer {
+    Result.ignore(Fs.remove_file(dump_path))
+    if not keep_bin { Result.ignore(Fs.remove_file(bin_path)) }
+  }
+  let rc = prof_spawn_and_wait(bin_path, opts.prog_args)
+  let Some(dump) = prof_read_file(dump_path) else {
+    let msg = format(f"godel profile: target exited without writing profile data (rc={rc})\n")
+    eprint_bytes(msg)
+    return if rc != 0 { rc } else { 1 }
+  }
+  let Some(st) = ProfStats.parse_hdr(dump) else {
+    eprint_str("godel profile: corrupt GLPF01 profile header\n")
+    return 1
+  }
+  let (fns, stacks, total) = prof_aggregate(dump, st, ranges, strings)
+  if let Some(sp) = opts.svg {
+    var svg = build_flamegraph_svg(src_path, fns, stacks, total, st)
+    if not prof_write_file(sp, &svg, false) {
+      eprint_str("godel profile: failed to write SVG flamegraph\n")
+      return 1
+    }
+  }
+  let rep = prof_render_report(src_path, st, fns, total, opts.svg, color)
+  eprint_str("\n")
+  eprint_bytes(rep)
+  rc
+}
+
+fn prof_test_push_u64_le(mut buf: Vec<u8>, v: u64) ! Alloc {
+  for k in 0..8 {
+    buf.push((v >> ((k as u64) * 8)) & 0xff as u8)
+  }
+}
+
+test "ProfStats.parse_hdr decodes valid GLPF01 header and rejects truncated or bad magic" {
+  let short_buf: [u8; 16] = [0; 16]
+  assert_none(ProfStats.parse_hdr(short_buf))
+  var bad: Vec<u8> = Vec.filled(192, 0)
+  assert_none(ProfStats.parse_hdr(bad))
+  var hdr: Vec<u8> = Vec.with_capacity(192)
+  prof_test_push_u64_le(&hdr, PROF_MAGIC)
+  prof_test_push_u64_le(&hdr, 12500000)
+  prof_test_push_u64_le(&hdr, 9750000)
+  prof_test_push_u64_le(&hdr, 3)
+  prof_test_push_u64_le(&hdr, 5000000)
+  prof_test_push_u64_le(&hdr, 7500000)
+  prof_test_push_u64_le(&hdr, 1000)
+  prof_test_push_u64_le(&hdr, 25)
+  prof_test_push_u64_le(&hdr, 12)
+  prof_test_push_u64_le(&hdr, 4000)
+  prof_test_push_u64_le(&hdr, 1000)
+  prof_test_push_u64_le(&hdr, 8192)
+  prof_test_push_u64_le(&hdr, 11)
+  prof_test_push_u64_le(&hdr, 0)
+  prof_test_push_u64_le(&hdr, 3)
+  prof_test_push_u64_le(&hdr, 2)
+  prof_test_push_u64_le(&hdr, 42)
+  prof_test_push_u64_le(&hdr, 10)
+  while hdr.len < 192
+      decreases 192 - hdr.len { hdr.push(0) }
+  let st = ProfStats.parse_hdr(hdr).unwrap
+  assert_eq(st.wall_ns, 12500000)
+  assert_eq(st.cpu_ns, 9750000)
+  assert_eq(st.pmu_mask, 3)
+  assert_eq(st.cycles, 5000000)
+  assert_eq(st.instructions, 7500000)
+  assert_eq(st.maxrss_kb, 8192)
+  assert_eq(st.total_samples, 42)
+  assert_eq(st.buf_words, 10)
+}
+
+test "prof_parse_range_line handles valid lines, clamping, and malformed input" {
+  assert_none(prof_parse_range_line("".as_bytes))
+  assert_none(prof_parse_range_line("D 1 2 3 path".as_bytes))
+  assert_none(prof_parse_range_line("R 1 2 3 4 5 6".as_bytes))
+  assert_none(prof_parse_range_line("R 1 2 3 4 5 6 7 8".as_bytes))
+  assert_none(prof_parse_range_line("R 1 abc 3 4 5 6 7".as_bytes))
+  let r = prof_parse_range_line("R 4198400 4198656 12 24 99 7 10".as_bytes).unwrap
+  assert_eq(r.lo_pc, 4198400)
+  assert_eq(r.hi_pc, 4198656)
+  assert_eq(r.name_off, 12)
+  assert_eq(r.file_off, 24)
+  assert_eq(r.line, 99)
+  assert_eq(r.name_len, 7)
+  assert_eq(r.file_len, 10)
+}
+
+test "prof_make_dump_path_fixed and prof_patch_dump_path round-trip fixed length" {
+  let ph = "/tmp/godel_prof_XXXXXXXXXXXXXXXXXXXX.glpf".as_bytes
+  let actual = prof_make_dump_path_fixed(0x00ab, 0x0123456789abcdef)
+  assert_eq(actual.len, ph.len)
+  assert_eq(actual, b"/tmp/godel_prof_00ab0123456789abcdef.glpf".to_vec())
+  var blob = format(f"PREFIX{ph}SUFFIX")
+  assert prof_patch_dump_path(&blob, ph, actual)
+  assert_eq(blob, b"PREFIX/tmp/godel_prof_00ab0123456789abcdef.glpfSUFFIX".to_vec())
+  assert not prof_patch_dump_path(&blob, ph, actual)
+  assert not prof_patch_dump_path(&blob, "short".as_bytes, actual)
+}
+
+test "formatting helpers escape XML, format decimals/percentages, and parse CLI flags" {
+  assert_eq(prof_fmt_pct1(1, 0), b"100.0%".to_vec())
+  assert_eq(prof_fmt_pct1(3, 8), b"37.5%".to_vec())
+  assert_eq(prof_fmt_dec2(1050000, 1000000), b"1.05".to_vec())
+  assert_eq(prof_xml_escape("a<b&c>\"d'e".as_bytes), b"a&lt;b&amp;c&gt;&quot;d&#39;e".to_vec())
+  assert_eq(prof_amber_color("hot_kernel".as_bytes).as_bytes[0], b'#')
+  assert_eq(prof_calc_max_words(100, 50), 0)
+  assert_eq(prof_calc_max_words(192 + 40, 100), 5)
+  assert_eq(prof_calc_max_words(192 + 80, 4), 4)
+  var raw_args: Vec<Vec<u8>> = Vec.new()
+  raw_args.push(b"app.gl".to_vec())
+  raw_args.push(b"--svg".to_vec())
+  raw_args.push(b"out.svg".to_vec())
+  raw_args.push(b"--freq".to_vec())
+  raw_args.push(b"500".to_vec())
+  raw_args.push(b"--unchecked".to_vec())
+  raw_args.push(b"--no-cache".to_vec())
+  raw_args.push(b"--".to_vec())
+  raw_args.push(b"--flag".to_vec())
+  let parsed = ProfileArgs.parse(raw_args)
+  assert_some(parsed.src)
+  assert_some(parsed.svg)
+  assert_none(parsed.bin_out)
+  assert_eq(parsed.freq_hz, 500)
+  assert not parsed.checked
+  assert not parsed.use_cache
+  assert_eq(parsed.prog_args.len, 1)
+  assert_eq(parsed.prog_args[0], b"--flag".to_vec())
+}
+
+test "FnHot sort preserves encounter order on equal counts and spawn failure returns 127" {
+  var fns: Vec<FnHot> = Vec.new()
+  fns.push({
+    name: b"first".to_vec(),
+    file: b"a.gl".to_vec(),
+    line: 1,
+    order: 0,
+    self_cnt: 5,
+    total_cnt: 10,
+  })
+  fns.push({
+    name: b"second".to_vec(),
+    file: b"a.gl".to_vec(),
+    line: 2,
+    order: 1,
+    self_cnt: 5,
+    total_cnt: 10,
+  })
+  fns.push({
+    name: b"third".to_vec(),
+    file: b"a.gl".to_vec(),
+    line: 3,
+    order: 2,
+    self_cnt: 5,
+    total_cnt: 10,
+  })
+  fns.push({
+    name: b"top".to_vec(),
+    file: b"a.gl".to_vec(),
+    line: 4,
+    order: 3,
+    self_cnt: 8,
+    total_cnt: 8,
+  })
+  fns.sort
+  assert_eq(fns[0].name, b"top".to_vec())
+  assert_eq(fns[1].name, b"first".to_vec())
+  assert_eq(fns[2].name, b"second".to_vec())
+  assert_eq(fns[3].name, b"third".to_vec())
+  assert_eq(prof_spawn_status(Ok(0)), 0)
+  assert_eq(prof_spawn_status(Ok(7)), 7)
+  assert_eq(prof_spawn_status(Err(ProcExecNotFound)), 127)
+  assert_eq(prof_spawn_status(Err(ProcExecPermissionDenied)), 127)
+  assert_eq(prof_spawn_status(Err(ProcExecFailed(8))), 127)
+  assert_eq(prof_spawn_status(Err(ProcForkFailed(12))), -1)
+  assert_eq(prof_spawn_status(Err(ProcEmptyProgram)), -1)
+}
+
+test "prof_aggregate, build_flamegraph_svg, and prof_render_report end-to-end" {
+  var strs: Vec<u8> = Vec.new()
+  strs.push(0)
+  let n_main = DW.dw_add_str(&strs, b"main".to_vec())
+  let n_hot = DW.dw_add_str(&strs, b"hot_loop".to_vec())
+  let f_src = DW.dw_add_str(&strs, b"demo.gl".to_vec())
+  var ranges: Vec<DW.PcRange> = Vec.new()
+  ranges.push({
+    lo_pc: 0x401000,
+    hi_pc: 0x401100,
+    name_off: n_main,
+    file_off: f_src,
+    line: 10,
+    name_len: 4,
+    file_len: 7,
+  })
+  ranges.push({
+    lo_pc: 0x401100,
+    hi_pc: 0x401200,
+    name_off: n_hot,
+    file_off: f_src,
+    line: 20,
+    name_len: 8,
+    file_len: 7,
+  })
+  var blob: Vec<u8> = Vec.filled(192, 0)
+  prof_test_push_u64_le(&blob, 2)
+  prof_test_push_u64_le(&blob, 0x401120)
+  prof_test_push_u64_le(&blob, 0x401020)
+  prof_test_push_u64_le(&blob, 2)
+  prof_test_push_u64_le(&blob, 0x401140)
+  prof_test_push_u64_le(&blob, 0x401020)
+  prof_test_push_u64_le(&blob, 1)
+  prof_test_push_u64_le(&blob, 0x401040)
+  let st: ProfStats = {
+    wall_ns: 2000000,
+    cpu_ns: 1500000,
+    pmu_mask: 3,
+    cycles: 1000,
+    instructions: 2000,
+    branches: 100,
+    branch_misses: 5,
+    cache_misses: 2,
+    utime_us: 1000,
+    stime_us: 500,
+    maxrss_kb: 4096,
+    minflt: 4,
+    majflt: 0,
+    nvcsw: 1,
+    nivcsw: 1,
+    total_samples: 3,
+    buf_words: 8,
+  }
+  let (fns, stacks, total) = prof_aggregate(blob, st, ranges, strs)
+  assert_eq(total, 3)
+  assert_eq(fns.len, 2)
+  assert_eq(stacks.len, 2)
+  let svg = build_flamegraph_svg(b"demo.gl".to_vec(), fns, stacks, total, st)
+  assert svg.contains_bytes("<svg ".as_bytes)
+  assert svg.contains_bytes("hot_loop".as_bytes)
+  assert svg.contains_bytes("IPC=2.00".as_bytes)
+  let rep = prof_render_report(
+    b"demo.gl".to_vec(),
+    st,
+    fns,
+    total,
+    Some(b"out.svg".to_vec()),
+    false,
+  )
+  assert rep.contains_bytes("Godel Profile Report".as_bytes)
+  assert rep.contains_bytes("hot_loop".as_bytes)
+  assert rep.contains_bytes("out.svg".as_bytes)
+}

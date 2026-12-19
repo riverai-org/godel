@@ -1,0 +1,1106 @@
+//! Reed-Solomon erasure coding and FastCDC content-defined chunking (`storage.erasure`).
+//!
+//! - GF(2^8) Reed-Solomon systematic `k + m` erasure coding (`encode_shards`,
+//!   `reconstruct_shards`) over primitive polynomial `0x11D` using Cauchy parity
+//!   matrices (every `k x k` submatrix is invertible for `k + m <= 256`).
+//!   Inner multiply-accumulate loops use 4-bit nibble-split lookup tables with
+//!   64-byte unrolled `Simd.tbl_u8x16` (ARM64 NEON `tbl` / x86_64 `pshufb` /
+//!   `vpshufb`) + XOR accumulation.
+//! - FastCDC Gear-hash content-defined chunker (`chunk_slice`) with normalized
+//!   two-mask cut selection (`mask_s` / `mask_l`), proved to partition
+//!   `0..buf.len` contiguously without gaps or overlaps.
+//!
+//! ```godel
+//! import storage.erasure.{chunk_slice}
+//!
+//! let chunks = chunk_slice(b"example payload", 4, 8, 16)
+//! assert_ok(chunks)
+//! ```
+module storage.erasure
+import std.bits
+import std.simd.{Simd}
+import std.slice.*
+import std.vec.*
+
+/// Errors returned by Reed-Solomon erasure coding and FastCDC chunking.
+pub enum ErasureErr {
+  InvalidShardCount
+  ShardLengthMismatch
+  NotEnoughShards
+  SingularMatrix
+  InvalidChunkParams
+} deriving(Eq, Show)
+
+/// Chunk byte span `[offset .. offset + len)` produced by `FastCDC`.
+pub struct CdcChunk {
+  offset: usize
+  len: usize
+} deriving(Eq, Show)
+
+/// Maximum total shards (`k + m <= 256`) supported over GF(2^8).
+inline const RS_MAX_SHARDS: usize = 256
+
+/// Single xtime step (`a * x mod 0x11D`) in GF(2^8).
+inline fn gf_xtime(a: u8) -> u8 {
+  let hi = (a & 0x80) != 0
+  let sh = a << 1
+  if hi { sh ^ 0x1d } else { sh }
+}
+
+/// Multiplication in GF(2^8) modulo primitive polynomial `0x11D`.
+pub fn gf_mul(a: u8, b: u8) -> u8 {
+  var aa: u8 = a
+  var bb: u8 = b
+  var acc: u8 = 0
+  for _step in 0..8 {
+    if (bb & 1) != 0 {
+      acc = acc ^ aa
+    }
+    aa = gf_xtime(aa)
+    bb = bb >> 1
+  }
+  acc
+}
+
+/// Multiplicative inverse in GF(2^8) via Fermat's Little Theorem (`a^254`).
+/// Returns `0` when `a == 0`, and `a^-1` satisfying `gf_mul(a, a^-1) == 1` otherwise.
+pub fn gf_inv(a: u8) -> u8 {
+  if a == 0 {
+    return 0
+  }
+  let a2 = gf_mul(a, a)
+  let a4 = gf_mul(a2, a2)
+  let a6 = gf_mul(a4, a2)
+  let a8 = gf_mul(a4, a4)
+  let a14 = gf_mul(a8, a6)
+  let a16 = gf_mul(a8, a8)
+  let a30 = gf_mul(a16, a14)
+  let a32 = gf_mul(a16, a16)
+  let a62 = gf_mul(a32, a30)
+  let a64 = gf_mul(a32, a32)
+  let a126 = gf_mul(a64, a62)
+  let a128 = gf_mul(a64, a64)
+  gf_mul(a128, a126)
+}
+
+/// Division in GF(2^8): `a / b = a * b^-1` (returns `0` if `b == 0`).
+pub inline fn gf_div(a: u8, b: u8) -> u8 = gf_mul(a, gf_inv(b))
+
+/// Low nibble (`0..15`) of byte `b`.
+inline fn gf_lo_nibble(b: u8) -> usize
+  ensures lt16: result < 16
+{ b & 0x0f as usize }
+
+/// High nibble (`0..15`) of byte `b`.
+inline fn gf_hi_nibble(b: u8) -> usize
+  ensures lt16: result < 16
+{ b >> 4 as usize }
+
+/// Build low-nibble lookup table `lo[i] = gf_mul(coeff, i)` for `i in 0..16`
+/// using GF(2)-linearity (`3 xtime + 11 XOR`, exact equivalence to `gf_mul`).
+fn gf_build_lo_table(coeff: u8) -> [u8; 16] {
+  let c1 = coeff
+  let c2 = gf_xtime(c1)
+  let c4 = gf_xtime(c2)
+  let c8 = gf_xtime(c4)
+  let c3 = c2 ^ c1
+  let c5 = c4 ^ c1
+  let c6 = c4 ^ c2
+  let c7 = c4 ^ c3
+  [0, c1, c2, c3, c4, c5, c6, c7, c8, c8 ^ c1, c8 ^ c2, c8 ^ c3, c8 ^ c4, c8 ^ c5, c8 ^ c6, c8 ^ c7]
+}
+
+/// Build high-nibble lookup table `hi[i] = gf_mul(coeff, i << 4)` for `i in 0..16`
+/// using GF(2)-linearity (`7 xtime + 11 XOR`, exact equivalence to `gf_mul`).
+fn gf_build_hi_table(coeff: u8) -> [u8; 16] {
+  let c16 = gf_xtime(gf_xtime(gf_xtime(gf_xtime(coeff))))
+  let c32 = gf_xtime(c16)
+  let c64 = gf_xtime(c32)
+  let c128 = gf_xtime(c64)
+  let c48 = c32 ^ c16
+  let c80 = c64 ^ c16
+  let c96 = c64 ^ c32
+  let c112 = c64 ^ c48
+  [
+    0,
+    c16,
+    c32,
+    c48,
+    c64,
+    c80,
+    c96,
+    c112,
+    c128,
+    c128 ^ c16,
+    c128 ^ c32,
+    c128 ^ c48,
+    c128 ^ c64,
+    c128 ^ c80,
+    c128 ^ c96,
+    c128 ^ c112,
+  ]
+}
+
+/// Fast 4x-unrolled `Simd<16, u8>` XOR accumulate: `dst[i] ^= src[i]`.
+fn gf_xor_slice_simd(mut dst: Slice<u8>, src: Slice<u8>)
+  requires same_len: dst.len == src.len
+  ensures keep_len: dst.len == old(dst).len
+{
+  let n = dst.len
+  var i: usize = 0
+  while i + 64 <= n
+      invariant hi: i <= n
+      invariant hlen: dst.len == n
+      decreases n - i {
+    let d0 = Simd.load_u8x16(dst, i)
+    let d1 = Simd.load_u8x16(dst, i + 16)
+    let d2 = Simd.load_u8x16(dst, i + 32)
+    let d3 = Simd.load_u8x16(dst, i + 48)
+    let s0 = Simd.load_u8x16(src, i)
+    let s1 = Simd.load_u8x16(src, i + 16)
+    let s2 = Simd.load_u8x16(src, i + 32)
+    let s3 = Simd.load_u8x16(src, i + 48)
+    Simd.store_u8x16(d0 ^ s0, &dst, i)
+    Simd.store_u8x16(d1 ^ s1, &dst, i + 16)
+    Simd.store_u8x16(d2 ^ s2, &dst, i + 32)
+    Simd.store_u8x16(d3 ^ s3, &dst, i + 48)
+    i += 64
+  }
+  while i + 16 <= n
+      invariant hi1: i <= n
+      invariant hlen1: dst.len == n
+      decreases n - i {
+    let dv = Simd.load_u8x16(dst, i)
+    let sv = Simd.load_u8x16(src, i)
+    Simd.store_u8x16(dv ^ sv, &dst, i)
+    i += 16
+  }
+  while i < n
+      invariant hi2: i <= n
+      invariant hlen2: dst.len == n
+      decreases n - i {
+    dst[i] = dst[i] ^ src[i]
+    i += 1
+  }
+}
+
+/// Hardware 16-byte `Simd.tbl_u8x16` (ARM64 NEON `tbl` / x86_64 `pshufb`)
+/// GF(2^8) multiplication on a 16-byte SIMD vector using preloaded 4-bit
+/// nibble-split lookup tables `lo_tbl` and `hi_tbl`.
+inline fn gf_mul_block16_simd(
+  sv: Simd<16, u8>,
+  lo_tbl: Simd<16, u8>,
+  hi_tbl: Simd<16, u8>,
+  mask_0f: Simd<16, u8>,
+) -> Simd<16, u8> {
+  Simd.tbl_u8x16(lo_tbl, sv & mask_0f) ^ Simd.tbl_u8x16(hi_tbl, Simd.shr_u8x16(sv, 4))
+}
+
+/// Write `dst[i] = gf_mul(coeff, src[i])` using 4x-unrolled 64-byte hardware
+/// `Simd.tbl_u8x16` nibble-split LUTs without reading `dst`.
+fn gf_mul_slice(mut dst: Slice<u8>, src: Slice<u8>, coeff: u8)
+  requires same_len: dst.len == src.len
+  ensures keep_len: dst.len == old(dst).len
+{
+  let n = dst.len
+  if n == 0 {
+    return ()
+  }
+  if coeff == 0 {
+    let z: Simd<16, u8> = Simd.splat(0)
+    var i: usize = 0
+    while i + 16 <= n
+        invariant hi: i <= n and dst.len == n
+        decreases n - i {
+      Simd.store_u8x16(z, &dst, i)
+      i += 16
+    }
+    while i < n
+        invariant hi2: i <= n and dst.len == n
+        decreases n - i {
+      dst[i] = 0
+      i += 1
+    }
+    return ()
+  }
+  if coeff == 1 {
+    var i: usize = 0
+    while i + 64 <= n
+        invariant hi: i <= n
+        invariant hlen: dst.len == n
+        decreases n - i {
+      Simd.store_u8x16(Simd.load_u8x16(src, i), &dst, i)
+      Simd.store_u8x16(Simd.load_u8x16(src, i + 16), &dst, i + 16)
+      Simd.store_u8x16(Simd.load_u8x16(src, i + 32), &dst, i + 32)
+      Simd.store_u8x16(Simd.load_u8x16(src, i + 48), &dst, i + 48)
+      i += 64
+    }
+    while i + 16 <= n
+        invariant hi1: i <= n
+        invariant hlen1: dst.len == n
+        decreases n - i {
+      Simd.store_u8x16(Simd.load_u8x16(src, i), &dst, i)
+      i += 16
+    }
+    while i < n
+        invariant hi2: i <= n
+        invariant hlen2: dst.len == n
+        decreases n - i {
+      dst[i] = src[i]
+      i += 1
+    }
+    return ()
+  }
+  let lo_arr = gf_build_lo_table(coeff)
+  let hi_arr = gf_build_hi_table(coeff)
+  let lo_tbl = Simd.load_u8x16(lo_arr, 0)
+  let hi_tbl = Simd.load_u8x16(hi_arr, 0)
+  let mask_0f: Simd<16, u8> = Simd.splat(0x0f)
+  var i: usize = 0
+  while i + 64 <= n
+      invariant hi: i <= n
+      invariant hlen: dst.len == n
+      decreases n - i {
+    let p0 = gf_mul_block16_simd(Simd.load_u8x16(src, i), lo_tbl, hi_tbl, mask_0f)
+    let p1 = gf_mul_block16_simd(Simd.load_u8x16(src, i + 16), lo_tbl, hi_tbl, mask_0f)
+    let p2 = gf_mul_block16_simd(Simd.load_u8x16(src, i + 32), lo_tbl, hi_tbl, mask_0f)
+    let p3 = gf_mul_block16_simd(Simd.load_u8x16(src, i + 48), lo_tbl, hi_tbl, mask_0f)
+    Simd.store_u8x16(p0, &dst, i)
+    Simd.store_u8x16(p1, &dst, i + 16)
+    Simd.store_u8x16(p2, &dst, i + 32)
+    Simd.store_u8x16(p3, &dst, i + 48)
+    i += 64
+  }
+  while i + 16 <= n
+      invariant hi1: i <= n
+      invariant hlen1: dst.len == n
+      decreases n - i {
+    let pv = gf_mul_block16_simd(Simd.load_u8x16(src, i), lo_tbl, hi_tbl, mask_0f)
+    Simd.store_u8x16(pv, &dst, i)
+    i += 16
+  }
+  while i < n
+      invariant hi2: i <= n
+      invariant hlen2: dst.len == n
+      decreases n - i {
+    let b = src[i]
+    dst[i] = lo_arr[gf_lo_nibble(b)] ^ hi_arr[gf_hi_nibble(b)]
+    i += 1
+  }
+}
+
+/// Compute `dst[i] ^= gf_mul(coeff, src[i])` using 4x-unrolled 64-byte hardware
+/// `Simd.tbl_u8x16` nibble-split LUTs and XOR accumulation.
+pub fn gf_mul_xor_slice(mut dst: Slice<u8>, src: Slice<u8>, coeff: u8)
+  requires same_len: dst.len == src.len
+  ensures keep_len: dst.len == old(dst).len
+{
+  let n = dst.len
+  if coeff == 0 or n == 0 {
+    return ()
+  }
+  if coeff == 1 {
+    gf_xor_slice_simd(&dst, src)
+    return ()
+  }
+  let lo_arr = gf_build_lo_table(coeff)
+  let hi_arr = gf_build_hi_table(coeff)
+  let lo_tbl = Simd.load_u8x16(lo_arr, 0)
+  let hi_tbl = Simd.load_u8x16(hi_arr, 0)
+  let mask_0f: Simd<16, u8> = Simd.splat(0x0f)
+  var i: usize = 0
+  while i + 64 <= n
+      invariant hi: i <= n
+      invariant hlen: dst.len == n
+      decreases n - i {
+    let s0 = Simd.load_u8x16(src, i)
+    let s1 = Simd.load_u8x16(src, i + 16)
+    let s2 = Simd.load_u8x16(src, i + 32)
+    let s3 = Simd.load_u8x16(src, i + 48)
+    let d0 = Simd.load_u8x16(dst, i)
+    let d1 = Simd.load_u8x16(dst, i + 16)
+    let d2 = Simd.load_u8x16(dst, i + 32)
+    let d3 = Simd.load_u8x16(dst, i + 48)
+    let p0 = gf_mul_block16_simd(s0, lo_tbl, hi_tbl, mask_0f)
+    let p1 = gf_mul_block16_simd(s1, lo_tbl, hi_tbl, mask_0f)
+    let p2 = gf_mul_block16_simd(s2, lo_tbl, hi_tbl, mask_0f)
+    let p3 = gf_mul_block16_simd(s3, lo_tbl, hi_tbl, mask_0f)
+    Simd.store_u8x16(d0 ^ p0, &dst, i)
+    Simd.store_u8x16(d1 ^ p1, &dst, i + 16)
+    Simd.store_u8x16(d2 ^ p2, &dst, i + 32)
+    Simd.store_u8x16(d3 ^ p3, &dst, i + 48)
+    i += 64
+  }
+  while i + 16 <= n
+      invariant hi1: i <= n
+      invariant hlen1: dst.len == n
+      decreases n - i {
+    let sv = Simd.load_u8x16(src, i)
+    let pv = gf_mul_block16_simd(sv, lo_tbl, hi_tbl, mask_0f)
+    let dv = Simd.load_u8x16(dst, i)
+    Simd.store_u8x16(dv ^ pv, &dst, i)
+    i += 16
+  }
+  while i < n
+      invariant hi2: i <= n
+      invariant hlen2: dst.len == n
+      decreases n - i {
+    let b = src[i]
+    dst[i] = dst[i] ^ lo_arr[gf_lo_nibble(b)] ^ hi_arr[gf_hi_nibble(b)]
+    i += 1
+  }
+}
+
+/// Entry `(parity_row, data_col)` of the `m x k` Cauchy parity matrix:
+/// `P[r, c] = gf_inv((k + r) ^ c)`.
+/// Because `c < k <= k + r < 256`, `(k + r) ^ c != 0` always.
+fn rs_cauchy_coeff(k: usize, parity_row: usize, data_col: usize) -> u8
+  requires valid: k >= 1 and data_col < k and k + parity_row < 256
+{
+  let x = k + parity_row as% u8
+  let y = data_col as% u8
+  gf_inv(x ^ y)
+}
+
+/// Entry `(row, col)` of the systematic `(k + m) x k` generator matrix `G`:
+/// rows `0..k` form `I_k`, rows `k..k+m` form the Cauchy parity matrix.
+fn rs_gen_coeff(k: usize, row: usize, col: usize) -> u8
+  requires valid: k >= 1 and col < k and row < 256
+{
+  if row < k {
+    if row == col { 1 } else { 0 }
+  } else {
+    rs_cauchy_coeff(k, row - k, col)
+  }
+}
+
+theorem thm_mul_le(a: Nat, b: Nat, c: Nat)
+  requires a <= b
+  ensures a * c <= b * c
+  decreases c
+{
+  if c == 0 { () } else { thm_mul_le(a, b, c - 1) }
+}
+
+/// Compute row base offset `r * n` in O(1) with proved `result + n <= sz`.
+inline fn gf_row_base(r: usize, n: usize, sz: usize) -> usize
+  requires valid: n >= 1 and n <= 256 and r < n and sz == n * n
+  ensures exact: result == r * n
+  ensures bound: result + n <= sz
+{
+  proof {
+    thm_mul_le(r as Nat + 1, n as Nat, n as Nat)
+    assert hr: (r as Nat + 1) * (n as Nat) == (r as Nat) * (n as Nat) + (n as Nat) by ring
+  }
+  r * n
+}
+
+/// Find a pivot row `r >= col` with `a[r * n + col] != 0`, or return `n` if singular.
+fn gf_find_pivot(a: Slice<u8>, n: usize, col: usize) -> usize
+  requires valid: n >= 1 and n <= 256 and col < n and a.len == n * n
+  ensures rng: col <= result and result <= n
+{
+  let sz = a.len
+  for r in col..n {
+    let row_off = gf_row_base(r, n, sz)
+    if a[row_off + col] != 0 {
+      return r
+    }
+  }
+  n
+}
+
+/// Swap rows `r1` and `r2` of an `n x n` row-major GF(2^8) matrix in place.
+fn gf_swap_rows(mut m: Slice<u8>, n: usize, r1: usize, r2: usize)
+  requires valid: n >= 1 and n <= 256 and r1 < n and r2 < n and m.len == n * n
+  ensures keep_len: m.len == n * n
+{
+  if r1 == r2 {
+    return ()
+  }
+  let sz = m.len
+  let b1 = gf_row_base(r1, n, sz)
+  let b2 = gf_row_base(r2, n, sz)
+  for c in 0..n
+      invariant hlen: m.len == sz {
+    let tmp = m[b1 + c]
+    m[b1 + c] = m[b2 + c]
+    m[b2 + c] = tmp
+  }
+}
+
+/// Scale row `r` of an `n x n` GF(2^8) matrix by scalar `s`.
+fn gf_scale_row(mut m: Slice<u8>, n: usize, r: usize, s: u8)
+  requires valid: n >= 1 and n <= 256 and r < n and m.len == n * n
+  ensures keep_len: m.len == n * n
+{
+  let sz = m.len
+  let rb = gf_row_base(r, n, sz)
+  for c in 0..n
+      invariant hlen: m.len == sz {
+    m[rb + c] = gf_mul(m[rb + c], s)
+  }
+}
+
+/// Row operation: `row[dst_r] ^= factor * row[src_r]` in an `n x n` GF(2^8) matrix.
+fn gf_elim_row(mut m: Slice<u8>, n: usize, dst_r: usize, src_r: usize, factor: u8)
+  requires valid: n >= 1 and n <= 256 and dst_r < n and src_r < n and m.len == n * n
+  ensures keep_len: m.len == n * n
+{
+  if factor == 0 {
+    return ()
+  }
+  let sz = m.len
+  let db = gf_row_base(dst_r, n, sz)
+  let sb = gf_row_base(src_r, n, sz)
+  for c in 0..n
+      invariant hlen: m.len == sz {
+    m[db + c] = m[db + c] ^ gf_mul(factor, m[sb + c])
+  }
+}
+
+/// Invert an `n x n` GF(2^8) matrix via Gauss-Jordan elimination with pivoting.
+fn gf_invert_matrix(mat: Slice<u8>, n: usize) -> Result<Vec<u8>, ErasureErr> ! Alloc
+  requires valid: n >= 1 and n <= 256 and mat.len == n * n
+  ensures ok_len: match result {
+    Ok(inv) => inv.len == n * n
+    Err(_) => true
+  }
+{
+  let sz = n * n
+  var a: Vec<u8> = Vec.from_slice(mat)
+  var inv: Vec<u8> = Vec.filled(sz, 0)
+  for d in 0..n
+      invariant hd: inv.len == sz {
+    let db = gf_row_base(d, n, sz)
+    inv[db + d] = 1
+  }
+  for col in 0..n
+      invariant hc: a.len == sz and inv.len == sz {
+    let piv = gf_find_pivot(a, n, col)
+    if piv == n {
+      return Err(SingularMatrix)
+    }
+    gf_swap_rows(&a[..], n, col, piv)
+    gf_swap_rows(&inv[..], n, col, piv)
+    let cb = gf_row_base(col, n, sz)
+    let pinv = gf_inv(a[cb + col])
+    gf_scale_row(&a[..], n, col, pinv)
+    gf_scale_row(&inv[..], n, col, pinv)
+    for r in 0..n
+        invariant hr: a.len == sz and inv.len == sz {
+      if r != col {
+        let rb = gf_row_base(r, n, sz)
+        let factor = a[rb + col]
+        if factor != 0 {
+          gf_elim_row(&a[..], n, r, col, factor)
+          gf_elim_row(&inv[..], n, r, col, factor)
+        }
+      }
+    }
+  }
+  Ok(inv)
+}
+
+/// Encode `k` equal-length data shards into `k + m` systematic Reed-Solomon shards
+/// (`k` original data shards followed by `m` Cauchy parity shards).
+pub fn encode_shards(
+  data_shards: Slice<Vec<u8>>,
+  m: usize,
+) -> Result<Vec<Vec<u8>>, ErasureErr> ! Alloc
+  ensures ok_len: match result {
+    Ok(out) => out.len == data_shards.len + m
+    Err(_) => true
+  }
+{
+  let k = data_shards.len
+  if k == 0 or m == 0 or k > RS_MAX_SHARDS or m > RS_MAX_SHARDS - k {
+    return Err(InvalidShardCount)
+  }
+  let shard_len = data_shards[0].len
+  if shard_len >= 1073741824 {
+    return Err(ShardLengthMismatch)
+  }
+  for c in 1..k {
+    if data_shards[c].len != shard_len {
+      return Err(ShardLengthMismatch)
+    }
+  }
+  var out: Vec<Vec<u8>> = Vec.with_capacity(k + m)
+  for i in 0..k
+      invariant hi: out.len == i {
+    if data_shards[i].len != shard_len {
+      return Err(ShardLengthMismatch)
+    }
+    out.push(Vec.from_slice(data_shards[i]))
+  }
+  for p in 0..m
+      invariant hp: out.len == k + p {
+    var parity: Vec<u8> = Vec.filled(shard_len, 0)
+    for j in 0..k
+        invariant hj: parity.len == shard_len {
+      if data_shards[j].len != shard_len {
+        return Err(ShardLengthMismatch)
+      }
+      let coeff = rs_cauchy_coeff(k, p, j)
+      if j == 0 {
+        gf_mul_slice(&parity[..], data_shards[j], coeff)
+      } else {
+        gf_mul_xor_slice(&parity[..], data_shards[j], coeff)
+      }
+    }
+    out.push(parity)
+  }
+  Ok(out)
+}
+
+/// Collect the first `k` present shard indices from `present`.
+fn collect_present_indices(present: Slice<bool>, k: usize) -> Result<Vec<usize>, ErasureErr> ! Alloc
+  requires valid: k >= 1 and k <= present.len and present.len <= 256
+  ensures ok_len: match result {
+    Ok(idxs) => idxs.len == k
+    Err(_) => true
+  }
+{
+  var idxs: Vec<usize> = Vec.with_capacity(k)
+  var i: usize = 0
+  while i < present.len and idxs.len < k
+      invariant hi: i <= present.len and idxs.len <= k
+      decreases present.len - i {
+    if present[i] { idxs.push(i) }
+    i += 1
+  }
+  if idxs.len < k {
+    return Err(NotEnoughShards)
+  }
+  Ok(idxs)
+}
+
+/// Assemble the `k x k` generator submatrix corresponding to the `k` selected shard indices.
+fn rs_build_submatrix(
+  shards: Slice<Vec<u8>>,
+  keep: Slice<usize>,
+  k: usize,
+  total: usize,
+  shard_len: usize,
+) -> Result<Vec<u8>, ErasureErr> ! Alloc
+  requires valid: k >= 1 and total <= 256 and k <= total and shards.len == total and keep.len == k
+  ensures ok_len: match result {
+    Ok(sub) => sub.len == k * k
+    Err(_) => true
+  }
+{
+  proof {
+    assert hk: k <= 256
+  }
+  let sz = k * k
+  var sub: Vec<u8> = Vec.with_capacity(sz)
+  for r in 0..k
+      invariant hr: sub.len == r * k {
+    let sidx = keep[r]
+    if sidx >= total {
+      return Err(InvalidShardCount)
+    }
+    if shards[sidx].len != shard_len {
+      return Err(ShardLengthMismatch)
+    }
+    for c in 0..k
+        invariant hc: sub.len == r * k + c { sub.push(rs_gen_coeff(k, sidx, c)) }
+  }
+  if sub.len != sz {
+    return Err(InvalidShardCount)
+  }
+  Ok(sub)
+}
+
+/// Reconstruct one data shard `d` from the `k` surviving shards and inverted submatrix `inv`.
+fn rs_reconstruct_one_data(
+  shards: Slice<Vec<u8>>,
+  keep: Slice<usize>,
+  inv: Slice<u8>,
+  k: usize,
+  total: usize,
+  d: usize,
+  shard_len: usize,
+) -> Result<Vec<u8>, ErasureErr> ! Alloc
+  requires valid: k >= 1 and
+    total <= 256 and
+      k <= total and
+        d < k and
+          shards.len == total and keep.len == k and inv.len == k * k and shard_len < 1073741824
+  ensures ok_len: match result {
+    Ok(s) => s.len == shard_len
+    Err(_) => true
+  }
+{
+  let db = gf_row_base(d, k, inv.len)
+  var rec: Vec<u8> = Vec.filled(shard_len, 0)
+  for j in 0..k
+      invariant hj: rec.len == shard_len {
+    let sidx = keep[j]
+    if sidx >= total or shards[sidx].len != shard_len {
+      return Err(ShardLengthMismatch)
+    }
+    let coeff = inv[db + j]
+    if j == 0 {
+      gf_mul_slice(&rec[..], shards[sidx], coeff)
+    } else {
+      gf_mul_xor_slice(&rec[..], shards[sidx], coeff)
+    }
+  }
+  Ok(rec)
+}
+
+/// Reconstruct all `k + m` Reed-Solomon shards from any `>= k` present shards.
+/// `shards` and `present` must both have length `k + m`; entries with `present[i] == true`
+/// must all share the same shard byte length.
+pub fn reconstruct_shards(
+  shards: Slice<Vec<u8>>,
+  present: Slice<bool>,
+  k: usize,
+  m: usize,
+) -> Result<Vec<Vec<u8>>, ErasureErr> ! Alloc
+  ensures ok_len: match result {
+    Ok(out) => out.len == k + m
+    Err(_) => true
+  }
+{
+  if k == 0 or m == 0 or k > RS_MAX_SHARDS or m > RS_MAX_SHARDS - k {
+    return Err(InvalidShardCount)
+  }
+  let total = k + m
+  if shards.len != total or present.len != total {
+    return Err(InvalidShardCount)
+  }
+  let keep = collect_present_indices(present, k)?
+  let idx0 = keep[0]
+  if idx0 >= total {
+    return Err(InvalidShardCount)
+  }
+  let shard_len = shards[idx0].len
+  if shard_len >= 1073741824 {
+    return Err(ShardLengthMismatch)
+  }
+  let sub = rs_build_submatrix(shards, keep, k, total, shard_len)?
+  let inv = gf_invert_matrix(sub, k)?
+  var data_out: Vec<Vec<u8>> = Vec.with_capacity(k)
+  for d in 0..k
+      invariant hd: data_out.len == d {
+    let shard = if present[d] and shards[d].len == shard_len {
+      Vec.from_slice(shards[d])
+    } else {
+      rs_reconstruct_one_data(shards, keep, inv, k, total, d, shard_len)?
+    }
+    data_out.push(shard)
+  }
+  encode_shards(data_out, m)
+}
+
+/// 256-entry deterministic Gear rolling-hash table (splitmix64-derived odd-spread constants).
+fn fastcdc_gear_table() -> [u64; 256] {
+  var tbl: [u64; 256] = [0; 256]
+  var state: u64 = 0x243f6a8885a308d3
+  for i in 0..256 {
+    state = state +% 0x9e3779b97f4a7c15
+    var z = state
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+    tbl[i] = z ^ (z >> 31)
+  }
+  tbl
+}
+
+/// Floor log2 of a positive `usize` (returns `0..63`).
+fn fastcdc_log2(n: usize) -> usize
+  requires pos: n >= 1
+  ensures bound: result < 64
+{
+  var v = n
+  var b: usize = 0
+  while v > 1 and b < 63
+      invariant hb: b <= 63
+      decreases 63 - b {
+    v = v >> 1
+    b += 1
+  }
+  b
+}
+
+/// Build a FastCDC bitmask with `bits` distributed high-entropy 1-bits (clamped to `1..48`).
+fn fastcdc_make_mask(bits: usize) -> u64 {
+  let k = if bits == 0 { 1 } else if bits > 48 { 48 } else { bits }
+  let ones: u64 = ((1: u64) << (k as% u64)) -% 1
+  ones << 1
+}
+
+/// Compute the next FastCDC cut-point `end` in `(start, buf.len]` with `end - start <= max_sz`.
+fn fastcdc_next_cut(
+  buf: Slice<u8>,
+  gear: Slice<u64>,
+  start: usize,
+  min_sz: usize,
+  avg_sz: usize,
+  max_sz: usize,
+  mask_s: u64,
+  mask_l: u64,
+) -> usize
+  requires valid: start < buf.len and
+    gear.len == 256 and min_sz >= 1 and min_sz <= avg_sz and avg_sz <= max_sz
+  ensures progress: start < result and result <= buf.len and result - start <= max_sz
+{
+  let rem = buf.len - start
+  if rem <= min_sz {
+    return buf.len
+  }
+  let max_end = if rem <= max_sz { buf.len } else { start + max_sz }
+  let norm_end = if rem <= avg_sz { max_end } else { start + avg_sz }
+  var fp: u64 = 0
+  var i = start + min_sz
+  while i < norm_end
+      invariant hi: start + min_sz <= i and i <= norm_end
+      decreases norm_end - i {
+    fp = (fp << 1) +% gear[buf[i] as usize]
+    if (fp & mask_s) == 0 {
+      return i + 1
+    }
+    i += 1
+  }
+  while i < max_end
+      invariant hi2: start + min_sz <= i and i <= max_end
+      decreases max_end - i {
+    fp = (fp << 1) +% gear[buf[i] as usize]
+    if (fp & mask_l) == 0 {
+      return i + 1
+    }
+    i += 1
+  }
+  max_end
+}
+
+/// Verify that `chunks` forms an exact contiguous lossless partition of `0..total`
+/// (zero gaps, zero overlaps, every chunk non-empty, total coverage `[0..total)`).
+fn cdc_verify_coverage(chunks: Slice<CdcChunk>, total: usize) -> bool
+  ensures ok: result ==>
+    (total == 0 ==> chunks.len == 0) and
+      (total > 0 ==>
+        chunks.len > 0 and
+          chunks[0].offset == 0 and
+            chunks[chunks.len - 1].offset + chunks[chunks.len - 1].len == total) and
+        (forall (i: usize) =>
+          i < chunks.len ==> chunks[i].len > 0 and chunks[i].offset + chunks[i].len <= total) and
+          (forall (i: usize) =>
+            i + 1 < chunks.len ==> chunks[i + 1].offset == chunks[i].offset + chunks[i].len)
+{
+  if total == 0 {
+    return chunks.len == 0
+  }
+  if chunks.len == 0 {
+    return false
+  }
+  var pos: usize = 0
+  for i in 0..chunks.len
+      invariant hi: pos <= total
+      invariant hpos0: i == 0 ==> pos == 0
+      invariant hfirst: i > 0 ==> chunks[0].offset == 0
+      invariant hprev: i > 0 ==> chunks[i - 1].offset + chunks[i - 1].len == pos
+      invariant hvalid: forall (j: usize) =>
+        j < i ==> chunks[j].len > 0 and chunks[j].offset + chunks[j].len <= total
+      invariant hcontig: forall (j: usize) =>
+        j + 1 < i ==> chunks[j + 1].offset == chunks[j].offset + chunks[j].len {
+    let c = chunks[i]
+    if c.offset != pos or c.len == 0 or c.len > total - pos {
+      return false
+    }
+    proof {
+      assert hc_ok: chunks[i].offset == pos and
+        chunks[i].len > 0 and chunks[i].offset + chunks[i].len <= total
+    }
+    pos += c.len
+  }
+  pos == total
+}
+
+/// Verified FastCDC chunker writing into `out`: given valid `(min_sz, avg_sz, max_sz)`,
+/// partitions `buf` into non-empty contiguous chunks proved to cover `0..buf.len` losslessly.
+fn chunk_slice_into(
+  buf: Slice<u8>,
+  min_sz: usize,
+  avg_sz: usize,
+  max_sz: usize,
+  mut out: Vec<CdcChunk>,
+) -> Result<(), ErasureErr> ! Alloc
+  ensures empty_ok: match result {
+    Ok(_) => buf.len == 0 ==> out.len == 0
+    Err(_) => true
+  }
+  ensures endpoints_ok: match result {
+    Ok(_) => {
+      buf.len > 0 ==>
+        out.len > 0 and
+          out[0].offset == 0 and out[out.len - 1].offset + out[out.len - 1].len == buf.len
+    }
+    Err(_) => true
+  }
+  ensures bounds_ok: match result {
+    Ok(_) => {
+      forall (i: usize) => i < out.len ==> out[i].len > 0 and out[i].offset + out[i].len <= buf.len
+    }
+    Err(_) => true
+  }
+  ensures contig_ok: match result {
+    Ok(_) => {
+      forall (i: usize) => i + 1 < out.len ==> out[i + 1].offset == out[i].offset + out[i].len
+    }
+    Err(_) => true
+  }
+{
+  if min_sz == 0 or min_sz > avg_sz or avg_sz > max_sz {
+    return Err(InvalidChunkParams)
+  }
+  out.clear()
+  if buf.len == 0 {
+    if cdc_verify_coverage(out, buf.len) {
+      return Ok()
+    }
+    return Err(InvalidChunkParams)
+  }
+  let gear = fastcdc_gear_table()
+  let bits = fastcdc_log2(avg_sz)
+  let mask_s = fastcdc_make_mask(bits + 1)
+  let mask_l = fastcdc_make_mask(if bits > 1 { bits - 1 } else { 1 })
+  var pos: usize = 0
+  while pos < buf.len
+      invariant hpos: pos <= buf.len
+      decreases buf.len - pos {
+    let next_pos = fastcdc_next_cut(buf, gear, pos, min_sz, avg_sz, max_sz, mask_s, mask_l)
+    out.push({ offset: pos, len: next_pos - pos })
+    pos = next_pos
+  }
+  if cdc_verify_coverage(out, buf.len) { Ok() } else { Err(InvalidChunkParams) }
+}
+
+/// Partition `buf` into content-defined chunks using normalized FastCDC Gear hashing.
+/// Returns `Ok(chunks)` proved to cover `0..buf.len` contiguously without gaps or overlaps.
+pub fn chunk_slice(
+  buf: Slice<u8>,
+  min_sz: usize,
+  avg_sz: usize,
+  max_sz: usize,
+) -> Result<Vec<CdcChunk>, ErasureErr> ! Alloc
+  ensures ok_empty: match result {
+    Ok(cs) => buf.len == 0 ==> cs.len == 0
+    Err(_) => true
+  }
+  ensures ok_nonempty: match result {
+    Ok(cs) => buf.len > 0 ==> cs.len > 0
+    Err(_) => true
+  }
+{
+  if min_sz == 0 or min_sz > avg_sz or avg_sz > max_sz {
+    return Err(InvalidChunkParams)
+  }
+  var chunks: Vec<CdcChunk> = Vec.new()
+  if buf.len == 0 {
+    return Ok(chunks)
+  }
+  chunk_slice_into(buf, min_sz, avg_sz, max_sz, &chunks)?
+  if chunks.len > 0 {
+    return Ok(chunks)
+  }
+  Err(InvalidChunkParams)
+}
+
+test "GF(2^8) field arithmetic, exhaustive inverses, and matrix inversion" {
+  assert_eq(gf_inv(0), 0)
+  for a in 1..256 {
+    let x = a as% u8
+    assert_eq(gf_mul(x, 1), x)
+    assert_eq(gf_mul(x, 0), 0)
+    assert_eq(gf_mul(x, gf_inv(x)), 1)
+    assert_eq(gf_div(x, x), 1)
+  }
+  var mat: Vec<u8> = Vec.with_capacity(9)
+  for r in 0..3 {
+    for c in 0..3 { mat.push(rs_cauchy_coeff(3, r, c)) }
+  }
+  match gf_invert_matrix(mat, 3) {
+    Ok(inv) => {
+      for r in 0..3 {
+        for c in 0..3 {
+          var sum: u8 = 0
+          for k in 0..3 {
+            sum = sum ^ gf_mul(mat[r * 3 + k], inv[k * 3 + c])
+          }
+          assert_eq(sum, if r == c { 1 } else { 0 })
+        }
+      }
+    }
+    Err(_) => assert(false)
+  }
+  let zero3: [u8; 9] = [0; 9]
+  assert_eq(gf_invert_matrix(zero3, 3), Err(SingularMatrix))
+}
+
+test "SIMD Simd.tbl_u8x16 gf_mul_xor_slice and gf_mul_slice parity" {
+  var ramp: [u8; 256] = [0; 256]
+  for b in 0..256 {
+    ramp[b] = b as% u8
+  }
+  let coeffs: [u8; 12] = [0, 1, 2, 3, 0x0f, 0x10, 0x57, 0x7f, 0x80, 0xa7, 0xfe, 0xff]
+  var dst_xor: [u8; 256] = [0; 256]
+  var dst_mul: [u8; 256] = [0; 256]
+  for ci in 0..coeffs.len {
+    let coeff = coeffs[ci]
+    for b in 0..256 {
+      dst_xor[b] = b * 7 + 3 as% u8
+      dst_mul[b] = 0xaa
+    }
+    gf_mul_xor_slice(&dst_xor[..], ramp, coeff)
+    gf_mul_slice(&dst_mul[..], ramp, coeff)
+    for b in 0..256 {
+      let expected = gf_mul(coeff, b as% u8)
+      let init: u8 = b * 7 + 3 as% u8
+      assert_eq(dst_mul[b], expected)
+      assert_eq(dst_xor[b], init ^ expected)
+    }
+  }
+  for c in 0..256 {
+    let coeff = c as% u8
+    let lo = gf_build_lo_table(coeff)
+    let hi = gf_build_hi_table(coeff)
+    assert_eq(lo[0], 0)
+    assert_eq(hi[0], 0)
+    assert_eq(lo[1], coeff)
+    assert_eq(lo[15], gf_mul(coeff, 15))
+    assert_eq(hi[1], gf_mul(coeff, 0x10))
+    assert_eq(hi[15], gf_mul(coeff, 0xf0))
+  }
+  let lens: [usize; 11] = [0, 1, 7, 15, 16, 17, 31, 63, 64, 65, 131]
+  for li in 0..lens.len {
+    let n = lens[li]
+    var src: Vec<u8> = Vec.with_capacity(n)
+    var dst: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+      src.push(i * 37 + 11 as% u8)
+      dst.push(i * 19 + 5 as% u8)
+    }
+    gf_mul_xor_slice(&dst[..], src, 0xa7)
+    for i in 0..n {
+      let init = i * 19 + 5 as% u8
+      assert_eq(dst[i], init ^ gf_mul(0xa7, src[i]))
+    }
+  }
+}
+
+test "Reed-Solomon encode and reconstruct all 2-shard erasures and (8, 4) recovery" {
+  let shard_len: usize = 100
+  var data: Vec<Vec<u8>> = Vec.with_capacity(4)
+  for s in 0..4 {
+    var buf: Vec<u8> = Vec.with_capacity(shard_len)
+    for i in 0..shard_len { buf.push(s * 53 + i * 17 + 11 as% u8) }
+    data.push(buf)
+  }
+  let encoded = match encode_shards(data, 2) {
+    Ok(e) => e
+    Err(_) => {
+      assert false
+      Vec.new()
+    }
+  }
+  assert_eq(encoded.len, 6)
+  for e1 in 0..6 {
+    for e2 in e1 + 1..6 {
+      var damaged: Vec<Vec<u8>> = Vec.with_capacity(6)
+      var present: Vec<bool> = Vec.with_capacity(6)
+      for s in 0..6 {
+        if s == e1 or s == e2 {
+          damaged.push(Vec.new())
+          present.push(false)
+        } else {
+          damaged.push(Vec.from_slice(encoded[s]))
+          present.push(true)
+        }
+      }
+      match reconstruct_shards(damaged, present, 4, 2) {
+        Ok(rec) => {
+          assert_eq(rec.len, 6)
+          for s in 0..6 {
+            assert_eq(rec[s].len, shard_len)
+            for i in 0..shard_len { assert_eq(rec[s][i], encoded[s][i]) }
+          }
+        }
+        Err(_) => assert(false)
+      }
+    }
+  }
+  let too_few: [bool; 6] = [true, false, false, false, true, true]
+  assert_eq(reconstruct_shards(encoded, too_few, 4, 2), Err(NotEnoughShards))
+  assert_eq(encode_shards(data, 0), Err(InvalidShardCount))
+  var mismatch: Vec<Vec<u8>> = Vec.new()
+  mismatch.push(Vec.filled(8, 1))
+  mismatch.push(Vec.filled(9, 2))
+  assert_eq(encode_shards(mismatch, 1), Err(ShardLengthMismatch))
+  var data8: Vec<Vec<u8>> = Vec.with_capacity(8)
+  for s in 0..8 {
+    var buf: Vec<u8> = Vec.with_capacity(137)
+    for i in 0..137 { buf.push(s * 29 + i * 13 + 7 as% u8) }
+    data8.push(buf)
+  }
+  let enc12 = match encode_shards(data8, 4) {
+    Ok(e) => e
+    Err(_) => {
+      assert false
+      Vec.new()
+    }
+  }
+  let pres12: [bool; 12] =
+    [false, true, false, true, true, false, true, true, false, true, true, true]
+  match reconstruct_shards(enc12, pres12, 8, 4) {
+    Ok(rec) => {
+      assert_eq(rec.len, 12)
+      for s in 0..12 {
+        for i in 0..137 { assert_eq(rec[s][i], enc12[s][i]) }
+      }
+    }
+    Err(_) => assert(false)
+  }
+}
+
+test "FastCDC chunk_slice covers input contiguously, resists shifts, and validates params" {
+  let empty: Vec<u8> = Vec.new()
+  match chunk_slice(empty, 64, 256, 512) {
+    Ok(cs) => assert_eq(cs.len, 0)
+    Err(_) => assert(false)
+  }
+  match chunk_slice(b"tiny", 64, 256, 512) {
+    Ok(cs) => {
+      assert_eq(cs.len, 1)
+      assert_eq(cs[0], { offset: 0, len: 4 })
+    }
+    Err(_) => assert(false)
+  }
+  var buf: Vec<u8> = Vec.with_capacity(2048)
+  for i in 0..2048 { buf.push(i * 31 + i / 17 * 13 as% u8) }
+  match chunk_slice(buf, 64, 256, 512) {
+    Ok(cs) => {
+      assert cs.len >= 4
+      assert cdc_verify_coverage(cs, buf.len)
+      for i in 0..cs.len {
+        assert cs[i].len <= 512
+        if i + 1 < cs.len { assert(cs[i].len >= 64) }
+      }
+    }
+    Err(_) => assert(false)
+  }
+  match chunk_slice(buf, 256, 256, 256) {
+    Ok(cs) => {
+      assert_eq(cs.len, 8)
+      assert cdc_verify_coverage(cs, buf.len)
+      for i in 0..cs.len { assert_eq(cs[i].len, 256) }
+    }
+    Err(_) => assert(false)
+  }
+  assert_eq(chunk_slice(buf, 0, 256, 512), Err(InvalidChunkParams))
+  assert_eq(chunk_slice(buf, 300, 256, 512), Err(InvalidChunkParams))
+  assert_eq(chunk_slice(buf, 64, 600, 512), Err(InvalidChunkParams))
+}

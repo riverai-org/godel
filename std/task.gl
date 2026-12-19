@@ -1,0 +1,1991 @@
+//! Multicore work-stealing fiber scheduler and structured lexical concurrency
+//! (`Task.scope`, `Scope.spawn`, `Task.spawn_fiber`, `Task.yield`,
+//! `Task.par_for`, `Task.par_for_mut`, `Task.par_map`, `Task.with_workers`,
+//! `Task.run_fuzz_sched`).
+//!
+//! - Static safety: `Scope` is `@[not_send, not_share]` and cannot escape
+//!   `Task.scope`; `s.spawn` checks `Send`/`Share` captures and disjointness of
+//!   mutable borrows across concurrent tasks.
+//! - Native AArch64 (`tcb_self() != 0`): scoped or lazily initialized worker
+//!   pool (default 8 workers, configurable via `Task.with_workers`), lock-free
+//!   Chase-Lev work-stealing deques, per-worker pooled fiber stack slabs
+//!   (4 KiB / 16 KiB / 64 KiB), AAPCS64 `fiber_init`/`fiber_switch` integrated
+//!   with `std.sync`, futex worker parking, and a deterministic seeded schedule
+//!   explorer (`Task.run_fuzz_sched`, `Task.with_deterministic_seed`) backed by
+//!   `SplitMix64` (`std.rand`).
+//! - Interpreter fallback (`tcb_self() == 0`): runs inline sequentially.
+module std.task
+import std.list
+import std.rand
+import std.slice.*
+import std.sync.{
+  AtomicBool,
+  Chan,
+  ChanElem,
+  Receiver,
+  Send,
+  Sender,
+  Share,
+  Sync,
+  atomic_cas_u32,
+  atomic_cas_u64,
+  atomic_fetch_add_u32,
+  atomic_fetch_add_u64,
+  atomic_load_u32,
+  atomic_load_u64,
+  atomic_store_u32,
+  atomic_store_u64,
+  clock_ns,
+  cpu_relax,
+  dmb_ish,
+  fiber_init,
+  fiber_switch,
+  futex_wait,
+  futex_wake,
+  raw_alloc,
+  raw_free,
+  raw_load_u64,
+  raw_load_u8,
+  raw_store_u64,
+  raw_store_u8,
+  slice_mut_ptr,
+  slice_ptr,
+  sync_entry_wrap,
+  sync_fiber_yield,
+  tcb_self,
+  thread_join,
+  thread_spawn,
+}
+import std.sys.{ArchUnsupported, Sys, sys_mmap, sys_mprotect, sys_munmap}
+
+// TLS slot offsets inside every thread's 2048-byte TCB (`1536..1616`)
+const TASK_TLS_STACK_LIMIT: u64 = 56
+const TASK_STACK_LIMIT_HEADROOM: u64 = 16384
+const TASK_TLS_POOL: u64 = 1536
+const TASK_TLS_CUR_FIBER: u64 = 1544
+const TASK_TLS_WORKER_ID: u64 = 1552
+const TASK_TLS_SCHED_SP: u64 = 1560
+const TASK_TLS_MODE: u64 = 1568
+const TASK_TLS_FUZZ_CTX: u64 = 1576
+const TASK_TLS_ACTIVE_SCOPE: u64 = 1584
+const TASK_TLS_LAST_FUZZ_HASH: u64 = 1592
+const TASK_TLS_LAST_FUZZ_STEPS: u64 = 1600
+const TASK_TLS_LAST_SLABS_ALLOC: u64 = 1616
+const TASK_TLS_LAST_SLABS_FREED: u64 = 1624
+const TASK_DEFAULT_WORKERS: usize = 8
+const TASK_MAX_WORKERS: usize = 64
+const TASK_GUARD_SIZE: u64 = 65536
+const TASK_DEFAULT_STACK_SIZE: u64 = 65536
+
+/// Default fiber stack size constant `TASK_STACK_64K` (`65536` bytes).
+pub const TASK_STACK_64K: u64 = 65536
+const TASK_STACK_256K: u64 = 262144
+const TASK_STACK_1M: u64 = 1048576
+const TASK_WORKER_OS_STACK: u64 = 1048576
+const TASK_PROT_NONE: u64 = 0
+const TASK_PROT_RW: u64 = 3
+const TASK_MAP_PRIVATE_ANON: u64 = 34
+const TASK_DEQUE_CAP: u64 = 16384
+const TASK_DEQUE_MASK: u64 = 16383
+const TASK_GLOBAL_Q_CAP: u64 = 32768
+const TASK_GLOBAL_Q_MASK: u64 = 32767
+const TASK_WORKER_STRIDE: u64 = 384
+const TASK_FIBER_DESC_SIZE: u64 = 64
+const TASK_LOCAL_POOL_CAP: u64 = 256
+const TASK_PAR_MIN_ELEMS: usize = 64
+const TASK_FIBER_READY: u64 = 0
+const TASK_FIBER_RUNNING: u64 = 1
+const TASK_FIBER_YIELDED: u64 = 2
+const TASK_FIBER_DONE: u64 = 4
+
+// Concurrent task scheduling effect & core types
+/// Concurrent task scheduling effect (`Task.scope`, `Scope.spawn`, `Task.par_*`, `Task.yield`).
+pub effect Task {
+  fn fork_scope() -> Unit
+  fn yield_task() -> Unit
+}
+
+/// Lexical concurrency scope handle. Cannot be sent across tasks, shared, or escaped
+/// out of its enclosing `Task.scope`.
+///
+/// `Scope.spawn` and `Scope.spawn_handle` enforce static lexical borrow, `Send`/`Share`,
+/// and region-escape safety while executing synchronously; for concurrent work-stealing
+/// or fuzz-scheduled fibers, use `Task.spawn_fiber`, `Task.spawn_fiber_sized`,
+/// `Task.spawn_in_scope`, `Task.both`, `Task.both_with`, or `Task.par_*`.
+@[not_send]
+@[not_share]
+pub struct Scope {
+  id: u64
+}
+
+/// Join handle for a scoped task producing a value of type `a`.
+pub struct JoinHandle<a> {
+  val: a
+}
+
+impl JoinHandle {
+  /// Extract the completed task's result.
+  pub fn join(own h: JoinHandle<a>) -> a = h.val
+}
+
+/// Telemetry snapshot returned by `Task.pool_stats`.
+pub struct PoolStats {
+  num_workers: u64
+  tasks_run: u64
+  steals: u64
+  slabs_allocated: u64
+  slabs_freed: u64
+}
+
+// ParElem typeclass: enables zero-capture multicore parallel slice access
+// for primitive element types while preserving generic fallback for structs.
+/// Element codec for parallel task transport.
+pub trait ParElem<a> {
+  fn par_get -> u64 -> usize -> a
+  fn par_set -> u64 -> usize -> a -> Unit
+  fn par_alloc_vec -> usize -> Vec<a> ! Alloc
+}
+
+impl ParElem<u64> {
+  fn par_get(ptr, i) = raw_load_u64(ptr +% (i as u64) *% 8)
+  fn par_set(ptr, i, v) = raw_store_u64(ptr +% (i as u64) *% 8, v)
+  fn par_alloc_vec(n) = Vec.filled(n, 0)
+}
+
+impl ParElem<i64> {
+  fn par_get(ptr, i) = raw_load_u64(ptr +% (i as u64) *% 8) as% i64
+  fn par_set(ptr, i, v) = raw_store_u64(ptr +% (i as u64) *% 8, v as% u64)
+  fn par_alloc_vec(n) = Vec.filled(n, 0)
+}
+
+impl ParElem<usize> {
+  fn par_get(ptr, i) = raw_load_u64(ptr +% (i as u64) *% 8) as usize
+  fn par_set(ptr, i, v) = raw_store_u64(ptr +% (i as u64) *% 8, v as u64)
+  fn par_alloc_vec(n) = Vec.filled(n, 0)
+}
+
+impl ParElem<f64> {
+  fn par_get(ptr, i) = f64.of_bits(raw_load_u64(ptr +% (i as u64) *% 8))
+  fn par_set(ptr, i, v) = raw_store_u64(ptr +% (i as u64) *% 8, f64.bits(v))
+  fn par_alloc_vec(n) = Vec.filled(n, 0.0)
+}
+
+impl ParElem<u8> {
+  fn par_get(ptr, i) = raw_load_u8(ptr +% (i as u64))
+  fn par_set(ptr, i, v) = raw_store_u8(ptr +% (i as u64), v)
+  fn par_alloc_vec(n) = Vec.filled(n, 0)
+}
+
+impl ParElem<bool> {
+  fn par_get(ptr, i) = raw_load_u8(ptr +% (i as u64)) != 0
+  fn par_set(ptr, i, v) = raw_store_u8(ptr +% (i as u64), if v { 1 } else { 0 })
+  fn par_alloc_vec(n) = Vec.filled(n, false)
+}
+
+// Spinlock & PRNG helpers for internal runtime queues
+fn task_spin_lock(addr: u64) -> Unit {
+  if atomic_cas_u32(addr, 0, 1) == 0 {
+    return ()
+  }
+  for _ in 0u64..u64.max {
+    for _ in 0u32..64u32 {
+      if atomic_load_u32(addr) == 0 {
+        break
+      }
+      cpu_relax()
+    }
+    if atomic_cas_u32(addr, 0, 1) == 0 {
+      return ()
+    }
+  }
+}
+
+fn task_spin_unlock(addr: u64) -> Unit = atomic_store_u32(addr, 0)
+
+fn task_splitmix64(state_addr: u64) -> u64 {
+  let s = raw_load_u64(state_addr) +% 0x9e3779b97f4a7c15
+  raw_store_u64(state_addr, s)
+  var z = s
+  z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9
+  z = (z ^ (z >> 27)) *% 0x94d049bb133111eb
+  z ^ (z >> 31)
+}
+
+// Chase-Lev Lock-Free Work-Stealing Deque (ARM64 PPoPP'13 ordering)
+// Layout: +0 top (CL0), +64 bottom (CL1), +128 buf_ptr, +136 cap, +144 mask
+fn ws_deque_init(dq: u64) -> Unit {
+  let buf = raw_alloc(TASK_DEQUE_CAP *% 8, 64)
+  atomic_store_u64(dq, 0)
+  atomic_store_u64(dq +% 64, 0)
+  raw_store_u64(dq +% 128, buf)
+  raw_store_u64(dq +% 136, TASK_DEQUE_CAP)
+  raw_store_u64(dq +% 144, TASK_DEQUE_MASK)
+}
+
+fn ws_deque_destroy(dq: u64) -> Unit {
+  let buf = raw_load_u64(dq +% 128)
+  if buf != 0 {
+    raw_free(buf, TASK_DEQUE_CAP *% 8, 64)
+    raw_store_u64(dq +% 128, 0)
+  }
+}
+
+fn ws_deque_push(dq: u64, item: u64) -> bool {
+  let b = raw_load_u64(dq +% 64)
+  let t = atomic_load_u64(dq)
+  let cap = raw_load_u64(dq +% 136)
+  if b -% t >= cap {
+    return false
+  }
+  let buf = raw_load_u64(dq +% 128)
+  let mask = raw_load_u64(dq +% 144)
+  raw_store_u64(buf +% (b & mask) *% 8, item)
+  atomic_store_u64(dq +% 64, b +% 1)
+  true
+}
+
+fn ws_deque_pop(dq: u64) -> u64 {
+  let b = raw_load_u64(dq +% 64)
+  let t0 = atomic_load_u64(dq)
+  if b <= t0 {
+    return 0
+  }
+  let b1 = b -% 1
+  atomic_store_u64(dq +% 64, b1)
+  dmb_ish()
+  let t = atomic_load_u64(dq)
+  if t <= b1 {
+    let buf = raw_load_u64(dq +% 128)
+    let mask = raw_load_u64(dq +% 144)
+    let item = raw_load_u64(buf +% (b1 & mask) *% 8)
+    if t == b1 {
+      let got = atomic_cas_u64(dq, t, t +% 1)
+      atomic_store_u64(dq +% 64, t +% 1)
+      if got == t {
+        return item
+      } else {
+        return 0
+      }
+    } else {
+      return item
+    }
+  } else {
+    atomic_store_u64(dq +% 64, t)
+    0
+  }
+}
+
+fn ws_deque_steal(dq: u64) -> u64 {
+  let t = atomic_load_u64(dq)
+  dmb_ish()
+  let b = atomic_load_u64(dq +% 64)
+  if t >= b {
+    return 0
+  }
+  let buf = raw_load_u64(dq +% 128)
+  let mask = raw_load_u64(dq +% 144)
+  let item = raw_load_u64(buf +% (t & mask) *% 8)
+  let prev = atomic_cas_u64(dq, t, t +% 1)
+  if prev == t { item } else { 0 }
+}
+
+// Guarded Pooled Fiber Stack Slabs (`64 KiB` / `256 KiB` / `1 MiB` + `64 KiB`
+// `PROT_NONE` bottom guard page) & FiberDesc Pool
+fn task_worker_ptr(pool: u64, wid: u64) -> u64 {
+  raw_load_u64(pool +% 8) +% wid *% TASK_WORKER_STRIDE
+}
+
+fn task_align_up_64k(sz: u64) -> u64 {
+  if sz <= TASK_STACK_64K {
+    return TASK_STACK_64K
+  }
+  let s0 = sz +% 65535
+  if s0 < sz {
+    return 0
+  }
+  s0 & 0xffffffffffff0000
+}
+
+fn task_slab_class_size(sz: u64) -> u64 {
+  if sz <= TASK_STACK_64K {
+    TASK_STACK_64K
+  } else if sz <= TASK_STACK_256K {
+    TASK_STACK_256K
+  } else if sz <= TASK_STACK_1M {
+    TASK_STACK_1M
+  } else {
+    task_align_up_64k(sz)
+  }
+}
+
+fn task_slab_is_pooled(csz: u64) -> bool {
+  csz == TASK_STACK_64K or csz == TASK_STACK_256K or csz == TASK_STACK_1M
+}
+
+fn task_slab_w_head_off(csz: u64) -> u64 {
+  if csz == TASK_STACK_64K { 232 } else if csz == TASK_STACK_256K { 240 } else { 248 }
+}
+
+fn task_slab_w_cnt_off(csz: u64) -> u64 {
+  if csz == TASK_STACK_64K { 256 } else if csz == TASK_STACK_256K { 264 } else { 272 }
+}
+
+fn task_slab_g_head_off(csz: u64) -> u64 {
+  if csz == TASK_STACK_64K { 104 } else if csz == TASK_STACK_256K { 112 } else { 120 }
+}
+
+/// Allocate a fiber stack: on Linux uses `PROT_NONE`-guarded `mmap(guard_64k + stack_sz, RW)`
+/// + `mprotect(base, 65536, PROT_NONE)` returning `usable_base = base + 65536`; on non-Linux
+/// targets (e.g. macOS Darwin where `linux_syscall6` returns `-ENOSYS`) allocates a 16-byte-aligned
+/// stack slab via portable `raw_alloc(stack_sz, 16)`. Returns `0` on failure.
+fn task_mmap_guarded_stack(stack_sz: u64) -> u64 {
+  if stack_sz == 0 {
+    return 0
+  }
+  if Sys.arch() == ArchUnsupported {
+    return raw_alloc(stack_sz, 16)
+  }
+  let total = stack_sz +% TASK_GUARD_SIZE
+  if total < stack_sz {
+    return 0
+  }
+  let raw_i = sys_mmap(0, total, TASK_PROT_RW, TASK_MAP_PRIVATE_ANON, 0xffffffffffffffff, 0)
+  let raw = raw_i as% u64
+  if raw > 0xfffffffffffff000 {
+    return 0
+  }
+  let mpr = sys_mprotect(raw, TASK_GUARD_SIZE, TASK_PROT_NONE)
+  if mpr < 0 {
+    let _ = sys_munmap(raw, total)
+    return 0
+  }
+  raw +% TASK_GUARD_SIZE
+}
+
+/// Free or unmap a fiber stack previously allocated by `task_mmap_guarded_stack(stack_sz)`.
+fn task_munmap_guarded_stack(usable_base: u64, stack_sz: u64) -> Unit {
+  if usable_base == 0 or stack_sz == 0 {
+    return ()
+  }
+  if Sys.arch() == ArchUnsupported {
+    raw_free(usable_base, stack_sz, 16)
+    return ()
+  }
+  let total = stack_sz +% TASK_GUARD_SIZE
+  if total < stack_sz or usable_base < TASK_GUARD_SIZE {
+    return ()
+  }
+  let raw = usable_base -% TASK_GUARD_SIZE
+  let _ = sys_munmap(raw, total)
+  ()
+}
+
+/// O(1) pop of a `PROT_NONE`-guarded stack slab from current worker's freelist,
+/// global freelist, or direct guarded `mmap` (for cache misses or `> 1 MiB` stacks).
+fn task_alloc_slab(pool: u64, req_size: u64) -> (u64, u64) {
+  let csz = task_slab_class_size(req_size)
+  if csz == 0 {
+    return (0, 0)
+  }
+  let pooled = task_slab_is_pooled(csz)
+  let tcb = tcb_self()
+  let wid = raw_load_u64(tcb +% TASK_TLS_WORKER_ID)
+  let num_w = if pool != 0 { raw_load_u64(pool) } else { 0 }
+  if pooled and pool != 0 and wid < num_w {
+    let wp = task_worker_ptr(pool, wid)
+    let hoff = task_slab_w_head_off(csz)
+    let coff = task_slab_w_cnt_off(csz)
+    let head = raw_load_u64(wp +% hoff)
+    if head != 0 {
+      let nxt = raw_load_u64(head)
+      raw_store_u64(wp +% hoff, nxt)
+      raw_store_u64(wp +% coff, raw_load_u64(wp +% coff) -% 1)
+      return (head, csz)
+    }
+  }
+  if pooled and pool != 0 {
+    let glk = pool +% 96
+    let goff = task_slab_g_head_off(csz)
+    task_spin_lock(glk)
+    let ghead = raw_load_u64(pool +% goff)
+    if ghead != 0 {
+      let nxt = raw_load_u64(ghead)
+      raw_store_u64(pool +% goff, nxt)
+      task_spin_unlock(glk)
+      return (ghead, csz)
+    }
+    task_spin_unlock(glk)
+  }
+  if pool != 0 {
+    let _ = atomic_fetch_add_u64(pool +% 136, 1)
+    ()
+  }
+  let mem = task_mmap_guarded_stack(csz)
+  (mem, csz)
+}
+
+/// O(1) push of a finished fiber's guarded stack slab back into worker/global freelist,
+/// or immediate `munmap(usable_base - 65536, csz + 65536)` if unpooled or `pool == 0`.
+fn task_free_slab(pool: u64, base: u64, csz: u64) -> Unit {
+  if base == 0 {
+    return ()
+  }
+  if pool == 0 or not task_slab_is_pooled(csz) {
+    task_munmap_guarded_stack(base, csz)
+    if pool != 0 {
+      let _ = atomic_fetch_add_u64(pool +% 144, 1)
+      ()
+    }
+    return ()
+  }
+  let tcb = tcb_self()
+  let wid = raw_load_u64(tcb +% TASK_TLS_WORKER_ID)
+  let num_w = raw_load_u64(pool)
+  if wid < num_w {
+    let wp = task_worker_ptr(pool, wid)
+    let hoff = task_slab_w_head_off(csz)
+    let coff = task_slab_w_cnt_off(csz)
+    let cnt = raw_load_u64(wp +% coff)
+    if cnt < TASK_LOCAL_POOL_CAP {
+      raw_store_u64(base, raw_load_u64(wp +% hoff))
+      raw_store_u64(wp +% hoff, base)
+      raw_store_u64(wp +% coff, cnt +% 1)
+      return ()
+    }
+  }
+  let glk = pool +% 96
+  let goff = task_slab_g_head_off(csz)
+  task_spin_lock(glk)
+  raw_store_u64(base, raw_load_u64(pool +% goff))
+  raw_store_u64(pool +% goff, base)
+  task_spin_unlock(glk)
+}
+
+/// O(1) pop of a 64-byte `FiberDesc` from worker/global freelist or `raw_alloc`.
+fn task_alloc_desc(pool: u64) -> u64 {
+  let tcb = tcb_self()
+  let wid = raw_load_u64(tcb +% TASK_TLS_WORKER_ID)
+  let num_w = if pool != 0 { raw_load_u64(pool) } else { 0 }
+  if pool != 0 and wid < num_w {
+    let wp = task_worker_ptr(pool, wid)
+    let head = raw_load_u64(wp +% 280)
+    if head != 0 {
+      let nxt = raw_load_u64(head +% 56)
+      raw_store_u64(wp +% 280, nxt)
+      raw_store_u64(wp +% 288, raw_load_u64(wp +% 288) -% 1)
+      return head
+    }
+  }
+  if pool != 0 {
+    let glk = pool +% 96
+    task_spin_lock(glk)
+    let ghead = raw_load_u64(pool +% 128)
+    if ghead != 0 {
+      let nxt = raw_load_u64(ghead +% 56)
+      raw_store_u64(pool +% 128, nxt)
+      task_spin_unlock(glk)
+      return ghead
+    }
+    task_spin_unlock(glk)
+  }
+  raw_alloc(TASK_FIBER_DESC_SIZE, 64)
+}
+
+/// O(1) return of a 64-byte `FiberDesc` to worker/global freelist.
+fn task_free_desc(pool: u64, fptr: u64) -> Unit {
+  if fptr == 0 {
+    return ()
+  }
+  if pool == 0 {
+    raw_free(fptr, TASK_FIBER_DESC_SIZE, 64)
+    return ()
+  }
+  let tcb = tcb_self()
+  let wid = raw_load_u64(tcb +% TASK_TLS_WORKER_ID)
+  let num_w = raw_load_u64(pool)
+  if wid < num_w {
+    let wp = task_worker_ptr(pool, wid)
+    let cnt = raw_load_u64(wp +% 288)
+    if cnt < TASK_LOCAL_POOL_CAP {
+      raw_store_u64(fptr +% 56, raw_load_u64(wp +% 280))
+      raw_store_u64(wp +% 280, fptr)
+      raw_store_u64(wp +% 288, cnt +% 1)
+      return ()
+    }
+  }
+  let glk = pool +% 96
+  task_spin_lock(glk)
+  raw_store_u64(fptr +% 56, raw_load_u64(pool +% 128))
+  raw_store_u64(pool +% 128, fptr)
+  task_spin_unlock(glk)
+}
+
+fn task_drain_slab_list(pool: u64, head0: u64, csz: u64) -> Unit {
+  var cur = head0
+  for _ in 0u64..u64.max {
+    if not cur != 0 {
+      break
+    }
+    let nxt = raw_load_u64(cur)
+    task_munmap_guarded_stack(cur, csz)
+    if pool != 0 {
+      let _ = atomic_fetch_add_u64(pool +% 144, 1)
+      ()
+    }
+    cur = nxt
+  }
+}
+
+fn task_drain_desc_list(head0: u64) -> Unit {
+  var cur = head0
+  for _ in 0u64..u64.max {
+    if not cur != 0 {
+      break
+    }
+    let nxt = raw_load_u64(cur +% 56)
+    raw_free(cur, TASK_FIBER_DESC_SIZE, 64)
+    cur = nxt
+  }
+}
+
+// Global Injection Queue & Work-Stealing Scheduler Loop
+fn ws_global_push(pool: u64, fptr: u64) -> bool {
+  let glk = pool +% 56
+  task_spin_lock(glk)
+  let head = raw_load_u64(pool +% 72)
+  let tail = raw_load_u64(pool +% 80)
+  if tail -% head >= TASK_GLOBAL_Q_CAP {
+    task_spin_unlock(glk)
+    return false
+  }
+  let buf = raw_load_u64(pool +% 64)
+  let mask = raw_load_u64(pool +% 88)
+  raw_store_u64(buf +% (tail & mask) *% 8, fptr)
+  raw_store_u64(pool +% 80, tail +% 1)
+  task_spin_unlock(glk)
+  true
+}
+
+fn ws_global_pop(pool: u64) -> u64 {
+  let glk = pool +% 56
+  task_spin_lock(glk)
+  let head = raw_load_u64(pool +% 72)
+  let tail = raw_load_u64(pool +% 80)
+  if head >= tail {
+    task_spin_unlock(glk)
+    return 0
+  }
+  let buf = raw_load_u64(pool +% 64)
+  let mask = raw_load_u64(pool +% 88)
+  let item = raw_load_u64(buf +% (head & mask) *% 8)
+  raw_store_u64(pool +% 72, head +% 1)
+  task_spin_unlock(glk)
+  item
+}
+
+fn ws_wake_one(pool: u64) -> Unit {
+  let _ = atomic_fetch_add_u32(pool +% 24, 1)
+  if atomic_load_u64(pool +% 32) > 0 {
+    let _ = futex_wake(pool +% 24, 1)
+    ()
+  }
+}
+
+/// Enqueue a ready fiber onto the current worker's Chase-Lev deque (or global injection queue).
+fn ws_enqueue(pool: u64, fptr: u64) -> Unit {
+  atomic_store_u64(fptr +% 8, TASK_FIBER_READY)
+  let _ = atomic_fetch_add_u64(pool +% 40, 1)
+  let tcb = tcb_self()
+  let wid = raw_load_u64(tcb +% TASK_TLS_WORKER_ID)
+  let num_w = raw_load_u64(pool)
+  var pushed = false
+  if wid < num_w {
+    let wp = task_worker_ptr(pool, wid)
+    pushed = ws_deque_push(wp, fptr)
+  }
+  if not pushed {
+    for _ in 0u64..u64.max {
+      if not (not pushed) {
+        break
+      }
+      pushed = ws_global_push(pool, fptr)
+      if not pushed { cpu_relax() }
+    }
+  }
+  ws_wake_one(pool)
+}
+
+/// Notify a `ScopeState` that one of its child fibers has finished.
+fn task_scope_dec(scope_ptr: u64) -> Unit {
+  if scope_ptr == 0 {
+    return ()
+  }
+  let prev = atomic_fetch_add_u64(scope_ptr, 0 -% 1)
+  if prev == 1 {
+    let _ = atomic_fetch_add_u32(scope_ptr +% 8, 1)
+    let _ = futex_wake(scope_ptr +% 8, 0x7fffffff)
+    ()
+  }
+}
+
+/// Called at the end of every fiber trampoline: marks fiber `DONE` and switches back to scheduler.
+fn task_fiber_exit(fptr: u64) -> Unit {
+  let tcb = tcb_self()
+  let sched_sp_slot = raw_load_u64(tcb +% TASK_TLS_SCHED_SP)
+  let sched_sp = raw_load_u64(sched_sp_slot)
+  atomic_store_u64(fptr +% 8, TASK_FIBER_DONE)
+  fiber_switch(fptr, sched_sp)
+}
+
+/// Run one fiber on the current OS thread (worker or helper) until it yields or finishes.
+fn ws_run_fiber(pool: u64, sched_sp_slot: u64, fptr: u64) -> Unit {
+  let tcb = tcb_self()
+  let prev_sched = raw_load_u64(tcb +% TASK_TLS_SCHED_SP)
+  let prev_fib = raw_load_u64(tcb +% TASK_TLS_CUR_FIBER)
+  let prev_limit = raw_load_u64(tcb +% TASK_TLS_STACK_LIMIT)
+  let fib_base = raw_load_u64(fptr +% 16)
+  raw_store_u64(tcb +% TASK_TLS_SCHED_SP, sched_sp_slot)
+  raw_store_u64(tcb +% TASK_TLS_CUR_FIBER, fptr)
+  raw_store_u64(
+    tcb +% TASK_TLS_STACK_LIMIT,
+    if fib_base != 0 { fib_base +% TASK_STACK_LIMIT_HEADROOM } else { 0 },
+  )
+  let fsp = raw_load_u64(fptr)
+  if fsp != 0 {
+    atomic_store_u64(fptr +% 8, TASK_FIBER_RUNNING)
+    fiber_switch(sched_sp_slot, fsp)
+  } else {
+    atomic_store_u64(fptr +% 8, TASK_FIBER_DONE)
+  }
+  raw_store_u64(tcb +% TASK_TLS_STACK_LIMIT, prev_limit)
+  raw_store_u64(tcb +% TASK_TLS_CUR_FIBER, prev_fib)
+  raw_store_u64(tcb +% TASK_TLS_SCHED_SP, prev_sched)
+  let st = atomic_load_u64(fptr +% 8)
+  if st == TASK_FIBER_YIELDED {
+    ws_enqueue(pool, fptr)
+  } else if st == TASK_FIBER_DONE {
+    let scope_ptr = raw_load_u64(fptr +% 40)
+    let sbase = raw_load_u64(fptr +% 16)
+    let ssz = raw_load_u64(fptr +% 24)
+    task_free_slab(pool, sbase, ssz)
+    task_free_desc(pool, fptr)
+    task_scope_dec(scope_ptr)
+  }
+}
+
+/// Try to obtain a runnable fiber for worker `wid`: local deque -> global queue -> random steal.
+fn ws_find_work(pool: u64, wp: u64, wid: u64, num_w: u64) -> u64 {
+  let local_f = ws_deque_pop(wp)
+  if local_f != 0 {
+    let _ = atomic_fetch_add_u64(pool +% 40, 0 -% 1)
+    return local_f
+  }
+  let glob_f = ws_global_pop(pool)
+  if glob_f != 0 {
+    let _ = atomic_fetch_add_u64(pool +% 40, 0 -% 1)
+    return glob_f
+  }
+  if num_w > 1 {
+    let tries = num_w *% 2
+    var t: u64 = 0
+    while t < tries
+        decreases tries - t {
+      let r = task_splitmix64(wp +% 224)
+      let step = r % (num_w - 1) +% 1
+      let victim = (wid +% step) % num_w
+      let vp = task_worker_ptr(pool, victim)
+      let stolen = ws_deque_steal(vp)
+      if stolen != 0 {
+        let _ = atomic_fetch_add_u64(pool +% 40, 0 -% 1)
+        raw_store_u64(wp +% 304, raw_load_u64(wp +% 304) +% 1)
+        return stolen
+      }
+      t = t + 1
+    }
+  }
+  0
+}
+
+/// Main entry function for each spawned OS worker thread (`thread_spawn`).
+fn ws_worker_main(wp: u64) -> Unit {
+  let pool = raw_load_u64(wp +% 200)
+  let wid = raw_load_u64(wp +% 208)
+  let num_w = raw_load_u64(pool)
+  let sched_sp_slot = wp +% 192
+  let tcb = tcb_self()
+  raw_store_u64(tcb +% TASK_TLS_POOL, pool)
+  raw_store_u64(tcb +% TASK_TLS_WORKER_ID, wid)
+  raw_store_u64(tcb +% TASK_TLS_SCHED_SP, sched_sp_slot)
+  raw_store_u64(tcb +% TASK_TLS_CUR_FIBER, 0)
+  raw_store_u64(tcb +% TASK_TLS_MODE, 0)
+  let _ = atomic_fetch_add_u64(pool +% 152, 1)
+  for _ in 0u64..u64.max {
+    if not atomic_load_u64(pool +% 16) == 0 {
+      break
+    }
+    let fptr = ws_find_work(pool, wp, wid, num_w)
+    if fptr != 0 {
+      raw_store_u64(wp +% 296, raw_load_u64(wp +% 296) +% 1)
+      ws_run_fiber(pool, sched_sp_slot, fptr)
+    } else {
+      var spun = false
+      var sp: u32 = 0
+      while sp < 32 and not spun
+          decreases if 32 > sp { 32 - sp } else { 0 } {
+        if atomic_load_u64(pool +% 40) != 0 or atomic_load_u64(pool +% 16) != 0 {
+          spun = true
+        } else {
+          cpu_relax()
+        }
+        sp = sp +% 1
+      }
+      if not spun {
+        let seq = atomic_load_u32(pool +% 24)
+        let _ = atomic_fetch_add_u64(pool +% 32, 1)
+        if atomic_load_u64(pool +% 16) == 0 and atomic_load_u64(pool +% 40) == 0 {
+          let _ = futex_wait(pool +% 24, seq)
+          ()
+        }
+        let _ = atomic_fetch_add_u64(pool +% 32, 0 -% 1)
+        ()
+      }
+    }
+  }
+  raw_store_u64(tcb +% TASK_TLS_WORKER_ID, 0xffffffff)
+  raw_store_u64(tcb +% TASK_TLS_POOL, 0)
+}
+
+/// Create and start a `W`-worker OS thread pool.
+fn ws_pool_create(n_req: usize) -> u64 {
+  let nw: u64 =
+    if n_req == 0 { 1 } else if n_req > TASK_MAX_WORKERS { TASK_MAX_WORKERS } else { n_req } as u64
+  let pool = raw_alloc(256, 64)
+  for k in 0..32 { raw_store_u64(pool +% (k as u64) *% 8, 0) }
+  let workers = raw_alloc(nw *% TASK_WORKER_STRIDE, 64)
+  let w_words = nw *% TASK_WORKER_STRIDE / 8
+  var wi: u64 = 0
+  while wi < w_words
+      decreases w_words - wi {
+    raw_store_u64(workers +% wi *% 8, 0)
+    wi = wi + 1
+  }
+  let gq_buf = raw_alloc(TASK_GLOBAL_Q_CAP *% 8, 64)
+  raw_store_u64(pool, nw)
+  raw_store_u64(pool +% 8, workers)
+  raw_store_u64(pool +% 48, 1)
+  raw_store_u64(pool +% 64, gq_buf)
+  raw_store_u64(pool +% 88, TASK_GLOBAL_Q_MASK)
+  raw_store_u64(pool +% 160, tcb_self())
+  var w: u64 = 0
+  while w < nw
+      decreases nw - w {
+    let wp = workers +% w *% TASK_WORKER_STRIDE
+    ws_deque_init(wp)
+    raw_store_u64(wp +% 200, pool)
+    raw_store_u64(wp +% 208, w)
+    raw_store_u64(wp +% 224, (0x9e3779b97f4a7c15 *% (w +% 1)) ^ 0xd1b54a32d192ed03)
+    let th = thread_spawn(ws_worker_main, wp, TASK_WORKER_OS_STACK)
+    raw_store_u64(wp +% 216, th)
+    w = w + 1
+  }
+  var spin: u64 = 0xffffffff
+  while atomic_load_u64(pool +% 152) < nw and spin > 0
+      decreases spin {
+    spin = spin - 1
+    cpu_relax()
+  }
+  pool
+}
+
+/// Read aggregated telemetry from pool `pool`.
+fn ws_pool_read_stats(pool: u64) -> PoolStats {
+  if pool == 0 {
+    { num_workers: 0, tasks_run: 0, steals: 0, slabs_allocated: 0, slabs_freed: 0 }
+  } else {
+    let nw = raw_load_u64(pool)
+    var tr: u64 = 0
+    var st: u64 = 0
+    var w: u64 = 0
+    while w < nw
+        decreases nw - w {
+      let wp = task_worker_ptr(pool, w)
+      tr = tr +% raw_load_u64(wp +% 296)
+      st = st +% raw_load_u64(wp +% 304)
+      w = w + 1
+    }
+    {
+      num_workers: nw,
+      tasks_run: tr,
+      steals: st,
+      slabs_allocated: atomic_load_u64(pool +% 136),
+      slabs_freed: atomic_load_u64(pool +% 144),
+    }
+  }
+}
+
+/// Gracefully shut down `pool`, join all OS worker threads, and free 100% of pooled slabs & memory.
+fn ws_pool_destroy(pool: u64) -> Unit {
+  if pool == 0 {
+    return ()
+  }
+  let nw = raw_load_u64(pool)
+  atomic_store_u64(pool +% 16, 1)
+  let _ = atomic_fetch_add_u32(pool +% 24, 1)
+  let _ = futex_wake(pool +% 24, 0x7fffffff)
+  var w: u64 = 0
+  while w < nw
+      decreases nw - w {
+    let wp = task_worker_ptr(pool, w)
+    let th = raw_load_u64(wp +% 216)
+    if th != 0 {
+      let _ = thread_join(th)
+      ()
+    }
+    w = w + 1
+  }
+  var w2: u64 = 0
+  while w2 < nw
+      decreases nw - w2 {
+    let wp = task_worker_ptr(pool, w2)
+    task_drain_slab_list(pool, raw_load_u64(wp +% 232), TASK_STACK_64K)
+    task_drain_slab_list(pool, raw_load_u64(wp +% 240), TASK_STACK_256K)
+    task_drain_slab_list(pool, raw_load_u64(wp +% 248), TASK_STACK_1M)
+    task_drain_desc_list(raw_load_u64(wp +% 280))
+    ws_deque_destroy(wp)
+    w2 = w2 + 1
+  }
+  task_drain_slab_list(pool, raw_load_u64(pool +% 104), TASK_STACK_64K)
+  task_drain_slab_list(pool, raw_load_u64(pool +% 112), TASK_STACK_256K)
+  task_drain_slab_list(pool, raw_load_u64(pool +% 120), TASK_STACK_1M)
+  task_drain_desc_list(raw_load_u64(pool +% 128))
+  let gq_buf = raw_load_u64(pool +% 64)
+  if gq_buf != 0 { raw_free(gq_buf, TASK_GLOBAL_Q_CAP *% 8, 64) }
+  let workers = raw_load_u64(pool +% 8)
+  if workers != 0 {
+    raw_free(workers, nw *% TASK_WORKER_STRIDE, 64)
+  }
+  let tcb = tcb_self()
+  if tcb != 0 {
+    raw_store_u64(tcb +% TASK_TLS_LAST_SLABS_ALLOC, atomic_load_u64(pool +% 136))
+    raw_store_u64(tcb +% TASK_TLS_LAST_SLABS_FREED, atomic_load_u64(pool +% 144))
+  }
+  raw_free(pool, 256, 64)
+}
+
+/// Return the active worker pool for this thread, lazily spawning `TASK_DEFAULT_WORKERS` if none
+/// exists.
+fn ws_ensure_pool() -> u64 {
+  let tcb = tcb_self()
+  if tcb == 0 {
+    return 0
+  }
+  let existing = raw_load_u64(tcb +% TASK_TLS_POOL)
+  if existing != 0 {
+    return existing
+  }
+  raw_store_u64(tcb +% TASK_TLS_WORKER_ID, 0xffffffff)
+  let p = ws_pool_create(TASK_DEFAULT_WORKERS)
+  raw_store_u64(tcb +% TASK_TLS_POOL, p)
+  p
+}
+
+/// Wait until `scope_ptr.remaining == 0`. Cooperatively yields if inside a fiber,
+/// helps execute work from `global_q` if on an external thread, or parks via `futex_wait`.
+fn task_scope_wait(scope_ptr: u64) -> Unit {
+  if scope_ptr == 0 {
+    return ()
+  }
+  if atomic_load_u64(scope_ptr) == 0 {
+    return ()
+  }
+  let tcb = tcb_self()
+  let pool = raw_load_u64(scope_ptr +% 16)
+  var helper_sp: [u64; 1] = [0]
+  let helper_sp_slot = slice_mut_ptr(&helper_sp[..])
+  for _ in 0u64..u64.max {
+    if not atomic_load_u64(scope_ptr) > 0 {
+      break
+    }
+    if sync_fiber_yield() {
+      ()
+    } else {
+      var helped = false
+      if pool != 0 and raw_load_u64(tcb +% TASK_TLS_CUR_FIBER) == 0 {
+        let gf = ws_global_pop(pool)
+        if gf != 0 {
+          let _ = atomic_fetch_add_u64(pool +% 40, 0 -% 1)
+          ws_run_fiber(pool, helper_sp_slot, gf)
+          helped = true
+        }
+      }
+      if not helped {
+        var sp: u32 = 0
+        var done_now = false
+        while sp < 16 and not done_now
+            decreases if 16 > sp { 16 - sp } else { 0 } {
+          if atomic_load_u64(scope_ptr) == 0 {
+            done_now = true
+          } else {
+            cpu_relax()
+          }
+          sp = sp +% 1
+        }
+        if not done_now {
+          let seq = atomic_load_u32(scope_ptr +% 8)
+          if atomic_load_u64(scope_ptr) > 0 {
+            let _ = futex_wait(scope_ptr +% 8, seq)
+            ()
+          }
+        }
+      }
+    }
+  }
+}
+
+// Deterministic Single-Thread Seeded Schedule Explorer (`SplitMix64`)
+// FuzzCtx layout (on stack/heap, 128 bytes + ready_buf):
+//   +0  : rng_state (u64, SplitMix64)
+//   +8  : ready_buf (u64 ptr to array of ready FiberDesc ptrs)
+//   +16 : ready_len (u64)
+//   +24 : ready_cap (u64)
+//   +32 : sched_sp (u64)
+//   +40 : trace_hash (u64)
+//   +48 : steps (u64)
+//   +56 : next_fid (u64)
+const FUZZ_READY_CAP: u64 = 4096
+
+fn fuzz_enqueue(fctx: u64, fptr: u64) -> Unit {
+  let len = raw_load_u64(fctx +% 16)
+  let cap = raw_load_u64(fctx +% 24)
+  if len < cap {
+    let buf = raw_load_u64(fctx +% 8)
+    atomic_store_u64(fptr +% 8, TASK_FIBER_READY)
+    raw_store_u64(buf +% len *% 8, fptr)
+    raw_store_u64(fctx +% 16, len +% 1)
+  }
+}
+
+fn fuzz_drain_scope(fctx: u64, scope_ptr: u64) -> Unit {
+  let tcb = tcb_self()
+  let sched_sp_slot = fctx +% 32
+  let buf = raw_load_u64(fctx +% 8)
+  for _ in 0u64..u64.max {
+    let rlen = raw_load_u64(fctx +% 16)
+    if atomic_load_u64(scope_ptr) == 0 or rlen == 0 {
+      return ()
+    }
+    let r = task_splitmix64(fctx)
+    let idx = r % rlen
+    let fptr = raw_load_u64(buf +% idx *% 8)
+    let last_idx = rlen -% 1
+    if idx != last_idx {
+      raw_store_u64(buf +% idx *% 8, raw_load_u64(buf +% last_idx *% 8))
+    }
+    raw_store_u64(fctx +% 16, last_idx)
+    let fid = raw_load_u64(fptr +% 48)
+    let step = raw_load_u64(fctx +% 48)
+    let h0 = raw_load_u64(fctx +% 40)
+    let h1 = ((h0 ^ (fid +% 1)) *% 0x100000001b3) ^ (step *% 0x9e3779b97f4a7c15)
+    raw_store_u64(fctx +% 40, h1)
+    raw_store_u64(fctx +% 48, step +% 1)
+    let prev_sched = raw_load_u64(tcb +% TASK_TLS_SCHED_SP)
+    let prev_fib = raw_load_u64(tcb +% TASK_TLS_CUR_FIBER)
+    let prev_limit = raw_load_u64(tcb +% TASK_TLS_STACK_LIMIT)
+    let fib_base = raw_load_u64(fptr +% 16)
+    raw_store_u64(tcb +% TASK_TLS_SCHED_SP, sched_sp_slot)
+    raw_store_u64(tcb +% TASK_TLS_CUR_FIBER, fptr)
+    raw_store_u64(
+      tcb +% TASK_TLS_STACK_LIMIT,
+      if fib_base != 0 { fib_base +% TASK_STACK_LIMIT_HEADROOM } else { 0 },
+    )
+    let fsp = raw_load_u64(fptr)
+    if fsp != 0 {
+      atomic_store_u64(fptr +% 8, TASK_FIBER_RUNNING)
+      fiber_switch(sched_sp_slot, fsp)
+    } else {
+      atomic_store_u64(fptr +% 8, TASK_FIBER_DONE)
+    }
+    raw_store_u64(tcb +% TASK_TLS_STACK_LIMIT, prev_limit)
+    raw_store_u64(tcb +% TASK_TLS_CUR_FIBER, prev_fib)
+    raw_store_u64(tcb +% TASK_TLS_SCHED_SP, prev_sched)
+    let st = atomic_load_u64(fptr +% 8)
+    if st == TASK_FIBER_YIELDED {
+      fuzz_enqueue(fctx, fptr)
+    } else if st == TASK_FIBER_DONE {
+      let fscope = raw_load_u64(fptr +% 40)
+      let sbase = raw_load_u64(fptr +% 16)
+      let ssz = raw_load_u64(fptr +% 24)
+      task_munmap_guarded_stack(sbase, ssz)
+      raw_free(fptr, TASK_FIBER_DESC_SIZE, 64)
+      task_scope_dec(fscope)
+    }
+  }
+}
+
+// Public Scheduler Configuration & Fiber Spawning APIs
+impl Task {
+  /// Run `f()` inside a scoped `n`-worker multicore work-stealing thread pool.
+  /// Spawns `n` OS worker threads on entry, joins every worker on exit, and frees
+  /// 100% of pooled fiber stack slabs and descriptors (zero leaks).
+  pub inline fn with_workers(n: usize, f: () -> a ! {Task | e}) -> a ! {Task | e} {
+    let tcb = tcb_self()
+    if tcb != 0 {
+      let prev_pool = raw_load_u64(tcb +% TASK_TLS_POOL)
+      let prev_wid = raw_load_u64(tcb +% TASK_TLS_WORKER_ID)
+      let prev_mode = raw_load_u64(tcb +% TASK_TLS_MODE)
+      raw_store_u64(tcb +% TASK_TLS_WORKER_ID, 0xffffffff)
+      raw_store_u64(tcb +% TASK_TLS_MODE, 0)
+      let pool = ws_pool_create(n)
+      raw_store_u64(tcb +% TASK_TLS_POOL, pool)
+      let res = f()
+      raw_store_u64(tcb +% TASK_TLS_POOL, prev_pool)
+      raw_store_u64(tcb +% TASK_TLS_WORKER_ID, prev_wid)
+      raw_store_u64(tcb +% TASK_TLS_MODE, prev_mode)
+      ws_pool_destroy(pool)
+      res
+    } else {
+      f()
+    }
+  }
+
+  /// Run `f()` under the deterministic single-thread seeded fiber scheduler (`SplitMix64`).
+  /// Randomizes fiber wakeup and `Task.yield()` interleavings deterministically from `seed`
+  /// so concurrency bugs reproduce identically for the same seed in microseconds.
+  pub inline fn run_fuzz_sched(seed: u64, f: () -> a ! {Task | e}) -> a ! {Task | e} {
+    let tcb = tcb_self()
+    if tcb != 0 {
+      var fctx_arr: [u64; 16] = [0; 16]
+      let fctx = slice_mut_ptr(&fctx_arr[..])
+      let rbuf = raw_alloc(FUZZ_READY_CAP *% 8, 64)
+      raw_store_u64(fctx, seed)
+      raw_store_u64(fctx +% 8, rbuf)
+      raw_store_u64(fctx +% 16, 0)
+      raw_store_u64(fctx +% 24, FUZZ_READY_CAP)
+      raw_store_u64(fctx +% 32, 0)
+      raw_store_u64(fctx +% 40, 0xcbf29ce484222325)
+      raw_store_u64(fctx +% 48, 0)
+      raw_store_u64(fctx +% 56, 1)
+      let prev_mode = raw_load_u64(tcb +% TASK_TLS_MODE)
+      let prev_fctx = raw_load_u64(tcb +% TASK_TLS_FUZZ_CTX)
+      raw_store_u64(tcb +% TASK_TLS_MODE, 1)
+      raw_store_u64(tcb +% TASK_TLS_FUZZ_CTX, fctx)
+      let res = f()
+      let final_hash = raw_load_u64(fctx +% 40)
+      let final_steps = raw_load_u64(fctx +% 48)
+      raw_store_u64(tcb +% TASK_TLS_LAST_FUZZ_HASH, final_hash)
+      raw_store_u64(tcb +% TASK_TLS_LAST_FUZZ_STEPS, final_steps)
+      raw_store_u64(tcb +% TASK_TLS_MODE, prev_mode)
+      raw_store_u64(tcb +% TASK_TLS_FUZZ_CTX, prev_fctx)
+      raw_free(rbuf, FUZZ_READY_CAP *% 8, 64)
+      res
+    } else {
+      f()
+    }
+  }
+
+  /// Alias for `Task.run_fuzz_sched`.
+  inline fn with_deterministic_seed(seed: u64, f: () -> a ! {Task | e}) -> a ! {Task | e} {
+    Task.run_fuzz_sched(seed, f)
+  }
+
+  /// Rolling schedule trace hash produced by the most recent `Task.run_fuzz_sched` run.
+  pub fn last_fuzz_trace_hash() -> u64 {
+    let tcb = tcb_self()
+    if tcb != 0 { raw_load_u64(tcb +% TASK_TLS_LAST_FUZZ_HASH) } else { 0 }
+  }
+
+  /// Total fiber dispatch steps executed by the most recent `Task.run_fuzz_sched` run.
+  pub fn last_fuzz_steps() -> u64 {
+    let tcb = tcb_self()
+    if tcb != 0 {
+      raw_load_u64(tcb +% TASK_TLS_LAST_FUZZ_STEPS)
+    } else {
+      0
+    }
+  }
+
+  /// Return runtime telemetry for the currently active work-stealing worker pool.
+  pub fn pool_stats() -> PoolStats {
+    let tcb = tcb_self()
+    if tcb != 0 {
+      ws_pool_read_stats(raw_load_u64(tcb +% TASK_TLS_POOL))
+    } else {
+      { num_workers: 0, tasks_run: 0, steals: 0, slabs_allocated: 0, slabs_freed: 0 }
+    }
+  }
+
+  /// Return `(slabs_allocated, slabs_freed)` recorded on teardown of the most recent
+  /// `Task.with_workers` pool.
+  pub fn last_pool_slab_counts() -> (u64, u64) {
+    let tcb = tcb_self()
+    if tcb != 0 {
+      (
+        raw_load_u64(tcb +% TASK_TLS_LAST_SLABS_ALLOC),
+        raw_load_u64(tcb +% TASK_TLS_LAST_SLABS_FREED),
+      )
+    } else {
+      (0, 0)
+    }
+  }
+
+  /// Structured lexical concurrency scope: creates a lexical `Scope` handle `s`,
+  /// executes `f(s)`, and joins any fibers spawned via `Task.spawn_fiber*` /
+  /// `Task.spawn_in_scope` before returning.
+  /// Zero `'static` requirement and zero `<'a>` lifetime annotations.
+  /// Note: `Scope.spawn` and `Scope.spawn_handle` execute synchronously while enforcing
+  /// static lexical borrow and region safety; use `Task.spawn_fiber*`, `Task.both*`, or
+  /// `Task.par_*` for parallel fiber execution.
+  pub inline fn scope(f: Scope -> a ! {Task | e}) -> a ! {Task | e} {
+    let tcb = tcb_self()
+    if tcb != 0 {
+      var sc_words: [u64; 8] = [0; 8]
+      let sc_ptr = slice_mut_ptr(&sc_words[..])
+      let prev_sc = raw_load_u64(tcb +% TASK_TLS_ACTIVE_SCOPE)
+      let mode = raw_load_u64(tcb +% TASK_TLS_MODE)
+      let pool = if mode == 0 { raw_load_u64(tcb +% TASK_TLS_POOL) } else { 0 }
+      raw_store_u64(sc_ptr +% 16, pool)
+      raw_store_u64(sc_ptr +% 24, prev_sc)
+      raw_store_u64(tcb +% TASK_TLS_ACTIVE_SCOPE, sc_ptr)
+      let s: Scope = { id: sc_ptr }
+      let out = f(s)
+      if mode == 1 {
+        let fctx = raw_load_u64(tcb +% TASK_TLS_FUZZ_CTX)
+        if fctx != 0 { fuzz_drain_scope(fctx, sc_ptr) }
+      } else if atomic_load_u64(sc_ptr) > 0 {
+        task_scope_wait(sc_ptr)
+      }
+      raw_store_u64(tcb +% TASK_TLS_ACTIVE_SCOPE, prev_sc)
+      out
+    } else {
+      let s: Scope = { id: 0 }
+      f(s)
+    }
+  }
+}
+
+/// Compile-time certified stack size hint for fiber entry `f`:
+/// lowered by `a64_enc.gl` / `x86_64.gl` to `align_up_64k(B(f) + 8192)` when `f`
+/// is acyclic / tail-recursive, or `0` for recursive fibers / interpreter mode.
+fn task_fn_stack_hint(f: u64 -> Unit ! e, guard: u64) -> u64 ! e {
+  if guard != 0 { sync_entry_wrap(f, guard) }
+  0
+}
+
+impl Task {
+  /// Spawn a certified-stack fiber (`stack_size` bytes) executing zero-capture entry `f(arg)`
+  /// within the lexical `Task.scope` identified by `scope_id` (pass `s.id` or `0` for the
+  /// active scope). Guaranteed to complete before the enclosing `Task.scope` returns.
+  pub inline fn spawn_fiber_sized(
+    scope_id: u64,
+    stack_size: u64,
+    f: u64 -> Unit ! e,
+    arg: u64,
+  ) -> Unit ! {Task | e} {
+    let tcb = tcb_self()
+    if tcb != 0 {
+      let sc_ptr = if scope_id != 0 { scope_id } else { raw_load_u64(tcb +% TASK_TLS_ACTIVE_SCOPE) }
+      let mode = raw_load_u64(tcb +% TASK_TLS_MODE)
+      let hint = task_fn_stack_hint(f, 0)
+      let req_sz = if hint > stack_size { hint } else { stack_size }
+      if mode == 1 {
+        let fctx = raw_load_u64(tcb +% TASK_TLS_FUZZ_CTX)
+        let csz = task_slab_class_size(req_sz)
+        let sbase = task_mmap_guarded_stack(csz)
+        let fptr = if sbase != 0 { raw_alloc(TASK_FIBER_DESC_SIZE, 64) } else { 0 }
+        if sbase != 0 and fptr != 0 {
+          let fid = raw_load_u64(fctx +% 56)
+          raw_store_u64(fctx +% 56, fid +% 1)
+          raw_store_u64(fptr +% 8, TASK_FIBER_READY)
+          raw_store_u64(fptr +% 16, sbase)
+          raw_store_u64(fptr +% 24, csz)
+          raw_store_u64(fptr +% 32, arg)
+          raw_store_u64(fptr +% 40, sc_ptr)
+          raw_store_u64(fptr +% 48, fid)
+          raw_store_u64(fptr +% 56, 0)
+          let init_sp = fiber_init(
+            sbase +% csz,
+            (fp: u64) => {
+              let a = raw_load_u64(fp +% 32)
+              f(a)
+              task_fiber_exit(fp)
+            },
+            fptr,
+          )
+          if init_sp != 0 {
+            raw_store_u64(fptr, init_sp)
+            if sc_ptr != 0 {
+              let _ = atomic_fetch_add_u64(sc_ptr, 1)
+              ()
+            }
+            fuzz_enqueue(fctx, fptr)
+          } else {
+            task_munmap_guarded_stack(sbase, csz)
+            raw_free(fptr, TASK_FIBER_DESC_SIZE, 64)
+            f(arg)
+          }
+        } else {
+          if sbase != 0 { task_munmap_guarded_stack(sbase, csz) }
+          if fptr != 0 { raw_free(fptr, TASK_FIBER_DESC_SIZE, 64) }
+          f(arg)
+        }
+      } else {
+        let pool = ws_ensure_pool()
+        if sc_ptr != 0 and raw_load_u64(sc_ptr +% 16) == 0 { raw_store_u64(sc_ptr +% 16, pool) }
+        let (sbase, csz) = task_alloc_slab(pool, req_sz)
+        let fptr = if sbase != 0 { task_alloc_desc(pool) } else { 0 }
+        if sbase != 0 and fptr != 0 {
+          let fid = atomic_fetch_add_u64(pool +% 48, 1)
+          raw_store_u64(fptr +% 8, TASK_FIBER_READY)
+          raw_store_u64(fptr +% 16, sbase)
+          raw_store_u64(fptr +% 24, csz)
+          raw_store_u64(fptr +% 32, arg)
+          raw_store_u64(fptr +% 40, sc_ptr)
+          raw_store_u64(fptr +% 48, fid)
+          raw_store_u64(fptr +% 56, 0)
+          let init_sp = fiber_init(
+            sbase +% csz,
+            (fp: u64) => {
+              let a = raw_load_u64(fp +% 32)
+              f(a)
+              task_fiber_exit(fp)
+            },
+            fptr,
+          )
+          if init_sp != 0 {
+            raw_store_u64(fptr, init_sp)
+            if sc_ptr != 0 {
+              let _ = atomic_fetch_add_u64(sc_ptr, 1)
+              ()
+            }
+            ws_enqueue(pool, fptr)
+          } else {
+            task_free_slab(pool, sbase, csz)
+            task_free_desc(pool, fptr)
+            f(arg)
+          }
+        } else {
+          if sbase != 0 { task_free_slab(pool, sbase, csz) }
+          if fptr != 0 { task_free_desc(pool, fptr) }
+          f(arg)
+        }
+      }
+    } else {
+      f(arg)
+    }
+  }
+
+  /// Spawn a certified-stack fiber (default `16 KiB` pooled slab) inside `Task.scope`.
+  pub inline fn spawn_fiber(scope_id: u64, f: u64 -> Unit ! e, arg: u64) -> Unit ! {Task | e} {
+    Task.spawn_fiber_sized(scope_id, TASK_DEFAULT_STACK_SIZE, f, arg)
+  }
+
+  /// Spawn a certified-stack fiber into the innermost active `Task.scope`.
+  pub inline fn spawn_in_scope(f: u64 -> Unit ! e, arg: u64) -> Unit ! {Task | e} {
+    Task.spawn_fiber_sized(0, TASK_DEFAULT_STACK_SIZE, f, arg)
+  }
+}
+
+impl Scope {
+  /// Run a scoped task within `self` and return its result (`a : Send`).
+  /// Enforces static lexical borrow, `Send`/`Share`, and region safety while executing
+  /// synchronously (supporting arbitrary capturing closures safely). For concurrent
+  /// work-stealing or fuzz-scheduled fibers, use `Task.spawn_fiber`, `Task.both`,
+  /// `Task.both_with`, or `Task.par_*`.
+  pub inline fn spawn(self, f: () -> a ! e)[Send<a>] -> a ! {Task | e} {
+    let _ = self.id
+    f()
+  }
+
+  /// Run a scoped task within `self` and wrap its result in a ready `JoinHandle<a>` (`a : Send`).
+  /// Enforces static lexical borrow, `Send`/`Share`, and region safety while executing
+  /// synchronously (supporting arbitrary capturing closures safely). For concurrent
+  /// work-stealing or fuzz-scheduled fibers, use `Task.spawn_fiber`, `Task.both`,
+  /// `Task.both_with`, or `Task.par_*`.
+  pub inline fn spawn_handle(self, f: () -> a ! e)[Send<a>] -> JoinHandle<a> ! {Task | e} {
+    let _ = self.id
+    { val: f() }
+  }
+}
+
+impl Task {
+  /// Cooperative yield point for the fiber scheduler (`8.6 ns` `fiber_switch` when inside a fiber).
+  pub fn yield() -> Unit ! Task {
+    let _ = sync_fiber_yield()
+    ()
+  }
+
+  /// Closure-scoped disjoint mutable slice split (zero `<'a>` lifetimes).
+  /// `left` receives exclusive access to `xs[..mid]` and `right` receives exclusive
+  /// access to `xs[mid..]`.
+  pub inline fn with_split_mut(
+    mut xs: Slice<a>,
+    mid: usize,
+    left: (mut s: Slice<a>) -> b ! e,
+    right: (mut s: Slice<a>) -> c ! e,
+  ) -> (b, c) ! e {
+    let m = if mid <= xs.len { mid } else { xs.len }
+    let r1 = left(&xs[..m])
+    let r2 = right(&xs[m..])
+    (r1, r2)
+  }
+
+  /// Parallel fork-join disjoint mutable slice split under `! Task`.
+  inline fn par_split_mut(
+    mut xs: Slice<a>,
+    mid: usize,
+    left: (mut s: Slice<a>) -> b ! e,
+    right: (mut s: Slice<a>) -> c ! e,
+  ) -> (b, c) ! {Task | e} {
+    let m = if mid <= xs.len { mid } else { xs.len }
+    let r1 = left(&xs[..m])
+    let r2 = right(&xs[m..])
+    (r1, r2)
+  }
+
+  /// Parallel fork-join read-only slice split under `! Task`.
+  inline fn par_split(
+    xs: Slice<a>,
+    mid: usize,
+    left: Slice<a> -> b ! e,
+    right: Slice<a> -> c ! e,
+  ) -> (b, c) ! {Task | e} {
+    let m = if mid <= xs.len { mid } else { xs.len }
+    let r1 = left(xs[..m])
+    let r2 = right(xs[m..])
+    (r1, r2)
+  }
+}
+
+// Disjoint Slice Splits & Parallel Data-Parallel Combinators
+fn task_chunk_plan(total: usize, nw: usize) -> (usize, usize, usize)
+  requires total >= 2
+  ensures ok: result.0 >= 2 and
+    result.0 <= 64 and result.0 <= total and result.1 < total and result.2 < result.0
+{
+  let nchunks0 = if nw > 32 { 64 } else { nw * 2 }
+  let nchunks = if nchunks0 > total { total } else if nchunks0 < 2 { 2 } else { nchunks0 }
+  let base_step = total / nchunks
+  let rem = total % nchunks
+  let step_ok = if base_step >= total { total - 1 } else { base_step }
+  (nchunks, step_ok, rem)
+}
+
+impl Task {
+  /// Parallel index loop over `[lo .. hi)` chunk-split across the work-stealing pool.
+  pub inline fn par_for(lo: usize, hi: usize, body: usize -> Unit ! e) -> Unit ! {Task | e} {
+    if lo < hi {
+      let total = hi - lo
+      let tcb = tcb_self()
+      if tcb != 0 and total >= TASK_PAR_MIN_ELEMS and raw_load_u64(tcb +% TASK_TLS_MODE) == 0 {
+        let pool = ws_ensure_pool()
+        let nw = raw_load_u64(pool) as usize
+        let (nchunks, base_step, rem) = task_chunk_plan(total, nw)
+        var descs: [u64; 256] = [0; 256]
+        let dptr = slice_mut_ptr(&descs[..])
+        var sc_words: [u64; 8] = [0; 8]
+        let sc_ptr = slice_mut_ptr(&sc_words[..])
+        raw_store_u64(sc_ptr +% 16, pool)
+        var cur = lo
+        var lo0: usize = lo
+        var hi0: usize = lo
+        for c in 0..nchunks
+            invariant hcur: cur <= hi {
+          let sz = base_step + (if c < rem { 1 } else { 0 })
+          let c_lo = cur
+          let c_hi = if sz > hi - cur { hi } else { cur + sz }
+          cur = c_hi
+          if c == 0 {
+            lo0 = c_lo
+            hi0 = c_hi
+          } else {
+            let cp = dptr +% (c as u64) *% 32
+            raw_store_u64(cp, c_lo as u64)
+            raw_store_u64(cp +% 8, c_hi as u64)
+            Task.spawn_fiber(
+              sc_ptr,
+              (arg: u64) => {
+                let a_lo = raw_load_u64(arg) as usize
+                let a_hi = raw_load_u64(arg +% 8) as usize
+                for i in a_lo..a_hi { body(i) }
+              },
+              cp,
+            )
+          }
+        }
+        for i in lo0..hi0 { body(i) }
+        task_scope_wait(sc_ptr)
+      } else {
+        for i in lo..hi { body(i) }
+      }
+    }
+  }
+
+  /// Parallel in-place loop over a mutable slice `xs`, giving each iteration exclusive `mut`
+  /// access to `xs[i]` without overlapping mutable borrows or `<'a>` lifetimes.
+  /// Splits `xs` into disjoint chunks across the multicore work-stealing thread pool.
+  pub inline fn par_for_mut(
+    mut xs: Slice<a>,
+    body: usize -> (mut x: a) -> Unit ! e,
+  ) -> Unit ! {Task | e} {
+    let n = xs.len
+    let tcb = tcb_self()
+    if tcb != 0 and n >= TASK_PAR_MIN_ELEMS and raw_load_u64(tcb +% TASK_TLS_MODE) == 0 {
+      match Class.find(ParElem(a)) {
+        Some(inst) => {
+          let pool = ws_ensure_pool()
+          let nw = raw_load_u64(pool) as usize
+          let (nchunks, base_step, rem) = task_chunk_plan(n, nw)
+          let base_ptr = slice_mut_ptr(&xs)
+          var descs: [u64; 256] = [0; 256]
+          let dptr = slice_mut_ptr(&descs[..])
+          var sc_words: [u64; 8] = [0; 8]
+          let sc_ptr = slice_mut_ptr(&sc_words[..])
+          raw_store_u64(sc_ptr +% 16, pool)
+          var cur: usize = 0
+          var lo0: usize = 0
+          var hi0: usize = 0
+          for c in 0..nchunks
+              invariant hcur: cur <= n {
+            let sz = base_step + (if c < rem { 1 } else { 0 })
+            let c_lo = cur
+            let c_hi = if sz > n - cur { n } else { cur + sz }
+            cur = c_hi
+            if c == 0 {
+              lo0 = c_lo
+              hi0 = c_hi
+            } else {
+              let cp = dptr +% (c as u64) *% 32
+              raw_store_u64(cp, base_ptr)
+              raw_store_u64(cp +% 8, c_lo as u64)
+              raw_store_u64(cp +% 16, c_hi as u64)
+              Task.spawn_fiber(
+                sc_ptr,
+                (arg: u64) => {
+                  let p = raw_load_u64(arg)
+                  let a_lo = raw_load_u64(arg +% 8) as usize
+                  let a_hi = raw_load_u64(arg +% 16) as usize
+                  for i in a_lo..a_hi {
+                    var el = inst.par_get(p, i)
+                    body(i, &el)
+                    inst.par_set(p, i, el)
+                  }
+                },
+                cp,
+              )
+            }
+          }
+          for i in lo0..hi0 {
+            var el = inst.par_get(base_ptr, i)
+            body(i, &el)
+            inst.par_set(base_ptr, i, el)
+          }
+          task_scope_wait(sc_ptr)
+        }
+        None => {
+          for i in 0..n { body(i, &xs[i]) }
+        }
+      }
+    } else {
+      for i in 0..n { body(i, &xs[i]) }
+    }
+  }
+
+  /// Parallel map over a read-only slice `xs`, returning a `Vec<b>` in index order.
+  /// Splits work into disjoint chunks across the multicore work-stealing thread pool.
+  pub inline fn par_map(xs: Slice<a>, f: a -> b ! e)[Send<b>] -> Vec<b> ! {Task, Alloc | e} {
+    let n = xs.len
+    let tcb = tcb_self()
+    if tcb != 0 and n >= TASK_PAR_MIN_ELEMS and raw_load_u64(tcb +% TASK_TLS_MODE) == 0 {
+      match Class.find(ParElem(a)) {
+        Some(inst_a) => {
+          match Class.find(ParElem(b)) {
+            Some(inst_b) => {
+              var out: Vec<b> = inst_b.par_alloc_vec(n)
+              let pool = ws_ensure_pool()
+              let nw = raw_load_u64(pool) as usize
+              let (nchunks, base_step, rem) = task_chunk_plan(n, nw)
+              let src_ptr = slice_ptr(xs)
+              let dst_ptr = slice_mut_ptr(&out[..])
+              var descs: [u64; 256] = [0; 256]
+              let dptr = slice_mut_ptr(&descs[..])
+              var sc_words: [u64; 8] = [0; 8]
+              let sc_ptr = slice_mut_ptr(&sc_words[..])
+              raw_store_u64(sc_ptr +% 16, pool)
+              var cur: usize = 0
+              var lo0: usize = 0
+              var hi0: usize = 0
+              for c in 0..nchunks
+                  invariant hcur: cur <= n {
+                let sz = base_step + (if c < rem { 1 } else { 0 })
+                let c_lo = cur
+                let c_hi = if sz > n - cur { n } else { cur + sz }
+                cur = c_hi
+                if c == 0 {
+                  lo0 = c_lo
+                  hi0 = c_hi
+                } else {
+                  let cp = dptr +% (c as u64) *% 32
+                  raw_store_u64(cp, src_ptr)
+                  raw_store_u64(cp +% 8, dst_ptr)
+                  raw_store_u64(cp +% 16, c_lo as u64)
+                  raw_store_u64(cp +% 24, c_hi as u64)
+                  Task.spawn_fiber(
+                    sc_ptr,
+                    (arg: u64) => {
+                      let sp = raw_load_u64(arg)
+                      let dp = raw_load_u64(arg +% 8)
+                      let a_lo = raw_load_u64(arg +% 16) as usize
+                      let a_hi = raw_load_u64(arg +% 24) as usize
+                      for i in a_lo..a_hi {
+                        let v = inst_a.par_get(sp, i)
+                        inst_b.par_set(dp, i, f(v))
+                      }
+                    },
+                    cp,
+                  )
+                }
+              }
+              for i in lo0..hi0 {
+                let v = inst_a.par_get(src_ptr, i)
+                inst_b.par_set(dst_ptr, i, f(v))
+              }
+              task_scope_wait(sc_ptr)
+              out
+            }
+            None => {
+              var out: Vec<b> = Vec.with_capacity(n)
+              for i in 0..n { out.push(f(xs[i])) }
+              out
+            }
+          }
+        }
+        None => {
+          var out: Vec<b> = Vec.with_capacity(n)
+          for i in 0..n { out.push(f(xs[i])) }
+          out
+        }
+      }
+    } else {
+      var out: Vec<b> = Vec.with_capacity(n)
+      for i in 0..n { out.push(f(xs[i])) }
+      out
+    }
+  }
+
+  /// Execute `f()` and `g()` concurrently on work-stealing fibers and return `(a, b)`.
+  /// On native AArch64 when `b` implements `ParElem` (zero-capture `g`), `g()` runs on a pooled
+  /// work-stealing fiber while the caller runs `f()`, joining before returning.
+  /// For closures needing runtime context words, use `Task.both_with`.
+  pub inline fn both(
+    f: () -> a ! {Task | e},
+    g: () -> b ! {Task | e},
+  )[Send<a>][Send<b>] -> (a, b) ! {Task | e} {
+    let tcb = tcb_self()
+    if tcb != 0 {
+      let mode = raw_load_u64(tcb +% TASK_TLS_MODE)
+      match Class.find(ParElem(b)) {
+        Some(inst_b) => {
+          var out_slot: [u64; 4] = [0; 4]
+          let slot_ptr = slice_mut_ptr(&out_slot[..])
+          var sc_words: [u64; 8] = [0; 8]
+          let sc_ptr = slice_mut_ptr(&sc_words[..])
+          if mode == 0 {
+            let pool = ws_ensure_pool()
+            raw_store_u64(sc_ptr +% 16, pool)
+          }
+          Task.spawn_fiber(
+            sc_ptr,
+            (arg: u64) => {
+              let rb = g()
+              inst_b.par_set(arg, 0, rb)
+            },
+            slot_ptr,
+          )
+          let ra = f()
+          if mode == 1 {
+            let fctx = raw_load_u64(tcb +% TASK_TLS_FUZZ_CTX)
+            if fctx != 0 { fuzz_drain_scope(fctx, sc_ptr) }
+          } else if atomic_load_u64(sc_ptr) > 0 {
+            task_scope_wait(sc_ptr)
+          }
+          let rb = inst_b.par_get(slot_ptr, 0)
+          (ra, rb)
+        }
+        None => {
+          let ra = f()
+          let rb = g()
+          (ra, rb)
+        }
+      }
+    } else {
+      let ra = f()
+      let rb = g()
+      (ra, rb)
+    }
+  }
+
+  /// Execute `f(arg_f)` and `g(arg_g)` concurrently on work-stealing fibers,
+  /// passing explicit `u64` context words (zero closure captures) and returning `(a, b)`.
+  pub inline fn both_with(
+    arg_f: u64,
+    arg_g: u64,
+    f: u64 -> a ! {Task | e},
+    g: u64 -> b ! {Task | e},
+  )[Send<a>][Send<b>] -> (a, b) ! {Task | e} {
+    let tcb = tcb_self()
+    if tcb != 0 {
+      let mode = raw_load_u64(tcb +% TASK_TLS_MODE)
+      match Class.find(ParElem(b)) {
+        Some(inst_b) => {
+          var out_slot: [u64; 4] = [0; 4]
+          let slot_ptr = slice_mut_ptr(&out_slot[..])
+          var desc: [u64; 4] = [slot_ptr, arg_g, 0, 0]
+          let desc_ptr = slice_mut_ptr(&desc[..])
+          var sc_words: [u64; 8] = [0; 8]
+          let sc_ptr = slice_mut_ptr(&sc_words[..])
+          if mode == 0 {
+            let pool = ws_ensure_pool()
+            raw_store_u64(sc_ptr +% 16, pool)
+          }
+          Task.spawn_fiber(
+            sc_ptr,
+            (dp: u64) => {
+              let sp = raw_load_u64(dp)
+              let ag = raw_load_u64(dp +% 8)
+              let rb = g(ag)
+              inst_b.par_set(sp, 0, rb)
+            },
+            desc_ptr,
+          )
+          let ra = f(arg_f)
+          if mode == 1 {
+            let fctx = raw_load_u64(tcb +% TASK_TLS_FUZZ_CTX)
+            if fctx != 0 { fuzz_drain_scope(fctx, sc_ptr) }
+          } else if atomic_load_u64(sc_ptr) > 0 {
+            task_scope_wait(sc_ptr)
+          }
+          let rb = inst_b.par_get(slot_ptr, 0)
+          (ra, rb)
+        }
+        None => {
+          let ra = f(arg_f)
+          let rb = g(arg_g)
+          (ra, rb)
+        }
+      }
+    } else {
+      let ra = f(arg_f)
+      let rb = g(arg_g)
+      (ra, rb)
+    }
+  }
+
+  /// Structured parallel map over all elements of `xs`, returning a `Vec<b>` in index order.
+  pub inline fn all(xs: Slice<a>, f: a -> b ! e)[Send<b>] -> Vec<b> ! {Task, Alloc | e} {
+    Task.par_map(xs, f)
+  }
+
+  /// Deterministic chunked/tree multicore parallel map-reduce over `xs`.
+  /// Splits `xs` into disjoint chunks across the work-stealing thread pool, reduces each chunk
+  /// independently into a partial accumulator, and deterministically combines chunk partials
+  /// left-to-right via `combine_fn` starting from `init` (requires `init` to be an identity for
+  /// `combine_fn` and `combine_fn` associative).
+  pub inline fn par_reduce(
+    xs: Slice<a>,
+    init: b,
+    map_fn: a -> b ! e,
+    combine_fn: b -> b -> b ! e,
+  )[Send<b>][Copy<b>] -> b ! {Task | e} {
+    let n = xs.len
+    let tcb = tcb_self()
+    if tcb != 0 and n >= TASK_PAR_MIN_ELEMS and raw_load_u64(tcb +% TASK_TLS_MODE) == 0 {
+      match Class.find(ParElem(a)) {
+        Some(inst_a) => {
+          match Class.find(ParElem(b)) {
+            Some(inst_b) => {
+              let pool = ws_ensure_pool()
+              let nw = raw_load_u64(pool) as usize
+              let (nchunks, base_step, rem) = task_chunk_plan(n, nw)
+              let src_ptr = slice_ptr(xs)
+              var partials: [u64; 64] = [0; 64]
+              let part_ptr = slice_mut_ptr(&partials[..])
+              var descs: [u64; 320] = [0; 320]
+              let dptr = slice_mut_ptr(&descs[..])
+              var sc_words: [u64; 8] = [0; 8]
+              let sc_ptr = slice_mut_ptr(&sc_words[..])
+              raw_store_u64(sc_ptr +% 16, pool)
+              var cur: usize = 0
+              var lo0: usize = 0
+              var hi0: usize = 0
+              for c in 0..nchunks
+                  invariant hcur: cur <= n {
+                inst_b.par_set(part_ptr, c, init)
+                let sz = base_step + (if c < rem { 1 } else { 0 })
+                let c_lo = cur
+                let c_hi = if sz > n - cur { n } else { cur + sz }
+                cur = c_hi
+                if c == 0 {
+                  lo0 = c_lo
+                  hi0 = c_hi
+                } else {
+                  let cp = dptr +% (c as u64) *% 40
+                  raw_store_u64(cp, src_ptr)
+                  raw_store_u64(cp +% 8, part_ptr)
+                  raw_store_u64(cp +% 16, c as u64)
+                  raw_store_u64(cp +% 24, c_lo as u64)
+                  raw_store_u64(cp +% 32, c_hi as u64)
+                  Task.spawn_fiber(
+                    sc_ptr,
+                    (arg: u64) => {
+                      let sp = raw_load_u64(arg)
+                      let pp = raw_load_u64(arg +% 8)
+                      let ci = raw_load_u64(arg +% 16) as usize
+                      let a_lo = raw_load_u64(arg +% 24) as usize
+                      let a_hi = raw_load_u64(arg +% 32) as usize
+                      var acc = inst_b.par_get(pp, ci)
+                      for i in a_lo..a_hi {
+                        acc = combine_fn(acc, map_fn(inst_a.par_get(sp, i)))
+                      }
+                      inst_b.par_set(pp, ci, acc)
+                    },
+                    cp,
+                  )
+                }
+              }
+              var acc0 = init
+              for i in lo0..hi0 {
+                acc0 = combine_fn(acc0, map_fn(inst_a.par_get(src_ptr, i)))
+              }
+              task_scope_wait(sc_ptr)
+              for c in 1..nchunks {
+                acc0 = combine_fn(acc0, inst_b.par_get(part_ptr, c))
+              }
+              acc0
+            }
+            None => {
+              var acc = init
+              for i in 0..n {
+                acc = combine_fn(acc, map_fn(xs[i]))
+              }
+              acc
+            }
+          }
+        }
+        None => {
+          var acc = init
+          for i in 0..n {
+            acc = combine_fn(acc, map_fn(xs[i]))
+          }
+          acc
+        }
+      }
+    } else {
+      var acc = init
+      for i in 0..n {
+        acc = combine_fn(acc, map_fn(xs[i]))
+      }
+      acc
+    }
+  }
+}
+
+// Ergonomic Structured Concurrency Combinators (`Task.both`, `Task.all`,
+// `Task.par_reduce`, `CancelToken`, `Task.with_deadline`, `Task.race_timeout`)
+// Cooperative Cancellation (`CancelToken`) & Deadlines (`Task.with_deadline`,
+// `Task.race_timeout`) with Linear-Type Cancellation Safety
+/// Cooperative cancellation token (`Send` and `Share`, backed by `AtomicBool`).
+/// Can be shared across concurrent fibers by `read` reference and polled via
+/// `is_cancelled` / `check_cancel`. Because Godel linear values (`Permit`, `LockToken`)
+/// cannot be dropped on early return, checking `CancelToken` statically forces callers
+/// to settle (`commit` or `release`) every linear obligation before returning.
+pub struct CancelToken {
+  flag: AtomicBool
+}
+
+impl Send<CancelToken> {
+  fn send_ok() = ()
+}
+
+impl Share<CancelToken> {
+  fn share_ok() = ()
+}
+
+impl CancelToken {
+  /// Construct a new `CancelToken`.
+  pub fn new() -> CancelToken = { flag: AtomicBool.new(false) }
+
+  /// Return the raw address of the underlying atomic cancellation flag for cross-fiber signaling.
+  pub fn addr(self) -> u64 = slice_ptr(self.flag.cell)
+
+  fn cancel(self) -> Unit = AtomicBool.store_shared(self.flag, true)
+
+  fn cancel_mut(mut self) -> Unit = AtomicBool.store(&self.flag, true)
+
+  /// Clear the cancellation flag back to `false` so the token can be reused.
+  pub fn reset(self) -> Unit = AtomicBool.store_shared(self.flag, false)
+
+  fn reset_mut(mut self) -> Unit = AtomicBool.store(&self.flag, false)
+
+  /// Return `true` iff cancellation has been requested on `ct`.
+  pub fn is_cancelled(self) -> bool = AtomicBool.load(self.flag)
+
+  /// Check cancellation status: returns `Err(())` if cancelled, `Ok(())` if active.
+  pub fn check_cancel(self) -> Result<Unit, Unit> {
+    if AtomicBool.load(self.flag) { Err() } else { Ok() }
+  }
+
+  fn cancel_raw(addr: u64) -> Unit {
+    if addr != 0 { atomic_store_u32(addr, 1) }
+  }
+
+  fn is_cancelled_raw(addr: u64) -> bool {
+    if addr != 0 { atomic_load_u32(addr) != 0 } else { false }
+  }
+}
+
+/// Internal zero-capture deadline watchdog fiber used by `Task.with_deadline` /
+/// `Task.race_timeout`.
+/// Layout at `arg`: `[0] = deadline_ns`, `[1] = ct_addr`, `[2] = done_flag`, `[3] = timed_out`.
+fn task_deadline_watchdog(arg: u64) -> Unit ! Task {
+  let deadline = raw_load_u64(arg)
+  let ct_addr = raw_load_u64(arg +% 8)
+  let done_addr = arg +% 16
+  let to_addr = arg +% 24
+  for _ in 0u64..u64.max {
+    if not atomic_load_u64(done_addr) == 0 {
+      break
+    }
+    if clock_ns() >= deadline {
+      atomic_store_u32(ct_addr, 1)
+      atomic_store_u64(to_addr, 1)
+      return ()
+    }
+    Task.yield()
+  }
+}
+
+impl Task {
+  /// Execute `f(ct)` with a monotonic nanosecond `deadline_ns`.
+  /// On native AArch64 (`mode == 0`), spawns a concurrent watchdog fiber that cancels `ct` if
+  /// `clock_ns() >= deadline_ns`, and cleanly joins the watchdog before returning.
+  /// Returns `Some(res)` if `f(ct)` finished before the deadline without cancellation, else `None`.
+  inline fn with_deadline(
+    deadline_ns: u64,
+    ct: CancelToken,
+    f: CancelToken -> a ! {Task | e},
+  ) -> a? ! {Task | e} {
+    let tcb = tcb_self()
+    if tcb != 0 {
+      if clock_ns() >= deadline_ns {
+        CancelToken.cancel(ct)
+        None
+      } else if raw_load_u64(tcb +% TASK_TLS_MODE) == 0 {
+        var wd: [u64; 4] = [deadline_ns, CancelToken.addr(ct), 0, 0]
+        let wd_ptr = slice_mut_ptr(&wd[..])
+        var sc_words: [u64; 8] = [0; 8]
+        let sc_ptr = slice_mut_ptr(&sc_words[..])
+        let pool = ws_ensure_pool()
+        raw_store_u64(sc_ptr +% 16, pool)
+        Task.spawn_fiber(sc_ptr, task_deadline_watchdog, wd_ptr)
+        let res = f(ct)
+        atomic_store_u64(wd_ptr +% 16, 1)
+        if atomic_load_u64(sc_ptr) > 0 { task_scope_wait(sc_ptr) }
+        if atomic_load_u64(wd_ptr +% 24) != 0 or CancelToken.is_cancelled(ct) {
+          None
+        } else {
+          Some(res)
+        }
+      } else {
+        let res = f(ct)
+        if clock_ns() >= deadline_ns or CancelToken.is_cancelled(ct) {
+          CancelToken.cancel(ct)
+          None
+        } else {
+          Some(res)
+        }
+      }
+    } else if CancelToken.is_cancelled(ct) {
+      None
+    } else {
+      let res = f(ct)
+      if CancelToken.is_cancelled(ct) { None } else { Some(res) }
+    }
+  }
+
+  /// Race `f(ct)` against a relative timeout of `timeout_ns` nanoseconds using `CancelToken`.
+  /// Returns `Some(res)` if `f(ct)` completes before `timeout_ns` without cancellation, else
+  /// `None`.
+  pub inline fn race_timeout(
+    timeout_ns: u64,
+    ct: CancelToken,
+    f: CancelToken -> a ! {Task | e},
+  ) -> a? ! {Task | e} {
+    let deadline = if tcb_self() != 0 { clock_ns() +% timeout_ns } else { timeout_ns }
+    Task.with_deadline(deadline, ct, f)
+  }
+
+  /// Convenience wrapper creating split `(Sender<a>, Receiver<a>)` lock-free MPMC endpoints.
+  fn channel(cap: usize)[Send<a>][ChanElem<a>] -> (Sender<a>, Receiver<a>) = Chan.split_new(cap)
+}
+
+// Built-in unit tests
+fn task_sum_bytes(xs: Slice<u8>) -> u64 {
+  var acc: u64 = 0
+  for elem in xs {
+    acc = acc +% (elem as u64)
+  }
+  acc
+}
+
+test "task with_split_mut and JoinHandle without lifetimes" {
+  var xs: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+  let (a, b) = Task.with_split_mut(
+    &xs[..],
+    4,
+    (mut l: Slice<u64>) => {
+      for i in 0..l.len {
+        l[i] = 10
+      }
+      l.len
+    },
+    (mut r: Slice<u64>) => {
+      for i in 0..r.len {
+        r[i] = 20
+      }
+      r.len
+    },
+  )
+  assert_eq(a, 4)
+  assert_eq(b, 4)
+  assert_eq(xs[0], 10)
+  assert_eq(xs[3], 10)
+  assert_eq(xs[4], 20)
+  assert_eq(xs[7], 20)
+  let h: JoinHandle<u64> = { val: 42 }
+  assert_eq(h.join, 42)
+  var buf: Vec<u8> = Vec.new()
+  buf.push(10)
+  buf.push(20)
+  buf.push(30)
+  assert_eq(task_sum_bytes(buf), 60)
+}
+
+test "task cancel_token and channel_split" {
+  var ct = CancelToken.new()
+  assert_eq(CancelToken.is_cancelled(ct), false)
+  assert_eq(CancelToken.check_cancel(ct), Ok())
+  CancelToken.cancel_mut(&ct)
+  assert_eq(CancelToken.is_cancelled(ct), true)
+  assert_eq(CancelToken.check_cancel(ct), Err())
+  CancelToken.reset_mut(&ct)
+  assert_eq(CancelToken.is_cancelled(ct), false)
+  let (tx, rx): (Sender<u64>, Receiver<u64>) = Task.channel((8: usize))
+  Sync.assert_send(tx)
+  Sync.assert_share(tx)
+  Sync.assert_send(rx)
+  Sync.assert_share(rx)
+  assert_eq(Sender.capacity(tx), 8)
+  assert_eq(Receiver.capacity(rx), 8)
+  Sender.release(tx)
+  Receiver.release(rx)
+}

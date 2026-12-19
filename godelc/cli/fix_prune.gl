@@ -1,0 +1,591 @@
+//! Safe Round-0 Houdini proof pruning pass (`godel fix --only=prune` / `--prune-proofs`).
+//!
+//! Targets ONLY loop `invariant` clauses, loop `decreases` clauses, and
+//! `proof { assert ...; reveal ... }` hints inside function bodies.
+//! NEVER deletes or weakens `requires` or `ensures` on any `fn` (which
+//! `xel_stmt` lowers into `__req__` guards consumed by `lin_req_pow2_bce` and
+//! `lin_proved_elide`).
+module godelc.cli.fix_prune
+import std.classes
+import std.format.{format}
+import std.io.{IO}
+import std.seq
+import std.slice.*
+import std.string.*
+import std.sync.{clock_ns}
+import std.text.*
+import std.time.{Clock}
+import std.vec.*
+import godelc.cli.driver_args.{CliWhere, as_dir, is_file, read_path}
+import godelc.cli.driver_load.{collect_entry_def_names, load_units_with_mode}
+import godelc.cli.pkg.{
+  pkg_as_root_dir,
+  pkg_collect_ws_proj_dirs,
+  pkg_dir_of,
+  pkg_discover_godel_root,
+  pkg_discover_workspace_ctx,
+  pkg_has_rt_in,
+}
+import godelc.elab.driver.prog.{elaborate_full}
+import godelc.elab.load.eload.{LSource, Loaded, load_units_check}
+import godelc.elab.load.meta.{row_has_div}
+import godelc.elab.spec.ealias.{decl_checks, ffi_check, instance_overlap}
+import godelc.elab.spec.spck as Spck
+import godelc.front.lex.{Tok, decode, is_k_ident, is_k_kw, lex_raw, push_chars, spells}
+import godelc.front.parse.{default_block_words, parse_file_plain_v2}
+import godelc.front.syn.{
+  Block,
+  CkDecreases,
+  CkInvariant,
+  Contract,
+  Decl,
+  DkDef,
+  DkSpec,
+  EkAtomic,
+  EkBin,
+  EkBlock,
+  EkFun,
+  EkHandle,
+  EkIf,
+  EkMatch,
+  Expr,
+  SkExpr,
+  SkFor,
+  SkGhost,
+  SkWhile,
+  Stmt,
+}
+import godelc.prove.auto.{auto_prove_with_budget, prover_budget_default}
+import godelc.prove.front_ctx.{decl_has_proof_work, front_set_import_aliases}
+import godelc.prove.front_lower.{
+  lower_decl_to_vc_ex,
+  pf_build_global_type_base,
+  pf_build_scoped_front_ctx,
+  register_spec_decl,
+}
+import godelc.prove.gkernel.{GkProver, gk_prover_new, gk_verify_obligation_ephemeral}
+import godelc.prove.vc.{vc_enrich_scratch_new, vc_env_new, vc_generate_with_scratch}
+
+const PRUNE_MAX_OBLIG_US: u64 = 100000u64
+const PRUNE_JITTER_FLOOR_US: u64 = 500u64
+
+/// Kind of proof hint targeted by the Round-0 proof pruning pass.
+pub enum PruneKind {
+  PkLoopInvariant
+  PkLoopDecreases
+  PkProofBlock
+  PkProofHint
+} deriving(Copy, Eq, Clone, Show)
+
+/// One candidate removable span (in decoded code-point indices) inside a function body.
+pub struct PruneCand {
+  start: usize
+  end: usize
+  kind: PruneKind
+} deriving(Copy, Eq, Clone, Show)
+
+/// Result of running Round-0 proof pruning on one source buffer.
+pub struct PruneResult {
+  out: String
+  pruned: u64
+  changed: bool
+} deriving(Eq, Clone, Show)
+
+/// Maximum allowed Round-0 prove time (`1.25x` baseline, capped strictly below `100 ms`).
+fn prune_time_budget_us(base_us: u64) -> u64 {
+  let scaled = base_us +% (base_us >> 2u64)
+  let with_floor = if base_us < 2000u64 {
+    let f = base_us +% PRUNE_JITTER_FLOOR_US
+    if f > scaled { f } else { scaled }
+  } else {
+    scaled
+  }
+  if with_floor < PRUNE_MAX_OBLIG_US { with_floor } else { PRUNE_MAX_OBLIG_US - 1u64 }
+}
+
+/// True iff candidate Round-0 timing (`cand_us`, `cand_max_ob_us`) stays within `1.25x` and
+/// `< 100 ms`.
+fn prune_timing_acceptable(base_us: u64, cand_us: u64, cand_max_ob_us: u64) -> bool {
+  if cand_max_ob_us >= PRUNE_MAX_OBLIG_US {
+    return false
+  }
+  let lim = prune_time_budget_us(base_us)
+  cand_us <= lim
+}
+
+/// True iff a candidate removal passes full-file front-check + Round-0 verification without
+/// silently dropping obligations to zero and within the `1.25x` / `< 100 ms` timing budget.
+fn prune_candidate_accepted(
+  base_obls: usize,
+  base_us: u64,
+  cand_ok: bool,
+  cand_obls: usize,
+  cand_us: u64,
+  cand_max_ob_us: u64,
+) -> bool {
+  if not cand_ok {
+    return false
+  }
+  if base_obls > 0 and cand_obls == 0 {
+    return false
+  }
+  prune_timing_acceptable(base_us, cand_us, cand_max_ob_us)
+}
+
+fn stmt_is_proof_block(s: Stmt) -> bool = s.attrs.any(a => a.name.name.eq("proof_block".as_bytes()))
+
+fn find_clause_kw_start(src: Vec<u32>, toks: Vec<Tok>, expr_start: usize, kw: str) -> usize? {
+  var best: usize? = None
+  for i in 0..toks.len {
+    let t = toks[i]
+    let ts = t.start as usize
+    if ts <= expr_start {
+      if (is_k_kw(t) or is_k_ident(t)) and spells(src, t, kw) {
+        best = Some(ts)
+      }
+    } else {
+      break
+    }
+  }
+  best
+}
+
+fn collect_loop_clause_cands(
+  src: Vec<u32>,
+  toks: Vec<Tok>,
+  clauses: Slice<Contract>,
+  allow_decreases: bool,
+  mut out: Vec<PruneCand>,
+) ! Alloc {
+  for ci in 0..clauses.len {
+    let c = clauses[ci]
+    let kw_opt: (str, PruneKind)? = match c.kind {
+      CkInvariant => Some(("invariant", PkLoopInvariant))
+      CkDecreases => if allow_decreases { Some(("decreases", PkLoopDecreases)) } else { None }
+      _ => None
+    }
+    if let Some((kw, kind)) = kw_opt {
+      let es = c.expr.span.start as usize
+      let ee = c.expr.span.end as usize
+      if es <= ee and ee <= src.len {
+        if let Some(ks) = find_clause_kw_start(src, toks, es, kw) {
+          if ks <= ee {
+            out.push(PruneCand { start: ks, end: ee, kind })
+          }
+        }
+      }
+    }
+  }
+}
+
+fn collect_proof_block_hints(b: Block, src_len: usize, mut out: Vec<PruneCand>) ! Alloc {
+  for si in 0..b.stmts.len {
+    let st = b.stmts[si]
+    let ss = st.span.start as usize
+    let se = st.span.end as usize
+    if ss < se and se <= src_len {
+      out.push(PruneCand { start: ss, end: se, kind: PkProofHint })
+    }
+  }
+}
+
+fn collect_expr_cands(
+  src: Vec<u32>,
+  toks: Vec<Tok>,
+  e: Expr,
+  allow_decreases: bool,
+  mut out: Vec<PruneCand>,
+) ! Alloc
+  decreases e.size
+{
+  match e.kind {
+    EkIf(_, _, thn, els, _) => {
+      collect_block_cands(src, toks, thn, allow_decreases, &out)
+      if let Some(eb) = els {
+        collect_block_cands(src, toks, eb, allow_decreases, &out)
+      }
+    }
+    EkMatch(_, alts, _) | EkHandle(_, alts, _) => {
+      for alt in alts {
+        collect_block_cands(src, toks, alt.body, allow_decreases, &out)
+      }
+    }
+    EkAtomic(_, _, b, _) | EkBlock(b) | EkFun(_, b) => {
+      collect_block_cands(src, toks, b, allow_decreases, &out)
+    }
+    _ => ()
+  }
+}
+
+fn collect_block_cands(
+  src: Vec<u32>,
+  toks: Vec<Tok>,
+  b: Block,
+  allow_decreases: bool,
+  mut out: Vec<PruneCand>,
+) ! Alloc
+  decreases b.size
+{
+  for st in b.stmts {
+    match st.kind {
+      SkWhile(_, clauses, wb) => {
+        collect_loop_clause_cands(src, toks, clauses, allow_decreases, &out)
+        collect_block_cands(src, toks, wb, allow_decreases, &out)
+      }
+      SkFor(_, _, _, clauses, fb) => {
+        collect_loop_clause_cands(src, toks, clauses, allow_decreases, &out)
+        collect_block_cands(src, toks, fb, allow_decreases, &out)
+      }
+      SkGhost(inner) => {
+        if stmt_is_proof_block(inner) {
+          let ps = st.span.start as usize
+          let pe = st.span.end as usize
+          if ps < pe and pe <= src.len {
+            out.push(PruneCand { start: ps, end: pe, kind: PkProofBlock })
+          }
+          if let SkExpr(pe_expr) = inner.kind {
+            if let EkBlock(pb) = pe_expr.kind {
+              if pb.stmts.len > 1 { collect_proof_block_hints(pb, src.len, &out) }
+            }
+          }
+        }
+      }
+      SkExpr(e) => collect_expr_cands(src, toks, e, allow_decreases, &out)
+      _ => ()
+    }
+  }
+}
+
+fn decl_has_div_effect(d: Decl) -> bool {
+  if let Some(t) = d.ty {
+    if let EkBin(op, _, row) = t.kind {
+      return op.eq("!".as_bytes()) and row_has_div(row)
+    }
+  }
+  false
+}
+
+/// Collect all pruneable loop `invariant`/`decreases` clauses and `proof { ... }` hints
+/// inside `d`'s body. Deliberately ignores `d.contracts` so `fn` `requires` and `ensures`
+/// are never candidates for removal, and skips loop `decreases` inside `! Div` functions.
+fn collect_decl_prune_cands(src: Vec<u32>, toks: Vec<Tok>, d: Decl) -> Vec<PruneCand> ! Alloc {
+  var out: Vec<PruneCand> = Vec.new()
+  if not d.kind is DkDef {
+    return out
+  }
+  let has_div = decl_has_div_effect(d)
+  if let Some(b) = d.body {
+    collect_block_cands(src, toks, b, not has_div, &out)
+  }
+  out
+}
+
+fn expand_removal_span(src: Vec<u32>, start0: usize, end0: usize) -> (usize, usize, bool)
+  requires start0 <= end0 and end0 <= src.len
+  ensures bound: result.0 <= result.1 and result.1 <= src.len
+{
+  var ls = start0
+  while ls > 0 and (src[ls - 1] == b' ' or src[ls - 1] == b'\t')
+      invariant ls <= start0
+      decreases ls {
+    ls -= 1
+  }
+  var le = end0
+  while le < src.len and (src[le] == b' ' or src[le] == b'\t' or src[le] == b'\r')
+      invariant end0 <= le and le <= src.len
+      decreases src.len - le {
+    le += 1
+  }
+  let full_line_start = ls == 0 or src[ls - 1] == b'\n'
+  let full_line_end = le == src.len or src[le] == b'\n'
+  if full_line_start and full_line_end {
+    let del_end = if le < src.len and src[le] == b'\n' { le + 1 } else { le }
+    return (ls, del_end, false)
+  }
+  if full_line_start and ls > 0 and src[ls - 1] == b'\n' and le < src.len and src[le] == b'{' {
+    return (ls - 1, le, true)
+  }
+  var s_adj = start0
+  if s_adj > 0 and src[s_adj - 1] == b' ' {
+    s_adj -= 1
+  }
+  (s_adj, end0, false)
+}
+
+fn apply_span_removal(src: Vec<u32>, start: usize, end: usize) -> String ! Alloc {
+  if start > end or end > src.len {
+    return String.from_bytes(push_chars(Vec.new(), src, 0, src.len))
+  }
+  let (rs, re, insert_sp) = expand_removal_span(src, start, end)
+  var out: Vec<u8> = Vec.with_capacity(src.len)
+  out = push_chars(out, src, 0, rs)
+  if insert_sp { out.push(b' ') }
+  out = push_chars(out, src, re, src.len)
+  String.from_bytes(out)
+}
+
+struct PruneCtx {
+  dep_srcs: Vec<LSource>
+  entry_label: Vec<u8>
+  rt: Vec<u8>
+}
+
+struct Round0CheckRes {
+  ok: bool = false
+  oblig_count: usize = 0usize
+  total_us: u64 = 0u64
+  max_ob_us: u64 = 0u64
+} deriving(Copy, Eq, Clone, Show)
+
+fn verify_file_round0(l: Loaded, mut gk: GkProver) -> Round0CheckRes ! {Alloc, Clock} {
+  if l.entry >= l.modules.len {
+    return Round0CheckRes { .. }
+  }
+  let file = l.modules[l.entry].file
+  let gtb = pf_build_global_type_base(l)
+  var fc = pf_build_scoped_front_ctx(gtb, l, l.entry)
+  front_set_import_aliases(&fc, file)
+  for di in 0..file.decls.len {
+    let d = file.decls[di]
+    if d.kind is DkSpec { register_spec_decl(&fc, d) }
+  }
+  var vc_scratch = vc_enrich_scratch_new()
+  var bud = prover_budget_default()
+  bud.max_vc_ms = 100u64
+  let ns_per_us: u64 = 1000u64
+  var total_obls: usize = 0usize
+  var total_us: u64 = 0u64
+  var max_ob_us: u64 = 0u64
+  for di in 0..file.decls.len {
+    let d = file.decls[di]
+    if not d.kind is DkSpec and decl_has_proof_work(d) {
+      let func = lower_decl_to_vc_ex(&fc, d, true)
+      let env_tmp = fc.env
+      fc.env = vc_env_new()
+      let obls = vc_generate_with_scratch(&fc.a, env_tmp, func, false, &vc_scratch)
+      fc.env = env_tmp
+      for oi in 0..obls.len {
+        let ob = obls[oi]
+        if ob.name.eq("sorry".as_bytes()) {
+          return Round0CheckRes { .. }
+        }
+        let t0 = clock_ns()
+        let (cert_opt, _) = auto_prove_with_budget(&fc.a, ob.hyps, ob.goal, &gk.reflect_cache, bud)
+        let Some(bundle) = cert_opt else {
+          return Round0CheckRes { .. }
+        }
+        let gk_res = gk_verify_obligation_ephemeral(&gk, &fc.a, ob.name, ob.hyps, ob.goal, bundle)
+        let dt_ns = clock_ns() -% t0
+        let ob_us = if ns_per_us > 0u64 { dt_ns / ns_per_us } else { 0u64 }
+        total_obls = total_obls +% 1
+        total_us = total_us +% ob_us
+        if ob_us > max_ob_us {
+          max_ob_us = ob_us
+        }
+        if not gk_res.cert_ok or not gk_res.gk_ok or ob_us >= PRUNE_MAX_OBLIG_US {
+          return Round0CheckRes { .. }
+        }
+      }
+    }
+  }
+  Round0CheckRes { ok: true, oblig_count: total_obls, total_us, max_ob_us }
+}
+
+fn front_check_and_verify_round0(
+  ctx: PruneCtx,
+  cand_src: String,
+  mut gk: GkProver,
+) -> Round0CheckRes ! {IO, Alloc, Clock} {
+  var srcs: Vec<LSource> = Vec.with_capacity(ctx.dep_srcs.len + 1)
+  for i in 0..ctx.dep_srcs.len {
+    srcs.push({
+      label: Vec.from_slice(ctx.dep_srcs[i].label),
+      text: Vec.from_slice(ctx.dep_srcs[i].text),
+      lib: ctx.dep_srcs[i].lib,
+    })
+  }
+  srcs.push({
+    label: ctx.entry_label.clone(),
+    text: Vec.from_slice(cand_src.as_bytes()),
+    lib: false,
+  })
+  let Ok(l) = load_units_check(srcs, ctx.rt, true) else {
+    return Round0CheckRes { .. }
+  }
+  if ffi_check(l).len > 0 or decl_checks(l).len > 0 or instance_overlap(l).len > 0 {
+    return Round0CheckRes { .. }
+  }
+  let (se, _) = Spck.sp_check_program_sum(l)
+  if se.len > 0 {
+    return Round0CheckRes { .. }
+  }
+  let roots = collect_entry_def_names(l)
+  if roots.len > 0 and elaborate_full(l, Some(roots), true, Vec.new()) is Err(_) {
+    return Round0CheckRes { .. }
+  }
+  verify_file_round0(l, &gk)
+}
+
+fn units_to_prune_ctx(
+  own units0: Vec<(Vec<u8>, bool, Vec<u8>)>,
+  own rt: Vec<u8>,
+) -> PruneCtx? ! Alloc {
+  var units = units0
+  let n = units.len
+  if n == 0 {
+    return None
+  }
+  let last = n - 1
+  var dep_srcs: Vec<LSource> = Vec.with_capacity(n)
+  for k in 0..last {
+    let lbl = replace(&units[k].0, Vec.new())
+    let txt = replace(&units[k].2, Vec.new())
+    dep_srcs.push({ label: lbl, text: txt, lib: units[k].1 })
+  }
+  let entry_label = replace(&units[last].0, Vec.new())
+  Some(PruneCtx { dep_srcs, entry_label, rt })
+}
+
+fn load_prune_ctx(path: String, own src: String) -> PruneCtx? ! {IO, Alloc} {
+  let p_bs = path.clone().into_bytes()
+  var w = CliWhere.empty()
+  if let Ok(Some(ctx)) = pkg_discover_workspace_ctx(p_bs.clone()) {
+    var ws_proj = pkg_collect_ws_proj_dirs(ctx)
+    for pi in 0..ws_proj.len {
+      w.project.push(replace(&ws_proj[pi], Vec.new()))
+    }
+    if pkg_has_rt_in(ctx.ws_root) {
+      w.root = pkg_as_root_dir(ctx.ws_root)
+    }
+  }
+  if w.root.len == 0 and not is_file(b"godelc/codegen/rt.gl".to_vec()) {
+    let disc = pkg_discover_godel_root(pkg_dir_of(p_bs.clone()))
+    if disc.len > 0 and is_file(format(f"{as_dir(disc)}godelc/codegen/rt.gl")) {
+      w.root = as_dir(disc)
+    }
+  }
+  w.std_dir = format(f"{w.root}std/")
+  w.lib_dir = w.std_dir.clone()
+  let rt_path = format(f"{w.root}godelc/codegen/rt.gl")
+  let Some(rt) = read_path(rt_path) else {
+    return None
+  }
+  let Ok(units) = load_units_with_mode(w, p_bs.clone(), src.into_bytes(), false) else {
+    return None
+  }
+  units_to_prune_ctx(units, rt)
+}
+
+fn collect_file_prune_cands(src: String) -> (Vec<u32>, Vec<PruneCand>) ! Alloc {
+  let chars = decode(src.as_bytes())
+  let Ok(toks) = lex_raw(chars) else {
+    return (chars, Vec.new())
+  }
+  let Ok(f) = parse_file_plain_v2(chars.clone(), false, default_block_words(), false, false) else {
+    return (chars, Vec.new())
+  }
+  var all: Vec<PruneCand> = Vec.new()
+  for di in 0..f.decls.len {
+    let d = f.decls[di]
+    if d.kind is DkDef and decl_has_proof_work(d) {
+      let cands = collect_decl_prune_cands(chars, toks, d)
+      for cand in cands { all.push(cand) }
+    }
+  }
+  (chars, all)
+}
+
+/// Run the safe Round-0 Houdini proof pruning pass on `src` (associated with `path`).
+/// Requires full-file front-check (`0` errors, no `! Div` regressions) and full-file
+/// Round-0 verification (`0` open obligations, no silent 0-obligation drop, `<= 1.25x`
+/// and `< 100 ms` per obligation). Function `requires` and `ensures` are never touched.
+pub fn prune_proofs_source(path: String, src: String) -> PruneResult ! {IO, Alloc, Clock} {
+  let (_, init_cands) = collect_file_prune_cands(src.clone())
+  if init_cands.len == 0 {
+    return PruneResult { out: src.clone(), pruned: 0u64, changed: false }
+  }
+  let Some(ctx) = load_prune_ctx(path, src.clone()) else {
+    return PruneResult { out: src.clone(), pruned: 0u64, changed: false }
+  }
+  var gk = gk_prover_new()
+  let base = front_check_and_verify_round0(ctx, src.clone(), &gk)
+  if not base.ok {
+    return PruneResult { out: src.clone(), pruned: 0u64, changed: false }
+  }
+  var cur_src = src.clone()
+  var total_pruned: u64 = 0u64
+  var keep_trying = true
+  var rounds: usize = 0
+  while keep_trying and rounds < 64
+      decreases 64 - rounds {
+    rounds += 1
+    keep_trying = false
+    let (chars, cands) = collect_file_prune_cands(cur_src)
+    for ci in 0..cands.len {
+      let c = cands[ci]
+      let next_src = apply_span_removal(chars, c.start, c.end)
+      let res = front_check_and_verify_round0(ctx, next_src, &gk)
+      if prune_candidate_accepted(
+        base.oblig_count,
+        base.total_us,
+        res.ok,
+        res.oblig_count,
+        res.total_us,
+        res.max_ob_us,
+      ) {
+        cur_src = next_src
+        total_pruned = total_pruned +% 1
+        keep_trying = true
+        break
+      }
+    }
+  }
+  let changed = not cur_src.eq(src)
+  PruneResult { out: cur_src, pruned: total_pruned, changed }
+}
+
+test "prune_timing_acceptable and prune_candidate_accepted enforce 1.25x, 100ms, and non-zero obligations" {
+  assert_eq(prune_timing_acceptable(10000u64, 12500u64, 12500u64), true)
+  assert_eq(prune_timing_acceptable(10000u64, 12501u64, 12501u64), false)
+  assert_eq(prune_timing_acceptable(90000u64, 100000u64, 50000u64), false)
+  assert_eq(prune_timing_acceptable(50000u64, 55000u64, 100000u64), false)
+  assert_eq(prune_timing_acceptable(400u64, 850u64, 850u64), true)
+  assert_eq(prune_candidate_accepted(5usize, 10000u64, true, 0usize, 1000u64, 1000u64), false)
+  assert_eq(prune_candidate_accepted(5usize, 10000u64, true, 4usize, 11000u64, 5000u64), true)
+  assert_eq(prune_candidate_accepted(5usize, 10000u64, false, 5usize, 9000u64, 5000u64), false)
+}
+
+test "collect_decl_prune_cands never targets fn requires or ensures" {
+  let src = "module demo\nfn keep_req(x: usize) -> usize\n  requires h_pow: x < 16\n  ensures h_eq: result == x\n{\n  x\n}\n"
+  let chars = decode(src.as_bytes())
+  let toks_res = lex_raw(chars)
+  assert_ok(toks_res)
+  let f_res = parse_file_plain_v2(chars.clone(), false, default_block_words(), false, false)
+  assert_ok(f_res)
+  if let (Ok(toks), Ok(f)) = (toks_res, f_res) {
+    assert_eq(f.decls.len, 1usize)
+    let cands = collect_decl_prune_cands(chars, toks, f.decls[0])
+    assert_eq(cands.len, 0usize)
+  }
+}
+
+test "collect_decl_prune_cands finds loop invariants, loop decreases, and proof blocks while preserving fn requires" {
+  let src = "module demo_prune\nfn safe_loop(n: usize) -> usize\n  requires h_bound: n < 16\n  ensures h_res: result == n\n{\n  var i: usize = 0\n  while i < n\n      invariant h_i: i <= n\n      decreases n - i {\n    proof {\n      assert i < 16\n    }\n    i += 1\n  }\n  i\n}\n"
+  let chars = decode(src.as_bytes())
+  let toks_res = lex_raw(chars)
+  let f_res = parse_file_plain_v2(chars.clone(), false, default_block_words(), false, false)
+  assert_ok(toks_res)
+  assert_ok(f_res)
+  if let (Ok(toks), Ok(f)) = (toks_res, f_res) {
+    assert_eq(f.decls.len, 1usize)
+    let cands = collect_decl_prune_cands(chars.clone(), toks, f.decls[0])
+    assert_eq(cands.len, 3usize)
+    assert_eq(cands[0].kind is PkLoopInvariant, true)
+    assert_eq(cands[1].kind is PkLoopDecreases, true)
+    assert_eq(cands[2].kind is PkProofBlock, true)
+    let after = apply_span_removal(chars, cands[2].start, cands[2].end)
+    assert_eq(after.contains("requires h_bound: n < 16"), true)
+    assert_eq(after.contains("ensures h_res: result == n"), true)
+    assert_eq(after.contains("assert i < 16"), false)
+  }
+}

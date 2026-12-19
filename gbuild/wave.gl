@@ -1,0 +1,1274 @@
+//! Action wave execution engine, live progress rendering, and remote ObjFS fallback.
+//!
+//! Executes parallel action waves across the three-tier cache hierarchy (in-memory
+//! `BzlServerState` AC -> local disk AC -> remote ObjFS / Action Cache) with live
+//! `CargoProgress` TTY bars, pipe `[ok]` streaming, and resilient `--remote-fallback=local`.
+module gbuild.wave
+import std.format.{format}
+import std.io.{IO, eprint_bytes, print_bytes}
+import std.sandbox as Sbx
+import std.seq
+import std.slice.*
+import std.string.*
+import std.sync.{clock_ns}
+import gbuild.cas.{bzl_join_path, bzl_join_str, get_bytes, has, stage_file}
+import gbuild.cluster.{cls_opt_res_clone}
+import gbuild.remote.{
+  bzl_parse_endpoint_ex,
+  bzl_remote_batch_get_ac_plat,
+  bzl_remote_download_outputs_ex,
+  bzl_remote_fetch_blob_ex,
+  rem_rpc_call_auth,
+}
+import gbuild.remote_wire.{
+  BzlActionResult,
+  BzlActionSpec,
+  BzlOutArtifact,
+  GROB_OP_PUT_AC,
+  GROB_OP_PUT_BLOB,
+  bzl_ac_lookup,
+  bzl_ac_store,
+  bzl_encode_action_result,
+  rem_put_bytes,
+  rem_put_digest,
+  rem_put_u8,
+}
+import gbuild.state.{
+  BzlExecOpts,
+  BzlServerState,
+  WaveEmitKind,
+  ansi_green,
+  is_remote_network_err,
+  parse_usize_positive,
+}
+import godelc.cli.diag_render.{
+  CargoProgress,
+  ansi_bytes,
+  cargo_progress_advance_throttled,
+  cargo_progress_clamp_done,
+  cargo_progress_clear,
+  cargo_progress_draw,
+  cargo_progress_off,
+  cargo_progress_print_out,
+  cargo_progress_start_live,
+  cargo_progress_stop_live,
+  cargo_progress_warn,
+  clamp_done_spec,
+  dr_contains_str,
+  dr_format_active_mods_detail,
+  format_cargo_bar_line_ex,
+  render_build_mod_ok,
+}
+
+/// Per-wave display metadata used by live TTY bars and non-TTY `[ok]` module lines.
+pub struct BzlWaveUiMeta {
+  emit_kind: WaveEmitKind = WaveEmitKind.Silent
+  disp_paths: Vec<String>
+  short_names: Vec<String>
+  fn_counts: Vec<usize>
+}
+
+impl BzlWaveUiMeta {
+  /// Construct an empty silent `BzlWaveUiMeta`.
+  pub fn empty() -> BzlWaveUiMeta ! Alloc {
+    BzlWaveUiMeta { disp_paths: Vec.new(), short_names: Vec.new(), fn_counts: Vec.new(), .. }
+  }
+
+  /// Format a compact summary of active module names for the live progress bar.
+  fn active_names_detail(self, wave_idxs: Vec<usize>, total_rem: usize) -> String ! Alloc {
+    let names = wave_idxs
+      .filter_map(wi => {
+        if wi < self.short_names.len and not self.short_names[wi].is_empty {
+          Some(self.short_names[wi].bytes.clone())
+        } else {
+          None
+        }
+      })
+      .to_vec
+    String { bytes: dr_format_active_mods_detail(names, total_rem) }
+  }
+}
+
+/// Monotonic streaming progress counters where `done <= discovered_total`
+/// and `discovered_total` grows monotonically while `discovery_open` is true,
+/// locking once package discovery finishes.
+pub struct SkyProgressState {
+  done: usize = 0
+  discovered_total: usize = 0
+  discovery_open: bool = true
+} deriving(Copy, Eq, Clone, Show)
+
+impl SkyProgressState {
+  fn add_discovered(self, delta: usize) -> SkyProgressState
+    requires wf: self.done <= self.discovered_total
+    ensures wf_out: result.done == self.done and
+      result.done <= result.discovered_total and self.discovered_total <= result.discovered_total
+    ensures locked_fixed: not self.discovery_open ==>
+      result.discovered_total == self.discovered_total
+  {
+    if not self.discovery_open {
+      return self
+    }
+    let cap: usize = 1000000000
+    let avail: usize = if self.discovered_total <= cap { cap - self.discovered_total } else { 0 }
+    let add: usize = if delta <= avail { delta } else { avail }
+    SkyProgressState {
+      done: self.done,
+      discovered_total: self.discovered_total + add,
+      discovery_open: true,
+    }
+  }
+
+  fn lock_discovery(self) -> SkyProgressState
+    requires wf: self.done <= self.discovered_total
+    ensures locked: not result.discovery_open and
+      result.done == self.done and
+        result.discovered_total == self.discovered_total and result.done <= result.discovered_total
+  {
+    SkyProgressState {
+      done: self.done,
+      discovered_total: self.discovered_total,
+      discovery_open: false,
+    }
+  }
+
+  fn advance_done(self, next_done: usize) -> SkyProgressState
+    requires wf: self.done <= self.discovered_total
+    ensures mono: self.done <= result.done and
+      result.done <= result.discovered_total and result.discovered_total == self.discovered_total
+    ensures matches_spec: result.done as Nat ==
+      clamp_done_spec(self.done as Nat, next_done as Nat, self.discovered_total as Nat)
+  {
+    let next = cargo_progress_clamp_done(self.done, next_done, self.discovered_total)
+    SkyProgressState {
+      done: next,
+      discovered_total: self.discovered_total,
+      discovery_open: self.discovery_open,
+    }
+  }
+}
+
+/// Live remaining-subtarget countdown for one active build/prove target.
+pub struct ActiveTargetProgress {
+  label: String
+  rem_subtargets: usize
+} deriving(Eq, Clone, Show)
+
+/// Format active targets with `(N left)` countdowns and optional active module names
+/// or `, loading M pkgs` suffix for the unified single-bar detail string.
+pub fn format_active_targets_detail(
+  active_targets: Slice<ActiveTargetProgress>,
+  active_mods: Slice<String>,
+  loading_pkgs: usize,
+) -> String ! Alloc {
+  var out = String.with_capacity(96)
+  let nt = active_targets.len
+  if nt == 1 {
+    let t = active_targets[0]
+    let rem = t.rem_subtargets
+    if not active_mods.is_empty {
+      let show_m = if active_mods.len < 2 { active_mods.len } else { 2 }
+      out.bytes.write(f"{t.label} ({rem} left: ")
+      for mi in 0..show_m {
+        if mi > 0 { out.push_str(", ") }
+        out.push_string(active_mods[mi])
+      }
+      out.push_byte(b')')
+    } else {
+      out.bytes.write(f"{t.label} ({rem} left)")
+    }
+  } else if nt > 1 {
+    let show_t = if nt < 3 { nt } else { 3 }
+    for ti in 0..show_t {
+      if ti > 0 { out.push_str(", ") }
+      let t = active_targets[ti]
+      out.bytes.write(f"{t.label} ({t.rem_subtargets} left)")
+    }
+    if nt > show_t {
+      let extra = nt - show_t
+      out.bytes.write(f", +{extra} more")
+    }
+  }
+  if loading_pkgs > 0 {
+    let noun = if loading_pkgs == 1 { "pkg" } else { "pkgs" }
+    if not out.is_empty { out.push_str(", ") }
+    out.bytes.write(f"loading {loading_pkgs} {noun}")
+  }
+  out
+}
+
+/// Format milliseconds as one-decimal seconds (`X.Xs`) as a `String`.
+fn format_tenths_sec_str(ms: u64) -> String ! Alloc {
+  let secs = ms / 1000
+  let tenths = ms % 1000 / 100
+  String { bytes: format(f"{secs}.{tenths}s") }
+}
+
+/// Format one unified single-bar Cargo progress line using continuous elapsed time and
+/// `SkyProgressState`.
+fn format_unified_bar_line(
+  verb: String,
+  el_ms: u64,
+  st: SkyProgressState,
+  detail: String,
+  color: bool,
+) -> String ! Alloc {
+  let unit_s = format_tenths_sec_str(el_ms)
+  let disp_tot = if st.discovered_total > 0 { st.discovered_total } else { 1 }
+  let disp_done = if st.done <= disp_tot { st.done } else { disp_tot }
+  var raw = format_cargo_bar_line_ex(
+    verb.as_bytes,
+    unit_s.as_bytes,
+    disp_done,
+    disp_tot,
+    20,
+    "".as_bytes,
+    color,
+  )
+  let det = detail.as_bytes
+  if not det.is_empty {
+    raw.extend_from_slice(": ".as_bytes)
+    let max_d: usize = 96
+    if det.len > max_d {
+      raw.extend_from_slice(det[0..max_d - 3])
+      raw.extend_from_slice("...".as_bytes)
+    } else {
+      raw.extend_from_slice(det)
+    }
+  }
+  String { bytes: raw }
+}
+
+/// Format a raw TTY/daemon stderr frame that erases the transient bar (`\r\x1b[2K`),
+/// emits a permanent `[ok]` line, and optionally redraws the unified progress bar below it.
+fn format_daemon_ok_and_bar_frame(
+  ok_line: String,
+  verb: String,
+  el_ms: u64,
+  st: SkyProgressState,
+  detail: String,
+  color: bool,
+  redraw_bar: bool,
+) -> Vec<u8> ! Alloc {
+  var frame: Vec<u8> = Vec.with_capacity(ok_line.bytes.len +% 160)
+  frame.extend_from_slice(b"\r\x1b[2K")
+  frame.extend_from_slice(ok_line.as_bytes)
+  if redraw_bar {
+    let bar = format_unified_bar_line(verb, el_ms, st, detail, color)
+    frame.extend_from_slice(b"\r\x1b[2K")
+    frame.extend_from_slice(bar.as_bytes)
+  }
+  frame
+}
+
+/// Mutable state carried across all action waves in a single `gmk` invocation.
+pub struct BzlWaveRunState {
+  orig_rem_addr: (u32, u16)? = None
+  active_rem_addr: (u32, u16)? = None
+  rem_ep_label: String
+  fallback_warned: bool = false
+  built_count: usize = 0
+  cached_count: usize = 0
+  remote_count: usize = 0
+  out_log: Vec<u8>
+  err_log: Vec<u8>
+  stream_fd: i32 = -2
+  is_tty: bool = false
+  pipe_mod_lines: bool = false
+  bar_color: bool = false
+  bar_vis: bool = false
+  unified_active: bool = false
+  sky_prog: SkyProgressState = SkyProgressState { .. }
+  bar_verb: String
+  bar_detail: String
+  bar_done: usize = 0
+  bar_total: usize = 0
+  bar_start_ns: u64 = 0
+  bar_last_ns: u64 = 0
+  prog: CargoProgress
+  ui_meta: BzlWaveUiMeta
+}
+
+/// Write a tagged live-output frame to daemon stream socket `fd`.
+fn send_stream_chunk(fd: i32, tag: u8, bytes: Slice<u8>) ! {IO, Alloc} {
+  if fd < 0 or bytes.is_empty {
+    return ()
+  }
+  var frame: Vec<u8> = Vec.with_capacity(bytes.len +% 1)
+  frame.push(tag)
+  frame.extend_from_slice(bytes)
+  let _ = Sbx.Sandbox.sock_write_frame(fd, frame)
+}
+
+impl BzlWaveRunState {
+  /// Initialize a wave execution run state for `opts` and remote endpoint label `eff_rem`.
+  pub fn new(own eff_rem: String, opts: BzlExecOpts) -> BzlWaveRunState ! Alloc {
+    BzlWaveRunState {
+      rem_ep_label: eff_rem,
+      out_log: Vec.new(),
+      err_log: Vec.new(),
+      stream_fd: opts.stream_fd,
+      is_tty: opts.is_tty,
+      pipe_mod_lines: opts.pipe_mod_lines,
+      bar_color: opts.color,
+      bar_verb: String.new(),
+      bar_detail: String.new(),
+      prog: cargo_progress_off(),
+      ui_meta: BzlWaveUiMeta.empty(),
+      ..
+    }
+  }
+
+  fn elapsed_ms_at(self, now_ns: u64) -> u64 {
+    if now_ns >= self.bar_start_ns and self.bar_start_ns > 0 {
+      (now_ns - self.bar_start_ns) / 1000000
+    } else {
+      0
+    }
+  }
+
+  fn prog_draw_unified_now(mut self, now_ns: u64) ! {IO, Alloc} {
+    if not self.is_tty or not self.unified_active {
+      return ()
+    }
+    let el_ms = self.elapsed_ms_at(now_ns)
+    let bar = format_unified_bar_line(
+      self.bar_verb,
+      el_ms,
+      self.sky_prog,
+      self.bar_detail,
+      self.bar_color,
+    )
+    var frame: Vec<u8> = Vec.with_capacity(bar.bytes.len +% 6)
+    frame.extend_from_slice(b"\r\x1b[2K")
+    frame.extend_from_slice(bar.as_bytes)
+    if self.stream_fd == -1 {
+      let unit_s = format_tenths_sec_str(el_ms)
+      let disp_tot = if self.sky_prog.discovered_total > 0 {
+        self.sky_prog.discovered_total
+      } else {
+        1
+      }
+      let disp_done = if self.sky_prog.done <= disp_tot { self.sky_prog.done } else { disp_tot }
+      self.prog.verb = self.bar_verb.bytes.clone()
+      self.prog.unit = unit_s.bytes
+      self.prog.total = disp_tot
+      self.prog.done = disp_done
+      self.prog.detail = self.bar_detail.bytes.clone()
+      eprint_bytes(frame)
+      self.prog.bar_visible = true
+      self.bar_vis = true
+      self.bar_last_ns = now_ns
+    } else if self.stream_fd >= 0 {
+      self.emit_live_stderr(frame)
+      self.bar_vis = true
+      self.bar_last_ns = now_ns
+    }
+  }
+
+  /// Start a unified single-bar Skyframe progress display with `verb` and `init_detail`.
+  pub fn prog_begin_unified(mut self, verb: str, own init_detail: String) ! {IO, Alloc} {
+    self.prog_end_unified
+    let now = clock_ns()
+    self.unified_active = true
+    self.sky_prog = SkyProgressState { done: 0, discovered_total: 0, discovery_open: true }
+    self.bar_verb = verb.to_string()
+    self.bar_detail = init_detail
+    self.bar_done = 0
+    self.bar_total = 0
+    self.bar_start_ns = now
+    self.bar_last_ns = 0
+    if not self.is_tty {
+      return ()
+    }
+    if self.stream_fd == -1 {
+      self.prog = {
+        is_tty: true,
+        color: self.bar_color,
+        quiet: false,
+        bar_visible: false,
+        bar_width: 20,
+        verb: self.bar_verb.bytes.clone(),
+        unit: format(f"0.0s"),
+        done: 0,
+        total: 1,
+        detail: self.bar_detail.bytes.clone(),
+        warn_count: self.prog.warn_count,
+        last_draw_ns: 0,
+        live_ctrl: Vec.new(),
+        live_handle: 0,
+      }
+    }
+    self.prog_draw_unified_now(now)
+  }
+
+  /// Increase the unified progress bar's discovered work total by `delta`.
+  pub fn prog_add_discovered(mut self, delta: usize) {
+    if not self.unified_active {
+      return ()
+    }
+    if self.sky_prog.done <= self.sky_prog.discovered_total {
+      self.sky_prog = self.sky_prog.add_discovered(delta)
+      self.bar_total = self.sky_prog.discovered_total
+    }
+  }
+
+  /// Lock discovery so the unified progress bar total no longer grows.
+  pub fn prog_lock_discovery(mut self) {
+    if not self.unified_active {
+      return ()
+    }
+    if self.sky_prog.done <= self.sky_prog.discovered_total {
+      self.sky_prog = self.sky_prog.lock_discovery
+    }
+  }
+
+  /// Advance the unified progress bar to `next_done` and redraw if unthrottled or forced.
+  pub fn prog_tick_unified(
+    mut self,
+    next_done: usize,
+    own detail: String,
+    force_draw: bool,
+  ) ! {IO, Alloc} {
+    if not self.unified_active {
+      return ()
+    }
+    if self.sky_prog.done <= self.sky_prog.discovered_total {
+      self.sky_prog = self.sky_prog.advance_done(next_done)
+    }
+    self.bar_done = self.sky_prog.done
+    self.bar_total = self.sky_prog.discovered_total
+    self.bar_detail = detail
+    if not self.is_tty {
+      return ()
+    }
+    let now = clock_ns()
+    let min_ns: u64 = if force_draw { 0 } else { 80000000 }
+    let should = force_draw or
+      not self.bar_vis or
+        now == 0 or
+          self.bar_last_ns == 0 or now < self.bar_last_ns or now - self.bar_last_ns >= min_ns
+    if should { self.prog_draw_unified_now(now) }
+  }
+
+  /// Emit a permanent `[ok]` target line without corrupting the active TTY progress bar.
+  pub fn prog_emit_target_ok(mut self, line: String) ! {IO, Alloc} {
+    if line.is_empty {
+      return ()
+    }
+    if self.unified_active and self.is_tty {
+      let now = clock_ns()
+      if self.stream_fd == -1 {
+        let was_vis = self.bar_vis
+        cargo_progress_clear(&self.prog)
+        self.bar_vis = false
+        cargo_progress_print_out(&self.prog, line.as_bytes)
+        if was_vis { self.prog_draw_unified_now(now) }
+        return ()
+      }
+      if self.stream_fd >= 0 {
+        let el_ms = self.elapsed_ms_at(now)
+        let frame = format_daemon_ok_and_bar_frame(
+          line,
+          self.bar_verb,
+          el_ms,
+          self.sky_prog,
+          self.bar_detail,
+          self.bar_color,
+          self.bar_vis,
+        )
+        self.emit_live_stderr(frame)
+        self.bar_last_ns = now
+        return ()
+      }
+    }
+    self.prog_println_out(line.as_bytes)
+  }
+
+  /// Clear and deactivate the unified progress bar.
+  pub fn prog_end_unified(mut self) ! {IO, Alloc} {
+    if not self.unified_active {
+      return ()
+    }
+    if self.stream_fd == -1 {
+      cargo_progress_stop_live(&self.prog)
+      cargo_progress_clear(&self.prog)
+    } else if self.stream_fd >= 0 and self.is_tty and self.bar_vis {
+      self.emit_live_stderr(b"\r\x1b[2K")
+    }
+    self.unified_active = false
+    self.bar_vis = false
+    self.bar_total = 0
+    self.bar_done = 0
+    self.sky_prog = SkyProgressState { .. }
+    self.ui_meta = BzlWaveUiMeta.empty()
+  }
+
+  fn emit_live_stdout(mut self, bytes: Slice<u8>) ! {IO, Alloc} {
+    if bytes.is_empty {
+      return ()
+    }
+    if self.stream_fd >= 0 {
+      send_stream_chunk(self.stream_fd, 1, bytes)
+    } else if self.stream_fd == -1 {
+      print_bytes(bytes)
+    } else {
+      self.out_log.extend_from_slice(bytes)
+    }
+  }
+
+  fn emit_live_stderr(mut self, bytes: Slice<u8>) ! {IO, Alloc} {
+    if bytes.is_empty {
+      return ()
+    }
+    if self.stream_fd >= 0 {
+      send_stream_chunk(self.stream_fd, 2, bytes)
+    } else if self.stream_fd == -1 {
+      eprint_bytes(bytes)
+    } else {
+      self.err_log.extend_from_slice(bytes)
+    }
+  }
+
+  fn prog_draw_stream_bar(mut self, now_ns: u64) ! {IO, Alloc} {
+    if not self.is_tty or self.stream_fd < 0 or self.bar_total == 0 {
+      return ()
+    }
+    let el_ms = self.elapsed_ms_at(now_ns)
+    let unit_s = format_tenths_sec_str(el_ms)
+    let bar = format_cargo_bar_line_ex(
+      self.bar_verb.as_bytes,
+      unit_s.as_bytes,
+      self.bar_done,
+      self.bar_total,
+      20,
+      self.bar_detail.as_bytes,
+      self.bar_color,
+    )
+    var frame: Vec<u8> = Vec.with_capacity(bar.len +% 6)
+    frame.extend_from_slice(b"\r\x1b[2K")
+    frame.extend_from_slice(bar)
+    self.emit_live_stderr(frame)
+    self.bar_vis = true
+    self.bar_last_ns = now_ns
+  }
+
+  /// Clear and end the current per-phase progress bar.
+  fn prog_end_phase(mut self) ! {IO, Alloc} {
+    if self.unified_active {
+      return ()
+    }
+    if self.stream_fd == -1 {
+      cargo_progress_stop_live(&self.prog)
+      cargo_progress_clear(&self.prog)
+    } else if self.stream_fd >= 0 and self.is_tty and self.bar_vis {
+      self.emit_live_stderr(b"\r\x1b[2K")
+    }
+    self.bar_vis = false
+    self.bar_total = 0
+    self.bar_done = 0
+    self.ui_meta = BzlWaveUiMeta.empty()
+  }
+
+  /// Start a per-phase progress bar with `verb`, `total` items, and `init_detail`.
+  fn prog_begin_phase(mut self, verb: str, total: usize, own init_detail: String) ! {IO, Alloc} {
+    if self.unified_active {
+      return ()
+    }
+    self.prog_end_phase
+    if total == 0 or not self.is_tty {
+      self.bar_total = total
+      self.bar_done = 0
+      return ()
+    }
+    let now = clock_ns()
+    self.bar_verb = verb.to_string()
+    self.bar_detail = init_detail
+    self.bar_done = 0
+    self.bar_total = total
+    self.bar_start_ns = now
+    self.bar_last_ns = 0
+    if self.stream_fd == -1 {
+      self.prog = {
+        is_tty: true,
+        color: self.bar_color,
+        quiet: false,
+        bar_visible: false,
+        bar_width: 20,
+        verb: self.bar_verb.bytes.clone(),
+        unit: Vec.new(),
+        done: 0,
+        total,
+        detail: self.bar_detail.bytes.clone(),
+        warn_count: self.prog.warn_count,
+        last_draw_ns: 0,
+        live_ctrl: Vec.new(),
+        live_handle: 0,
+      }
+      cargo_progress_start_live(&self.prog)
+      cargo_progress_draw(&self.prog)
+      self.bar_vis = true
+    } else if self.stream_fd >= 0 {
+      self.prog_draw_stream_bar(now)
+    }
+  }
+
+  fn prog_step(mut self, next_done: usize, own detail: String, force_draw: bool) ! {IO, Alloc} {
+    if self.unified_active or self.bar_total == 0 {
+      return ()
+    }
+    let cur_prev = if self.bar_done <= self.bar_total { self.bar_done } else { self.bar_total }
+    let clamped = cargo_progress_clamp_done(cur_prev, next_done, self.bar_total)
+    self.bar_done = clamped
+    self.bar_detail = detail
+    if not self.is_tty {
+      return ()
+    }
+    let now = clock_ns()
+    let min_ns: u64 = if force_draw { 0 } else { 80000000 }
+    if self.stream_fd == -1 {
+      cargo_progress_advance_throttled(
+        &self.prog,
+        clamped,
+        self.bar_detail.bytes.clone(),
+        now,
+        min_ns,
+      )
+      self.bar_vis = self.prog.bar_visible
+    } else if self.stream_fd >= 0 {
+      let should = force_draw or
+        not self.bar_vis or
+          now == 0 or
+            self.bar_last_ns == 0 or now < self.bar_last_ns or now - self.bar_last_ns >= min_ns
+      if should { self.prog_draw_stream_bar(now) }
+    }
+  }
+
+  /// Print `line` cleanly above any active progress bar (or to live stdout/stream).
+  pub fn prog_println_out(mut self, line: Slice<u8>) ! {IO, Alloc} {
+    if line.is_empty {
+      return ()
+    }
+    if self.stream_fd == -1 and self.is_tty {
+      if self.unified_active {
+        let was_vis = self.bar_vis
+        cargo_progress_clear(&self.prog)
+        self.bar_vis = false
+        cargo_progress_print_out(&self.prog, line)
+        if was_vis { self.prog_draw_unified_now(clock_ns()) }
+      } else {
+        cargo_progress_print_out(&self.prog, line)
+      }
+      return ()
+    }
+    if self.stream_fd >= 0 and self.is_tty {
+      let was_v = self.bar_vis
+      if was_v {
+        self.emit_live_stderr(b"\r\x1b[2K")
+        self.bar_vis = false
+      }
+      self.emit_live_stderr(line)
+      if was_v {
+        if self.unified_active {
+          self.prog_draw_unified_now(clock_ns())
+        } else if self.bar_total > 0 {
+          self.prog_draw_stream_bar(clock_ns())
+        }
+      }
+      return ()
+    }
+    self.emit_live_stdout(line)
+  }
+
+  fn prog_warn(mut self, warn_line: Slice<u8>) ! {IO, Alloc} {
+    if warn_line.is_empty {
+      return ()
+    }
+    if self.stream_fd == -1 and self.is_tty {
+      if self.unified_active {
+        let was_vis = self.bar_vis
+        cargo_progress_clear(&self.prog)
+        self.bar_vis = false
+        cargo_progress_warn(&self.prog, warn_line)
+        if was_vis { self.prog_draw_unified_now(clock_ns()) }
+      } else {
+        cargo_progress_warn(&self.prog, warn_line)
+      }
+      return ()
+    }
+    if self.stream_fd >= 0 and self.is_tty {
+      let was_v = self.bar_vis
+      if was_v {
+        self.emit_live_stderr(b"\r\x1b[2K")
+        self.bar_vis = false
+      }
+      self.emit_live_stderr(warn_line)
+      if was_v {
+        if self.unified_active {
+          self.prog_draw_unified_now(clock_ns())
+        } else if self.bar_total > 0 {
+          self.prog_draw_stream_bar(clock_ns())
+        }
+      }
+      return ()
+    }
+    self.emit_live_stderr(warn_line)
+  }
+
+  /// Warn once about remote endpoint failure `err` and disable remote dispatch for this run.
+  pub fn record_remote_fallback(mut self, err: String) ! {IO, Alloc} {
+    if not self.fallback_warned {
+      self.fallback_warned = true
+      let warn = format(
+        f"warning: remote endpoint '{self.rem_ep_label}' unreachable ({err}); falling back to local execution\n",
+      )
+      self.prog_warn(warn)
+    }
+    self.active_rem_addr = None
+  }
+
+  /// Update cached, built, and remote action counters from one completed action result.
+  pub fn record_action_metrics(
+    mut self,
+    wr: BzlActionResult,
+    mut any_built: bool,
+    mut any_remote: bool,
+  ) {
+    if wr.cached {
+      self.cached_count = self.cached_count +% 1
+    } else {
+      self.built_count = self.built_count +% 1
+      any_built = true
+    }
+    if wr.remote_exec {
+      self.remote_count = self.remote_count +% 1
+      any_remote = true
+    }
+  }
+
+  fn emit_wave_item_if_needed(
+    mut self,
+    cas_root: String,
+    w_idx: usize,
+    wr: BzlActionResult,
+    dt_ms: u64,
+    opts: BzlExecOpts,
+  ) ! {IO, Alloc} {
+    if wr.status != 0 or not self.pipe_mod_lines or self.ui_meta.emit_kind is WaveEmitKind.Silent {
+      return ()
+    }
+    if wr.cached and not opts.verbose {
+      return ()
+    }
+    if self.ui_meta.emit_kind is WaveEmitKind.Check and not opts.verbose {
+      return ()
+    }
+    if w_idx >= self.ui_meta.disp_paths.len {
+      return ()
+    }
+    let disp = self.ui_meta.disp_paths[w_idx].clone()
+    if disp.is_empty {
+      return ()
+    }
+    let fc0 = if w_idx < self.ui_meta.fn_counts.len { self.ui_meta.fn_counts[w_idx] } else { 0 }
+    let is_prv = self.ui_meta.emit_kind is WaveEmitKind.Prove
+    let cnt = if is_prv { parse_gprove_proved(cas_root, wr, fc0) } else { fc0 }
+    let line = format_scc_mod_line(disp, cnt, dt_ms, wr.cached, wr.remote_exec, is_prv, opts.color)
+    self.prog_println_out(line.as_bytes)
+  }
+}
+
+/// Map a sandbox-relative artifact path (`out/<rel>`) to its host path
+/// (`<ws_root>/build-out/<rel>`).
+fn host_out_path(ws_root: String, art_rel: String) -> String ! Alloc {
+  let sub = if let Some(rest) = art_rel.strip_prefix("out/") {
+    String.from_bytes(rest)
+  } else {
+    art_rel.clone()
+  }
+  let bdir = bzl_join_str(ws_root, "build-out")
+  bzl_join_path(bdir, sub)
+}
+
+/// Materialize output artifacts from `cas_root` into `<ws_root>/build-out`, returning the first
+/// materialized path.
+pub fn materialize_host_outputs(
+  cas_root: String,
+  ws_root: String,
+  outs: Vec<BzlOutArtifact>,
+) -> String ! {IO, Alloc} {
+  var first_p = String.new()
+  for art in outs {
+    let dst = host_out_path(ws_root, art.rel_path)
+    let _ = stage_file(cas_root, art.digest, art.is_exec, dst)
+    if first_p.is_empty {
+      first_p = dst
+    }
+  }
+  first_p
+}
+
+/// Best-effort upload of a locally-executed passing `BzlActionResult` and its output blobs to
+/// remote AC.
+pub fn remote_upload_action_result(
+  ip_be: u32,
+  port: u16,
+  cas_root: String,
+  adg: [u8; 32],
+  res: BzlActionResult,
+  token: String,
+) ! {IO, Alloc} {
+  if res.status != 0 {
+    return ()
+  }
+  for art in res.outputs {
+    let Some(bs) = get_bytes(cas_root, art.digest) else {
+      return ()
+    }
+    var preq = format(f"GROB01")
+    rem_put_u8(&preq, GROB_OP_PUT_BLOB)
+    rem_put_digest(&preq, art.digest)
+    rem_put_u8(&preq, if art.is_exec { 1 } else { 0 })
+    rem_put_bytes(&preq, bs)
+    if rem_rpc_call_auth(ip_be, port, preq, token) is Err(_) {
+      return ()
+    }
+  }
+  let gac = bzl_encode_action_result(res)
+  var areq = format(f"GROB01")
+  rem_put_u8(&areq, GROB_OP_PUT_AC)
+  rem_put_digest(&areq, adg)
+  rem_put_bytes(&areq, gac)
+  rem_rpc_call_auth(ip_be, port, areq, token).ignore()
+}
+
+/// Fetch any remote-only intermediate blobs (`.grmeta`, `.o`, `.gprove`) on-demand for local
+/// fallback.
+pub fn ensure_local_inputs_from_remote(
+  orig_rem: (u32, u16)?,
+  cas_root: String,
+  acts: Vec<BzlActionSpec>,
+  token: String,
+) ! {IO, Alloc} {
+  let Some((rip, rport)) = orig_rem else {
+    return ()
+  }
+  for act in acts {
+    for inp in act.inputs {
+      if not has(cas_root, inp.digest) {
+        bzl_remote_fetch_blob_ex(rip, rport, cas_root, inp.digest, inp.is_exec, token).ignore()
+      }
+    }
+  }
+}
+
+/// Extract the numeric `"proved": <N>` count from a `.gprove` JSON payload, or return `fallback_n`.
+fn parse_gprove_bytes_proved(bs: Slice<u8>, fallback_n: usize) -> usize {
+  let pat = "\"proved\":".as_bytes
+  if bs.len <= 9 {
+    return fallback_n
+  }
+  var p: usize = 0
+  while p <= bs.len - 9
+      invariant hp: 0 <= p and p <= bs.len
+      decreases bs.len - p {
+    if bs[p..p + 9].eq(pat) {
+      var q = p + 9
+      while q < bs.len and (bs[q] == b' ' or bs[q] == b'\t')
+          invariant hq: 0 <= q and q <= bs.len
+          decreases bs.len - q {
+        q += 1
+      }
+      var r = q
+      while r < bs.len and bs[r] >= b'0' and bs[r] <= b'9'
+          invariant hr: 0 <= q and q <= r and r <= bs.len
+          decreases bs.len - r {
+        r += 1
+      }
+      if r > q {
+        return parse_usize_positive(bs[q..r], 0)
+      }
+    }
+    p += 1
+  }
+  fallback_n
+}
+
+/// Read the proved-obligation count from the first `.gprove` output artifact of `wr`.
+pub fn parse_gprove_proved(
+  cas_root: String,
+  wr: BzlActionResult,
+  fallback_n: usize,
+) -> usize ! {IO, Alloc} {
+  if wr.outputs.len == 0 {
+    return fallback_n
+  }
+  let Some(bs) = get_bytes(cas_root, wr.outputs[0].digest) else {
+    return fallback_n
+  }
+  parse_gprove_bytes_proved(bs, fallback_n)
+}
+
+/// Format one pipe-mode `[ok] <path>  <N> verified/function(s)  (<ms> ms...)` status line.
+pub fn format_scc_mod_line(
+  disp_path: String,
+  count: usize,
+  dt_ms: u64,
+  cached: bool,
+  remote: bool,
+  is_prove: bool,
+  color: bool,
+) -> String ! Alloc {
+  if not is_prove and not remote {
+    return String { bytes: render_build_mod_ok(disp_path.bytes, count, dt_ms, cached, color) }
+  }
+  var out = ansi_green(Vec.with_capacity(disp_path.bytes.len +% 64), color, "[ok]")
+  out.push(b' ')
+  out = ansi_bytes(out, color, "1", disp_path.as_bytes)
+  let unit = if is_prove {
+    " verified  ("
+  } else if count == 1 {
+    " function  ("
+  } else {
+    " functions  ("
+  }
+  let suffix = if cached and remote {
+    " ms, remote cached)"
+  } else if cached {
+    " ms, cached)"
+  } else if remote {
+    " ms, remote)"
+  } else {
+    " ms)"
+  }
+  let meta = format(f"  {count}{unit}{dt_ms}{suffix}")
+  out = ansi_bytes(out, color, "2", meta)
+  out.push(b'\n')
+  String { bytes: out }
+}
+
+/// Unwrap every slot of a completed action wave, failing if any slot is still `None`.
+fn unwrap_action_slots(
+  slots: Vec<BzlActionResult?>,
+  want_n: usize,
+) -> Result<Vec<BzlActionResult>, String> ! Alloc
+  requires len_ok: slots.len == want_n
+{
+  var out: Vec<BzlActionResult> = Vec.with_capacity(want_n)
+  @[allow(loop_clone)]
+  for k in 0..want_n
+      invariant hlen: out.len == k {
+    let Some(r) = slots[k] else {
+      return Err("internal error: incomplete action wave result".to_string())
+    }
+    out.push(r.clone())
+  }
+  Ok(out)
+}
+
+/// Probe RAM and local disk Action Cache for a single action when caching is enabled.
+pub fn probe_one_action_cache(
+  mut st: BzlServerState,
+  ws: BzlWaveRunState,
+  cas_root: String,
+  ac_root: String,
+  act: BzlActionSpec,
+  opts: BzlExecOpts,
+) -> BzlActionResult? ! {IO, Alloc} {
+  if opts.no_cache {
+    return None
+  }
+  if ws.active_rem_addr is Some(_) {
+    if let Some(h) = st.mem_ac_get(act.action_digest, cas_root, true) {
+      return Some(h)
+    }
+    if opts.remote_read_only {
+      if let Some(dh) = bzl_ac_lookup(ac_root, cas_root, act.action_digest, true) {
+        st.mem_ac_put(act.action_digest, dh.clone())
+        return Some({ ...dh, remote_exec: false })
+      }
+    }
+    return None
+  }
+  if let Some(h) = st.mem_ac_get(act.action_digest, cas_root, true) {
+    return Some({ ...h, remote_exec: false })
+  }
+  if let Some(dh) = bzl_ac_lookup(ac_root, cas_root, act.action_digest, true) {
+    st.mem_ac_put(act.action_digest, dh.clone())
+    return Some({ ...dh, remote_exec: false })
+  }
+  None
+}
+
+/// Try to download and accept a single remote read-only AC hit into `slots[sidx]`.
+fn accept_ro_ac_hit(
+  mut st: BzlServerState,
+  rip: u32,
+  rport: u16,
+  cas_root: String,
+  ac_root: String,
+  digest: [u8; 32],
+  own hit: BzlActionResult,
+  w_dl: bool,
+  sidx: usize,
+  token: String,
+  opts: BzlExecOpts,
+  mut fb_err: String,
+  mut slots: Vec<BzlActionResult?>,
+) -> Result<bool, String> ! {IO, Alloc}
+  ensures hkept: slots.len == old(slots.len)
+{
+  if w_dl {
+    if let Err(de) = bzl_remote_download_outputs_ex(rip, rport, cas_root, hit.outputs, token) {
+      if opts.remote_fallback_local and is_remote_network_err(de) {
+        if fb_err.is_empty {
+          fb_err = de
+        }
+        return Ok(false)
+      }
+      return Err(de)
+    }
+    st.mem_ac_put(digest, hit.clone())
+    bzl_ac_store(ac_root, digest, hit.clone())
+  }
+  if sidx < slots.len {
+    slots[sidx] = Some(hit)
+    return Ok(true)
+  }
+  Ok(false)
+}
+
+/// 1-RTT batch remote `GAC01` query for `--remote-read-only` waves (downloading outputs iff
+/// requested).
+pub fn probe_remote_batch_ac_ro(
+  mut st: BzlServerState,
+  mut ws: BzlWaveRunState,
+  rip: u32,
+  rport: u16,
+  cas_root: String,
+  ac_root: String,
+  mut slots: Vec<BzlActionResult?>,
+  miss_idxs: Vec<usize>,
+  miss_acts: Vec<BzlActionSpec>,
+  miss_dls: Vec<bool>,
+  token: String,
+  plat: String,
+  opts: BzlExecOpts,
+) -> Result<(Vec<usize>, Vec<BzlActionSpec>), String> ! {IO, Alloc}
+  requires hmiss: miss_idxs.len == miss_acts.len and miss_idxs.len == miss_dls.len
+  ensures hkept: slots.len == old(slots.len)
+  ensures hres: match result {
+    Result.Ok((ri, ra)) => ri.len == ra.len
+    Result.Err(_) => true
+  }
+{
+  let m = miss_acts.len
+  let digests = miss_acts.map(a => a.action_digest).to_vec
+  match bzl_remote_batch_get_ac_plat(rip, rport, digests, token, plat) {
+    Err(re) => {
+      if opts.remote_fallback_local and is_remote_network_err(re) {
+        ws.record_remote_fallback(re)
+        var out_idxs: Vec<usize> = Vec.with_capacity(m)
+        var out_acts: Vec<BzlActionSpec> = Vec.with_capacity(m)
+        @[allow(loop_clone)]
+        for ci in 0..m
+            invariant hci: out_idxs.len == ci and
+              out_acts.len == ci and m == miss_idxs.len and m == miss_acts.len {
+          out_idxs.push(miss_idxs[ci])
+          out_acts.push(miss_acts[ci].clone())
+        }
+        Result.Ok((out_idxs, out_acts))
+      } else {
+        Result.Err(re)
+      }
+    }
+    Ok(hits) => {
+      var rem_idxs: Vec<usize> = Vec.new()
+      var rem_acts: Vec<BzlActionSpec> = Vec.new()
+      var fb_err = String.new()
+      let n_slots = slots.len
+      for k in 0..m
+          invariant hsl: slots.len == n_slots
+          invariant hpair: rem_idxs.len == rem_acts.len {
+        var matched = false
+        if k < hits.len {
+          if let Some(hit) = cls_opt_res_clone(hits[k]) {
+            match accept_ro_ac_hit(
+              &st,
+              rip,
+              rport,
+              cas_root,
+              ac_root,
+              miss_acts[k].action_digest,
+              hit,
+              miss_dls[k],
+              miss_idxs[k],
+              token,
+              opts,
+              &fb_err,
+              &slots,
+            ) {
+              Ok(m_ok) => {
+                matched = m_ok
+              }
+              Err(de) => {
+                return Result.Err(de)
+              }
+            }
+          }
+        }
+        if not matched {
+          rem_idxs.push(miss_idxs[k])
+          @[allow(loop_clone)]
+          rem_acts.push(miss_acts[k].clone())
+        }
+      }
+      if not fb_err.is_empty { ws.record_remote_fallback(fb_err) }
+      Result.Ok((rem_idxs, rem_acts))
+    }
+  }
+}
+
+/// Resolve and store the initial remote endpoint address in `ws`, honoring
+/// `--remote-fallback=local`.
+pub fn resolve_initial_remote(
+  eff_rem: String,
+  opts: BzlExecOpts,
+  mut ws: BzlWaveRunState,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  if eff_rem.is_empty {
+    return Ok()
+  }
+  match bzl_parse_endpoint_ex(eff_rem, opts.remote_auth_token) {
+    Ok(addr) => {
+      ws.orig_rem_addr = Some(addr)
+      ws.active_rem_addr = Some(addr)
+      Ok()
+    }
+    Err(e) => {
+      if opts.remote_fallback_local and is_remote_network_err(e) {
+        ws.record_remote_fallback(e)
+        Ok()
+      } else {
+        Err(e)
+      }
+    }
+  }
+}
+
+test "format_tenths_sec_str, host_out_path, and parse_gprove_bytes_proved" {
+  assert_eq(format_tenths_sec_str(0), "0.0s".to_string())
+  assert_eq(format_tenths_sec_str(1450), "1.4s".to_string())
+  assert_eq(
+    host_out_path("/ws".to_string(), "out/gmk/gmk".to_string()),
+    "/ws/build-out/gmk/gmk".to_string(),
+  )
+  assert_eq(
+    host_out_path("/ws".to_string(), "raw/file".to_string()),
+    "/ws/build-out/raw/file".to_string(),
+  )
+  assert_eq(parse_gprove_bytes_proved("{\"proved\": 128, \"slow\": 0}".as_bytes, 5), 128)
+  assert_eq(parse_gprove_bytes_proved("{\"other\": 1}".as_bytes, 7), 7)
+}
+
+test "unwrap_action_slots succeeds when full and rejects missing slots" {
+  let r: BzlActionResult = {
+    status: 0,
+    cached: true,
+    remote_exec: false,
+    outputs: Vec.new(),
+    stdout: Vec.new(),
+    stderr: Vec.new(),
+  }
+  var full: Vec<BzlActionResult?> = Vec.new()
+  full.push(Some(r.clone()))
+  full.push(Some(r))
+  assert_ok(unwrap_action_slots(full, 2))
+  var partial: Vec<BzlActionResult?> = Vec.new()
+  partial.push(None)
+  assert_err(unwrap_action_slots(partial, 1))
+}
+
+test "BzlWaveRunState action metrics and format_scc_mod_line" {
+  let opts = BzlExecOpts { remote_ep: String.new(), remote_token: String.new(), .. }
+  var ws = BzlWaveRunState.new(String.new(), opts)
+  var any_b = false
+  var any_r = false
+  let r_cached: BzlActionResult = {
+    status: 0,
+    cached: true,
+    remote_exec: true,
+    outputs: Vec.new(),
+    stdout: Vec.new(),
+    stderr: Vec.new(),
+  }
+  let r_built: BzlActionResult = {
+    status: 0,
+    cached: false,
+    remote_exec: false,
+    outputs: Vec.new(),
+    stdout: Vec.new(),
+    stderr: Vec.new(),
+  }
+  ws.record_action_metrics(r_cached, &any_b, &any_r)
+  assert_eq(ws.cached_count, 1)
+  assert_eq(ws.remote_count, 1)
+  assert_eq(any_b, false)
+  assert_eq(any_r, true)
+  ws.record_action_metrics(r_built, &any_b, &any_r)
+  assert_eq(ws.built_count, 1)
+  assert_eq(any_b, true)
+  let line = format_scc_mod_line("gmk/state.gl".to_string(), 12, 42, true, true, true, false)
+  assert_eq(line, "[ok] gmk/state.gl  12 verified  (42 ms, remote cached)\n".to_string())
+}
+
+test "SkyProgressState monotonic streaming total, lock, and multi-target bar formatting" {
+  var st = SkyProgressState { .. }
+  st = st.add_discovered(200)
+  assert_eq(st.discovered_total, 200)
+  st = st.advance_done(50)
+  assert_eq(st.done, 50)
+  st = st.advance_done(10)
+  assert_eq(st.done, 50)
+  st = st.add_discovered(448)
+  assert_eq(st.discovered_total, 648)
+  st = st.lock_discovery
+  st = st.add_discovered(99)
+  assert_eq(st.discovered_total, 648)
+  st = st.advance_done(312)
+  assert_eq(st.done, 312)
+  var tgts: Vec<ActiveTargetProgress> = Vec.new()
+  tgts.push({ label: "//godelc:godel".to_string(), rem_subtargets: 142 })
+  tgts.push({ label: "//deploy:deploy".to_string(), rem_subtargets: 38 })
+  tgts.push({ label: "//gmk:gmk".to_string(), rem_subtargets: 12 })
+  let empty_mods: Vec<String> = Vec.new()
+  let det = format_active_targets_detail(tgts, empty_mods, 0)
+  assert_eq(
+    det,
+    "//godelc:godel (142 left), //deploy:deploy (38 left), //gmk:gmk (12 left)".to_string(),
+  )
+  let det_load = format_active_targets_detail(tgts, empty_mods, 3)
+  assert_eq(
+    det_load,
+    "//godelc:godel (142 left), //deploy:deploy (38 left), //gmk:gmk (12 left), loading 3 pkgs".to_string(),
+  )
+  let bar = format_unified_bar_line("Building".to_string(), 4200, st, det, false)
+  assert_eq(bar.starts_with("    Building ["), true)
+  assert_eq(
+    bar.contains(
+      "312/648 4.2s: //godelc:godel (142 left), //deploy:deploy (38 left), //gmk:gmk (12 left)",
+    ),
+    true,
+  )
+  let frame = format_daemon_ok_and_bar_frame(
+    "[ok] //gkernel:gkernel\n".to_string(),
+    "Building".to_string(),
+    4200,
+    st,
+    det,
+    false,
+    true,
+  )
+  assert_eq(frame.starts_with(b"\r\x1b[2K[ok] //gkernel:gkernel\n\r\x1b[2K"), true)
+  assert_eq(dr_contains_str(frame, "312/648 4.2s:"), true)
+}

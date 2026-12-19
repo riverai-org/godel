@@ -1,0 +1,2918 @@
+//! Pure, effect-free HTTP/1.1 server connection state machine (RFC 9112).
+//!
+//! Drives keep-alive framing, `100 Continue`, timeouts, streaming/asset bodies,
+//! and graceful shutdown without performing socket or clock I/O. The event loop
+//! (`std.http.server`) feeds socket/timer outcomes into `received`, `took`, `tick`,
+//! and `stop` and executes the returned socket action (`keep`, `shut`, or `end`).
+module std.http.conn
+import std.array
+import std.array_buf.{ArrayBuf}
+import std.bits.{Bytes}
+import std.bytes.{Bytes}
+import std.digits
+import std.http.access
+import std.http.date.{Http.Date, Http.Date.month_bytes, Http.Date.week_bytes, Http.civil}
+import std.http.head.{
+  Http.copy_at,
+  Http.put_block,
+  Http.put_digits,
+  Http.put_last,
+  Http.put_status,
+  Http.write_continue,
+  Http.write_head,
+}
+import std.http.main.{Http.Main.Sizes, Http.Main.history}
+import std.http.parse.{
+  Complete,
+  Http.Parse,
+  Http.Req,
+  Http.Request,
+  Http.parse,
+  Http.unchunk,
+  Invalid,
+  Partial,
+}
+import std.http.response.{Http.Body, Http.Response, Http.Response.valid, InAsset, InLine, NoBody}
+import std.http.route.{Http.Response.allowed, Http.method_bit}
+import std.http.spec.{
+  Http.Layout,
+  Http.Method,
+  Http.Spec.asks,
+  Http.Spec.head_complete,
+  Http.Spec.request,
+  MHead,
+}
+import std.http.support.{Http, Keywords}
+import std.list
+import std.nat
+import std.net.{Net, Wait}
+import std.slice
+import std.text
+
+/// Where a connection is. `idle`: kept alive, no byte of a next request.
+/// `head`: a request has begun (or the connection is new). `body`: its head
+/// is complete. `send`: responses are in `tx`. `linger`: the last response
+/// is out, the sending side is shut down, what arrives is dropped.
+pub enum Http.Phase {
+  Idle
+  Head
+  Body
+  Sending
+  Linger
+} deriving(Eq, Show)
+
+/// Reason an HTTP/1.1 connection ended (peer close, `Connection: close`, deadline, error, refused,
+/// evicted, or server stop).
+pub enum Http.Cause {
+  None
+  Peer
+  SaidClose
+  Deadline
+  Error
+  Refused
+  Evicted
+  Stopped
+  Broken
+} deriving(Eq, Show)
+
+/// What the loop must do with the socket after a transition.
+pub enum Http.Act {
+  Keep
+  Shut
+  End
+} deriving(Eq, Show)
+
+/// Server operational limits and timeouts (all durations in milliseconds).
+@[large_copy]
+pub struct Http.Limits {
+  head_ms: u64
+  body_ms: u64
+  idle_ms: u64
+  write_ms: u64
+  min_rate: u64
+  linger_ms: u64
+  shutdown_ms: u64
+  quiet_ms: u64
+  drain_ms: u64
+  requests: u32
+  target: usize
+  head: usize
+  refuse_when_full: bool
+}
+
+impl Http.Limits {
+  /// Default HTTP/1.1 server timeouts, request caps, and overload-refusal limits.
+  pub const default: Http.Limits = {
+    head_ms: 10000,
+    body_ms: 30000,
+    idle_ms: 60000,
+    write_ms: 10000,
+    min_rate: 1000,
+    linger_ms: 1000,
+    shutdown_ms: 5000,
+    quiet_ms: 1000,
+    drain_ms: 1000,
+    requests: 1000,
+    target: 2048,
+    head: 256,
+    refuse_when_full: true,
+  }
+}
+
+/// One connection: `r` bytes to receive, `w` to send. Plain data, no view:
+/// a server is an array of these.
+pub struct Http.Conn<r: usize, w: usize> {
+  rx: ArrayBuf<u8, r>
+  rpos: usize
+  seen: usize
+  need: usize
+  tx: ArrayBuf<u8, w>
+  sent: usize
+  asset_off: usize
+  asset_len: usize
+  stream: u8
+  tag: u64
+  at: u64
+  left: u64
+  load: usize
+  phase: Http.Phase
+  since: u64
+  served: u32
+  close: bool
+  interim: bool
+  why: Http.Cause
+  number: u64
+  began: u64
+  ghost got: List<u8>
+  ghost wire: List<u8>
+  ghost made: List<List<u8>>
+}
+
+impl Http.Conn {
+  /// A slot that holds no connection.
+  pub fn blank(static r: usize, static w: usize) -> Http.Conn<r, w> {
+    {
+      rx: ArrayBuf.new(r, 0),
+      rpos: 0,
+      seen: 0,
+      need: 0,
+      tx: ArrayBuf.new(w, 0),
+      sent: 0,
+      asset_off: 0,
+      asset_len: 0,
+      stream: 0,
+      tag: 0,
+      at: 0,
+      left: 0,
+      load: 0,
+      phase: Http.Phase.Idle,
+      since: 0,
+      served: 0,
+      close: false,
+      interim: false,
+      why: Http.Cause.None,
+      number: 0,
+      began: 0,
+      got: Nil,
+      wire: Nil,
+      made: Nil,
+    }
+  }
+}
+
+/// Connection state invariant maintained between socket and timer events.
+pub spec fn Http.Conn.ok(c: Http.Conn<r, w>) -> Prop {
+  c.rpos <= c.rx.len and
+    c.seen <= c.rx.len and
+      c.rx.len <= r and
+        c.sent <= c.tx.len and
+          c.asset_off <= usize.max - c.asset_len and
+            (c.phase == Http.Phase.Sending or
+              c.tx.len == 0 and c.asset_len == 0 and not c.interim) and
+              (c.phase == Http.Phase.Idle ==> c.rx.len == 0) and
+                (c.phase == Http.Phase.Head ==>
+                  c.rpos == 0 and c.seen == c.rx.len and c.rx.len < r) and
+                  (c.phase == Http.Phase.Body ==>
+                    c.rpos == 0 and c.seen == c.rx.len and c.rx.len < r) and
+                    (c.phase == Http.Phase.Sending ==> c.sent < c.tx.len or 0 < c.asset_len) and
+                      (c.phase == Http.Phase.Linger ==> c.close and c.rx.len == 0) and
+                        (c.interim ==>
+                          c.rpos == 0 and c.seen == c.rx.len and c.rx.len < r and c.asset_len == 0)
+}
+
+/// **The stamp of a second, with its proof.** The 70 bytes every head of one second begins with or
+/// takes its
+/// date from (`Http.stamp`), the second they are the stamp of, and the fact itself as a field:
+/// whoever holds an
+/// `Http.Stamp` holds bytes that are `Http.Spec.stamp (Http.Spec.date second)`. The fact travels
+/// with the
+/// value: no definition between the loop, which makes a stamp when the clock's second changes, and
+/// the place
+/// a head is written has a clause about it. `second` is ghost and the proof is a proof: at run time
+/// this is
+/// 70 bytes.
+pub struct Http.Stamp {
+  cells: [u8; 70]
+  ghost second: Nat
+}
+
+impl Http.Stamp {
+  /// Byte `j` (`0..7`) of `Wdy, DD ` in an HTTP-date.
+  fn day_head_byte(days: u64, day: u64, j: usize) -> u8
+    requires days <= 2932896 and day <= 31
+    requires j < 8
+  {
+    if j < 3 {
+      let wtab = Http.Date.week_bytes()
+      let idx = 3 * (days % 7 as usize) + j
+      if idx < wtab.len {
+        return wtab[idx]
+      }
+      return 32
+    }
+    if j == 3 {
+      return 44
+    }
+    if j == 4 {
+      return 32
+    }
+    if j == 5 {
+      return 48 + day / 10 as u8
+    }
+    if j == 6 {
+      return 48 + day % 10 as u8
+    }
+    32
+  }
+
+  /// Byte `j` (`0..8`) of `Mon YYYY ` in an HTTP-date.
+  fn day_tail_byte(month: u64, year: u64, j: usize) -> u8
+    requires 1 <= month and month <= 12 and year <= 9999
+    requires j < 9
+  {
+    if j < 3 {
+      let mtab = Http.Date.month_bytes()
+      let idx = 3 * (month - 1 as usize) + j
+      if idx < mtab.len {
+        return mtab[idx]
+      }
+      return 32
+    }
+    if j == 3 {
+      return 32
+    }
+    if j == 4 {
+      return 48 + year / 100 / 10 as u8
+    }
+    if j == 5 {
+      return 48 + year / 100 % 10 as u8
+    }
+    if j == 6 {
+      return 48 + year % 100 / 10 as u8
+    }
+    if j == 7 {
+      return 48 + year % 100 % 10 as u8
+    }
+    32
+  }
+
+  /// Byte `j` (`0..5`) of `HH:MM:` in an HTTP-date.
+  fn time_hm_byte(secs: u64, j: usize) -> u8
+    requires secs < 86400
+    requires j < 6
+  {
+    if j == 0 {
+      return 48 + secs / 3600 / 10 as u8
+    }
+    if j == 1 {
+      return 48 + secs / 3600 % 10 as u8
+    }
+    if j == 2 {
+      return 58
+    }
+    if j == 3 {
+      return 48 + secs % 3600 / 60 / 10 as u8
+    }
+    if j == 4 {
+      return 48 + secs % 3600 / 60 % 10 as u8
+    }
+    58
+  }
+
+  /// Byte `j` (`0..5`) of `SS GMT` in an HTTP-date.
+  fn time_sg_byte(secs: u64, j: usize) -> u8
+    requires secs < 86400
+    requires j < 6
+  {
+    if j == 0 {
+      return 48 + secs % 60 / 10 as u8
+    }
+    if j == 1 {
+      return 48 + secs % 60 % 10 as u8
+    }
+    if j == 2 {
+      return 32
+    }
+    if j == 3 {
+      return 71
+    }
+    if j == 4 {
+      return 77
+    }
+    84
+  }
+
+  /// Read byte `i` of a slice with an explicit `u8` bound.
+  fn slice_byte(s: Slice<u8>, i: usize) -> u8
+    requires i < s.len
+  { s[i] }
+
+  /// Byte `i` (`0..69`) of the 70-byte stamp for `(days, secs, day, month, year)`.
+  fn byte_at(days: u64, secs: u64, day: u64, month: u64, year: u64, i: usize) -> u8
+    requires days <= 2932896 and secs < 86400
+    requires day <= 31 and 1 <= month and month <= 12 and year <= 9999
+    requires i < 70
+  {
+    if i < 23 {
+      let p1 = Keywords.str_bytes("HTTP/1.1 200 OK\r\nDate: ", ())
+      if i < p1.len {
+        return Http.Stamp.slice_byte(p1, i)
+      }
+      return 32
+    }
+    if i < 31 {
+      return Http.Stamp.day_head_byte(days, day, i - 23)
+    }
+    if i < 40 {
+      return Http.Stamp.day_tail_byte(month, year, i - 31)
+    }
+    if i < 46 {
+      return Http.Stamp.time_hm_byte(secs, i - 40)
+    }
+    if i < 52 {
+      return Http.Stamp.time_sg_byte(secs, i - 46)
+    }
+    let p2 = Keywords.str_bytes("\r\nContent-Length: ", ())
+    if i - 52 < p2.len {
+      return Http.Stamp.slice_byte(p2, i - 52)
+    }
+    32
+  }
+
+  /// A zeroed 70-byte buffer for building an `Http.Stamp`.
+  fn zero70() -> [u8; 70] = [0; 70]
+
+  fn civil_ymd(days: u64) -> (u64, u64, u64)
+    requires days <= 2932896
+    ensures valid: result.0 <= 31 and 1 <= result.1 and result.1 <= 12 and result.2 <= 9999
+  {
+    let c = Http.civil(days)
+    var d: u64 = 1
+    if c.day >= 1 {
+      if c.day <= 31 {
+        d = c.day
+      }
+    }
+    var m: u64 = 1
+    if c.month >= 1 {
+      if c.month <= 12 {
+        m = c.month
+      }
+    }
+    var y: u64 = 9999
+    if c.year >= 1970 {
+      if c.year <= 9999 {
+        y = c.year
+      }
+    }
+    (d, m, y)
+  }
+
+  /// Format Unix timestamp `unix` into a pre-rendered 70-byte HTTP `Date:` header and access-log
+  /// stamp.
+  pub fn of(unix: u64) -> Http.Stamp
+    requires unix <= 253402300799
+  {
+    let days = unix / 86400
+    let secs = unix % 86400
+    let (day, month, year) = Http.Stamp.civil_ymd(days)
+    let n: usize = 70 - (unix - unix as usize)
+    var cells: [u8; 70] = Http.Stamp.zero70()
+    var i: usize = 0
+    while i < n
+        invariant hbound: i <= n
+        invariant hn: n <= 70
+        invariant hsmall: days <= 2932896 and secs < 86400
+        invariant hc: day <= 31 and 1 <= month and month <= 12 and year <= 9999
+        decreases n - i {
+      let b = Http.Stamp.byte_at(days, secs, day, month, year, i)
+      cells[i] = b
+      i = i + 1
+    }
+    { cells, second: unix }
+  }
+}
+
+/// Shared per-loop scratch buffers and cached date stamp passed to response builders.
+pub struct Http.Shared<b: usize, l: usize, r: usize> {
+  stamp: Http.Stamp
+  time: [u8; 20]
+  out: ArrayBuf<u8, b>
+  log: ArrayBuf<u8, l>
+  access: bool
+  requests: u64
+  s2xx: u64
+  s3xx: u64
+  s4xx: u64
+  s5xx: u64
+  records: u64
+  dropped: u64
+  body: [u8; r]
+}
+
+impl Http.Shared {
+  /// Construct a new `Http.Shared`.
+  pub fn new(
+    static b: usize,
+    static l: usize,
+    static r: usize,
+    access: bool,
+  ) -> Http.Shared<b, l, r> {
+    {
+      stamp: Http.Stamp.of(0),
+      time: [0; 20],
+      out: ArrayBuf.new(b, 0),
+      log: ArrayBuf.new(l, 0),
+      access,
+      requests: 0,
+      s2xx: 0,
+      s3xx: 0,
+      s4xx: 0,
+      s5xx: 0,
+      records: 0,
+      dropped: 0,
+      body: [0; r],
+    }
+  }
+}
+
+impl Http {
+  /// `x + y`, or the largest number when that is too large.
+  pub fn sum(x: u64, y: u64) -> u64 {
+    if y <= u64.max {
+      if x > u64.max - y { u64.max } else { x + y }
+    } else {
+      u64.max
+    }
+  }
+}
+
+impl Http.Shared {
+  /// One more response of the class of `status`.
+  pub fn count(mut sh: Http.Shared<b, l, r>, status: u16) {
+    if status < 300 {
+      sh.s2xx = Http.sum(sh.s2xx, 1)
+    } else if status < 400 {
+      sh.s3xx = Http.sum(sh.s3xx, 1)
+    } else if status < 500 {
+      sh.s4xx = Http.sum(sh.s4xx, 1)
+    } else {
+      sh.s5xx = Http.sum(sh.s5xx, 1)
+    }
+  }
+}
+
+impl Http.Conn {
+  /// Append a space and the decimal digits of `x` into `cells[at ..]`: at most 21 bytes.
+  fn note_number(x: u64, mut cells: Slice<u8>, at: usize) -> usize
+    requires at + 21 <= cells.len
+    ensures len: cells.len == old(cells).len
+    ensures grow: at < result and result <= at + 21
+  {
+    cells[at] = 32
+    let p = Http.put_digits(x, &cells, at + 1)
+    if p <= at { at + 1 } else if p > at + 21 { at + 21 } else { p }
+  }
+
+  fn note_word(s: Slice<u8>, most: usize, mut cells: Slice<u8>, at: usize) -> usize
+    requires at + 1 + most <= cells.len
+    requires 1 <= most
+    ensures len: cells.len == old(cells).len
+    ensures grow: at < result and result <= at + 1 + most
+  {
+    cells[at] = 32
+    let p = at + 1
+    if s.len == 0 {
+      cells[p] = 45
+      return p + 1
+    }
+    if s.len <= most {
+      Http.copy_at(&cells, p, s)
+      return p + s.len
+    }
+    Http.copy_at(&cells, p, s[0..most])
+    p + most
+  }
+
+  /// Append a space and the three decimal digits of `status` into `cells[at ..]`.
+  fn note_code(status: u16, mut cells: Slice<u8>, at: usize) -> usize
+    requires at + 4 <= cells.len
+    requires status <= 999
+    ensures len: cells.len == old(cells).len
+    ensures grow: result == at + 4
+  {
+    cells[at] = 32
+    cells[at + 1] = 48 + status / 100 as u8
+    cells[at + 2] = 48 + status / 10 % 10 as u8
+    cells[at + 3] = 48 + status % 10 as u8
+    at + 4
+  }
+
+  /// One access record into `cells[at ..]`, if it has room. Returns `(dropped, new_at)`.
+  /// A response is never held back for its record.
+  pub fn note(
+    time: Slice<u8>,
+    number: u64,
+    method: Slice<u8>,
+    target: Slice<u8>,
+    status: u16,
+    bytes: u64,
+    ms: u64,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> (bool, usize)
+    requires time.len == 20
+    requires status <= 999
+    ensures len: cells.len == old(cells).len
+    ensures bound: at <= cells.len ==> result.1 <= cells.len
+  {
+    if at > cells.len {
+      return (true, at)
+    }
+    if cells.len - at < 362 {
+      return (true, at)
+    }
+    Http.copy_at(&cells, at, time)
+    var p: usize = at + 20
+    p = Http.Conn.note_number(number, &cells, p)
+    p = Http.Conn.note_word(method, 16, &cells, p)
+    p = Http.Conn.note_word(target, 256, &cells, p)
+    p = Http.Conn.note_code(status, &cells, p)
+    p = Http.Conn.note_number(bytes, &cells, p)
+    p = Http.Conn.note_number(ms, &cells, p)
+    cells[p] = 10
+    (false, p + 1)
+  }
+}
+
+impl Http.Shared {
+  /// Append one formatted access-log record into `cells` when access logging is enabled, returning
+  /// `(dropped_inc, new_log_len)`.
+  pub fn answered(
+    time: Slice<u8>,
+    access: bool,
+    number: u64,
+    status: u16,
+    bytes: u64,
+    ms: u64,
+    mut cells: Slice<u8>,
+    log_len: usize,
+  ) -> (bool, usize)
+    requires time.len == 20
+    requires status <= 999
+    ensures len: cells.len == old(cells).len
+    ensures bound: log_len <= cells.len ==> result.1 <= cells.len
+  {
+    if not access {
+      return (false, log_len)
+    }
+    let empty = time[0..0]
+    Http.Conn.note(time, number, empty, empty, status, bytes, ms, &cells, log_len)
+  }
+}
+
+/// Saturating addition on `usize`, as a specification function.
+pub spec fn Http.Conn.sat_add(a: Nat, b: Nat) -> Nat {
+  if a > 18446744073709551615 - b { 18446744073709551615 } else { a + b }
+}
+
+impl Http.Conn {
+  /// Saturating `usize` addition clamped at `usize.max`.
+  pub fn plus(a: usize, b: usize) -> usize {
+    let cap: usize = 18446744073709551615
+    if b <= cap {
+      if a > cap - b { cap } else { a + b }
+    } else {
+      cap
+    }
+  }
+}
+
+impl Http.Cause {
+  /// Preserve the first non-`None` termination cause, falling back to `b` when `a` is `None`.
+  pub fn first(self, b: Http.Cause) -> Http.Cause {
+    match self {
+      None => b
+      _ => self
+    }
+  }
+}
+
+impl Http.Conn {
+  /// Which readiness the loop asks for: 4 (writable) in `send`, 1 (readable)
+  /// in every other phase. Nothing is read for a connection whose responses
+  /// are in flight.
+  fn wants(c: Http.Conn<r, w>) -> u64 {
+    match c.phase {
+      Sending => 4
+      _ => 1
+    }
+  }
+
+  /// Nothing in flight (scalar fields, no `Http.Conn` stack copy).
+  fn quiet_of(phase: Http.Phase, rx_len: usize) -> bool {
+    match phase {
+      Idle => true
+      Head => rx_len == 0
+      _ => false
+    }
+  }
+
+  /// Nothing in flight: only such a connection is closed without an answer.
+  pub fn quiet(c: Http.Conn<r, w>) -> bool = Http.Conn.quiet_of(c.phase, c.rx.len)
+
+  /// `rate * ms / 1000`, each factor counted as at most 4,294,967,295, so
+  /// that the product is a `u64`.
+  fn per_window(rate: u64, ms: u64) -> u64 {
+    let a: u64 = min(rate, 4294967295)
+    let b: u64 = min(ms, 4294967295)
+    a *% b / 1000
+  }
+
+  fn quota(lim: Http.Limits, load: usize) -> u64 {
+    let all: u64 = load.to(u64)
+    if lim.min_rate == 0 {
+      return all
+    }
+    let by_rate: u64 = Http.Conn.per_window(lim.min_rate, lim.write_ms)
+    let q: u64 = if by_rate == 0 { 1 } else { by_rate }
+    if q < all { q } else { all }
+  }
+
+  /// What is still to be handed to the system (scalar fields, no `Http.Conn` stack copy).
+  fn owed_bytes(sent: usize, tx_len: usize, asset_len: usize) -> usize {
+    if sent < tx_len { Http.Conn.plus(tx_len - sent, asset_len) } else { asset_len }
+  }
+
+  /// What is still to be handed to the system: the rest of `tx`, and the
+  /// asset.
+  fn owed(c: Http.Conn<r, w>) -> usize = Http.Conn.owed_bytes(c.sent, c.tx.len, c.asset_len)
+
+  /// Has the current window of a connection in `send` earned its quota: has
+  /// the system taken, since `since`, the quota of what was owed then?
+  fn earned(
+    lim: Http.Limits,
+    phase: Http.Phase,
+    sent: usize,
+    tx_len: usize,
+    asset_len: usize,
+    load: usize,
+  ) -> bool
+    ensures sending: result ==> phase == Http.Phase.Sending
+  {
+    match phase {
+      Sending => {
+        let rest: usize = Http.Conn.owed_bytes(sent, tx_len, asset_len)
+        if load <= rest {
+          return false
+        }
+        Http.Conn.quota(lim, load) <= (load - rest).to(u64)
+      }
+      _ => false
+    }
+  }
+
+  /// The limit of the phase (scalar fields, no `Http.Conn` stack copy).
+  fn limit_of(lim: Http.Limits, phase: Http.Phase, close: bool, rx_len: usize) -> u64 {
+    match phase {
+      Idle => if close { lim.drain_ms } else { lim.idle_ms }
+      Head => if close and rx_len == 0 { lim.drain_ms } else { lim.head_ms }
+      Body => lim.body_ms
+      Sending => lim.write_ms
+      Linger => lim.linger_ms
+    }
+  }
+
+  /// The limit of the phase, in milliseconds from `since`. Every one is
+  /// absolute: nothing the peer does inside a phase moves `since`, with one
+  /// exception: in `send`, `since` is the start of the current window, and a
+  /// window that has earned its quota is followed by a new one
+  /// (`Http.Conn.tick`). A connection told of a stop while nothing was in
+  /// flight (`close`, and idle or without a byte so far) has `drain_ms`.
+  pub fn limit(lim: Http.Limits, c: Http.Conn<r, w>) -> u64 {
+    Http.Conn.limit_of(lim, c.phase, c.close, c.rx.len)
+  }
+
+  /// Milliseconds from `since` to `t`; 0 if the clock went back.
+  fn age_of(since: u64, t: u64) -> u64 {
+    if t >= since { t - since } else { 0 }
+  }
+
+  /// How long the connection has been in its phase at reading `t`; 0 if the
+  /// clock went back (it does not: ledger entry `clock.monotone`).
+  fn age(c: Http.Conn<r, w>, t: u64) -> u64 = Http.Conn.age_of(c.since, t)
+
+  /// Milliseconds from `began` to `t`.
+  fn took_ms_of(began: u64, t: u64) -> u64 {
+    if t >= began { t - began } else { 0 }
+  }
+
+  /// Milliseconds from the first byte of the request being read to `t`.
+  fn took_ms(c: Http.Conn<r, w>, t: u64) -> u64 = Http.Conn.took_ms_of(c.began, t)
+
+  /// `why` is set by the first event that makes the end certain. (For the
+  /// loop; the functions below assign `Http.Cause.first` themselves.)
+  pub fn because(
+    mut c: Http.Conn<r, w>,
+    why: Http.Cause,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  )
+    ensures same: c.since == old(c).since and c.phase == old(c).phase
+  {
+    c.why = Http.Cause.first(c.why, why)
+  }
+
+  fn sending(
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  )
+    ensures time: c.since == t and c.phase == Http.Phase.Sending
+  {
+    c.sent = 0
+    c.load = Http.Conn.plus(c.tx.len, c.asset_len)
+    c.phase = Http.Phase.Sending
+    c.since = t
+  }
+
+  /// Write a minimal bodyless error or control response with `status` into `c.tx`, update shared
+  /// counters/log, and record cause `why`.
+  pub fn answer(
+    mut sh: Http.Shared<b, l, r>,
+    mut c: Http.Conn<r, w>,
+    status: u16,
+    t: u64,
+    why: Http.Cause,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  )
+    requires 100 <= status and status <= 999
+  {
+    c.tx.clear
+    Http.write_head(status, "".as_bytes, 0, true, sh.stamp.cells, &c.tx)
+    let num = c.number
+    let beg = c.began
+    let tx_n = c.tx.len as u64
+    Http.Shared.count(&sh, status)
+    let tm = sh.time
+    if tm.len == 20 {
+      let (lost, new_log_len) = Http.Shared.answered(
+        tm,
+        sh.access,
+        num,
+        status,
+        tx_n,
+        Http.Conn.took_ms_of(beg, t),
+        &sh.log.cells[..],
+        sh.log.len,
+      )
+      sh.log.set_len(new_log_len)
+      if sh.access {
+        sh.records = Http.sum(sh.records, 1)
+        if lost {
+          sh.dropped = Http.sum(sh.dropped, 1)
+        }
+      }
+    }
+    c.asset_off = 0
+    c.asset_len = 0
+    c.rx.clear
+    c.rpos = 0
+    c.seen = 0
+    c.need = 0
+    c.close = true
+    c.interim = false
+    c.why = Http.Cause.first(c.why, why)
+    Http.Conn.sending(&c, t, z, Q, block)
+  }
+
+  /// Reset connection `c` for a newly accepted socket with connection `number` starting at
+  /// timestamp `t`.
+  pub fn open(
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    number: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  )
+    ensures time: c.since == t
+  {
+    c.rx.clear
+    c.tx.clear
+    c.rpos = 0
+    c.seen = 0
+    c.need = 0
+    c.sent = 0
+    c.asset_off = 0
+    c.asset_len = 0
+    c.stream = 0
+    c.load = 0
+    c.served = 0
+    c.close = false
+    c.interim = false
+    c.why = Http.Cause.None
+    c.number = number
+    c.began = t
+    c.phase = Http.Phase.Head
+    c.since = t
+  }
+
+  /// Initialize `c` and immediately queue a `503 Service Unavailable` overload-refusal response.
+  pub fn refuse(
+    mut sh: Http.Shared<b, l, r>,
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    number: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  ) {
+    Http.Conn.open(&c, t, number, z, Q, block)
+    Http.Conn.answer(&sh, &c, 503, t, Http.Cause.Refused, z, Q, block)
+  }
+
+  /// Inspect buffered request bytes `buf`, returning
+  /// `(head_complete, expect_continue, total_bytes_needed)`.
+  pub fn pending(buf: Slice<u8>) -> (bool, bool, usize) {
+    match Http.parse(buf) {
+      Partial(hd, ex, need) => {
+        let total = Http.Conn.plus(buf.len, need)
+        return (hd, ex, total)
+      }
+      Complete(_) => {
+        let total = Http.Conn.plus(buf.len, 1)
+        return (false, false, total)
+      }
+      Invalid(_) => {
+        let total = Http.Conn.plus(buf.len, 1)
+        return (false, false, total)
+      }
+    }
+  }
+
+  /// Return `true` iff a response with `head` header bytes and `body` body bytes fits inside `room`
+  /// (allowing 144 bytes of framing overhead).
+  pub fn fits(room: usize, head: usize, body: usize) -> bool
+    ensures value: result <==> 144 + head + body <= room
+  {
+    if room < 144 {
+      return false
+    }
+    if room - 144 < head {
+      return false
+    }
+    body <= room - 144 - head
+  }
+
+  /// One more request answered; the count stops at its largest value.
+  pub fn next(served: u32) -> u32 {
+    if served < 4294967295 { served + 1 } else { served }
+  }
+}
+
+/// What one response became. Plain data.
+struct Http.Wrote {
+  status: u16
+  close: bool
+  replaced: bool
+  asset_off: usize
+  asset_len: usize
+}
+
+/// Sizes of a server connection as modeled by `std.http.main`.
+pub spec fn Http.Conn.sizes(lim: Http.Limits, r: Nat, b: Nat, w: Nat) -> Http.Main.Sizes {
+  { room: r, target: lim.target, head: lim.head, build: b, send: w }
+}
+
+/// What the connection still holds to send: the rest of `tx`, then the rest of an asset body.
+pub spec fn Http.Conn.pend(block: Slice<u8>, c: Http.Conn<r, w>) -> List<u8> {
+  c.tx.model.drop(c.sent) ++ ((block: List<u8>)).drop(c.asset_off).take(c.asset_len)
+}
+
+spec fn Http.Conn.shut(c: Http.Conn<r, w>) -> Prop {
+  c.phase == Http.Phase.Linger or c.phase == Http.Phase.Sending and c.close and not c.interim
+}
+
+/// **The history of the connection, in the terms of S** (`Http.Main.history`): of everything it has
+/// received
+/// (`got`) and everything the system has taken from it (`wire`), with what it still holds to send
+/// and the
+/// unanswered input in `rx`. What every event of a connection keeps; `Http.Main.history_stream`
+/// gives S's
+/// statement of one connection from it.
+pub spec fn Http.Conn.hist(
+  z: Http.Main.Sizes,
+  Q: List<u8> -> Http.Layout -> Http.Response -> Prop,
+  block: Slice<u8>,
+  c: Http.Conn<r, w>,
+) -> Prop {
+  Http.Main.history(
+    z,
+    Q,
+    block,
+    c.got,
+    c.wire,
+    Http.Conn.pend(block, c),
+    c.rx.model.drop(c.rpos),
+    Http.Conn.shut(c),
+    c.phase == Http.Phase.Body or c.interim,
+  )
+}
+
+/// **While an interim response may be out, the unanswered input holds a complete head** (a request
+/// line and
+/// header lines up to the empty line, `Http.Spec.head_complete`). It is what keeps a connection
+/// from leaving
+/// that state without an answer: its input is not empty, so it does not go idle; and the parser's
+/// answer stays
+/// "the head is complete" whatever arrives, so it does not wait for a head again and sends no
+/// second
+/// `100 Continue` for one request.
+pub spec fn Http.Conn.mids(c: Http.Conn<r, w>) -> Prop {
+  c.phase == Http.Phase.Body or c.interim ==> Http.Spec.head_complete(c.rx.model.drop(c.rpos))
+}
+
+/// **What the parser said of an unfinished front** `live`, in the terms of the specification: its
+/// two flags
+/// (`Http.parse`, clauses `head` and `asks`), that `live` is no request (`short`), and its count
+/// `n` of the
+/// bytes still missing when it is more than one (`wait`).
+spec fn Http.Conn.said(live: List<u8>, hd: bool, ex: bool, n: Nat) -> Prop {
+  (hd <==> Http.Spec.head_complete(live)) and
+    (ex <==> Http.Spec.asks(live)) and
+      (forall (L: Http.Layout) => not Http.Spec.request(live, L)) and
+        (1 < n ==>
+          (forall (ext: List<u8>, L: Http.Layout) =>
+            Http.Spec.request(live ++ ext, L) ==> L.lead + L.total == live.length + n))
+}
+
+/// **The parser calls `live` unfinished**: it is the beginning of a request, or of bytes not yet
+/// known to be
+/// none, and not a whole request. Said of bytes, for whichever buffer holds them.
+spec fn Http.Conn.partly(live: List<u8>) -> Prop {
+  forall (buf: Slice<u8>) =>
+    (buf: List<u8>) == live ==>
+      (exists (hd: bool, ex: bool, n: usize) => Http.parse(buf) == Http.Parse.Partial(hd, ex, n))
+}
+
+impl Http.Conn {
+  /// Non-generic `Slice u8` start-of-head writer preserving `cells.len`.
+  pub fn put_start(
+    status: u16,
+    length: usize,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> usize
+    requires at + 119 <= cells.len
+    requires stamp.len == 70
+    requires 100 <= status and status <= 999
+    ensures len: cells.len == old(cells).len
+    ensures le: at < result and result <= at + 119
+  {
+    let r: usize = {
+      if status == 200 {
+        let p = Http.put_block(stamp, &cells, at)
+        Http.put_digits(length as u64, &cells, p)
+      } else {
+        let p = Http.put_status(status, &cells, at)
+        if status == 204 or status == 304 {
+          Http.put_block(stamp[23..52], &cells, p)
+        } else {
+          let q = Http.put_block(stamp[23..70], &cells, p)
+          Http.put_digits(length as u64, &cells, q)
+        }
+      }
+    }
+    if r <= at { at + 1 } else if r > at + 119 { at + 119 } else { r }
+  }
+
+  /// Append optional response header `fields`, optional `Connection: close`, and terminating `CRLF`
+  /// into `cells[at..]`.
+  pub fn put_end(fields: Slice<u8>, close: bool, mut cells: Slice<u8>, at: usize) -> usize
+    requires at + 23 + fields.len <= cells.len
+    ensures len: cells.len == old(cells).len
+    ensures value: result == at + 2 + fields.len + (if close { 21 } else { 2 })
+  {
+    cells[at] = 13
+    cells[at + 1] = 10
+    if fields.len > 0 {
+      let p = at + 2 + fields.len
+      Http.copy_at(&cells, at + 2, fields)
+      let _ = Http.put_last(close, &cells, p)
+      return at + 2 + fields.len + (if close { 21 } else { 2 })
+    }
+    let _ = Http.put_last(close, &cells, at + 2)
+    at + 2 + fields.len + (if close { 21 } else { 2 })
+  }
+
+  /// Non-generic `Slice u8` response head writer preserving `cells.len` and bounds.
+  pub fn put_head(
+    status: u16,
+    fields: Slice<u8>,
+    length: usize,
+    close: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> usize
+    requires at + 144 + fields.len <= cells.len
+    requires stamp.len == 70
+    requires 100 <= status and status <= 999
+    ensures len: cells.len == old(cells).len
+    ensures bound: at < result and result <= at + 144 + fields.len
+  {
+    let p = Http.Conn.put_start(status, length, stamp, &cells, at)
+    Http.Conn.put_end(fields, close, &cells, p)
+  }
+
+  /// Non-generic `Slice u8` response head + inline body writer.
+  fn put_inline(
+    status: u16,
+    fields: Slice<u8>,
+    b: Slice<u8>,
+    close: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> usize
+    requires at + 144 + fields.len + b.len <= cells.len
+    requires stamp.len == 70
+    requires 100 <= status and status <= 999
+    ensures len: cells.len == old(cells).len
+    ensures bound: at < result and result <= at + 144 + fields.len + b.len
+  {
+    let p = Http.Conn.put_head(status, fields, b.len, close, stamp, &cells, at)
+    let _ = Http.put_block(b, &cells, p)
+    p + b.len
+  }
+
+  /// Shift `tail` bytes right by 9 (from `q` to `q + 9`) in `cells`.
+  fn shift_right9(mut cells: Slice<u8>, q: usize, tail: usize) -> usize
+    requires q + tail + 9 <= cells.len and 1 <= tail
+    ensures len: cells.len == old(cells).len
+    ensures value: result == q + tail + 9
+  {
+    for i in 0..tail
+        invariant hlen: cells.len == old(cells).len
+        invariant hq: q + tail + 9 <= cells.len {
+      cells[q + 8 + tail - i] = cells[q + tail - 1 - i]
+    }
+    q + tail + 9
+  }
+
+  /// Shift `tail` bytes right by 9 and splice `"Transfer-Encoding: chunked"` at `p`.
+  fn splice_chunked(mut cells: Slice<u8>, q: usize, p: usize, tail: usize) -> usize
+    requires q + tail + 9 <= cells.len and p + 26 <= cells.len and 1 <= tail
+    ensures len: cells.len == old(cells).len
+    ensures value: result == q + tail + 9
+  {
+    let out = Http.Conn.shift_right9(&cells, q, tail)
+    let te = Keywords.str_bytes("Transfer-Encoding: chunked", ())
+    if p + te.len <= cells.len { Http.copy_at(&cells, p, te) }
+    out
+  }
+
+  /// Shift `tail` bytes left by 19 (from `q` to `p - 2`) to drop `Content-Length: 0`.
+  fn strip_cl0(mut cells: Slice<u8>, q: usize, p: usize, tail: usize) -> usize
+    requires 2 <= p and 19 <= q + tail and p + tail <= q + tail and q + tail <= cells.len
+    ensures len: cells.len == old(cells).len
+    ensures value: result == q + tail - 19
+  {
+    for i in 0..tail
+        invariant hlen: cells.len == old(cells).len
+        invariant hp: 2 <= p and p + tail <= q + tail and q + tail <= cells.len {
+      cells[p - 2 + i] = cells[q + i]
+    }
+    q + tail - 19
+  }
+
+  /// Length of the trailing part of a `Content-Length: 0` head (`CR LF` + `fields` + `Connection`
+  /// line).
+  fn stream_tail_len(fields_len: usize, close: bool) -> usize
+    requires fields_len <= 1000000000
+    ensures bound: 4 <= result and result <= fields_len + 23
+  {
+    if close { fields_len + 23 } else { fields_len + 4 }
+  }
+
+  /// Rewrite a `Content-Length: 0` head in `cells[at .. out_len]` into a streamed framing head.
+  fn rewrite_stream_head(
+    mut cells: Slice<u8>,
+    at: usize,
+    out_len: usize,
+    tail: usize,
+    chunked: bool,
+  ) -> usize
+    requires at < out_len and out_len <= cells.len and 4 <= tail
+    ensures len: cells.len == old(cells).len
+    ensures bound: at < result and result <= cells.len
+  {
+    if out_len < at + 20 {
+      return out_len
+    }
+    if out_len + 9 > cells.len {
+      return out_len
+    }
+    if tail > out_len {
+      return out_len
+    }
+    if out_len - tail < 19 {
+      return out_len
+    }
+    let q: usize = out_len - tail
+    let p: usize = q - 17
+    if p < 2 {
+      return out_len
+    }
+    if p + 26 > cells.len {
+      return out_len
+    }
+    if chunked {
+      return Http.Conn.splice_chunked(&cells, q, p, tail)
+    }
+    Http.Conn.strip_cl0(&cells, q, p, tail)
+  }
+
+  fn put_head_stream(
+    status: u16,
+    fields: Slice<u8>,
+    chunked: bool,
+    close: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> usize
+    requires at + 144 + fields.len <= cells.len
+    requires stamp.len == 70
+    requires 200 <= status and status <= 999 and status != 204 and status != 304
+    ensures len: cells.len == old(cells).len
+    ensures bound: at < result and result <= cells.len
+  {
+    let out_len = Http.Conn.put_head(status, fields, 0, close, stamp, &cells, at)
+    if fields.len > 1000000000 {
+      return out_len
+    }
+    let tail: usize = Http.Conn.stream_tail_len(fields.len, close)
+    Http.Conn.rewrite_stream_head(&cells, at, out_len, tail, chunked)
+  }
+
+  /// Emit a fallback `500 Internal Server Error` response with `Connection: close` into
+  /// `cells[at..]`.
+  pub fn instead(stamp: Slice<u8>, mut cells: Slice<u8>, at: usize) -> (Http.Wrote, usize)
+    requires at + 144 <= cells.len
+    requires stamp.len == 70
+    ensures len: cells.len == old(cells).len
+    ensures code: result.0.status == 500 and result.0.asset_off == 0 and result.0.asset_len == 0
+    ensures more: at < result.1 and result.1 <= cells.len
+  {
+    let empty = stamp[0..0]
+    let p = Http.Conn.put_head(500, empty, 0, true, stamp, &cells, at)
+    ({ status: 500, close: true, replaced: true, asset_off: 0, asset_len: 0 }, p)
+  }
+
+  /// Write a bodiless validated response into `cells[at ..]`.
+  fn one_empty(
+    status: u16,
+    fields: Slice<u8>,
+    cl: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> (Http.Wrote, usize)
+    requires at + 144 <= cells.len
+    requires stamp.len == 70
+    requires 200 <= status and status <= 599
+    ensures len: cells.len == old(cells).len
+    ensures code: 100 <= result.0.status and result.0.status <= 999
+    ensures no_asset: result.0.asset_len == 0
+    ensures more: at < result.1 and result.1 <= cells.len
+  {
+    let fit = Http.Conn.fits(cells.len - at, fields.len, 0)
+    if not fit {
+      return Http.Conn.instead(stamp, &cells, at)
+    }
+    let p = Http.Conn.put_head(status, fields, 0, cl, stamp, &cells, at)
+    ({ status, close: cl, replaced: false, asset_off: 0, asset_len: 0 }, p)
+  }
+
+  fn one_inline(
+    status: u16,
+    fields: Slice<u8>,
+    bs: Slice<u8>,
+    head_only: bool,
+    bound: usize,
+    cl: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> (Http.Wrote, usize)
+    requires at + 144 <= cells.len
+    requires stamp.len == 70
+    requires 200 <= status and status <= 599
+    ensures len: cells.len == old(cells).len
+    ensures code: 100 <= result.0.status and result.0.status <= 999
+    ensures no_asset: result.0.asset_len == 0
+    ensures more: at < result.1 and result.1 <= cells.len
+  {
+    if bs.len > bound {
+      return Http.Conn.instead(stamp, &cells, at)
+    }
+    let fit = Http.Conn.fits(cells.len - at, fields.len, bs.len)
+    if not fit {
+      return Http.Conn.instead(stamp, &cells, at)
+    }
+    if head_only {
+      let p = Http.Conn.put_head(status, fields, bs.len, cl, stamp, &cells, at)
+      return ({ status, close: cl, replaced: false, asset_off: 0, asset_len: 0 }, p)
+    }
+    let p = Http.Conn.put_inline(status, fields, bs, cl, stamp, &cells, at)
+    ({ status, close: cl, replaced: false, asset_off: 0, asset_len: 0 }, p)
+  }
+
+  fn one_stream(
+    status: u16,
+    fields: Slice<u8>,
+    off: usize,
+    len: usize,
+    head_only: bool,
+    cl: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> (Http.Wrote, usize)
+    requires at + 144 + fields.len <= cells.len
+    requires stamp.len == 70
+    requires 200 <= status and status <= 599
+    requires 9223372036854775808 <= off
+    ensures len: cells.len == old(cells).len
+    ensures code: 100 <= result.0.status and result.0.status <= 999
+    ensures within: result.0.asset_len > 0 ==> 9223372036854775808 <= result.0.asset_off
+    ensures more: at < result.1 and result.1 <= cells.len
+  {
+    if off >= 13835058055282163712 and status != 204 and status != 304 {
+      let p = Http.Conn.put_head_stream(status, fields, not cl, cl, stamp, &cells, at)
+      if head_only or len == 0 {
+        return ({ status, close: cl, replaced: false, asset_off: 0, asset_len: 0 }, p)
+      }
+      return ({ status, close: cl, replaced: false, asset_off: off, asset_len: len }, p)
+    }
+    let p = Http.Conn.put_head(status, fields, len, cl, stamp, &cells, at)
+    if head_only or len == 0 {
+      return ({ status, close: cl, replaced: false, asset_off: 0, asset_len: 0 }, p)
+    }
+    ({ status, close: cl, replaced: false, asset_off: off, asset_len: len }, p)
+  }
+
+  /// Write a non-streamed asset validated response (`off + len <= block.len`) into `cells[at ..]`.
+  fn one_block(
+    status: u16,
+    fields: Slice<u8>,
+    block: Slice<u8>,
+    off: usize,
+    len: usize,
+    head_only: bool,
+    bound: usize,
+    cl: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> (Http.Wrote, usize)
+    requires at + 144 + fields.len <= cells.len
+    requires stamp.len == 70
+    requires 200 <= status and status <= 599
+    requires off <= block.len and len <= block.len - off
+    ensures len: cells.len == old(cells).len
+    ensures code: 100 <= result.0.status and result.0.status <= 999
+    ensures within: result.0.asset_len > 0 ==>
+      result.0.asset_off <= block.len and result.0.asset_len <= block.len - result.0.asset_off
+    ensures more: at < result.1 and result.1 <= cells.len
+  {
+    if head_only or len == 0 {
+      let p = Http.Conn.put_head(status, fields, len, cl, stamp, &cells, at)
+      return ({ status, close: cl, replaced: false, asset_off: 0, asset_len: 0 }, p)
+    }
+    let fit = Http.Conn.fits(cells.len - at, fields.len, len)
+    if len <= bound and fit {
+      let p = Http.Conn.put_inline(status, fields, block[off..off + len], cl, stamp, &cells, at)
+      return ({ status, close: cl, replaced: false, asset_off: 0, asset_len: 0 }, p)
+    }
+    let p = Http.Conn.put_head(status, fields, len, cl, stamp, &cells, at)
+    ({ status, close: cl, replaced: false, asset_off: off, asset_len: len }, p)
+  }
+
+  fn one_asset(
+    status: u16,
+    fields: Slice<u8>,
+    block: Slice<u8>,
+    off: usize,
+    len: usize,
+    head_only: bool,
+    bound: usize,
+    cl: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> (Http.Wrote, usize)
+    requires at + 144 <= cells.len
+    requires stamp.len == 70
+    requires 200 <= status and status <= 599
+    ensures len: cells.len == old(cells).len
+    ensures code: 100 <= result.0.status and result.0.status <= 999
+    ensures within: result.0.asset_len > 0 ==>
+      9223372036854775808 <= result.0.asset_off or
+        result.0.asset_off <= block.len and result.0.asset_len <= block.len - result.0.asset_off
+    ensures more: at < result.1 and result.1 <= cells.len
+  {
+    let fit0 = Http.Conn.fits(cells.len - at, fields.len, 0)
+    if not fit0 {
+      return Http.Conn.instead(stamp, &cells, at)
+    }
+    if off >= 9223372036854775808 {
+      return Http.Conn.one_stream(status, fields, off, len, head_only, cl, stamp, &cells, at)
+    }
+    if off <= block.len and len <= block.len - off {
+      return Http.Conn.one_block(
+        status,
+        fields,
+        block,
+        off,
+        len,
+        head_only,
+        bound,
+        cl,
+        stamp,
+        &cells,
+        at,
+      )
+    }
+    Http.Conn.instead(stamp, &cells, at)
+  }
+
+  fn one_body(
+    status: u16,
+    fields: Slice<u8>,
+    body: Http.Body,
+    block: Slice<u8>,
+    head_only: bool,
+    bound: usize,
+    cl: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> (Http.Wrote, usize)
+    requires at + 144 <= cells.len
+    requires stamp.len == 70
+    requires 200 <= status and status <= 599
+    ensures len: cells.len == old(cells).len
+    ensures code: 100 <= result.0.status and result.0.status <= 999
+    ensures within: result.0.asset_len > 0 ==>
+      9223372036854775808 <= result.0.asset_off or
+        result.0.asset_off <= block.len and result.0.asset_len <= block.len - result.0.asset_off
+    ensures more: at < result.1 and result.1 <= cells.len
+  {
+    match body {
+      NoBody => Http.Conn.one_empty(status, fields, cl, stamp, &cells, at)
+      InLine(bs) => {
+        Http.Conn.one_inline(status, fields, bs, head_only, bound, cl, stamp, &cells, at)
+      }
+      InAsset(off, len) => {
+        Http.Conn.one_asset(
+          status,
+          fields,
+          block,
+          off,
+          len,
+          head_only,
+          bound,
+          cl,
+          stamp,
+          &cells,
+          at,
+        )
+      }
+    }
+  }
+
+  fn one_valid(
+    r: Http.Response,
+    block: Slice<u8>,
+    bare: bool,
+    bound: usize,
+    stay: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> (Http.Wrote, usize)
+    requires at + 144 <= cells.len
+    requires stamp.len == 70
+    requires 200 <= r.status and r.status <= 599
+    ensures len: cells.len == old(cells).len
+    ensures code: 100 <= result.0.status and result.0.status <= 999
+    ensures within: result.0.asset_len > 0 ==>
+      9223372036854775808 <= result.0.asset_off or
+        result.0.asset_off <= block.len and result.0.asset_len <= block.len - result.0.asset_off
+    ensures more: at < result.1 and result.1 <= cells.len
+  {
+    let cl = stay or r.close
+    let head_only = bare or r.status == 204 or r.status == 304
+    Http.Conn.one_body(r.status, r.fields, r.body, block, head_only, bound, cl, stamp, &cells, at)
+  }
+
+  fn resp_valid_flag(r: Http.Response, blen: usize) -> u8 {
+    if Http.Response.valid(r, blen) { 1 } else { 0 }
+  }
+
+  /// Construct the multiplicative identity of `Http.Conn`.
+  pub fn one(
+    r: Http.Response,
+    block: Slice<u8>,
+    bare: bool,
+    bound: usize,
+    limit: usize,
+    stay: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> (Http.Wrote, usize)
+    requires at + 144 <= cells.len
+    requires stamp.len == 70
+    ensures len: cells.len == old(cells).len
+    ensures code: 100 <= result.0.status and result.0.status <= 999
+    ensures within: result.0.asset_len > 0 ==>
+      9223372036854775808 <= result.0.asset_off or
+        result.0.asset_off <= block.len and result.0.asset_len <= block.len - result.0.asset_off
+    ensures more: at < result.1 and result.1 <= cells.len
+  {
+    if r.fields.len > limit {
+      return Http.Conn.instead(stamp, &cells, at)
+    }
+    if r.status < 200 or r.status > 599 {
+      return Http.Conn.instead(stamp, &cells, at)
+    }
+    if Http.Conn.resp_valid_flag(r, block.len) == 1 {
+      return Http.Conn.one_valid(r, block, bare, bound, stay, stamp, &cells, at)
+    }
+    Http.Conn.instead(stamp, &cells, at)
+  }
+
+  fn allow_bit(
+    mut buf: Slice<u8>,
+    at: usize,
+    allow: usize,
+    bit: usize,
+    first: bool,
+    name: Slice<u8>,
+  ) -> (bool, usize)
+    requires bit > 0
+    requires at + 9 <= buf.len
+    ensures len: buf.len == old(buf).len
+    ensures bound: at <= result.1 and result.1 <= at + 9
+  {
+    if name.len > 7 {
+      return (first, at)
+    }
+    if allow / bit % 2 == 0 {
+      return (first, at)
+    }
+    if first {
+      Http.copy_at(&buf, at, name)
+      return (false, at + name.len)
+    }
+    buf[at] = 44
+    buf[at + 1] = 32
+    Http.copy_at(&buf, at + 2, name)
+    (false, at + 2 + name.len)
+  }
+
+  /// Add one method's byte contribution to an `Allow:` header length without branching in the
+  /// caller.
+  fn allow_bit_len(n: usize, first: bool, allow: usize, bit: usize, len: usize) -> (bool, usize)
+    requires bit > 0
+    requires n <= 64 and len <= 7
+    ensures bound: result.1 <= n + len + 2
+  {
+    if allow / bit % 2 == 0 {
+      return (first, n)
+    }
+    if first {
+      return (false, n + len)
+    }
+    (false, n + len + 2)
+  }
+
+  /// Exact byte length of `Allow: <methods>\r\n` for `allow` (`<= 55`).
+  fn allow_line_len(allow: usize) -> usize
+    ensures bound: result <= 55
+  {
+    let (f1, n1) = Http.Conn.allow_bit_len(9, true, allow, 1, 3)
+    let (f2, n2) = Http.Conn.allow_bit_len(n1, f1, allow, 2, 4)
+    let (f3, n3) = Http.Conn.allow_bit_len(n2, f2, allow, 4, 4)
+    let (f4, n4) = Http.Conn.allow_bit_len(n3, f3, allow, 8, 3)
+    let (f5, n5) = Http.Conn.allow_bit_len(n4, f4, allow, 16, 6)
+    let (f6, n6) = Http.Conn.allow_bit_len(n5, f5, allow, 32, 7)
+    let (_f7, n7) = Http.Conn.allow_bit_len(n6, f6, allow, 64, 5)
+    n7
+  }
+
+  /// First four methods of `Allow:` (`GET`, `HEAD`, `POST`, `PUT`), at most 36 bytes.
+  fn allow_line_a(allow: usize, mut buf: Slice<u8>, at: usize) -> (bool, usize)
+    requires at + 44 <= buf.len
+    ensures len: buf.len == old(buf).len
+    ensures bound: at <= result.1 and result.1 <= at + 36
+  {
+    let (f1, p1) = Http.Conn.allow_bit(&buf, at, allow, 1, true, Keywords.str_bytes("GET", ()))
+    let (f2, p2) = Http.Conn.allow_bit(&buf, p1, allow, 2, f1, Keywords.str_bytes("HEAD", ()))
+    let (f3, p3) = Http.Conn.allow_bit(&buf, p2, allow, 4, f2, Keywords.str_bytes("POST", ()))
+    Http.Conn.allow_bit(&buf, p3, allow, 8, f3, Keywords.str_bytes("PUT", ()))
+  }
+
+  fn allow_line_b(allow: usize, first: bool, mut buf: Slice<u8>, at: usize) -> usize
+    requires at + 29 <= buf.len
+    ensures len: buf.len == old(buf).len
+    ensures bound: at <= result and result <= at + 27
+  {
+    let (f5, p5) = Http.Conn.allow_bit(&buf, at, allow, 16, first, Keywords.str_bytes("DELETE", ()))
+    let (f6, p6) = Http.Conn.allow_bit(&buf, p5, allow, 32, f5, Keywords.str_bytes("OPTIONS", ()))
+    let (_f7, p7) = Http.Conn.allow_bit(&buf, p6, allow, 64, f6, Keywords.str_bytes("PATCH", ()))
+    p7
+  }
+
+  fn allow_line_slice(allow: usize, mut buf: Slice<u8>, at: usize) -> usize
+    requires at + 80 <= buf.len
+    ensures len: buf.len == old(buf).len
+    ensures bound: at < result and result <= at + 72
+  {
+    let pre = Keywords.str_bytes("Allow: ", ())
+    if pre.len <= 7 { Http.copy_at(&buf, at, pre) }
+    let (f4, p4) = Http.Conn.allow_line_a(allow, &buf, at + 7)
+    let p7 = Http.Conn.allow_line_b(allow, f4, &buf, p4)
+    buf[p7] = 13
+    buf[p7 + 1] = 10
+    p7 + 2
+  }
+
+  fn put_405(
+    allow: usize,
+    limit: usize,
+    stay: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> (Http.Wrote, usize)
+    requires at + 144 <= cells.len
+    requires stamp.len == 70
+    ensures len: cells.len == old(cells).len
+    ensures code: 100 <= result.0.status and result.0.status <= 999
+    ensures no_asset: result.0.asset_len == 0
+    ensures more: at < result.1 and result.1 <= cells.len
+  {
+    let n = Http.Conn.allow_line_len(allow)
+    if n > limit or cells.len - at < 224 {
+      return Http.Conn.instead(stamp, &cells, at)
+    }
+    let p0 = Http.Conn.put_start(405, 0, stamp, &cells, at)
+    cells[p0] = 13
+    cells[p0 + 1] = 10
+    let p1 = Http.Conn.allow_line_slice(allow, &cells, p0 + 2)
+    let _ = Http.put_last(stay, &cells, p1)
+    let p2 = p1 + (if stay { 21 } else { 2 })
+    ({ status: 405, close: stay, replaced: false, asset_off: 0, asset_len: 0 }, p2)
+  }
+
+  fn put_unrouted(
+    kind: Http.Method,
+    allow: usize,
+    limit: usize,
+    stay: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> (Http.Wrote, usize)
+    requires at + 144 <= cells.len
+    requires stamp.len == 70
+    ensures len: cells.len == old(cells).len
+    ensures code: 100 <= result.0.status and result.0.status <= 999
+    ensures no_asset: result.0.asset_len == 0
+    ensures more: at < result.1 and result.1 <= cells.len
+  {
+    if Http.method_bit(kind) == 0 {
+      let empty = stamp[0..0]
+      let p = Http.Conn.put_head(501, empty, 0, stay, stamp, &cells, at)
+      return ({ status: 501, close: stay, replaced: false, asset_off: 0, asset_len: 0 }, p)
+    }
+    if allow == 0 {
+      let empty = stamp[0..0]
+      let p = Http.Conn.put_head(404, empty, 0, stay, stamp, &cells, at)
+      return ({ status: 404, close: stay, replaced: false, asset_off: 0, asset_len: 0 }, p)
+    }
+    Http.Conn.put_405(allow, limit, stay, stamp, &cells, at)
+  }
+
+  /// Serialize an application or unrouted `Http.Response` into `cells[at..]`, returning write
+  /// metadata and the updated offset.
+  pub fn put(
+    r: Http.Response,
+    kind: Http.Method,
+    block: Slice<u8>,
+    bare: bool,
+    bound: usize,
+    limit: usize,
+    stay: bool,
+    stamp: Slice<u8>,
+    mut cells: Slice<u8>,
+    at: usize,
+  ) -> (Http.Wrote, usize)
+    requires at + 144 <= cells.len
+    requires stamp.len == 70
+    ensures len: cells.len == old(cells).len
+    ensures code: 100 <= result.0.status and result.0.status <= 999
+    ensures within: result.0.asset_len > 0 ==>
+      9223372036854775808 <= result.0.asset_off or
+        result.0.asset_off <= block.len and result.0.asset_len <= block.len - result.0.asset_off
+    ensures more: at < result.1 and result.1 <= cells.len
+  {
+    if r.status != 0 {
+      return Http.Conn.one(r, block, bare, bound, limit, stay, stamp, &cells, at)
+    }
+    let allow = Http.Response.allowed(r) & 127
+    Http.Conn.put_unrouted(kind, allow, limit, stay, stamp, &cells, at)
+  }
+}
+
+struct Http.HandlerResult {
+  status: u16
+  close: bool
+}
+
+/// Erased dependent callback contract for an HTTP request handler:
+/// every response is either unrouted (`status = 0`) or a 3-digit HTTP status (`100..=999`).
+type HandlerFn = (req: Http.Request) -> { r: Http.HandlerResult | r.status == 0 or
+  100 <= r.status and r.status <= 999 }
+
+/// Erased dependent callback contract for a bounded streaming chunk producer.
+type StreamFn = (cap: { c: usize | c <= 65535 }) -> { n: usize | n <= cap }
+
+impl Http.Conn {
+  /// Proved callback-contract dispatch: invokes a refined `HandlerFn`, replacing the
+  /// body view with the unchunked buffer `dec[.. dn]` when `req.chunked` holds, and
+  /// statically guarantees the response status satisfies the handler contract.
+  fn ask_checked(app: HandlerFn, req: Http.Request, dec: Slice<u8>, dn: usize) -> Http.HandlerResult
+    requires dn <= dec.len
+    ensures valid_code: result.status == 0 or 100 <= result.status and result.status <= 999
+  {
+    if req.chunked {
+      app({
+        kind: req.kind,
+        method: req.method,
+        target: req.target,
+        path: req.path,
+        query: req.query,
+        minor: req.minor,
+        headers: req.headers,
+        body: dec[..dn],
+        chunked: req.chunked,
+        close: req.close,
+        expect: req.expect,
+      })
+    } else {
+      app(req)
+    }
+  }
+
+  /// Proved callback-contract stream query: invokes a refined `StreamFn` and
+  /// guarantees the returned chunk size never exceeds the requested capacity `cap`.
+  fn produce_chunk_len(more: StreamFn, cap: usize) -> usize
+    requires cap <= 65535
+    ensures bounded: result <= cap
+  { more(cap) }
+
+  /// The handler's call: the one place where a value of the program's
+  /// enters the library. Nothing is assumed of it: `Http.Conn.one` checks it.
+  fn ask(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    mut st: s,
+    req: Http.Request,
+    mut dec: [u8; d],
+    dn: usize,
+    mut out: ArrayBuf<u8, b>,
+  ) -> Http.Response ! e where e lacks Net, Wait {
+    if req.chunked {
+      let n = if dn <= dec.len { dn } else { dec.len }
+      app(
+        &st,
+        {
+          kind: req.kind,
+          method: req.method,
+          target: req.target,
+          path: req.path,
+          query: req.query,
+          minor: req.minor,
+          headers: req.headers,
+          body: dec[..n],
+          chunked: req.chunked,
+          close: req.close,
+          expect: req.expect,
+        },
+        &out,
+      )
+    } else {
+      app(&st, req, &out)
+    }
+  }
+}
+
+/// What one fill did. Plain data: the views of the requests it answered
+/// are gone when it returns.
+@[large_copy]
+struct Http.Filled {
+  used: usize
+  count: usize
+  served: u32
+  ended: u8
+  status: u16
+  close: bool
+  replaced: bool
+  asset_off: usize
+  asset_len: usize
+  n2: usize
+  n3: usize
+  n4: usize
+  n5: usize
+  dropped: usize
+}
+
+impl Http.Filled {
+  /// Why the connection will end, if the fill's last response says close.
+  fn cause(self) -> Http.Cause {
+    if not self.close {
+      Http.Cause.None
+    } else if self.replaced {
+      Http.Cause.Error
+    } else {
+      Http.Cause.SaidClose
+    }
+  }
+}
+
+impl Http.Conn {
+  /// The fill (2.2 of the design): every whole request at the front of `rx`
+  /// whose response is sure to fit is answered into `tx`; the first thing
+  /// that is not a whole request ends it, and so does a response that says
+  /// close or whose body is an asset sent from the block.
+  ///
+  /// `rx`, `tx`, the handler's buffer `out` and the log are parameters of
+  /// their own, not parts of two structures: a request is a view of `rx`,
+  /// its response may view the request or `out`, and both are alive while
+  /// `tx` is written. `number`, `ms`, `time` and `access` are for the access
+  /// records, made here because only here the method and the target are in
+  /// view.
+  fn is_star_flag(s: Slice<u8>) -> u8 {
+    if Bytes.eq_str(s, "*") { 1 } else { 0 }
+  }
+
+  fn is_head_method(k: Http.Method) -> bool {
+    match k {
+      MHead => true
+      _ => false
+    }
+  }
+
+  fn clamp_status(s: u16) -> u16
+    ensures ok: 100 <= result and result <= 999
+  {
+    if s < 100 { 400 } else if s > 999 { 400 } else { s }
+  }
+
+  /// Write response `r0` into `tx` and update `tx.len`.
+  fn put_tx(
+    r0: Http.Response,
+    kind: Http.Method,
+    block: Slice<u8>,
+    bare: bool,
+    bound: usize,
+    limit: usize,
+    stay: bool,
+    stamp: Slice<u8>,
+    mut tx: ArrayBuf<u8, w>,
+  ) -> (Http.Wrote, usize)
+    requires tx.len + 144 <= tx.cells.len
+    requires stamp.len == 70
+    ensures hcode: result.0.status <= 999
+  {
+    let (wr, new_tx) =
+      Http.Conn.put(r0, kind, block, bare, bound, limit, stay, stamp, &tx.cells[..], tx.len)
+    tx.set_len(new_tx)
+    (wr, new_tx)
+  }
+
+  /// Record one answered request in the access log if `access` is enabled.
+  fn log_reply(
+    access: bool,
+    time: Slice<u8>,
+    number: u64,
+    method: Slice<u8>,
+    target: Slice<u8>,
+    status: u16,
+    before: usize,
+    new_tx: usize,
+    asset_len: usize,
+    ms: u64,
+    mut log: ArrayBuf<u8, l>,
+  ) -> bool
+    requires time.len == 20
+    requires status <= 999
+  {
+    if not access {
+      return false
+    }
+    var grew: usize = 0
+    if new_tx >= before {
+      grew = new_tx - before
+    }
+    let bytes: u64 = Http.Conn.plus(grew, asset_len) as u64
+    let (lost, new_log) =
+      Http.Conn.note(time, number, method, target, status, bytes, ms, &log.cells[..], log.len)
+    log.set_len(new_log)
+    lost
+  }
+
+  /// Answer one complete parsed request inside `Http.Conn.fill`.
+  fn fill_one(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    lim: Http.Limits,
+    mut st: s,
+    block: Slice<u8>,
+    close: bool,
+    served: u32,
+    stamp: Slice<u8>,
+    rx: Slice<u8>,
+    p: usize,
+    filled: usize,
+    q: Http.Req,
+    mut tx: ArrayBuf<u8, w>,
+    mut out: ArrayBuf<u8, b>,
+    mut dec: [u8; d],
+  ) -> (usize, u32, bool, bool, u8, u16, usize, usize, u16, usize, usize) ! e where e lacks Net, Wait
+    requires stamp.len == 70
+    requires p <= rx.len
+  {
+    let rem_rx: usize = rx.len - p
+    if q.lead > rem_rx or q.total > rem_rx - q.lead {
+      return (0, served, close, false, 1, 400, 0, 0, 0, 0, 0)
+    }
+    let n = q.lead + q.total
+    if q.m_end >= q.p_start {
+      return (0, served, close, false, 1, 400, 0, 0, 0, 0, 0)
+    }
+    if q.p_start > q.p_end {
+      return (0, served, close, false, 1, 400, 0, 0, 0, 0, 0)
+    }
+    if q.p_end > q.t_end {
+      return (0, served, close, false, 1, 400, 0, 0, 0, 0, 0)
+    }
+    if q.t_end > q.h_end or q.h_end - q.t_end < 11 {
+      return (0, served, close, false, 1, 400, 0, 0, 0, 0, 0)
+    }
+    if q.h_end > q.total or q.total - q.h_end < 2 {
+      return (0, served, close, false, 1, 400, 0, 0, 0, 0, 0)
+    }
+    let v = q.view(rx[p..])
+    let cap_w: usize = tx.cells.len
+    let rem_w: usize = if tx.len <= cap_w { cap_w - tx.len } else { 0 }
+    let bound: usize = if b >= n { b } else { n }
+    let fit = Http.Conn.fits(rem_w, lim.head, bound)
+    let star_f = Http.Conn.is_star_flag(v.target)
+    if v.target.len > lim.target {
+      return (0, served, close, false, 1, 414, 0, 0, 0, 0, 0)
+    }
+    if filled > 0 {
+      if not fit {
+        return (0, served, close, false, 0, 400, 0, 0, 0, 0, 0)
+      }
+    }
+    let served2 = Http.Conn.next(served)
+    if star_f == 1 {
+      let stay1 = close or v.minor == 0 or v.close or served2 >= lim.requests
+      let before1 = tx.len
+      if tx.len <= tx.cells.len and tx.cells.len - tx.len >= 144 {
+        Http.write_head(200, "".as_bytes, 0, stay1, stamp, &tx)
+      }
+      return (n, served2, stay1, false, 0, 200, 0, 0, 200, before1, tx.len)
+    }
+    let stay = close or v.minor == 0 or v.close or served2 >= lim.requests
+    let before = tx.len
+    out.clear
+    var dn: usize = 0
+    if q.chunked {
+      let u = Http.unchunk(rx[p..], q.lead + q.h_end + 2, q.lead + q.total, &dec[..])
+      if u > 0 {
+        if u <= dec.len {
+          dn = u
+        }
+      }
+    }
+    let r0 = Http.Conn.ask(app, &st, v, &dec, dn, &out)
+    if tx.len <= tx.cells.len and tx.cells.len - tx.len >= 144 {
+      let is_head = Http.Conn.is_head_method(v.kind)
+      let (wr, new_tx) =
+        Http.Conn.put_tx(r0, v.kind, block, is_head, bound, lim.head, stay, stamp, &tx)
+      return (
+        n,
+        served2,
+        wr.close,
+        wr.replaced,
+        0,
+        400,
+        wr.asset_off,
+        wr.asset_len,
+        wr.status,
+        before,
+        new_tx,
+      )
+    }
+    (n, served2, stay, false, 0, 400, 0, 0, 500, before, tx.len)
+  }
+
+  fn clamp_add(p: usize, dn: usize, lim: usize) -> usize
+    requires p <= lim
+    ensures result <= lim
+  {
+    if dn <= lim - p { p + dn } else { lim }
+  }
+
+  /// Parse and dispatch as many complete pipelined requests from `rx` as fit in `tx`, updating
+  /// `log` and returning a batch summary.
+  pub fn fill(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    lim: Http.Limits,
+    mut st: s,
+    block: Slice<u8>,
+    close0: bool,
+    served0: u32,
+    number: u64,
+    ms: u64,
+    access: bool,
+    stamp: Slice<u8>,
+    time: Slice<u8>,
+    rx: Slice<u8>,
+    mut tx: ArrayBuf<u8, w>,
+    mut out: ArrayBuf<u8, b>,
+    mut log: ArrayBuf<u8, l>,
+    mut dec: [u8; d],
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost second: Nat = 0,
+  ) -> Http.Filled ! e where e lacks Net, Wait
+    requires stamp.len == 70
+    requires time.len == 20
+    ensures code: 100 <= result.status and result.status <= 999
+  {
+    var pos: usize = 0
+    var filled: usize = 0
+    var served: u32 = served0
+    var close = close0
+    var replaced = false
+    var ended: u8 = 2
+    var status: u16 = 400
+    var asset_off: usize = 0
+    var asset_len: usize = 0
+    var n2: usize = 0
+    var n3: usize = 0
+    var n4: usize = 0
+    var n5: usize = 0
+    var dropped: usize = 0
+    var left: usize = rx.len
+    var going = true
+    while going and left > 0
+        invariant hpos: pos <= rx.len
+        decreases left {
+      left = left - 1
+      let p = pos
+      if p >= rx.len {
+        ended = 2
+        going = false
+      } else {
+        match Http.parse(rx[p..]) {
+          Complete(q) => {
+            let (dn, sv2, cl2, rep2, end2, st2, aoff, alen, wstat, bef_tx, aft_tx) = {
+              Http.Conn.fill_one(
+                app,
+                lim,
+                &st,
+                block,
+                close,
+                served,
+                stamp,
+                rx,
+                p,
+                filled,
+                q,
+                &tx,
+                &out,
+                &dec,
+              )
+            }
+            if dn == 0 {
+              ended = end2
+              status = st2
+              going = false
+            } else {
+              served = sv2
+              close = cl2
+              replaced = rep2
+              asset_off = aoff
+              asset_len = alen
+              if wstat < 300 {
+                n2 = Http.Conn.plus(n2, 1)
+              } else if wstat < 400 {
+                n3 = Http.Conn.plus(n3, 1)
+              } else if wstat < 500 {
+                n4 = Http.Conn.plus(n4, 1)
+              } else {
+                n5 = Http.Conn.plus(n5, 1)
+              }
+              pos = Http.Conn.clamp_add(p, dn, rx.len)
+              if access and q.lead <= rx.len - p {
+                let m0 = p + q.lead
+                if q.m_end <= rx.len - m0 and q.t_end <= rx.len - m0 {
+                  let m1 = m0 + q.m_end
+                  if m1 < rx.len {
+                    let t0 = m1 + 1
+                    let t1 = m0 + q.t_end
+                    if m0 <= m1 and t0 <= t1 and t1 <= rx.len {
+                      let wst = Http.Conn.clamp_status(wstat)
+                      let lost = Http.Conn.log_reply(
+                        true,
+                        time,
+                        number,
+                        rx[m0..m1],
+                        rx[t0..t1],
+                        wst,
+                        bef_tx,
+                        aft_tx,
+                        alen,
+                        ms,
+                        &log,
+                      )
+                      if lost {
+                        dropped = Http.Conn.plus(dropped, 1)
+                      }
+                    }
+                  }
+                }
+              }
+              filled = Http.Conn.plus(filled, 1)
+              ended = 0
+              going = not close and asset_len == 0
+            }
+          }
+          Invalid(s) => {
+            ended = 1
+            status = s
+            going = false
+          }
+          Partial(_hd, _ex, _need) => {
+            ended = 2
+            going = false
+          }
+        }
+      }
+      if pos > rx.len {
+        pos = rx.len
+      }
+    }
+    let final_status = Http.Conn.clamp_status(status)
+    {
+      used: pos,
+      count: filled,
+      served,
+      ended,
+      status: final_status,
+      close,
+      replaced,
+      asset_off,
+      asset_len,
+      n2,
+      n3,
+      n4,
+      n5,
+      dropped,
+    }
+  }
+
+  fn fill_at(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    lim: Http.Limits,
+    mut st: s,
+    block: Slice<u8>,
+    close0: bool,
+    served0: u32,
+    number: u64,
+    ms: u64,
+    access: bool,
+    stamp: Slice<u8>,
+    time: Slice<u8>,
+    mut rxb: ArrayBuf<u8, r>,
+    rpos: usize,
+    mut tx: ArrayBuf<u8, w>,
+    mut out: ArrayBuf<u8, b>,
+    mut log: ArrayBuf<u8, l>,
+    mut dec: [u8; d],
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost second: Nat = 0,
+  ) -> Http.Filled ! e where e lacks Net, Wait
+    requires stamp.len == 70
+    requires time.len == 20
+    ensures code: 100 <= result.status and result.status <= 999
+  {
+    if rpos <= rxb.len and rxb.len <= rxb.cells.len {
+      return Http.Conn.fill(
+        app,
+        lim,
+        &st,
+        block,
+        close0,
+        served0,
+        number,
+        ms,
+        access,
+        stamp,
+        time,
+        rxb.cells[rpos..rxb.len],
+        &tx,
+        &out,
+        &log,
+        &dec,
+        Q,
+        z,
+        second,
+      )
+    }
+    {
+      used: 0,
+      count: 0,
+      served: served0,
+      ended: 2,
+      status: 400,
+      close: close0,
+      replaced: false,
+      asset_off: 0,
+      asset_len: 0,
+      n2: 0,
+      n3: 0,
+      n4: 0,
+      n5: 0,
+      dropped: 0,
+    }
+  }
+
+  /// Commit the batch results `f` from `fill` into connection state `c` and shared server counters
+  /// `sh`, returning `true` when `c` transitions to `Http.Phase.Sending` (`c.tx.len > 0` or
+  /// `f.ended == 1`) and `false` if no response bytes were queued.
+  pub fn apply(
+    mut sh: Http.Shared<b, l, r>,
+    mut c: Http.Conn<r, w>,
+    f: Http.Filled,
+    t: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  ) -> bool
+    requires 100 <= f.status and f.status <= 999
+  {
+    c.rpos = Http.Conn.plus(c.rpos, f.used)
+    c.served = f.served
+    sh.requests = Http.sum(sh.requests, f.count as u64)
+    sh.s2xx = Http.sum(sh.s2xx, f.n2 as u64)
+    sh.s3xx = Http.sum(sh.s3xx, f.n3 as u64)
+    sh.s4xx = Http.sum(sh.s4xx, f.n4 as u64)
+    sh.s5xx = Http.sum(sh.s5xx, f.n5 as u64)
+    if sh.access {
+      sh.records = Http.sum(sh.records, f.count as u64)
+      sh.dropped = Http.sum(sh.dropped, f.dropped as u64)
+    }
+    if c.tx.len > 0 {
+      if f.asset_off >= 9223372036854775808 {
+        c.close = c.close or f.close
+        let unknown = f.asset_off >= 13835058055282163712
+        c.stream = if not unknown { 1 } else if c.close { 3 } else { 2 }
+        c.tag = (f.asset_off - 9223372036854775808) % 4611686018427387904 as u64
+        c.left = f.asset_len as u64
+        c.at = 0
+        c.asset_off = 0
+        c.asset_len = 0
+      } else {
+        c.asset_off = f.asset_off
+        c.asset_len = f.asset_len
+      }
+      c.close = c.close or f.close
+      c.why = Http.Cause.first(c.why, f.cause)
+      c.began = if c.rpos < c.rx.len { t } else { c.began }
+      Http.Conn.sending(&c, t, z, Q, block)
+      return true
+    }
+    if f.ended == 1 {
+      Http.Conn.answer(&sh, &c, f.status, t, Http.Cause.Error, z, Q, block)
+      return true
+    }
+    false
+  }
+
+  /// Clear receive cursors and transition `c` to the idle keep-alive phase at timestamp `t`.
+  pub fn rest(
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  )
+    ensures time: c.since == t
+  {
+    c.rx.clear
+    c.rpos = 0
+    c.seen = 0
+    c.need = 0
+    c.sent = 0
+    c.phase = Http.Phase.Idle
+    c.since = t
+  }
+}
+
+spec fn Http.Conn.crlf_at(bs: List<u8>, i: Nat) -> Prop {
+  i + 2 <= bs.length and bs.drop(i).take(2) == "\r\n".bytes
+}
+
+impl Http.Conn {
+  fn has_crlf(buf: Slice<u8>) -> bool {
+    var i: usize = 0
+    var found = false
+    while not found and i + 1 < buf.len
+        invariant hbound: i <= buf.len
+        decreases buf.len - i {
+      if buf[i] == 13 {
+        if buf[i + 1] == 10 {
+          found = true
+        }
+      }
+      i = i + 1
+    }
+    found
+  }
+
+  /// Choose the RFC 9110 overflow status code (`413` body, `431` headers, or `414` request target)
+  /// for a full receive buffer.
+  pub fn overflow(head_done: bool, buf: Slice<u8>) -> u16
+    ensures code: 100 <= result and result <= 999
+  {
+    if head_done {
+      return 413
+    }
+    let has = Http.Conn.has_crlf(buf)
+    if has {
+      return 431
+    }
+    414
+  }
+
+  fn to_head(
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  )
+    ensures time: c.since == old(c).since or c.since == t
+  {
+    if c.phase == Http.Phase.Head {
+      return
+    }
+    c.phase = Http.Phase.Head
+    c.since = t
+  }
+
+  fn to_body(
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  )
+    ensures time: c.since == old(c).since or c.since == t
+  {
+    if c.phase == Http.Phase.Body {
+      return
+    }
+    c.phase = Http.Phase.Body
+    c.since = t
+  }
+
+  fn unfinished(
+    mut sh: Http.Shared<b, l, r>,
+    mut c: Http.Conn<r, w>,
+    head_done: bool,
+    expect: bool,
+    t: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  ) {
+    if c.rx.len == r {
+      let status = Http.Conn.overflow(head_done, c.rx.as_slice)
+      Http.Conn.answer(&sh, &c, status, t, Http.Cause.Error, z, Q, block)
+    } else if head_done and c.need > r {
+      Http.Conn.answer(&sh, &c, 413, t, Http.Cause.Error, z, Q, block)
+    } else if not head_done {
+      Http.Conn.to_head(&c, t, z, Q, block)
+    } else if expect and c.phase != Http.Phase.Body {
+      Http.write_continue(&c.tx)
+      c.interim = true
+      Http.Conn.sending(&c, t, z, Q, block)
+    } else {
+      Http.Conn.to_body(&c, t, z, Q, block)
+    }
+  }
+
+  /// Shift unconsumed receive bytes `c.rx[c.rpos..]` to the front of `c.rx` so `c.rpos == 0`.
+  pub fn compact(
+    mut c: Http.Conn<r, w>,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  )
+    ensures front: c.rpos == 0
+  {
+    if c.rpos == 0 {
+      return
+    }
+    c.rx.consume(c.rpos)
+    c.rpos = 0
+  }
+
+  /// After flushing responses, either enter `Idle` if `c.rx` is empty or compact and wait for the
+  /// remaining bytes of a partial request.
+  pub fn settle(
+    mut sh: Http.Shared<b, l, r>,
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  ) {
+    if c.rpos >= c.rx.len {
+      Http.Conn.rest(&c, t, z, Q, block)
+      return
+    }
+    Http.Conn.compact(&c, z, Q, block)
+    let (head_done, expect, need) = Http.Conn.pending(c.rx.as_slice)
+    c.seen = c.rx.len
+    c.need = need
+    c.sent = 0
+    Http.Conn.unfinished(&sh, &c, head_done, expect, t, z, Q, block)
+  }
+
+  /// Inspect remaining buffered bytes in `c.rx` to either handle queued pipelined requests or
+  /// settle into waiting for more input.
+  pub fn look(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    lim: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+  ) ! e where e lacks Net, Wait {
+    c.tx.clear
+    c.asset_off = 0
+    c.asset_len = 0
+    if c.rpos >= c.rx.len {
+      Http.Conn.settle(&sh, &c, t, Http.Conn.sizes(lim, r, b, w), Q, block)
+      return
+    }
+    let st_s = sh.stamp.cells
+    let tm_s = sh.time
+    if st_s.len == 70 and tm_s.len == 20 {
+      let f = Http.Conn.fill_at(
+        app,
+        lim,
+        &st,
+        block,
+        c.close,
+        c.served,
+        c.number,
+        Http.Conn.took_ms_of(c.began, t),
+        sh.access,
+        st_s,
+        tm_s,
+        &c.rx,
+        c.rpos,
+        &c.tx,
+        &sh.out,
+        &sh.log,
+        &sh.body,
+        Q,
+        Http.Conn.sizes(lim, r, b, w),
+        sh.stamp.second,
+      )
+      let over = Http.Conn.apply(&sh, &c, f, t, Http.Conn.sizes(lim, r, b, w), Q, block)
+      if over {
+        return
+      }
+    }
+    Http.Conn.settle(&sh, &c, t, Http.Conn.sizes(lim, r, b, w), Q, block)
+  }
+
+  /// Clear buffers and transition `c` into the post-shutdown `Linger` phase at timestamp `t`.
+  pub fn last(
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  )
+    ensures time: c.since == t
+  {
+    c.rx.clear
+    c.rpos = 0
+    c.seen = 0
+    c.need = 0
+    c.sent = 0
+    c.phase = Http.Phase.Linger
+    c.since = t
+  }
+
+  /// Complete sending the current response: resume body reading after `100 Continue`, linger on
+  /// close, or look for the next request.
+  pub fn done(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    lim: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+  ) -> Http.Act ! e where e lacks Net, Wait {
+    c.tx.clear
+    c.sent = 0
+    c.load = 0
+    if c.interim {
+      c.interim = false
+      c.phase = Http.Phase.Body
+      c.since = t
+      return Http.Act.Keep
+    }
+    if c.close {
+      Http.Conn.last(&c, t, Http.Conn.sizes(lim, r, b, w), Q, block)
+      return Http.Act.Shut
+    }
+    Http.Conn.look(app, lim, &st, &sh, block, &c, t, Q)
+    Http.Act.Keep
+  }
+
+  fn has_eoh_flag(s: Slice<u8>) -> u8 {
+    let pat = Keywords.str_bytes("\r\n\r\n", ())
+    if Bytes.contains(s, pat) { 1 } else { 0 }
+  }
+
+  fn worth_a_look(
+    phase: Http.Phase,
+    seen: usize,
+    rx_len: usize,
+    cap: usize,
+    need: usize,
+    rx_cells: Slice<u8>,
+  ) -> bool
+    requires seen <= rx_len and rx_len <= cap and cap <= rx_cells.len
+    ensures full: rx_len == cap ==> result
+  {
+    let start: usize = if seen >= 3 { seen - 3 } else { 0 }
+    if rx_len == cap {
+      return true
+    }
+    match phase {
+      Body => rx_len >= need
+      _ => Http.Conn.has_eoh_flag(rx_cells[start..rx_len]) == 1
+    }
+  }
+
+  /// What arrives in `linger` is dropped; the end of the stream, or a socket
+  /// that is gone, ends the connection.
+  fn lingering(k: i64) -> Http.Act {
+    if k > 0 { Http.Act.Keep } else { Http.Act.End }
+  }
+
+  /// No continuation of `buf` is a request: the status of the answer; 0
+  /// otherwise.
+  pub fn never(buf: Slice<u8>) -> u16
+    ensures code: result == 0 or 100 <= result and result <= 999
+  {
+    match Http.parse(buf) {
+      Invalid(s) => {
+        if 100 <= s and s <= 999 {
+          return s
+        }
+        return 400
+      }
+      Complete(_) => {
+        return 0
+      }
+      Partial(_, _, _) => {
+        return 0
+      }
+    }
+  }
+
+  /// Handle peer EOF on `c`: emit a syntax error response if partial invalid bytes remain,
+  /// otherwise end the connection.
+  pub fn ended(
+    mut sh: Http.Shared<b, l, r>,
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  ) -> Http.Act {
+    if c.rx.len > 0 {
+      let s = Http.Conn.never(c.rx.as_slice)
+      if s >= 100 {
+        Http.Conn.answer(&sh, &c, s, t, Http.Cause.Error, z, Q, block)
+        return Http.Act.Keep
+      }
+    }
+    c.why = Http.Cause.first(c.why, Http.Cause.Peer)
+    Http.Act.End
+  }
+}
+
+/// Specification helper converting a signed syscall byte count `k` to its non-negative byte length.
+pub spec fn Http.Conn.count(k: i64) -> Nat {
+  if k > 0 { k as usize } else { 0 }
+}
+
+impl Http.Conn {
+  /// Advance buffered length `len` by `k` received bytes within `cells.len`.
+  pub fn grow(cells: Slice<u8>, len: usize, k: usize) -> usize
+    requires len <= cells.len
+    requires k <= cells.len - len
+    ensures out_len: result == len + k
+  { len + k }
+
+  fn arrived(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    lim: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    mut c: Http.Conn<r, w>,
+    k: i64,
+    t: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+  ) ! e where e lacks Net, Wait
+    requires 0 < k
+  {
+    let first = c.rx.len == 0
+    let cap_rx = c.rx.cells.len
+    let room: usize = if c.rx.len <= cap_rx { cap_rx - c.rx.len } else { 0 }
+    let kk: usize = k as usize
+    let got: usize = if kk > room { room } else { kk }
+    if c.rx.len <= cap_rx {
+      c.rx.set_len(Http.Conn.grow(c.rx.cells, c.rx.len, got))
+    }
+    if first {
+      c.began = t
+      Http.Conn.look(app, lim, &st, &sh, block, &c, t, Q)
+      return
+    }
+    let again = if c.seen <= c.rx.len and c.rx.len <= cap_rx {
+      Http.Conn.worth_a_look(c.phase, c.seen, c.rx.len, cap_rx, c.need, c.rx.cells)
+    } else {
+      true
+    }
+    c.seen = c.rx.len
+    if again {
+      Http.Conn.look(app, lim, &st, &sh, block, &c, t, Q)
+    }
+  }
+
+  /// Handle a socket `recv` completion of `k` bytes (or error/EOF) on `c` at timestamp `t` and
+  /// return the next socket action.
+  pub fn received(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    lim: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    mut c: Http.Conn<r, w>,
+    k: i64,
+    t: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+  ) -> Http.Act ! e where e lacks Net, Wait {
+    if c.phase == Http.Phase.Sending or k == -2 {
+      return Http.Act.Keep
+    }
+    if c.phase == Http.Phase.Linger {
+      return Http.Conn.lingering(k)
+    }
+    if k < 0 {
+      c.why = Http.Cause.first(c.why, Http.Cause.Peer)
+      return Http.Act.End
+    }
+    if k == 0 {
+      return Http.Conn.ended(&sh, &c, t, Http.Conn.sizes(lim, r, b, w), Q, block)
+    }
+    Http.Conn.arrived(app, lim, &st, &sh, block, &c, k, t, Q)
+    Http.Act.Keep
+  }
+
+  fn hex_digits(n: usize) -> usize
+    ensures span: 1 <= result and result <= 4
+  {
+    if n >= 4096 { 4 } else if n >= 256 { 3 } else if n >= 16 { 2 } else { 1 }
+  }
+
+  /// The `d` digits of `n` in lowercase hexadecimal (`d = Http.Conn.hex_digits n`: no leading
+  /// zeros) at
+  /// `cells[at ..]`.
+  fn put_hex(n: usize, d: usize, mut cells: Slice<u8>, at: usize)
+    requires n < 65536 and d <= 4
+    requires at + d <= cells.len
+    ensures len: cells.len == old(cells).len
+  {
+    var i: usize = 0
+    while i < d
+        invariant hbound: i <= d
+        invariant hd: d <= 4
+        invariant hroom: at + d <= cells.len
+        invariant hlen: cells.len == old(cells).len
+        decreases d - i {
+      let x = (n >> (4 * (d - 1 - i))) % 16
+      cells[at + i] = if x < 10 { 48 + x } else { 87 + x } as u8
+      i = i + 1
+    }
+  }
+
+  fn frame_chunk(mut cells: Slice<u8>, m: usize) -> (usize, usize)
+    requires 144 <= cells.len
+    requires m <= cells.len - 8 and m <= 65535
+    ensures len: cells.len == old(cells).len
+    ensures span: result.0 < result.1 and result.1 <= cells.len
+  {
+    if m == 0 {
+      cells[0] = 48
+      cells[1] = 13
+      cells[2] = 10
+      cells[3] = 13
+      cells[4] = 10
+      return (0, 5)
+    }
+    let d = Http.Conn.hex_digits(m)
+    let start = 4 - d
+    Http.Conn.put_hex(m, d, &cells, start)
+    cells[4] = 13
+    cells[5] = 10
+    cells[6 + m] = 13
+    cells[7 + m] = 10
+    (start, 8 + m)
+  }
+
+  fn produce(
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    mut st: s,
+    mut c: Http.Conn<r, w>,
+  ) -> bool ! e where e lacks Net, Wait {
+    let cap_tx = c.tx.cells.len
+    if cap_tx < 144 {
+      c.stream = 0
+      return false
+    }
+    c.tx.clear
+    c.sent = 0
+    if c.stream == 2 {
+      let cap: usize = if cap_tx - 8 <= 65535 { cap_tx - 8 } else { 65535 }
+      let n = more(&st, c.tag, c.at, &c.tx.cells[6..6 + cap])
+      let m = if n <= cap { n } else { cap }
+      let (start, end_len) = Http.Conn.frame_chunk(&c.tx.cells[..], m)
+      c.tx.set_len(end_len)
+      c.sent = start
+      c.load = Http.Conn.plus(c.load, end_len - start)
+      if m == 0 {
+        c.stream = 0
+        return true
+      }
+      c.at = Http.sum(c.at, m as u64)
+      return true
+    }
+    let room: usize = if c.stream == 1 and c.left < cap_tx as u64 {
+      c.left as usize
+    } else {
+      cap_tx
+    }
+    if room == 0 or room > cap_tx {
+      c.stream = 0
+      return false
+    }
+    let n = more(&st, c.tag, c.at, &c.tx.cells[0..room])
+    let m = if n <= room { n } else { room }
+    c.at = Http.sum(c.at, m as u64)
+    if c.stream == 1 {
+      let m64: u64 = m as u64
+      if c.left >= m64 {
+        c.left = c.left - m64
+      } else {
+        c.left = 0
+      }
+      if m == 0 {
+        c.close = true
+        c.why = Http.Cause.first(c.why, Http.Cause.Broken)
+        c.stream = 0
+      } else if c.left == 0 {
+        c.stream = 0
+      }
+    } else if m == 0 {
+      c.stream = 0
+    }
+    c.tx.set_len(m)
+    c.load = Http.Conn.plus(c.load, m)
+    m > 0
+  }
+
+  /// Handle a socket `send` completion of `k` bytes on `c`, advancing response/asset/stream cursors
+  /// and returning the next socket action.
+  pub fn took(
+    app: (mut st: s) -> Http.Request -> (mut out: ArrayBuf<u8, b>) -> Http.Response ! {e},
+    more: (mut st: s) -> u64 -> u64 -> (mut room: Slice<u8>) -> usize ! {e},
+    lim: Http.Limits,
+    mut st: s,
+    mut sh: Http.Shared<b, l, r>,
+    block: Slice<u8>,
+    mut c: Http.Conn<r, w>,
+    k: i64,
+    t: u64,
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+  ) -> Http.Act ! e where e lacks Net, Wait {
+    if c.phase != Http.Phase.Sending or k == -2 or k == 0 {
+      return Http.Act.Keep
+    }
+    if k < 0 {
+      c.why = Http.Cause.first(c.why, Http.Cause.Peer)
+      return Http.Act.End
+    }
+    let kk: usize = k as usize
+    if c.sent < c.tx.len {
+      let rest: usize = c.tx.len - c.sent
+      if kk > rest {
+        c.sent = c.tx.len
+      } else {
+        c.sent = c.sent + kk
+      }
+      if c.sent < c.tx.len or c.asset_len > 0 {
+        return Http.Act.Keep
+      }
+      if c.stream != 0 and Http.Conn.produce(more, &st, &c) {
+        return Http.Act.Keep
+      }
+      let act = Http.Conn.done(app, lim, &st, &sh, block, &c, t, Q)
+      return act
+    }
+    let alen = c.asset_len
+    if kk > alen {
+      c.asset_off = Http.Conn.plus(c.asset_off, alen)
+      c.asset_len = 0
+    } else {
+      c.asset_off = Http.Conn.plus(c.asset_off, kk)
+      c.asset_len = alen - kk
+    }
+    if c.asset_len > 0 {
+      return Http.Act.Keep
+    }
+    Http.Conn.done(app, lim, &st, &sh, block, &c, t, Q)
+  }
+
+  fn expired(
+    mut sh: Http.Shared<b, l, r>,
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  ) -> Http.Act {
+    match c.phase {
+      Idle => {
+        c.why = Http.Cause.first(
+          c.why,
+          if c.close { Http.Cause.Stopped } else { Http.Cause.Deadline },
+        )
+        Http.Act.End
+      }
+      Head => {
+        if c.rx.len == 0 {
+          c.why = Http.Cause.first(c.why, Http.Cause.Deadline)
+          return Http.Act.End
+        }
+        Http.Conn.answer(&sh, &c, 408, t, Http.Cause.Deadline, z, Q, block)
+        Http.Act.Keep
+      }
+      Body => {
+        Http.Conn.answer(&sh, &c, 408, t, Http.Cause.Deadline, z, Q, block)
+        Http.Act.Keep
+      }
+      _ => {
+        c.why = Http.Cause.first(c.why, Http.Cause.Deadline)
+        Http.Act.End
+      }
+    }
+  }
+
+  /// Evaluate progress and timeout deadlines on `c` at timestamp `t`, expiring stalled or idle
+  /// connections.
+  pub fn tick(
+    lim: Http.Limits,
+    mut sh: Http.Shared<b, l, r>,
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  ) -> Http.Act {
+    if Http.Conn.earned(lim, c.phase, c.sent, c.tx.len, c.asset_len, c.load) {
+      c.load = Http.Conn.owed_bytes(c.sent, c.tx.len, c.asset_len)
+      c.since = t
+      return Http.Act.Keep
+    }
+    if Http.Conn.age_of(c.since, t) < Http.Conn.limit_of(lim, c.phase, c.close, c.rx.len) {
+      return Http.Act.Keep
+    }
+    Http.Conn.expired(&sh, &c, t, z, Q, block)
+  }
+
+  /// Begin graceful server shutdown on `c`: close quiet connections immediately or after
+  /// `drain_ms`, and mark active ones `close`.
+  pub fn stop(
+    lim: Http.Limits,
+    mut c: Http.Conn<r, w>,
+    t: u64,
+    ghost z: Http.Main.Sizes = { room: 0, target: 0, head: 0, build: 0, send: 0 },
+    ghost Q: List<u8> -> Http.Layout -> Http.Response -> Prop = (_, _, _) => true,
+    ghost block: Slice<u8> = "".as_bytes,
+  ) -> Http.Act
+    ensures time: c.since == old(c).since or c.since == t
+  {
+    if c.phase == Http.Phase.Linger {
+      return Http.Act.Keep
+    }
+    if Http.Conn.quiet_of(c.phase, c.rx.len) and lim.drain_ms > 0 {
+      c.close = true
+      c.since = t
+      c.why = Http.Cause.first(c.why, Http.Cause.Stopped)
+      return Http.Act.Keep
+    }
+    if Http.Conn.quiet_of(c.phase, c.rx.len) {
+      c.why = Http.Cause.first(c.why, Http.Cause.Stopped)
+      return Http.Act.End
+    }
+    c.close = true
+    c.why = Http.Cause.first(c.why, Http.Cause.Stopped)
+    Http.Act.Keep
+  }
+}
+
+test "std.http.conn blank connection initialization and shared counters" {
+  let c: Http.Conn<256, 256> = Http.Conn.blank(256, 256)
+  assert_eq(c.phase, Http.Phase.Idle)
+  assert_eq(c.rx.len, 0 as usize)
+  assert_eq(c.tx.len, 0 as usize)
+  assert_eq(c.close, false)
+  let sh: Http.Shared<256, 256, 256> = Http.Shared.new(256, 256, 256, false)
+  assert_eq(sh.requests, 0 as u64)
+  assert_eq(Http.Conn.age_of(100, 175), 75 as u64)
+  assert_eq(Http.Conn.age_of(200, 100), 0 as u64)
+}

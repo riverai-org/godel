@@ -1,0 +1,466 @@
+//! GB300 (`sm_103a`) Roofline & occupancy-cliff analyzer.
+//!
+//! Reads PTX source (`.shared`, `.maxnreg`, per-block global load/store widths) and `ptxas -v`
+//! output (registers, shared memory, spills), then reports GB300 occupancy, next register cliffs,
+//! CTA wave quantization, HBM3e / FP32 roofline floors, and Little's-law MLP estimates.
+module godelc.verify.gpu_roofline
+import std.format
+import std.slice.*
+import std.vec
+
+const SMS: u64 = 152
+const REGS_SM: u64 = 65536
+const WARPS_SM: u64 = 64
+const CTAS_SM: u64 = 32
+const SMEM_SM: u64 = 233472
+const SMEM_RES: u64 = 1024
+
+/// HBM3e bytes per microsecond (cold, empirical) = 6458.6 GB/s.
+const HBM_B_PER_US: u64 = 6458600
+
+/// FP32 FLOP per microsecond = 152 SM x 128 lanes x 2 x 2070 MHz.
+const FP32_PER_US: u64 = 80547840
+
+/// Bytes in flight needed chip-wide to saturate HBM3e (BW x ~820 ns).
+const MLP_BYTES: u64 = 5296052
+
+struct Occ {
+  ctas: u64
+  warps: u64
+  limiter: u64
+} deriving(Copy, Eq)
+
+impl Occ {
+  /// Human-readable occupancy bottleneck label.
+  fn limiter_name(self) -> str = limiter_name(self.limiter)
+}
+
+fn div_up(a: u64, b: u64) -> u64 {
+  if b == 0 { 0 } else { a / b + (if a % b == 0 { 0 } else { 1 }) }
+}
+
+/// Clamp an input quantity so every product below stays far from 2^64.
+fn clamp40(x: u64) -> u64 {
+  if x > 1099511627776 { 1099511627776 } else { x }
+}
+
+/// Exact CTAs/SM for (regs/thread, threads/CTA, smem/CTA). limiter: 1 regs, 2 smem, 3 warps, 4 CTA
+/// slots.
+fn occupancy(regs0: u64, threads0: u64, smem0: u64) -> Occ {
+  let regs = if regs0 > 255 { 255 } else { regs0 }
+  let threads = if threads0 > 1024 { 1024 } else { threads0 }
+  let smem = if smem0 > 1048576 { 1048576 } else { smem0 }
+  let wpc = div_up(threads, 32)
+  let r = div_up(if regs == 0 { 1 } else { regs }, 8) *% 8
+  let warp_regs = r *% 32
+  let warps_by_regs = if warp_regs == 0 { WARPS_SM } else { REGS_SM / 4 / warp_regs *% 4 }
+  let by_regs = if wpc == 0 { 0 } else { warps_by_regs / wpc }
+  let by_smem = if smem == 0 { CTAS_SM } else { SMEM_SM / (smem +% SMEM_RES) }
+  let by_warps = if wpc == 0 { 0 } else { WARPS_SM / wpc }
+  let c_rs = if by_regs < by_smem { by_regs } else { by_smem }
+  let c_wc = if by_warps < CTAS_SM { by_warps } else { CTAS_SM }
+  var c = if c_rs < c_wc { c_rs } else { c_wc }
+  let lim = if c == by_regs and by_regs < by_warps {
+    1
+  } else if c == by_smem and by_smem < by_warps {
+    2
+  } else if c == by_warps {
+    3
+  } else {
+    4
+  }
+  if c > CTAS_SM {
+    c = CTAS_SM
+  }
+  { ctas: c, warps: c *% wpc, limiter: lim }
+}
+
+fn limiter_name(l: u64) -> str {
+  if l == 1 {
+    "registers"
+  } else if l == 2 {
+    "shared-memory"
+  } else if l == 3 {
+    "warp-slots"
+  } else {
+    "cta-slots"
+  }
+}
+
+// Text helpers
+fn starts_at(src: Slice<u8>, i: usize, s: str) -> bool {
+  let sb = s.as_bytes
+  if i > src.len or src.len - i < sb.len {
+    return false
+  }
+  src[i..i + sb.len].eq(sb)
+}
+
+/// The decimal number starting at `i` (skipping spaces); (value, end).
+fn num_at(src: Slice<u8>, i0: usize) -> (u64, usize) {
+  var i = i0
+  while i < src.len and src[i] == b' '
+      decreases src.len - i {
+    i += 1
+  }
+  var v: u64 = 0
+  while i < src.len and src[i] >= b'0' and src[i] <= b'9'
+      decreases src.len - i {
+    if v < 100000000000000 {
+      v = v * 10 + (src[i] - b'0') as u64
+    }
+    i += 1
+  }
+  (v, i)
+}
+
+/// The number that ends right before position `e` (scanning back over digits and spaces).
+fn num_before(src: Slice<u8>, e: usize) -> u64 {
+  var j = e
+  while j > 0 and j <= src.len and src[j - 1] == b' '
+      decreases j {
+    j -= 1
+  }
+  var s = j
+  while s > 0 and s <= src.len and src[s - 1] >= b'0' and src[s - 1] <= b'9'
+      decreases s {
+    s -= 1
+  }
+  let (v, _e) = num_at(src, s)
+  v
+}
+
+struct PtxasInfo {
+  regs: u64
+  smem: u64
+  spill: u64
+}
+
+/// `ptxas -v`: "Used N registers", "N bytes smem", "N bytes spill stores, M bytes spill loads".
+fn parse_ptxas(src: Slice<u8>) -> PtxasInfo {
+  var info: PtxasInfo = { regs: 0, smem: 0, spill: 0 }
+  for i in 0..src.len {
+    if starts_at(src, i, "Used ") {
+      let (v, _e) = num_at(src, i + 5)
+      info.regs = v
+    }
+    if starts_at(src, i, " bytes smem") {
+      info.smem = num_before(src, i)
+    }
+    if starts_at(src, i, " bytes spill stores") {
+      info.spill = info.spill +% num_before(src, i)
+    }
+    if starts_at(src, i, " bytes spill loads") {
+      info.spill = info.spill +% num_before(src, i)
+    }
+  }
+  info
+}
+
+struct PtxInfo {
+  smem: u64
+  maxnreg: u64
+  ld_bytes_block: u64
+  st_bytes_block: u64
+  ld_total: u64
+  loops: u64
+}
+
+/// Width in bytes of an `ld/st.global` opcode starting at `i` (vector width x element size).
+fn access_bytes(src: Slice<u8>, i: usize) -> u64 {
+  var j = i
+  var vec: u64 = 1
+  var elt: u64 = 4
+  while j < src.len and src[j] != b' ' and src[j] != b'\t'
+      decreases src.len - j {
+    if starts_at(src, j, ".v2") {
+      vec = 2
+    }
+    if starts_at(src, j, ".v4") {
+      vec = 4
+    }
+    if starts_at(src, j, ".v8") {
+      vec = 8
+    }
+    if starts_at(src, j, "64") {
+      elt = 8
+    }
+    if starts_at(src, j, ".u8") or starts_at(src, j, ".b8") or starts_at(src, j, ".s8") {
+      elt = 1
+    }
+    if starts_at(src, j, ".u16") or
+      starts_at(src, j, ".b16") or starts_at(src, j, ".f16") or starts_at(src, j, ".bf16") {
+      elt = 2
+    }
+    j += 1
+  }
+  vec *% elt
+}
+
+fn parse_ptx(src: Slice<u8>) -> PtxInfo {
+  var info: PtxInfo =
+    { smem: 0, maxnreg: 0, ld_bytes_block: 0, st_bytes_block: 0, ld_total: 0, loops: 0 }
+  var cur_ld: u64 = 0
+  var cur_st: u64 = 0
+  var line_start = true
+  for i in 0..src.len {
+    let c = src[i]
+    if line_start {
+      var k = i
+      while k < src.len and (src[k] == b' ' or src[k] == b'\t')
+          decreases src.len - k {
+        k += 1
+      }
+      if starts_at(src, k, ".shared") {
+        var e = k
+        while e < src.len and src[e] != b'[' and src[e] != b'\n'
+            decreases src.len - e {
+          e += 1
+        }
+        if e < src.len and src[e] == b'[' {
+          let (v, _e2) = num_at(src, e + 1)
+          info.smem = info.smem +% v
+        }
+      }
+      if starts_at(src, k, ".maxnreg") {
+        let (v, _e3) = num_at(src, k + 8)
+        info.maxnreg = v
+      }
+      if starts_at(src, k, "ld.global") {
+        let w = access_bytes(src, k)
+        cur_ld = cur_ld +% w
+        info.ld_total = info.ld_total +% w
+      }
+      if starts_at(src, k, "st.global") {
+        cur_st = cur_st +% access_bytes(src, k)
+      }
+      var e = k
+      while e < src.len and src[e] != b'\n' and src[e] != b' '
+          decreases src.len - e {
+        e += 1
+      }
+      if e > k and e <= src.len and src[e - 1] == b':' {
+        if cur_ld > info.ld_bytes_block {
+          info.ld_bytes_block = cur_ld
+        }
+        if cur_st > info.st_bytes_block {
+          info.st_bytes_block = cur_st
+        }
+        cur_ld = 0
+        cur_st = 0
+        if starts_at(src, k, "L_while") {
+          info.loops = info.loops +% 1
+        }
+      }
+    }
+    line_start = c == b'\n'
+  }
+  if cur_ld > info.ld_bytes_block {
+    info.ld_bytes_block = cur_ld
+  }
+  if cur_st > info.st_bytes_block {
+    info.st_bytes_block = cur_st
+  }
+  info
+}
+
+/// Total unsigned division (`0` when `b == 0`).
+fn udiv(a: u64, b: u64) -> u64 {
+  if b == 0 { 0 } else { a / b }
+}
+
+fn put_fx(mut out: Vec<u8>, x100: u64) ! Alloc {
+  let whole = x100 / 100
+  let frac = x100 % 100
+  if frac < 10 { out.write(f"{whole}.0{frac}") } else { out.write(f"{whole}.{frac}") }
+}
+
+@[large_copy]
+struct Report {
+  occ: Occ
+  regs: u64
+  smem: u64
+  waves_x100: u64
+  wave_eff_x100: u64
+  t_hbm_ns: u64
+  t_fp32_ns: u64
+  mlp_x100: u64
+  cliff_regs: u64
+  cliff_ctas: u64
+  cliff2_regs: u64
+  cliff2_ctas: u64
+  headroom_regs: u64
+}
+
+fn analyze_dyn(
+  pi: PtxInfo,
+  pa: PtxasInfo,
+  grid0: u64,
+  block0: u64,
+  bytes0: u64,
+  flops0: u64,
+  dyn_smem0: u64,
+) -> Report {
+  let grid = clamp40(grid0)
+  let block = if block0 > 1024 { 1024 } else { block0 }
+  let bytes = clamp40(bytes0)
+  let flops = clamp40(flops0)
+  let dyn_smem = if dyn_smem0 > 1048576 { 1048576 } else { dyn_smem0 }
+  let regs = if pa.regs > 0 and pa.regs < 256 { pa.regs } else { 32 }
+  let smem_st = if pa.smem > pi.smem { pa.smem } else { pi.smem }
+  let smem0 = smem_st +% dyn_smem
+  let smem = if smem0 > 1048576 { 1048576 } else { smem0 }
+  let o = occupancy(regs, block, smem)
+  var c1r: u64 = 0
+  var c1c: u64 = 0
+  var c2r: u64 = 0
+  var c2c: u64 = 0
+  var r = div_up(regs, 8) *% 8
+  while r > 16
+      decreases r {
+    r -= 8
+    let oc = occupancy(r, block, smem)
+    if c1r == 0 and oc.ctas > o.ctas {
+      c1r = r
+      c1c = oc.ctas
+    } else if c1r != 0 and c2r == 0 and oc.ctas > c1c {
+      c2r = r
+      c2c = oc.ctas
+    }
+  }
+  var head = div_up(regs, 8) *% 8
+  while head < 255 and occupancy(head +% 8, block, smem).ctas >= o.ctas
+      decreases 255 - head {
+    head += 8
+  }
+  let slots = o.ctas *% SMS
+  let waves_x100 = if slots == 0 { 0 } else { grid *% 100 / slots }
+  let full = div_up(grid, if slots == 0 { 1 } else { slots })
+  let denom = full *% slots
+  let eff = if denom == 0 { 0 } else { grid *% 10000 / denom }
+  let t_hbm = bytes *% 1000 / HBM_B_PER_US
+  let t_fp = flops *% 1000 / FP32_PER_US
+  let gs = if grid < slots { grid } else { slots }
+  let resident = clamp40(gs *% block)
+  let inflight = resident *% (if pi.ld_bytes_block > 65536 { 65536 } else { pi.ld_bytes_block })
+  let mlp = inflight *% 100 / MLP_BYTES
+  {
+    occ: o,
+    regs,
+    smem,
+    waves_x100,
+    wave_eff_x100: eff,
+    t_hbm_ns: t_hbm,
+    t_fp32_ns: t_fp,
+    mlp_x100: mlp,
+    cliff_regs: c1r,
+    cliff_ctas: c1c,
+    cliff2_regs: c2r,
+    cliff2_ctas: c2c,
+    headroom_regs: head,
+  }
+}
+
+/// Full GB300 compass report with explicit launch-time dynamic shared memory (`dyn_smem` in bytes).
+fn roofline_report_dyn(
+  ptx: Slice<u8>,
+  ptxas_v: Slice<u8>,
+  grid: u64,
+  block: u64,
+  bytes: u64,
+  flops: u64,
+  meas: u64,
+  dyn_smem: u64,
+) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.new()
+  let pi = parse_ptx(ptx)
+  let rep = analyze_dyn(pi, parse_ptxas(ptxas_v), grid, block, bytes, flops, dyn_smem)
+  let wpc = div_up(block, 32)
+  out.write(
+    f"COMPASS regs={rep.regs} smem={rep.smem} block={block} grid={grid} ctas_per_sm={rep.occ.ctas} warps_per_sm={rep.occ.warps} occupancy=",
+  )
+  put_fx(&out, rep.occ.warps *% 10000 / WARPS_SM)
+  let lim = rep.occ.limiter_name()
+  out.write(f"% limiter={lim}\n")
+  if rep.cliff_regs > 0 {
+    let delta_w = if rep.cliff_ctas > rep.occ.ctas {
+      (rep.cliff_ctas - rep.occ.ctas) *% wpc
+    } else {
+      0
+    }
+    out.write(
+      f"CLIFF next: regs<={rep.cliff_regs} -> ctas_per_sm={rep.cliff_ctas} (+{delta_w} warps/SM)",
+    )
+    if rep.cliff2_regs > 0 {
+      out.write(f"  then regs<={rep.cliff2_regs} -> ctas_per_sm={rep.cliff2_ctas}")
+    }
+    out.write(f"\n")
+  } else {
+    out.write(f"CLIFF none: occupancy not register-limited\n")
+  }
+  out.write(
+    f"HEADROOM regs<={rep.headroom_regs} keep the same occupancy (free for unroll / load hoisting)\nWAVES waves=",
+  )
+  put_fx(&out, rep.waves_x100)
+  out.write(f" tail_efficiency=")
+  put_fx(&out, rep.wave_eff_x100)
+  out.write(f"%\nROOFLINE hbm_floor_us=")
+  put_fx(&out, rep.t_hbm_ns / 10)
+  out.write(f" fp32_floor_us=")
+  put_fx(&out, rep.t_fp32_ns / 10)
+  let bound = if rep.t_hbm_ns >= rep.t_fp32_ns { "memory" } else { "compute" }
+  out.write(f" bound={bound}")
+  if meas > 0 {
+    let floor = if rep.t_hbm_ns >= rep.t_fp32_ns { rep.t_hbm_ns } else { rep.t_fp32_ns }
+    out.write(f" measured_us=")
+    put_fx(&out, meas / 10)
+    out.write(f" pct_of_floor=")
+    put_fx(&out, udiv(floor *% 10000, meas))
+    let gbs = udiv(bytes, meas)
+    out.write(f"% achieved_gbs={gbs}")
+  }
+  out.write(f"\nLITTLE ld_bytes_per_thread_per_block={pi.ld_bytes_block} inflight_vs_needed=")
+  put_fx(&out, rep.mlp_x100)
+  let mlp_msg = if rep.mlp_x100 < 100 {
+    "x => latency-bound: raise loads in flight (hoist/unroll/more CTAs)\n"
+  } else {
+    "x => enough MLP for HBM3e\n"
+  }
+  out.write(f"{mlp_msg}")
+  out
+}
+
+fn roofline_report(
+  ptx: Slice<u8>,
+  ptxas_v: Slice<u8>,
+  grid: u64,
+  block: u64,
+  bytes: u64,
+  flops: u64,
+  meas: u64,
+) -> Vec<u8> ! Alloc = roofline_report_dyn(ptx, ptxas_v, grid, block, bytes, flops, meas, 0)
+
+test "gpu_roofline occupancy, PTX/ptxas parsing, and report formatting" {
+  let occ = occupancy(32u64, 256u64, 0u64)
+  assert_eq(occ.ctas, 8u64)
+  assert_eq(occ.warps, 64u64)
+  assert_eq(occ.limiter_name().as_bytes.eq("warp-slots".as_bytes), true)
+  let occ_reg = occupancy(96u64, 256u64, 0u64)
+  assert_eq(occ_reg.limiter, 1u64)
+  assert_eq(occ_reg.ctas < occ.ctas, true)
+  let ptxas = "ptxas info : Used 48 registers, 4096 bytes smem, 16 bytes spill stores, 8 bytes spill loads".as_bytes
+  let pa = parse_ptxas(ptxas)
+  assert_eq(pa.regs, 48u64)
+  assert_eq(pa.smem, 4096u64)
+  assert_eq(pa.spill, 24u64)
+  let ptx = ".shared .b8 buf[2048];\n.maxnreg 64\nL_while0:\n  ld.global.v4.f32 {f0,f1,f2,f3}, [r0];\n  st.global.f32 [r1], f0;\n".as_bytes
+  let pi = parse_ptx(ptx)
+  assert_eq(pi.smem, 2048u64)
+  assert_eq(pi.maxnreg, 64u64)
+  assert_eq(pi.ld_bytes_block, 16u64)
+  assert_eq(pi.st_bytes_block, 4u64)
+  assert_eq(pi.loops, 1u64)
+  let rep = roofline_report(ptx, ptxas, 1520u64, 256u64, 64586000u64, 80547840u64, 10000u64)
+  assert_eq(rep.len > 100usize, true)
+  assert_eq(starts_at(rep, 0usize, "COMPASS regs=48"), true)
+}

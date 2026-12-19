@@ -1,0 +1,1550 @@
+//! Host-to-device alignment, length, and block-dimension specialization on `LinIR`.
+//!
+//! Tracks freshly allocated 16-byte-aligned host buffers, range subslices, and
+//! scalar constants flow-sensitively via `TrailVec` checkpoints, computes the
+//! whole-program meet across all host launch sites of each GPU kernel into a
+//! `KernelLaunchSpec`, clones `<K>__hd_spec` specializations while preserving
+//! unspecialized entrypoints, and exports shared types and `LinIR` utilities
+//! consumed by the fusion analysis and rewrite passes.
+module godelc.lin.vec.host_device_spec
+import std.bitset.{BitSet}
+import std.classes
+import std.format.{format}
+import std.idx.{Id, IndexVec}
+import std.seq
+import std.slice.*
+import std.trail.{TrailVec}
+import std.vec.*
+import godelc.lin.ir.linir as L
+import godelc.lin.ir.linir.{
+  ALit,
+  AVar,
+  ArgMut,
+  ArgOwn,
+  ArgRead,
+  LitInt,
+  OAtom,
+  OMut,
+  OpBox,
+  OpConv,
+  OpLen,
+  OpLitBytes,
+  OpTrunc,
+  OpVecNew,
+  OpVecWithCapacity,
+  PIndex,
+  PRange,
+  RArray,
+  RCall,
+  RExt,
+  RLit,
+  RMove,
+  RPrim,
+  RRead,
+  RRepeat,
+  SDrop,
+  SFor,
+  SJoin,
+  SLet,
+  SStore,
+  SVar,
+  TCase,
+  TF32,
+  TF64,
+  TI16,
+  TI32,
+  TI64,
+  TI8,
+  TIsize,
+  TLoop,
+  TU16,
+  TU32,
+  TU64,
+  TU8,
+  TUsize,
+  TVec,
+  TyArray,
+  TyBool,
+  TyFloat,
+  TyInt,
+  TySlice,
+  TyUnit,
+  TyVec,
+  XSimtBlockDim,
+}
+import godelc.lin.ir.util as U
+import godelc.lin.vec.simt as SIMT
+
+/// Verified host-to-device specialization metadata for a cloned GPU kernel.
+pub struct KernelLaunchSpec {
+  kernel_name: Vec<u8>
+  spec_name: Vec<u8>
+  param_align16: Vec<u8>
+  equal_len_groups: Vec<u32>
+  const_block_dim: u32
+  exact_grid_len: bool
+} deriving(Eq, Clone)
+
+/// Optional explicit `(grid_x, block_x)` descriptor for a host kernel launch site.
+pub struct HostLaunchDesc {
+  host_fn_name: Vec<u8>
+  call_index: usize
+  kernel_name: Vec<u8>
+  grid_x: u32
+  block_x: u32
+} deriving(Eq, Clone)
+
+/// Audit record for one producer->consumer fusion attempt.
+pub struct FusionReport {
+  host_fn_name: Vec<u8>
+  producer_name: Vec<u8>
+  consumer_name: Vec<u8>
+  fused_name: Vec<u8>
+  producer_call_index: usize
+  fused: bool
+  dead_allocs_removed: u32
+  reason: Vec<u8>
+} deriving(Eq, Clone)
+
+impl FusionReport {
+  /// Build a rejection report for a producer->consumer candidate pair.
+  pub fn reject(
+    hf_name: Slice<u8>,
+    k1_name: Slice<u8>,
+    k2_name: Slice<u8>,
+    msg: Slice<u8>,
+  ) -> FusionReport ! Alloc {
+    {
+      host_fn_name: Vec.from_slice(hf_name),
+      producer_name: Vec.from_slice(k1_name),
+      consumer_name: Vec.from_slice(k2_name),
+      fused_name: Vec.new(),
+      producer_call_index: 0,
+      fused: false,
+      dead_allocs_removed: 0u32,
+      reason: Vec.from_slice(msg),
+    }
+  }
+}
+
+/// Combined output of host-to-device specialization, fusion, or co-optimization.
+pub struct HostDeviceOptResult {
+  program: L.Program
+  specs: Vec<KernelLaunchSpec>
+  fusions: Vec<FusionReport>
+  specialized_count: u32
+  fused_count: u32
+  dead_allocs_removed: u32
+}
+
+/// Look up a `KernelLaunchSpec` matching `name` by specialized kernel name.
+pub fn find_launch_spec(specs: Vec<KernelLaunchSpec>, name: Vec<u8>) -> KernelLaunchSpec? ! Alloc {
+  var hit: usize? = None
+  for i in 0..specs.len {
+    if hit is None and specs[i].spec_name.eq(name) {
+      hit = Some(i)
+    }
+  }
+  let Some(idx) = hit else {
+    return None
+  }
+  if idx < specs.len { Some(specs[idx].clone()) } else { None }
+}
+
+/// Look up an explicit launch descriptor by host function, call index, and kernel name.
+pub fn find_launch_desc(
+  launches: Vec<HostLaunchDesc>,
+  host_name: Slice<u8>,
+  call_idx: usize,
+  kname: Slice<u8>,
+) -> HostLaunchDesc? ! Alloc {
+  var hit: usize? = None
+  for i in 0..launches.len {
+    if hit is None and
+      launches[i].call_index == call_idx and
+        launches[i].host_fn_name.eq(host_name) and launches[i].kernel_name.eq(kname) {
+      hit = Some(i)
+    }
+  }
+  let Some(idx) = hit else {
+    return None
+  }
+  if idx < launches.len { Some(launches[idx].clone()) } else { None }
+}
+
+/// Element byte width for slice, `Vec`, or fixed-array `LinIR` types (`0` otherwise).
+pub fn ty_elem_bytes(ty: L.Ty) -> u64 {
+  match ty {
+    TySlice(ety) | TyVec(ety) | TyArray(ety, _) => {
+      match ety {
+        TyInt(TU8) | TyInt(TI8) | TyBool => 1u64
+        TyInt(TU16) | TyInt(TI16) => 2u64
+        TyInt(TU32) | TyInt(TI32) | TyFloat(TF32) => 4u64
+        TyInt(TU64) | TyInt(TI64) | TyInt(TUsize) | TyInt(TIsize) | TyFloat(TF64) => 8u64
+        TVec(ve, lanes) => (ve.bytes as u64) *% (lanes as u64)
+        _ => 4u64
+      }
+    }
+    _ => 0u64
+  }
+}
+
+/// Extract the element type of a `TySlice`, returning `None` for non-slice types.
+pub fn slice_elem_ty(ty: L.Ty) -> L.Ty? ! Alloc {
+  match ty {
+    TySlice(ety) => Some(ety.clone())
+    _ => None
+  }
+}
+
+/// Return `true` iff `ty` is a non-aliasing scalar value type.
+pub fn ty_is_scalar(ty: L.Ty) -> bool {
+  match ty {
+    TyInt(_) | TyFloat(_) | TyBool | TyUnit => true
+    _ => false
+  }
+}
+
+/// Return `true` iff `nm` identifies a known 16-byte-aligned heap allocation helper.
+pub fn is_alloc_fn_name(nm: Slice<u8>) -> bool {
+  nm.eq(b"Vec.filled") or
+    nm.eq(b"Vec.with_capacity") or
+      nm.eq(b"Vec.new") or
+        nm.starts_with(b"alloc_") or
+          nm.starts_with(b"Vec__filled") or
+            nm.starts_with(b"Vec__with_capacity") or nm.starts_with(b"Vec__new")
+}
+
+/// Return `true` iff any function in `fns` already has name `nm`.
+fn fn_name_exists(fns: Vec<L.Function>, nm: Slice<u8>) -> bool {
+  for elem in fns {
+    if elem.name.eq(nm) {
+      return true
+    }
+  }
+  false
+}
+
+/// Generate a collision-free symbol name derived from `base` against `fns`.
+pub fn unique_fn_name(fns: Vec<L.Function>, base: Slice<u8>) -> Vec<u8> ! Alloc {
+  if not fn_name_exists(fns, base) {
+    return Vec.from_slice(base)
+  }
+  let max_tries: usize = fns.len +% 1
+  for k in 0..max_tries {
+    let idx: u64 = k as u64 +% 1u64
+    let cand = format(f"{base}_{idx}")
+    if not fn_name_exists(fns, cand) {
+      return cand
+    }
+  }
+  format(f"{base}_{fns.len as u64}")
+}
+
+/// Append `fn_name` with `traps` to an optional `Proved` manifest in place if not already present.
+pub fn proved_push_fn(mut proved: L.Proved?, fn_name: Slice<u8>, traps: bool) ! Alloc {
+  let old_pr = replace(&proved, None)
+  if let Some(pr) = old_pr {
+    var pr2 = pr
+    if not pr2.fns.any(pf => pf.name.eq(fn_name)) {
+      pr2.fns.push({ name: Vec.from_slice(fn_name), traps })
+    }
+    proved = Some(pr2)
+  }
+}
+
+/// Return the recorded `traps` flag for `fn_name` in `proved`, or `None` if absent.
+pub fn proved_traps_of(proved: L.Proved?, fn_name: Slice<u8>) -> bool? {
+  let Some(pr) = proved else {
+    return None
+  }
+  for i in 0..pr.fns.len {
+    if pr.fns[i].name.eq(fn_name) {
+      return Some(pr.fns[i].traps)
+    }
+  }
+  None
+}
+
+/// Return `true` iff `pl` is a single `PRange` projection on a fixed-size `TyArray` variable.
+pub fn place_is_array_range(hf: L.Function, pl: L.Place) -> bool {
+  if pl.projs.len != 1 {
+    return false
+  }
+  let ri = U.lin_var_idx(pl.root)
+  if ri >= hf.vars.elems.len {
+    return false
+  }
+  match (hf.vars.elems[ri].ty, pl.projs[0]) {
+    (TyArray(_, _), PRange(_, _, _)) => true
+    _ => false
+  }
+}
+
+/// Return `true` iff `pl` is a single `PIndex` projection on a fixed-size `TyArray` variable.
+pub fn place_is_array_elem(hf: L.Function, pl: L.Place) -> bool {
+  if pl.projs.len != 1 {
+    return false
+  }
+  let ri = U.lin_var_idx(pl.root)
+  if ri >= hf.vars.elems.len {
+    return false
+  }
+  match (hf.vars.elems[ri].ty, pl.projs[0]) {
+    (TyArray(_, _), PIndex(_, _)) => true
+    _ => false
+  }
+}
+
+/// Mask or range-check non-negative constant `c` through `OpConv` or `OpTrunc`
+/// into `dst_vi`'s exact `IntTy`, failing closed to `None` on wrap or overflow.
+pub fn eval_int_conv_trunc(hf: L.Function, dst_vi: usize, op: L.PrimOp, c: u64) -> u64? {
+  if dst_vi >= hf.vars.elems.len {
+    return None
+  }
+  let TyInt(it) = hf.vars.elems[dst_vi].ty else {
+    return None
+  }
+  if op == L.PrimOp.OpTrunc {
+    match it {
+      TU8 => Some(c & 255u64)
+      TU16 => Some(c & 65535u64)
+      TU32 => Some(c & 4294967295u64)
+      TU64 | TUsize => Some(c)
+      TI8 => if (c & 255u64) < 128u64 { Some(c & 255u64) } else { None }
+      TI16 => if (c & 65535u64) < 32768u64 { Some(c & 65535u64) } else { None }
+      TI32 => if (c & 4294967295u64) < 2147483648u64 { Some(c & 4294967295u64) } else { None }
+      TI64 | TIsize => if c < 9223372036854775808u64 { Some(c) } else { None }
+    }
+  } else {
+    match it {
+      TU8 => if c <= 255u64 { Some(c) } else { None }
+      TU16 => if c <= 65535u64 { Some(c) } else { None }
+      TU32 => if c <= 4294967295u64 { Some(c) } else { None }
+      TU64 | TUsize => Some(c)
+      TI8 => if c <= 127u64 { Some(c) } else { None }
+      TI16 => if c <= 32767u64 { Some(c) } else { None }
+      TI32 => if c <= 2147483647u64 { Some(c) } else { None }
+      TI64 | TIsize => if c <= 9223372036854775807u64 { Some(c) } else { None }
+    }
+  }
+}
+
+/// Insert `i` into `bs` when `i < bs.limit`, preserving `bs.limit`.
+pub fn bs_set_checked(mut bs: BitSet, i: usize)
+  ensures bs.limit == old(bs).limit
+{
+  if i < bs.limit {
+    let _ = bs.insert(i)
+  }
+}
+
+/// Return `true` iff `a` and `b` share at least one set bit.
+pub fn bitset_intersects(a: BitSet, b: BitSet) -> bool {
+  let lim = if a.limit <= b.limit { a.limit } else { b.limit }
+  for i in 0..lim {
+    if a.test(i) and b.test(i) {
+      return true
+    }
+  }
+  false
+}
+
+/// Mark every variable mutated by mutable arguments or operands in `rhs`.
+fn collect_mutated_vars_rhs(hf: L.Function, rhs: L.Rhs, mut mutated: BitSet)
+  ensures mutated.limit == old(mutated).limit
+{
+  match rhs {
+    RCall(_, args) | RExt(_, args) => {
+      for k in 0..args.len
+          invariant mutated.limit == old(mutated).limit {
+        if let ArgMut(pl) = args[k] {
+          if not place_is_array_range(hf, pl) {
+            bs_set_checked(&mutated, U.lin_var_idx(pl.root))
+          }
+        }
+      }
+    }
+    RPrim(_, xs) => {
+      for k in 0..xs.len
+          invariant mutated.limit == old(mutated).limit {
+        if let OMut(pl) = xs[k] {
+          bs_set_checked(&mutated, U.lin_var_idx(pl.root))
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+/// Collect variables mutated inside statement `st`.
+fn collect_mutated_vars_stmt(hf: L.Function, st: L.Stmt, mut mutated: BitSet)
+  ensures mutated.limit == old(mutated).limit
+  decreases st.size
+{
+  match st {
+    SLet(_, rhs, _) => collect_mutated_vars_rhs(hf, rhs, &mutated)
+    SVar(v, rhs, _) => {
+      collect_mutated_vars_rhs(hf, rhs, &mutated)
+      bs_set_checked(&mutated, U.lin_var_idx(v))
+    }
+    SStore(pl, _, _) => {
+      if pl.projs.len == 0 or not place_is_array_elem(hf, pl) {
+        bs_set_checked(&mutated, U.lin_var_idx(pl.root))
+      }
+    }
+    SJoin(_, ps, jb) => {
+      for k in 0..ps.len
+          invariant mutated.limit == old(mutated).limit {
+        bs_set_checked(&mutated, U.lin_var_idx(ps[k].v))
+      }
+      let _ = collect_mutated_vars_block(hf, jb, &mutated)
+    }
+    SFor(iv, _, _, _, fargs, fb) => {
+      bs_set_checked(&mutated, U.lin_var_idx(iv))
+      for k in 0..fargs.len
+          invariant mutated.limit == old(mutated).limit {
+        bs_set_checked(&mutated, U.lin_var_idx(fargs[k].param.v))
+        bs_set_checked(&mutated, U.lin_var_idx(fargs[k].out))
+      }
+      let _ = collect_mutated_vars_block(hf, fb, &mutated)
+    }
+    SDrop(_) => ()
+  }
+}
+
+/// Collect variables mutated inside terminator `term`.
+fn collect_mutated_vars_term(hf: L.Function, term: L.Term, mut mutated: BitSet)
+  ensures mutated.limit == old(mutated).limit
+  decreases term.size
+{
+  match term {
+    TCase(_, arms, def_) => {
+      for k in 0..arms.len
+          invariant mutated.limit == old(mutated).limit {
+        let _ = collect_mutated_vars_block(hf, arms[k].body, &mutated)
+      }
+      if let Some(db) = def_ {
+        let _ = collect_mutated_vars_block(hf, db, &mutated)
+      }
+    }
+    TLoop(_, ps, _, lb) => {
+      for k in 0..ps.len
+          invariant mutated.limit == old(mutated).limit {
+        bs_set_checked(&mutated, U.lin_var_idx(ps[k].v))
+      }
+      let _ = collect_mutated_vars_block(hf, lb, &mutated)
+    }
+    _ => ()
+  }
+}
+
+/// Collect variables mutated anywhere inside block `b`.
+pub fn collect_mutated_vars_block(hf: L.Function, b: L.Block, mut mutated: BitSet)
+  ensures mutated.limit == old(mutated).limit
+  decreases b.size
+{
+  for i in 0..b.stmts.len
+      invariant mutated.limit == old(mutated).limit {
+    let _ = collect_mutated_vars_stmt(hf, b.stmts[i], &mutated)
+  }
+  let _ = collect_mutated_vars_term(hf, b.term, &mutated)
+}
+
+/// Executable meet of two 16-byte alignment flags (`1` iff both are nonzero).
+fn align_meet(a: u8, b: u8) -> u8 {
+  if a != 0u8 and b != 0u8 { 1u8 } else { 0u8 }
+}
+
+/// Executable check for 16-byte alignment preservation through a range subslice.
+pub fn range_preserves_align16(base_al16: bool, lo_elems: u64, elem_bytes: u64) -> bool
+  requires lo_elems <= 1073741824 and elem_bytes <= 64
+  ensures zero_ok: base_al16 and elem_bytes > 0 and lo_elems == 0 ==> result
+  ensures unaligned_false: not base_al16 or elem_bytes == 0 ==> not result
+  ensures sub1_f32_false: lo_elems == 1 and elem_bytes == 4 ==> not result
+{
+  if not base_al16 or elem_bytes == 0 { false } else { lo_elems * elem_bytes % 16 == 0 }
+}
+
+/// Captured facts for one host->device kernel launch call site.
+struct HdSiteCapture {
+  host_fi: usize
+  call_index: usize
+  kernel_fi: usize
+  param_align16: Vec<u8>
+  param_len_kind: Vec<u8>
+  param_len_val: Vec<u64>
+  grid_x: u32
+  block_x: u32
+}
+
+/// Packed per-variable host abstract fact stored in a `TrailVec`.
+struct HdVarFact {
+  al16: u8 = 0u8
+  const_known: u8 = 0u8
+  len_kind: u8 = 0u8
+  const_val: u64 = 0u64
+  len_val: u64 = 0u64
+  origin: usize = 0
+} deriving(Copy, Eq, Clone)
+
+impl HdVarFact {
+  fn fresh(vi: usize) -> HdVarFact = HdVarFact { origin: vi, .. }
+}
+
+fn host_env_new(nv: usize) -> TrailVec<HdVarFact> ! Alloc
+  ensures TrailVec.wf(result) and result.data.len == nv and result.depth == 0
+{
+  var ss: Vec<HdVarFact> = Vec.with_capacity(nv)
+  for i in 0..nv
+      invariant ss.len == i { ss.push(HdVarFact.fresh(i)) }
+  TrailVec.from_vec(ss)
+}
+
+fn env_atom_const(env: TrailVec<HdVarFact>, a: L.Atom) -> u64? {
+  match a {
+    ALit(LitInt(_, z)) => if not z.neg { Some(z.mag) } else { None }
+    AVar(v) => {
+      let vi = U.lin_var_idx(v)
+      let sl = env.as_slice()
+      if vi < sl.len and sl[vi].const_known != 0u8 { Some(sl[vi].const_val) } else { None }
+    }
+    _ => None
+  }
+}
+
+fn env_range_len_facts(env: TrailVec<HdVarFact>, lo_a: L.Atom, hi_a: L.Atom) -> (u8, u64) {
+  let Some(lo_c) = env_atom_const(env, lo_a) else {
+    return (0u8, 0u64)
+  }
+  if lo_c == 0u64 {
+    if let Some(hi_c) = env_atom_const(env, hi_a) {
+      return (1u8, hi_c)
+    }
+    if let AVar(hv) = hi_a {
+      return (2u8, U.lin_var_idx(hv) as u64)
+    }
+    return (0u8, 0u64)
+  }
+  if let Some(hi_c) = env_atom_const(env, hi_a) {
+    if hi_c >= lo_c {
+      return (1u8, hi_c - lo_c)
+    }
+  }
+  (0u8, 0u64)
+}
+
+fn env_place_facts(hf: L.Function, env: TrailVec<HdVarFact>, pl: L.Place) -> (u8, u8, u64, usize) {
+  let ri = U.lin_var_idx(pl.root)
+  let sl = env.as_slice()
+  let base_f = if ri < sl.len { sl[ri] } else { HdVarFact.fresh(ri) }
+  if pl.projs.len == 0 {
+    return (base_f.al16, base_f.len_kind, base_f.len_val, base_f.origin)
+  }
+  if pl.projs.len == 1 {
+    if let PRange(lo_a, hi_a, _) = pl.projs[0] {
+      let eb = if ri < hf.vars.elems.len { ty_elem_bytes(hf.vars.elems[ri].ty) } else { 0u64 }
+      let al_ok = match env_atom_const(env, lo_a) {
+        Some(lo_c) => {
+          if lo_c <= 1073741824u64 and
+            eb <= 64u64 and range_preserves_align16(base_f.al16 != 0u8, lo_c, eb) {
+            1u8
+          } else {
+            0u8
+          }
+        }
+        None => 0u8
+      }
+      let (rlk, rlv) = env_range_len_facts(env, lo_a, hi_a)
+      return (al_ok, rlk, rlv, base_f.origin)
+    }
+  }
+  (0u8, 0u8, 0u64, base_f.origin)
+}
+
+fn env_arg_facts(hf: L.Function, env: TrailVec<HdVarFact>, arg: L.Arg) -> (u8, u8, u64, usize) {
+  match arg {
+    ArgRead(AVar(v)) | ArgOwn(AVar(v)) => env_place_facts(hf, env, { root: v, projs: Vec.new() })
+    ArgMut(pl) => env_place_facts(hf, env, pl)
+    _ => (0u8, 0u8, 0u64, 0)
+  }
+}
+
+fn env_set_var(mut env: TrailVec<HdVarFact>, vi: usize, fact: HdVarFact) ! Alloc
+  requires TrailVec.wf(env)
+  ensures TrailVec.wf(env)
+  ensures env.data.len == old(env).data.len and env.depth == old(env).depth
+  ensures env.undo_idx.len >= old(env).undo_idx.len and env.trail_id == old(env).trail_id
+{
+  if vi < env.data.len and env.undo_idx.len < usize.max { env.set(vi, fact) }
+}
+
+fn env_clear_len_dep(mut env: TrailVec<HdVarFact>, dep_vi: usize) ! Alloc
+  requires TrailVec.wf(env)
+  ensures TrailVec.wf(env)
+  ensures env.data.len == old(env).data.len and env.depth == old(env).depth
+  ensures env.undo_idx.len >= old(env).undo_idx.len and env.trail_id == old(env).trail_id
+{
+  let n = env.data.len
+  let d0 = env.depth
+  let u0 = env.undo_idx.len
+  let tid0 = env.trail_id
+  let dep_u64 = dep_vi as u64
+  for j in 0..n
+      invariant TrailVec.wf(env) and
+        env.data.len == n and env.depth == d0 and env.undo_idx.len >= u0 and env.trail_id == tid0 {
+    let f = env.data[j]
+    if f.len_kind == 2u8 and f.len_val == dep_u64 {
+      env_set_var(
+        &env,
+        j,
+        HdVarFact {
+          al16: f.al16,
+          const_known: f.const_known,
+          const_val: f.const_val,
+          origin: f.origin,
+          ..
+        },
+      )
+    }
+  }
+}
+
+fn env_invalidate_var(mut env: TrailVec<HdVarFact>, vi: usize) ! Alloc
+  requires TrailVec.wf(env)
+  ensures TrailVec.wf(env)
+  ensures env.data.len == old(env).data.len and env.depth == old(env).depth
+  ensures env.undo_idx.len >= old(env).undo_idx.len and env.trail_id == old(env).trail_id
+{
+  let n = env.data.len
+  let d0 = env.depth
+  let u0 = env.undo_idx.len
+  let tid0 = env.trail_id
+  let vi_u64 = vi as u64
+  env_set_var(&env, vi, HdVarFact.fresh(vi))
+  for j in 0..n
+      invariant TrailVec.wf(env) and
+        env.data.len == n and env.depth == d0 and env.undo_idx.len >= u0 and env.trail_id == tid0 {
+    if j != vi {
+      let f = env.data[j]
+      if f.origin == vi {
+        env_set_var(&env, j, HdVarFact.fresh(j))
+      } else if f.len_kind == 2u8 and f.len_val == vi_u64 {
+        env_set_var(
+          &env,
+          j,
+          HdVarFact {
+            al16: f.al16,
+            const_known: f.const_known,
+            const_val: f.const_val,
+            origin: f.origin,
+            ..
+          },
+        )
+      }
+    }
+  }
+}
+
+fn env_invalidate_bitset(mut env: TrailVec<HdVarFact>, bs: BitSet) ! Alloc
+  requires TrailVec.wf(env)
+  ensures TrailVec.wf(env)
+  ensures env.data.len == old(env).data.len and env.depth == old(env).depth
+  ensures env.undo_idx.len >= old(env).undo_idx.len and env.trail_id == old(env).trail_id
+{
+  let n = env.data.len
+  let d0 = env.depth
+  let u0 = env.undo_idx.len
+  let tid0 = env.trail_id
+  for vi in 0..n
+      invariant TrailVec.wf(env) and
+        env.data.len == n and env.depth == d0 and env.undo_idx.len >= u0 and env.trail_id == tid0 {
+    if vi < bs.limit and bs.test(vi) { env_invalidate_var(&env, vi) }
+  }
+}
+
+fn env_invalidate_rhs_muts(hf: L.Function, mut env: TrailVec<HdVarFact>, rhs: L.Rhs) ! Alloc
+  requires TrailVec.wf(env)
+  ensures TrailVec.wf(env)
+  ensures env.data.len == old(env).data.len and env.depth == old(env).depth
+  ensures env.undo_idx.len >= old(env).undo_idx.len and env.trail_id == old(env).trail_id
+{
+  let n = env.data.len
+  let d0 = env.depth
+  let u0 = env.undo_idx.len
+  let tid0 = env.trail_id
+  match rhs {
+    RCall(_, args) | RExt(_, args) => {
+      for k in 0..args.len
+          invariant TrailVec.wf(env) and
+            env.data.len == n and
+              env.depth == d0 and env.undo_idx.len >= u0 and env.trail_id == tid0 {
+        if let ArgMut(pl) = args[k] {
+          if not place_is_array_range(hf, pl) {
+            env_invalidate_var(&env, U.lin_var_idx(pl.root))
+          }
+        }
+      }
+    }
+    RPrim(_, xs) => {
+      for k in 0..xs.len
+          invariant TrailVec.wf(env) and
+            env.data.len == n and
+              env.depth == d0 and env.undo_idx.len >= u0 and env.trail_id == tid0 {
+        if let OMut(pl) = xs[k] {
+          env_invalidate_var(&env, U.lin_var_idx(pl.root))
+        }
+      }
+    }
+    _ => ()
+  }
+}
+
+fn eval_prim_facts(
+  hf: L.Function,
+  env: TrailVec<HdVarFact>,
+  op: L.PrimOp,
+  xs: Vec<L.Operand>,
+  dst_vi: usize,
+) -> HdVarFact {
+  match op {
+    OpVecWithCapacity | OpVecNew | OpBox | OpLitBytes => HdVarFact { al16: 1u8, origin: dst_vi, .. }
+    OpLen => {
+      if xs.len >= 1 {
+        if let OAtom(AVar(sv)) = xs[0] {
+          let si = U.lin_var_idx(sv)
+          let sl = env.as_slice()
+          if si < sl.len and sl[si].len_kind == 1u8 {
+            return HdVarFact { const_known: 1u8, const_val: sl[si].len_val, origin: dst_vi, .. }
+          }
+        }
+      }
+      HdVarFact.fresh(dst_vi)
+    }
+    OpConv | OpTrunc => {
+      if xs.len >= 1 {
+        if let OAtom(a) = xs[0] {
+          if let Some(c) = env_atom_const(env, a) {
+            if let Some(v) = eval_int_conv_trunc(hf, dst_vi, op, c) {
+              return HdVarFact { const_known: 1u8, const_val: v, origin: dst_vi, .. }
+            }
+          }
+        }
+      }
+      HdVarFact.fresh(dst_vi)
+    }
+    _ => HdVarFact.fresh(dst_vi)
+  }
+}
+
+fn eval_alloc_call_facts(
+  prog: L.Program,
+  env: TrailVec<HdVarFact>,
+  fid: L.FnId,
+  args: Vec<L.Arg>,
+  dst_vi: usize,
+) -> HdVarFact {
+  let fi = U.lin_fn_idx(fid)
+  if fi >= prog.fns.elems.len or not is_alloc_fn_name(prog.fns.elems[fi].name) {
+    return HdVarFact.fresh(dst_vi)
+  }
+  let nm = prog.fns.elems[fi].name[..]
+  let is_filled = nm.eq(b"Vec.filled") or nm.starts_with(b"Vec__filled")
+  let (lk, lv) = if is_filled and args.len >= 1 {
+    match args[0] {
+      ArgRead(a) | ArgOwn(a) => {
+        match env_atom_const(env, a) {
+          Some(c) => (1u8, c)
+          None => if let AVar(v) = a { (2u8, U.lin_var_idx(v) as u64) } else { (0u8, 0u64) }
+        }
+      }
+      _ => (0u8, 0u64)
+    }
+  } else {
+    (0u8, 0u64)
+  }
+  HdVarFact { al16: 1u8, len_kind: lk, len_val: lv, origin: dst_vi, .. }
+}
+
+fn eval_rhs_facts(
+  prog: L.Program,
+  hf: L.Function,
+  env: TrailVec<HdVarFact>,
+  rhs: L.Rhs,
+  dst_vi: usize,
+) -> HdVarFact {
+  match rhs {
+    RLit(LitInt(_, z)) => {
+      if not z.neg {
+        HdVarFact { const_known: 1u8, const_val: z.mag, origin: dst_vi, .. }
+      } else {
+        HdVarFact.fresh(dst_vi)
+      }
+    }
+    RRead(pl) | RMove(pl) => {
+      let (al, lk, lv, org) = env_place_facts(hf, env, pl)
+      let (ck, cv) = if pl.projs.len == 0 {
+        if let Some(c) = env_atom_const(env, L.Atom.AVar(pl.root)) { (1u8, c) } else { (0u8, 0u64) }
+      } else {
+        (0u8, 0u64)
+      }
+      HdVarFact { al16: al, const_known: ck, len_kind: lk, const_val: cv, len_val: lv, origin: org }
+    }
+    RRepeat(_, n) => HdVarFact { al16: 1u8, len_kind: 1u8, len_val: n, origin: dst_vi, .. }
+    RArray(xs) => {
+      HdVarFact { al16: 1u8, len_kind: 1u8, len_val: xs.len as u64, origin: dst_vi, .. }
+    }
+    RPrim(op, xs) => eval_prim_facts(hf, env, op, xs, dst_vi)
+    RCall(fid, args) => eval_alloc_call_facts(prog, env, fid, args, dst_vi)
+    _ => HdVarFact.fresh(dst_vi)
+  }
+}
+
+fn record_launch_site(
+  prog: L.Program,
+  hf: L.Function,
+  host_fi: usize,
+  env: TrailVec<HdVarFact>,
+  launches: Vec<HostLaunchDesc>,
+  fid: L.FnId,
+  args: Vec<L.Arg>,
+  mut call_idx: usize,
+  mut captures: Vec<HdSiteCapture>,
+) ! Alloc {
+  let kfi = U.lin_fn_idx(fid)
+  if kfi >= prog.fns.elems.len {
+    return
+  }
+  let kf = prog.fns.elems[kfi]
+  if not SIMT.simt_fn_uses_simt(kf) {
+    return
+  }
+  let ci = call_idx
+  call_idx = call_idx +% 1
+  let np = kf.params.len
+  var pal: Vec<u8> = Vec.with_capacity(np)
+  var plk: Vec<u8> = Vec.with_capacity(np)
+  var plv: Vec<u64> = Vec.with_capacity(np)
+  for pi in 0..np {
+    let (al, lk, lv, _) = if pi < args.len {
+      env_arg_facts(hf, env, args[pi])
+    } else {
+      (0u8, 0u8, 0u64, 0)
+    }
+    pal.push(al)
+    plk.push(lk)
+    plv.push(lv)
+  }
+  let (gx, bx) = match find_launch_desc(launches, hf.name, ci, kf.name) {
+    Some(d) => (d.grid_x, d.block_x)
+    None => (0u32, 0u32)
+  }
+  captures.push({
+    host_fi,
+    call_index: ci,
+    kernel_fi: kfi,
+    param_align16: pal,
+    param_len_kind: plk,
+    param_len_val: plv,
+    grid_x: gx,
+    block_x: bx,
+  })
+}
+
+fn mark_called_kernels_block(prog: L.Program, b: L.Block, mut tainted: Vec<u8>)
+  decreases b.size
+{
+  for i in 0..b.stmts.len {
+    match b.stmts[i] {
+      SLet(_, RCall(fid, _), _) | SVar(_, RCall(fid, _), _) => {
+        let kfi = U.lin_fn_idx(fid)
+        if kfi < prog.fns.elems.len and
+          kfi < tainted.len and SIMT.simt_fn_uses_simt(prog.fns.elems[kfi]) {
+          tainted[kfi] = 1u8
+        }
+      }
+      SJoin(_, _, jb) => {
+        let _ = mark_called_kernels_block(prog, jb, &tainted)
+      }
+      SFor(_, _, _, _, _, fb) => {
+        let _ = mark_called_kernels_block(prog, fb, &tainted)
+      }
+      _ => ()
+    }
+  }
+  match b.term {
+    TCase(_, arms, def_) => {
+      for k in 0..arms.len {
+        let _ = mark_called_kernels_block(prog, arms[k].body, &tainted)
+      }
+      if let Some(db) = def_ {
+        let _ = mark_called_kernels_block(prog, db, &tainted)
+      }
+    }
+    TLoop(_, _, _, lb) => {
+      let _ = mark_called_kernels_block(prog, lb, &tainted)
+    }
+    _ => ()
+  }
+}
+
+fn scan_host_bind(
+  prog: L.Program,
+  hf: L.Function,
+  host_fi: usize,
+  launches: Vec<HostLaunchDesc>,
+  dst_opt: L.VarId?,
+  rhs: L.Rhs,
+  mut env: TrailVec<HdVarFact>,
+  mut call_idx: usize,
+  mut captures: Vec<HdSiteCapture>,
+) ! Alloc
+  requires TrailVec.wf(env)
+  ensures TrailVec.wf(env)
+  ensures env.data.len == old(env).data.len and env.depth == old(env).depth
+  ensures env.undo_idx.len >= old(env).undo_idx.len and env.trail_id == old(env).trail_id
+{
+  if let RCall(fid, args) = rhs {
+    record_launch_site(prog, hf, host_fi, env, launches, fid, args, &call_idx, &captures)
+  }
+  let dst_fact = match dst_opt {
+    Some(dv) => Some(eval_rhs_facts(prog, hf, env, rhs, U.lin_var_idx(dv)))
+    None => None
+  }
+  env_invalidate_rhs_muts(hf, &env, rhs)
+  if let (Some(dv), Some(fact)) = (dst_opt, dst_fact) { env_set_var(&env, U.lin_var_idx(dv), fact) }
+}
+
+fn scan_host_store(hf: L.Function, pl: L.Place, val_a: L.Atom, mut env: TrailVec<HdVarFact>) ! Alloc
+  requires TrailVec.wf(env)
+  ensures TrailVec.wf(env)
+  ensures env.data.len == old(env).data.len and env.depth == old(env).depth
+  ensures env.undo_idx.len >= old(env).undo_idx.len and env.trail_id == old(env).trail_id
+{
+  let vi = U.lin_var_idx(pl.root)
+  if pl.projs.len == 0 {
+    let (al, lk, lv, org) = match val_a {
+      AVar(sv) => env_place_facts(hf, env, { root: sv, projs: Vec.new() })
+      _ => (0u8, 0u8, 0u64, vi)
+    }
+    let (ck, cv) = match env_atom_const(env, val_a) {
+      Some(c) => (1u8, c)
+      None => (0u8, 0u64)
+    }
+    env_clear_len_dep(&env, vi)
+    env_set_var(
+      &env,
+      vi,
+      HdVarFact {
+        al16: al,
+        const_known: ck,
+        len_kind: lk,
+        const_val: cv,
+        len_val: lv,
+        origin: org,
+      },
+    )
+  } else if not place_is_array_elem(hf, pl) {
+    env_invalidate_var(&env, vi)
+  }
+}
+
+fn scan_host_block(
+  prog: L.Program,
+  hf: L.Function,
+  host_fi: usize,
+  launches: Vec<HostLaunchDesc>,
+  b: L.Block,
+  mut env: TrailVec<HdVarFact>,
+  nv: usize,
+  mut call_idx: usize,
+  mut captures: Vec<HdSiteCapture>,
+  mut scan_ok: bool,
+) ! Alloc
+  requires TrailVec.wf(env) and env.data.len == nv
+  ensures TrailVec.wf(env) and env.data.len == nv and env.depth == old(env).depth
+  ensures env.undo_idx.len >= old(env).undo_idx.len and env.trail_id == old(env).trail_id
+  decreases b.size
+{
+  if env.depth == usize.max {
+    scan_ok = false
+    return
+  }
+  let d0 = env.depth
+  let u0 = env.undo_idx.len
+  let tid0 = env.trail_id
+  for i in 0..b.stmts.len
+      invariant TrailVec.wf(env) and
+        env.data.len == nv and env.depth == d0 and env.undo_idx.len >= u0 and env.trail_id == tid0 {
+    match b.stmts[i] {
+      SLet(dst_opt, rhs, _) => {
+        scan_host_bind(prog, hf, host_fi, launches, dst_opt, rhs, &env, &call_idx, &captures)
+      }
+      SVar(v, rhs, _) => {
+        scan_host_bind(prog, hf, host_fi, launches, Some(v), rhs, &env, &call_idx, &captures)
+      }
+      SStore(pl, val_a, _) => scan_host_store(hf, pl, val_a, &env)
+      SJoin(_, ps, jb) => {
+        var mut_bs = BitSet.new(nv)
+        for j in i + 1..b.stmts.len {
+          collect_mutated_vars_stmt(hf, b.stmts[j], &mut_bs)
+        }
+        collect_mutated_vars_term(hf, b.term, &mut_bs)
+        collect_mutated_vars_block(hf, jb, &mut_bs)
+        for k in 0..ps.len {
+          bs_set_checked(&mut_bs, U.lin_var_idx(ps[k].v))
+        }
+        let mk = env.checkpoint()
+        env_invalidate_bitset(&env, mut_bs)
+        let _ = scan_host_block(
+          prog,
+          hf,
+          host_fi,
+          launches,
+          jb,
+          &env,
+          nv,
+          &call_idx,
+          &captures,
+          &scan_ok,
+        )
+        env.rollback(mk)
+      }
+      SFor(iv, _, _, _, fargs, fb) => {
+        var mut_bs = BitSet.new(nv)
+        bs_set_checked(&mut_bs, U.lin_var_idx(iv))
+        for k in 0..fargs.len {
+          bs_set_checked(&mut_bs, U.lin_var_idx(fargs[k].param.v))
+          bs_set_checked(&mut_bs, U.lin_var_idx(fargs[k].out))
+        }
+        collect_mutated_vars_block(hf, fb, &mut_bs)
+        let mk = env.checkpoint()
+        env_invalidate_bitset(&env, mut_bs)
+        let _ = scan_host_block(
+          prog,
+          hf,
+          host_fi,
+          launches,
+          fb,
+          &env,
+          nv,
+          &call_idx,
+          &captures,
+          &scan_ok,
+        )
+        env.rollback(mk)
+        env_invalidate_bitset(&env, mut_bs)
+      }
+      SDrop(_) => ()
+    }
+  }
+  match b.term {
+    TCase(_, arms, def_) => {
+      for k in 0..arms.len
+          invariant TrailVec.wf(env) and
+            env.data.len == nv and
+              env.depth == d0 and env.undo_idx.len >= u0 and env.trail_id == tid0 {
+        let mk = env.checkpoint()
+        let _ = scan_host_block(
+          prog,
+          hf,
+          host_fi,
+          launches,
+          arms[k].body,
+          &env,
+          nv,
+          &call_idx,
+          &captures,
+          &scan_ok,
+        )
+        env.rollback(mk)
+      }
+      if let Some(db) = def_ {
+        let mk = env.checkpoint()
+        let _ = scan_host_block(
+          prog,
+          hf,
+          host_fi,
+          launches,
+          db,
+          &env,
+          nv,
+          &call_idx,
+          &captures,
+          &scan_ok,
+        )
+        env.rollback(mk)
+      }
+    }
+    TLoop(_, ps, _, lb) => {
+      var mut_bs = BitSet.new(nv)
+      for k in 0..ps.len {
+        bs_set_checked(&mut_bs, U.lin_var_idx(ps[k].v))
+      }
+      collect_mutated_vars_block(hf, lb, &mut_bs)
+      let mk = env.checkpoint()
+      env_invalidate_bitset(&env, mut_bs)
+      let _ = scan_host_block(
+        prog,
+        hf,
+        host_fi,
+        launches,
+        lb,
+        &env,
+        nv,
+        &call_idx,
+        &captures,
+        &scan_ok,
+      )
+      env.rollback(mk)
+    }
+    _ => ()
+  }
+}
+
+fn build_len_groups(lk: Vec<u8>, lv: Vec<u64>) -> Vec<u32> ! Alloc {
+  let np = lk.len
+  var grp: Vec<u32> = Vec.filled(np, 0u32)
+  var next_g = 1u32
+  for i in 0..np {
+    if i < lv.len and lk[i] != 0u8 and grp[i] == 0u32 {
+      var found_peer = false
+      for j in i + 1..np {
+        if j < lv.len and lk[j] == lk[i] and lv[j] == lv[i] {
+          found_peer = true
+        }
+      }
+      if found_peer {
+        let g = next_g
+        next_g = next_g +% 1u32
+        grp[i] = g
+        for j in i + 1..np {
+          if j < lv.len and lk[j] == lk[i] and lv[j] == lv[i] {
+            grp[j] = g
+          }
+        }
+      }
+    }
+  }
+  grp
+}
+
+fn meet_len_groups(g1: Vec<u32>, g2: Vec<u32>) -> Vec<u32> ! Alloc {
+  let np = if g1.len <= g2.len { g1.len } else { g2.len }
+  var out: Vec<u32> = Vec.filled(np, 0u32)
+  var next_g = 1u32
+  for i in 0..np {
+    if g1[i] != 0u32 and g2[i] != 0u32 and out[i] == 0u32 {
+      var found_peer = false
+      for j in i + 1..np {
+        if g1[j] == g1[i] and g2[j] == g2[i] {
+          found_peer = true
+        }
+      }
+      if found_peer {
+        let g = next_g
+        next_g = next_g +% 1u32
+        out[i] = g
+        for j in i + 1..np {
+          if g1[j] == g1[i] and g2[j] == g2[i] {
+            out[j] = g
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+fn site_exact_grid(cap: HdSiteCapture) -> bool {
+  if cap.grid_x == 0u32 or cap.block_x == 0u32 {
+    return false
+  }
+  let total = (cap.grid_x as u64) *% (cap.block_x as u64)
+  var has_slice = false
+  for i in 0..cap.param_len_kind.len {
+    if i < cap.param_len_val.len and cap.param_len_kind[i] != 0u8 {
+      has_slice = true
+      if cap.param_len_kind[i] != 1u8 or cap.param_len_val[i] != total {
+        return false
+      }
+    }
+  }
+  has_slice
+}
+
+fn is_dim_zero_arg(args: Vec<L.Arg>) -> bool {
+  if args.len != 1 {
+    return false
+  }
+  match args[0] {
+    ArgRead(ALit(LitInt(_, z))) | ArgOwn(ALit(LitInt(_, z))) => not z.neg and z.mag == 0u64
+    _ => false
+  }
+}
+
+fn fold_block_dim_block(own b: L.Block, block_x: u32) -> L.Block ! Alloc
+  decreases b.size
+{
+  var src = b.stmts
+  var nstmts: Vec<L.Stmt> = Vec.with_capacity(src.len)
+  var i: usize = 0
+  while i < src.len
+      invariant i <= src.len
+      invariant src.len == b.stmts.len
+      invariant forall (j: usize) => i <= j and j < src.len ==> src[j] == b.stmts[j]
+      decreases src.len - i {
+    let st = replace(&src[i], .SDrop({ root: Id.of(0), projs: Vec.new() }))
+    match st {
+      SLet(dst, RExt(XSimtBlockDim, args), pos) => {
+        if block_x > 0u32 and is_dim_zero_arg(args) {
+          nstmts.push(
+            L.Stmt.SLet(dst, L.Rhs.RLit(L.Lit.LitInt(L.IntTy.TU32, L.Z.of(block_x as u64))), pos),
+          )
+        } else {
+          nstmts.push(L.Stmt.SLet(dst, L.Rhs.RExt(L.ExtOp.XSimtBlockDim, args), pos))
+        }
+      }
+      SJoin(lbl, ps, jb) => nstmts.push(L.Stmt.SJoin(lbl, ps, fold_block_dim_block(jb, block_x)))
+      SFor(iv, lo, hi, step, args, fb) => {
+        nstmts.push(L.Stmt.SFor(iv, lo, hi, step, args, fold_block_dim_block(fb, block_x)))
+      }
+      other => nstmts.push(other)
+    }
+    i = i + 1
+  }
+  let nterm = match b.term {
+    TCase(sc, arms0, def_) => {
+      var asrc = arms0
+      var narms: Vec<L.Arm> = Vec.with_capacity(asrc.len)
+      var ai: usize = 0
+      while ai < asrc.len
+          invariant ai <= asrc.len
+          invariant asrc.len == arms0.len
+          invariant forall (j: usize) => ai <= j and j < asrc.len ==> asrc[j] == arms0[j]
+          decreases asrc.len - ai {
+        let arm = replace(
+          &asrc[ai],
+          { pat: .PatBool(false), body: { stmts: Vec.new(), term: .TTrap(Vec.new(), None) } },
+        )
+        narms.push({ pat: arm.pat, body: fold_block_dim_block(arm.body, block_x) })
+        ai = ai + 1
+      }
+      let ndef = match def_ {
+        Some(db) => Some(fold_block_dim_block(db, block_x))
+        None => None
+      }
+      L.Term.TCase(sc, narms, ndef)
+    }
+    TLoop(lbl, ps, inits, lb) => L.Term.TLoop(lbl, ps, inits, fold_block_dim_block(lb, block_x))
+    other => other
+  }
+  { stmts: nstmts, term: nterm }
+}
+
+fn rewrite_call_target_block(own b: L.Block, old_fi: usize, new_fid: L.FnId) -> L.Block ! Alloc
+  decreases b.size
+{
+  var src = b.stmts
+  var nstmts: Vec<L.Stmt> = Vec.with_capacity(src.len)
+  var i: usize = 0
+  while i < src.len
+      invariant i <= src.len
+      invariant src.len == b.stmts.len
+      invariant forall (j: usize) => i <= j and j < src.len ==> src[j] == b.stmts[j]
+      decreases src.len - i {
+    let st = replace(&src[i], .SDrop({ root: Id.of(0), projs: Vec.new() }))
+    match st {
+      SLet(dst, RCall(fid, args), pos) => {
+        let tfid = if U.lin_fn_idx(fid) == old_fi { new_fid } else { fid }
+        nstmts.push(L.Stmt.SLet(dst, L.Rhs.RCall(tfid, args), pos))
+      }
+      SVar(v, RCall(fid, args), pos) => {
+        let tfid = if U.lin_fn_idx(fid) == old_fi { new_fid } else { fid }
+        nstmts.push(L.Stmt.SVar(v, L.Rhs.RCall(tfid, args), pos))
+      }
+      SJoin(lbl, ps, jb) => {
+        nstmts.push(L.Stmt.SJoin(lbl, ps, rewrite_call_target_block(jb, old_fi, new_fid)))
+      }
+      SFor(iv, lo, hi, step, args, fb) => {
+        nstmts.push(
+          L.Stmt.SFor(iv, lo, hi, step, args, rewrite_call_target_block(fb, old_fi, new_fid)),
+        )
+      }
+      other => nstmts.push(other)
+    }
+    i = i + 1
+  }
+  let nterm = match b.term {
+    TCase(sc, arms0, def_) => {
+      var asrc = arms0
+      var narms: Vec<L.Arm> = Vec.with_capacity(asrc.len)
+      var ai: usize = 0
+      while ai < asrc.len
+          invariant ai <= asrc.len
+          invariant asrc.len == arms0.len
+          invariant forall (j: usize) => ai <= j and j < asrc.len ==> asrc[j] == arms0[j]
+          decreases asrc.len - ai {
+        let arm = replace(
+          &asrc[ai],
+          { pat: .PatBool(false), body: { stmts: Vec.new(), term: .TTrap(Vec.new(), None) } },
+        )
+        narms.push({ pat: arm.pat, body: rewrite_call_target_block(arm.body, old_fi, new_fid) })
+        ai = ai + 1
+      }
+      let ndef = match def_ {
+        Some(db) => Some(rewrite_call_target_block(db, old_fi, new_fid))
+        None => None
+      }
+      L.Term.TCase(sc, narms, ndef)
+    }
+    TLoop(lbl, ps, inits, lb) => {
+      L.Term.TLoop(lbl, ps, inits, rewrite_call_target_block(lb, old_fi, new_fid))
+    }
+    other => other
+  }
+  { stmts: nstmts, term: nterm }
+}
+
+fn meet_kernel_captures(
+  kfi: usize,
+  n_params: usize,
+  captures: Vec<HdSiteCapture>,
+) -> (bool, Vec<u8>, Vec<u32>, u32, bool) ! Alloc {
+  var seen_any = false
+  var meet_al: Vec<u8> = Vec.filled(n_params, 1u8)
+  var meet_eq: Vec<u32> = Vec.filled(n_params, 0u32)
+  var meet_bx = 0u32
+  var bx_consistent = true
+  var all_exact_grid = true
+  for ci in 0..captures.len {
+    let cap = captures[ci]
+    if cap.kernel_fi == kfi {
+      let site_eq = build_len_groups(cap.param_len_kind, cap.param_len_val)
+      if not seen_any {
+        seen_any = true
+        for pi in 0..n_params {
+          meet_al[pi] = if pi < cap.param_align16.len { cap.param_align16[pi] } else { 0u8 }
+        }
+        meet_eq = site_eq
+        meet_bx = cap.block_x
+        all_exact_grid = site_exact_grid(cap)
+      } else {
+        for pi in 0..n_params {
+          let a = if pi < cap.param_align16.len { cap.param_align16[pi] } else { 0u8 }
+          meet_al[pi] = align_meet(meet_al[pi], a)
+        }
+        meet_eq = meet_len_groups(meet_eq, site_eq)
+        if cap.block_x != meet_bx {
+          bx_consistent = false
+        }
+        if not site_exact_grid(cap) {
+          all_exact_grid = false
+        }
+      }
+    }
+  }
+  let cbx = if bx_consistent { meet_bx } else { 0u32 }
+  (seen_any, meet_al, meet_eq, cbx, all_exact_grid and cbx > 0u32)
+}
+
+fn scan_all_host_sites(
+  prog: L.Program,
+  launches: Vec<HostLaunchDesc>,
+) -> (Vec<HdSiteCapture>, Vec<u8>, Vec<u8>) ! Alloc {
+  let n_fns = prog.fns.elems.len
+  var captures: Vec<HdSiteCapture> = Vec.new()
+  var host_skipped: Vec<u8> = Vec.filled(n_fns, 0u8)
+  var kernel_tainted: Vec<u8> = Vec.filled(n_fns, 0u8)
+  for fi in 0..n_fns {
+    let f = prog.fns.elems[fi]
+    if not SIMT.simt_fn_uses_simt(f) {
+      var env = host_env_new(f.vars.elems.len)
+      var call_idx = 0
+      var scan_ok = true
+      scan_host_block(
+        prog,
+        f,
+        fi,
+        launches,
+        f.body,
+        &env,
+        f.vars.elems.len,
+        &call_idx,
+        &captures,
+        &scan_ok,
+      )
+      if not scan_ok {
+        host_skipped[fi] = 1u8
+        mark_called_kernels_block(prog, f.body, &kernel_tainted)
+      }
+    }
+  }
+  (captures, host_skipped, kernel_tainted)
+}
+
+fn apply_host_call_rewrites(
+  own fns_in: Vec<L.Function>,
+  orig_n_fns: usize,
+  host_skipped: Vec<u8>,
+  rewrite_pairs: Vec<(usize, L.FnId)>,
+) -> Vec<L.Function> ! Alloc {
+  var src = fns_in
+  src.reverse()
+  let n = src.len
+  var out: Vec<L.Function> = Vec.with_capacity(n)
+  for fi in 0..n {
+    if let Some(f0) = src.pop() {
+      if fi < orig_n_fns and
+        fi < host_skipped.len and host_skipped[fi] == 0u8 and not SIMT.simt_fn_uses_simt(f0) {
+        var body = f0.body
+        for ri in 0..rewrite_pairs.len {
+          let (old_fi, new_fid) = rewrite_pairs[ri]
+          body = rewrite_call_target_block(body, old_fi, new_fid)
+        }
+        out.push({
+          name: f0.name,
+          params: f0.params,
+          ret: f0.ret,
+          vars: f0.vars,
+          labels: f0.labels,
+          body,
+          no_inline: f0.no_inline,
+          musttail_pos: f0.musttail_pos,
+        })
+      } else {
+        out.push(f0)
+      }
+    }
+  }
+  out
+}
+
+/// Host-to-device alignment, equal-length, and constant-`block_dim` specialization pass.
+/// Preserves every original unspecialized kernel intact for external callers, clones
+/// `<K>__hd_spec` only when all launch sites agree on stronger guarantees, and rewrites
+/// host calls to the specialized clones.
+@[allow(loop_clone)]
+pub fn lin_host_device_specialize(
+  own prog0: L.Program,
+  launches: Vec<HostLaunchDesc>,
+) -> HostDeviceOptResult ! Alloc {
+  let orig_n_fns = prog0.fns.elems.len
+  let (captures, host_skipped, kernel_tainted) = scan_all_host_sites(prog0, launches)
+  var fns_elems = prog0.fns.elems.clone()
+  var proved_out = prog0.proved
+  var specs: Vec<KernelLaunchSpec> = Vec.new()
+  var rewrite_pairs: Vec<(usize, L.FnId)> = Vec.new()
+  for kfi in 0..orig_n_fns {
+    let kf = prog0.fns.elems[kfi]
+    if SIMT.simt_fn_uses_simt(kf) and kfi < kernel_tainted.len and kernel_tainted[kfi] == 0u8 {
+      let (seen_any, meet_al, meet_eq, cbx, exact_grid) =
+        meet_kernel_captures(kfi, kf.params.len, captures)
+      if seen_any {
+        let any_al = meet_al.map(x => if x != 0u8 { 1u64 } else { 0u64 }).sum() > 0u64
+        let any_eq = meet_eq.map(x => if x != 0u32 { 1u64 } else { 0u64 }).sum() > 0u64
+        if any_al or any_eq or cbx > 0u32 {
+          let spec_nm = unique_fn_name(fns_elems, format(f"{kf.name}__hd_spec"))
+          let base_fn = kf.clone()
+          let body = if cbx > 0u32 { fold_block_dim_block(base_fn.body, cbx) } else { base_fn.body }
+          let spec_fn: L.Function = {
+            name: Vec.from_slice(spec_nm),
+            params: base_fn.params,
+            ret: base_fn.ret,
+            vars: base_fn.vars,
+            labels: base_fn.labels,
+            body,
+            no_inline: base_fn.no_inline,
+            musttail_pos: base_fn.musttail_pos,
+          }
+          let new_fid: L.FnId = Id.of(fns_elems.len)
+          fns_elems.push(spec_fn)
+          if let Some(tr) = proved_traps_of(proved_out, kf.name) {
+            proved_push_fn(&proved_out, spec_nm, tr)
+          }
+          specs.push({
+            kernel_name: Vec.from_slice(kf.name),
+            spec_name: spec_nm,
+            param_align16: meet_al,
+            equal_len_groups: meet_eq,
+            const_block_dim: cbx,
+            exact_grid_len: exact_grid,
+          })
+          rewrite_pairs.push((kfi, new_fid))
+        }
+      }
+    }
+  }
+  let fns_out: IndexVec<L.FnTag, L.Function> =
+    { elems: apply_host_call_rewrites(fns_elems, orig_n_fns, host_skipped, rewrite_pairs) }
+  let out_prog: L.Program = {
+    files: prog0.files,
+    types: prog0.types,
+    statics: prog0.statics,
+    fns: fns_out,
+    proved: proved_out,
+  }
+  {
+    program: out_prog,
+    specs,
+    fusions: Vec.new(),
+    specialized_count: rewrite_pairs.len as u32,
+    fused_count: 0u32,
+    dead_allocs_removed: 0u32,
+  }
+}
+
+test "alignment meet, range alignment preservation, and equal-length group meet" {
+  assert_eq(align_meet(1u8, 1u8), 1u8)
+  assert_eq(align_meet(1u8, 0u8), 0u8)
+  assert_eq(align_meet(0u8, 1u8), 0u8)
+  assert_eq(range_preserves_align16(true, 0u64, 4u64), true)
+  assert_eq(range_preserves_align16(true, 4u64, 4u64), true)
+  assert_eq(range_preserves_align16(true, 1u64, 4u64), false)
+  assert_eq(range_preserves_align16(false, 0u64, 4u64), false)
+  var lk: Vec<u8> = Vec.new()
+  lk.push(1u8)
+  lk.push(1u8)
+  lk.push(1u8)
+  var lv: Vec<u64> = Vec.new()
+  lv.push(64u64)
+  lv.push(64u64)
+  lv.push(128u64)
+  let g1 = build_len_groups(lk, lv)
+  assert_eq(g1.len, 3)
+  assert_eq(g1[0], 1u32)
+  assert_eq(g1[1], 1u32)
+  assert_eq(g1[2], 0u32)
+  var g2: Vec<u32> = Vec.new()
+  g2.push(2u32)
+  g2.push(2u32)
+  g2.push(2u32)
+  let gm = meet_len_groups(g1, g2)
+  assert_eq(gm[0], 1u32)
+  assert_eq(gm[1], 1u32)
+  assert_eq(gm[2], 0u32)
+}
+
+test "proved manifest helpers, alloc names, and launch spec lookup" {
+  assert_eq(is_alloc_fn_name(b"Vec.filled"), true)
+  assert_eq(is_alloc_fn_name(b"alloc_buf"), true)
+  assert_eq(is_alloc_fn_name(b"Vec__new_u32"), true)
+  assert_eq(is_alloc_fn_name(b"user_fn"), false)
+  var pr: L.Proved? = Some({ record: b"abc".to_vec(), net: false, fns: Vec.new() })
+  proved_push_fn(&pr, b"k1", false)
+  proved_push_fn(&pr, b"k2", true)
+  assert_eq(proved_traps_of(pr, b"k1"), Some(false))
+  assert_eq(proved_traps_of(pr, b"k2"), Some(true))
+  assert_eq(proved_traps_of(pr, b"missing"), None)
+  var specs: Vec<KernelLaunchSpec> = Vec.new()
+  specs.push({
+    kernel_name: b"fma".to_vec(),
+    spec_name: b"fma__hd_spec".to_vec(),
+    param_align16: Vec.filled(2, 1u8),
+    equal_len_groups: Vec.filled(2, 1u32),
+    const_block_dim: 64u32,
+    exact_grid_len: true,
+  })
+  assert_eq(find_launch_spec(specs, b"fma__hd_spec".to_vec()) is Some(_), true)
+  assert_eq(find_launch_spec(specs, b"other".to_vec()) is None, true)
+}

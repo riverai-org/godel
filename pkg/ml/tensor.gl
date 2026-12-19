@@ -1,0 +1,1575 @@
+//! Shape-checked 2D dense `f32` tensors, tiled SIMD GEMM, and custom autograd rules (`ml.tensor`).
+//!
+//! `Tensor2` stores a row-major `f32` matrix and `Tensor2Checked` statically
+//! refines `data.len == rows * cols`. Matrix operations (`tensor_matmul`,
+//! `add`, `sub`, `mul`, `transpose`, `tensor_get`,
+//! `set`) check dimension compatibility in contracts and carry
+//! `@[custom_jvp]`/`@[custom_vjp]` rules for `std.ad`.
+//!
+//! Three matrix-multiply tiers share the same row-major contract:
+//! - `matmul_ref`: scalar `(i, j, k)` reference implementation
+//! - `tensor_matmul_tiled` / `matmul_into`: L1 cache-blocked `Simd<4, f32>`
+//!   `4x8` / `4x4` register-tiled FMA kernel
+//! - `matmul_fast` / `tensor_matmul`: multicore `Task.par_for_mut` over
+//!   disjoint L1d-packed tiles, falling back to `tensor_matmul_tiled` for small
+//!   shapes or single-threaded callers
+//!
+//! For raw-slice BLAS (`f64`/`f32`/`i8`), sparse CSR, and Cholesky/QR solvers,
+//! see `ml.linalg`.
+//!
+//! ```godel
+//! import ml.tensor.{tensor_filled, tensor_get, tensor_matmul_tiled}
+//!
+//! let a = tensor_filled(2, 3, 1.0)
+//! let b = tensor_filled(3, 2, 2.0)
+//! let c = tensor_matmul_tiled(a, b)
+//! assert tensor_get(c, 0, 0) == 6.0
+//! ```
+module ml.tensor
+import std.ad.{Ad}
+import std.dynlib.{Dynlib}
+import std.mathlib.order.{Order.nat_mul_bound, Order.nat_mul_mono_right}
+import std.seq
+import std.simd.{Simd}
+import std.slice.*
+import std.sync.{slice_mut_ptr, slice_ptr, tcb_self}
+import std.task.{Task}
+
+/// Row-major dense `f32` matrix representation.
+pub struct Tensor2 {
+  rows: usize
+  cols: usize
+  data: Vec<f32>
+}
+
+/// Erased refinement subtype statically enforcing `data.len == rows * cols`.
+type Tensor2Checked = { t: Tensor2 | t.data.len == t.rows * t.cols }
+
+inline fn t_mul(a: usize, b: usize) -> usize
+  requires a <= 4096 and b <= 4096
+  ensures exact: result == a * b and 0 <= result and result <= 16777216
+{
+  proof {
+    Order.nat_mul_mono_right(a as Nat, 0, b as Nat)
+    Order.nat_mul_bound(a as Nat, b as Nat, 4096, 4096)
+  }
+  a * b
+}
+
+inline fn t_idx(r: usize, stride: usize, c: usize) -> usize
+  requires r <= 4096 and stride <= 4096 and c <= 4096
+  ensures exact: result == r * stride + c and 0 <= result and result <= 16781312
+{
+  let base: usize = t_mul(r, stride)
+  base + c
+}
+
+theorem t_mul_half_odd(cur: Nat, h: Nat)
+  ensures eq: cur * 2 * h + cur == cur * (2 * h + 1)
+  decreases cur
+{
+  if cur == 0 { () } else { t_mul_half_odd(cur - 1, h) }
+}
+
+theorem t_mul_half_even(cur: Nat, h: Nat)
+  ensures eq: cur * 2 * h == cur * (2 * h)
+  decreases cur
+{
+  if cur == 0 { () } else { t_mul_half_even(cur - 1, h) }
+}
+
+/// Exact overflow-safe check `target == a * b` via shift-and-add (handles any `usize`).
+fn t_mul_eq(a: usize, b: usize, target: usize) -> bool
+  ensures exact: result <==> target == a * b
+{
+  var acc: usize = 0
+  var cur: usize = a
+  var rem: usize = b
+  while rem > 0
+      invariant hrem: acc + cur * rem == a * b
+      invariant hacc: 0 <= acc and acc <= target
+      invariant hcur: 0 <= cur
+      decreases rem {
+    let bit: usize = rem % 2
+    let half: usize = rem / 2
+    var acc1: usize = acc
+    if bit == 1 {
+      if cur > target - acc {
+        proof {
+          Order.nat_mul_mono_right(cur as Nat, 1, rem as Nat)
+          assert hgt: target < acc + cur * rem
+        }
+        return false
+      }
+      acc1 = acc + cur
+    }
+    if half == 0 {
+      proof {
+        assert h1: rem == 1
+        assert h2: acc1 == acc + cur
+        assert h3: cur * 1 == cur
+        assert h4: acc1 == a * b
+      }
+      return acc1 == target
+    }
+    if cur > target / 2 {
+      proof {
+        Order.nat_mul_mono_right(cur as Nat, 2, rem as Nat)
+        assert hgt2: target < cur * 2
+        assert hgt3: target < acc + cur * rem
+      }
+      return false
+    }
+    proof {
+      if bit == 1 {
+        t_mul_half_odd(cur as Nat, half as Nat)
+        assert hbit1: rem == 2 * half + 1
+        assert hmul1: cur * rem == cur * (2 * half + 1)
+        assert h1b: acc1 == acc + cur
+        assert hstep1: acc1 + cur * 2 * half == acc + cur * rem
+      } else {
+        t_mul_half_even(cur as Nat, half as Nat)
+        assert hbit0: rem == 2 * half
+        assert h0b: acc1 == acc
+        assert hstep0: acc1 + cur * 2 * half == acc + cur * rem
+      }
+    }
+    acc = acc1
+    cur = cur * 2
+    rem = half
+  }
+  proof {
+    assert hrem0: rem == 0
+    assert hz: cur * rem == 0
+    assert hfin: acc == a * b
+  }
+  acc == target
+}
+
+/// Check whether `t`'s backing buffer matches its declared `rows * cols` shape.
+fn is_valid_shape(t: Tensor2) -> bool
+  ensures valid_iff: result <==> t.data.len == t.rows * t.cols
+{
+  if t.rows <= 4294967295 and t.cols <= 4294967295 {
+    proof {
+      Order.nat_mul_mono_right(t.rows as Nat, 0, t.cols as Nat)
+      Order.nat_mul_bound(t.rows as Nat, t.cols as Nat, 4294967295, 4294967295)
+    }
+    return t.data.len == t.rows * t.cols
+  }
+  t_mul_eq(t.rows, t.cols, t.data.len)
+}
+
+/// Wrap an existing `Vec<f32>` into a statically shape-refined `Tensor2Checked`.
+fn from_vec(rows: usize, cols: usize, own data: Vec<f32>) -> Tensor2Checked
+  requires rows <= 4096 and cols <= 4096
+  requires data.len == rows * cols
+  ensures shape_rows: result.rows == rows
+  ensures shape_cols: result.cols == cols
+  ensures len_eq: result.data.len == rows * cols
+{ { rows, cols, data } }
+
+/// Construct a `rows x cols` dense tensor filled with `v`.
+@[allow(redundant_prefix)]
+pub fn tensor_filled(rows: usize, cols: usize, v: f32) -> Tensor2 ! Alloc
+  requires rows <= 4096 and cols <= 4096
+  ensures shape_rows: result.rows == rows
+  ensures shape_cols: result.cols == cols
+{
+  let total: usize = rows * cols
+  let data: Vec<f32> = Vec.filled(total, v)
+  { rows, cols, data }
+}
+
+/// Construct a `rows x cols` zero-initialized dense tensor.
+pub fn zeros(rows: usize, cols: usize) -> Tensor2 ! Alloc
+  requires rows <= 4096 and cols <= 4096
+  ensures shape_rows: result.rows == rows
+  ensures shape_cols: result.cols == cols
+{ tensor_filled(rows, cols, 0.0) }
+
+/// Shape-checked element read at `(r, c)`.
+@[allow(redundant_prefix)]
+pub fn tensor_get(t: Tensor2, r: usize, c: usize) -> f32
+  requires t.rows <= 4096 and t.cols <= 4096
+  requires r < t.rows and c < t.cols
+{
+  let idx: usize = t_idx(r, t.cols, c)
+  if 0 <= idx and idx < t.data.len { t.data[idx] } else { 0.0 }
+}
+
+/// Shape-checked in-place element write at `(r, c)`.
+pub fn set(mut t: Tensor2, r: usize, c: usize, v: f32)
+  requires t.rows <= 4096 and t.cols <= 4096
+  requires r < t.rows and c < t.cols
+  ensures same_shape: t.rows == old(t).rows and t.cols == old(t).cols
+{
+  let idx: usize = t_idx(r, t.cols, c)
+  if 0 <= idx and idx < t.data.len {
+    t.data[idx] = v
+  }
+}
+
+/// Length-preserving guarded slice write helper (no `ite` merge on sequence length).
+fn f32_slice_put(mut s: Slice<f32>, idx: usize, v: f32)
+  ensures same_len: s.len == old(s).len
+{
+  if 0 <= idx and idx < s.len {
+    s[idx] = v
+    return
+  }
+}
+
+/// Shape-checked transpose: `A[m x n] -> A^T[n x m]`.
+@[custom_jvp("transpose_jvp")]
+@[custom_vjp("transpose_vjp")]
+fn transpose(a: Tensor2) -> Tensor2 ! Alloc
+  requires a.rows <= 4096 and a.cols <= 4096
+  ensures shape_rows: result.rows == a.cols
+  ensures shape_cols: result.cols == a.rows
+{
+  let m: usize = a.rows
+  let n: usize = a.cols
+  let total: usize = n * m
+  var out: Vec<f32> = Vec.filled(total, 0.0)
+  let out_len: usize = out.len
+  let a_len: usize = a.data.len
+  var r: usize = 0
+  while r < m
+      invariant hr: r <= m
+      invariant hlen_r: out.len == out_len
+      decreases m - r {
+    var c: usize = 0
+    while c < n
+        invariant hc: c <= n
+        invariant hlen_c: out.len == out_len
+        decreases n - c {
+      let src: usize = t_idx(r, n, c)
+      let dst: usize = t_idx(c, m, r)
+      if 0 <= src and src < a_len and 0 <= dst and dst < out_len {
+        f32_slice_put(&out[..], dst, a.data[src])
+      }
+      c += 1
+    }
+    r += 1
+  }
+  { rows: n, cols: m, data: out }
+}
+
+/// Shape-checked NEON `Simd<4, f32>` elementwise addition: `A + B`.
+@[custom_jvp("add_jvp")]
+@[custom_vjp("add_vjp")]
+fn add(a: Tensor2, b: Tensor2) -> Tensor2 ! Alloc
+  requires a.rows == b.rows and a.cols == b.cols
+  requires a.rows <= 4096 and a.cols <= 4096
+  ensures shape_rows: result.rows == a.rows
+  ensures shape_cols: result.cols == a.cols
+{
+  let total: usize = t_mul(a.rows, a.cols)
+  var out: Vec<f32> = Vec.filled(total, 0.0)
+  let n0: usize = if a.data.len <= b.data.len { a.data.len } else { b.data.len }
+  let n: usize = if n0 <= out.len { n0 } else { out.len }
+  let out_len: usize = out.len
+  var p: usize = 0
+  while p + 4 <= n
+      invariant hp: p <= n
+      invariant hlen_p: out.len == out_len
+      decreases n - p {
+    let va = Simd.load_f32x4(a.data, p)
+    let vb = Simd.load_f32x4(b.data, p)
+    Simd.store_f32x4(va + vb, &out[..], p)
+    p += 4
+  }
+  while p < n
+      invariant hp2: p <= n
+      invariant hlen_p2: out.len == out_len
+      decreases n - p {
+    let av: f32 = a.data[p]
+    let bv: f32 = b.data[p]
+    out[p] = av + bv
+    p += 1
+  }
+  { rows: a.rows, cols: a.cols, data: out }
+}
+
+/// Reference scalar `(i, j, k)` GEMM with compile-time shape checking.
+@[custom_jvp("matmul_tiled_jvp")]
+@[custom_vjp("matmul_tiled_vjp")]
+pub fn matmul_ref(a: Tensor2, b: Tensor2) -> Tensor2 ! Alloc
+  requires a.cols == b.rows
+  requires a.rows <= 4096 and a.cols <= 4096 and b.cols <= 4096
+  ensures shape_rows: result.rows == a.rows
+  ensures shape_cols: result.cols == b.cols
+{
+  let m: usize = a.rows
+  let k_dim: usize = a.cols
+  let n: usize = b.cols
+  let total: usize = m * n
+  var out: Vec<f32> = Vec.filled(total, 0.0)
+  let out_len: usize = out.len
+  let a_len: usize = a.data.len
+  let b_len: usize = b.data.len
+  var i: usize = 0
+  while i < m
+      invariant hi: i <= m
+      invariant hlen_i: out.len == out_len
+      decreases m - i {
+    let a_row: usize = t_mul(i, k_dim)
+    let c_row: usize = t_mul(i, n)
+    var j: usize = 0
+    while j < n
+        invariant hj: j <= n
+        invariant hlen_j: out.len == out_len
+        decreases n - j {
+      var acc: f32 = 0.0
+      var k: usize = 0
+      while k < k_dim
+          invariant hk: k <= k_dim
+          decreases k_dim - k {
+        let a_idx: usize = a_row + k
+        let b_idx: usize = t_idx(k, n, j)
+        if 0 <= a_idx and a_idx < a_len and 0 <= b_idx and b_idx < b_len {
+          let av: f32 = a.data[a_idx]
+          let bv: f32 = b.data[b_idx]
+          acc = acc + av * bv
+        }
+        k += 1
+      }
+      let c_idx: usize = c_row + j
+      if 0 <= c_idx and c_idx < out_len { f32_slice_put(&out[..], c_idx, acc) }
+      j += 1
+    }
+    i += 1
+  }
+  { rows: m, cols: n, data: out }
+}
+
+/// NEON `Simd<4, f32>` `4x4` register-tiled microkernel accumulating
+/// `C[i0..i0+4, j0..j0+4] += A[i0..i0+4, k0..k1] * B[k0..k1, j0..j0+4]`.
+fn gemm_microkernel_4x4(
+  a: Slice<f32>,
+  b: Slice<f32>,
+  mut c: Slice<f32>,
+  m: usize,
+  k_dim: usize,
+  n: usize,
+  i0: usize,
+  j0: usize,
+  k0: usize,
+  k1: usize,
+)
+  requires m <= 4096 and k_dim <= 4096 and n <= 4096
+  requires a.len == m * k_dim and b.len == k_dim * n and c.len == m * n
+  requires i0 + 4 <= m and j0 + 4 <= n
+  requires k0 <= k1 and k1 <= k_dim
+  ensures same_len: c.len == m * n
+{
+  let r0: usize = t_idx(i0, n, j0)
+  let r1: usize = t_idx(i0 + 1, n, j0)
+  let r2: usize = t_idx(i0 + 2, n, j0)
+  let r3: usize = t_idx(i0 + 3, n, j0)
+  let a0_base: usize = t_mul(i0, k_dim)
+  let a1_base: usize = t_mul(i0 + 1, k_dim)
+  let a2_base: usize = t_mul(i0 + 2, k_dim)
+  let a3_base: usize = t_mul(i0 + 3, k_dim)
+  if a0_base + k1 > a.len or a1_base + k1 > a.len or a2_base + k1 > a.len or a3_base + k1 > a.len {
+    return
+  }
+  var c0: Simd<4, f32> = Simd.load_f32x4(c, r0)
+  var c1: Simd<4, f32> = Simd.load_f32x4(c, r1)
+  var c2: Simd<4, f32> = Simd.load_f32x4(c, r2)
+  var c3: Simd<4, f32> = Simd.load_f32x4(c, r3)
+  var k: usize = k0
+  while k < k1
+      invariant hk_lo: k0 <= k
+      invariant hk_hi: k <= k1
+      decreases k1 - k {
+    let vb: Simd<4, f32> = Simd.load_f32x4(b, t_idx(k, n, j0))
+    let va0: Simd<4, f32> = Simd.splat(a[a0_base + k])
+    let va1: Simd<4, f32> = Simd.splat(a[a1_base + k])
+    let va2: Simd<4, f32> = Simd.splat(a[a2_base + k])
+    let va3: Simd<4, f32> = Simd.splat(a[a3_base + k])
+    c0 = Simd.fmla_f32(c0, va0, vb)
+    c1 = Simd.fmla_f32(c1, va1, vb)
+    c2 = Simd.fmla_f32(c2, va2, vb)
+    c3 = Simd.fmla_f32(c3, va3, vb)
+    k += 1
+  }
+  Simd.store_f32x4(c0, &c, r0)
+  Simd.store_f32x4(c1, &c, r1)
+  Simd.store_f32x4(c2, &c, r2)
+  Simd.store_f32x4(c3, &c, r3)
+}
+
+/// NEON `Simd<4, f32>` `4x8` register-tiled microkernel using 8 accumulator
+/// registers (`c00..c31`) for 4x reuse of `B` and 2x reuse of `A`.
+fn gemm_microkernel_4x8(
+  a: Slice<f32>,
+  b: Slice<f32>,
+  mut c: Slice<f32>,
+  m: usize,
+  k_dim: usize,
+  n: usize,
+  i0: usize,
+  j0: usize,
+  k0: usize,
+  k1: usize,
+)
+  requires m <= 4096 and k_dim <= 4096 and n <= 4096
+  requires a.len == m * k_dim and b.len == k_dim * n and c.len == m * n
+  requires i0 + 4 <= m and j0 + 8 <= n
+  requires k0 <= k1 and k1 <= k_dim
+  ensures same_len: c.len == m * n
+{
+  let r0: usize = t_idx(i0, n, j0)
+  let r1: usize = t_idx(i0 + 1, n, j0)
+  let r2: usize = t_idx(i0 + 2, n, j0)
+  let r3: usize = t_idx(i0 + 3, n, j0)
+  let a0_base: usize = t_mul(i0, k_dim)
+  let a1_base: usize = t_mul(i0 + 1, k_dim)
+  let a2_base: usize = t_mul(i0 + 2, k_dim)
+  let a3_base: usize = t_mul(i0 + 3, k_dim)
+  if a0_base + k1 > a.len or a1_base + k1 > a.len or a2_base + k1 > a.len or a3_base + k1 > a.len {
+    return
+  }
+  var c00: Simd<4, f32> = Simd.load_f32x4(c, r0)
+  var c01: Simd<4, f32> = Simd.load_f32x4(c, r0 + 4)
+  var c10: Simd<4, f32> = Simd.load_f32x4(c, r1)
+  var c11: Simd<4, f32> = Simd.load_f32x4(c, r1 + 4)
+  var c20: Simd<4, f32> = Simd.load_f32x4(c, r2)
+  var c21: Simd<4, f32> = Simd.load_f32x4(c, r2 + 4)
+  var c30: Simd<4, f32> = Simd.load_f32x4(c, r3)
+  var c31: Simd<4, f32> = Simd.load_f32x4(c, r3 + 4)
+  var k: usize = k0
+  while k < k1
+      invariant hk_lo: k0 <= k
+      invariant hk_hi: k <= k1
+      decreases k1 - k {
+    let boff: usize = t_idx(k, n, j0)
+    let vb0: Simd<4, f32> = Simd.load_f32x4(b, boff)
+    let vb1: Simd<4, f32> = Simd.load_f32x4(b, boff + 4)
+    let va0: Simd<4, f32> = Simd.splat(a[a0_base + k])
+    let va1: Simd<4, f32> = Simd.splat(a[a1_base + k])
+    let va2: Simd<4, f32> = Simd.splat(a[a2_base + k])
+    let va3: Simd<4, f32> = Simd.splat(a[a3_base + k])
+    c00 = Simd.fmla_f32(c00, va0, vb0)
+    c01 = Simd.fmla_f32(c01, va0, vb1)
+    c10 = Simd.fmla_f32(c10, va1, vb0)
+    c11 = Simd.fmla_f32(c11, va1, vb1)
+    c20 = Simd.fmla_f32(c20, va2, vb0)
+    c21 = Simd.fmla_f32(c21, va2, vb1)
+    c30 = Simd.fmla_f32(c30, va3, vb0)
+    c31 = Simd.fmla_f32(c31, va3, vb1)
+    k += 1
+  }
+  Simd.store_f32x4(c00, &c, r0)
+  Simd.store_f32x4(c01, &c, r0 + 4)
+  Simd.store_f32x4(c10, &c, r1)
+  Simd.store_f32x4(c11, &c, r1 + 4)
+  Simd.store_f32x4(c20, &c, r2)
+  Simd.store_f32x4(c21, &c, r2 + 4)
+  Simd.store_f32x4(c30, &c, r3)
+  Simd.store_f32x4(c31, &c, r3 + 4)
+}
+
+/// Core cache-blocked `(i0, k0, j0)` + NEON `Simd<4, f32>` GEMM kernel accumulating
+/// `C[0..m, 0..n] += A[0..m, 0..k_dim] * B[0..k_dim, 0..n]`.
+/// Tail rows `i..i1` of one `(k0..k1, j0..j1)` GEMM tile using 4-wide FMA + scalar tail.
+inline fn gemm_tile_tail_rows(
+  a: Slice<f32>,
+  b: Slice<f32>,
+  mut c: Slice<f32>,
+  m: usize,
+  k_dim: usize,
+  n: usize,
+  i_start: usize,
+  i1: usize,
+  k0: usize,
+  k1: usize,
+  j0: usize,
+  j1: usize,
+)
+  requires m <= 4096 and k_dim <= 4096 and n <= 4096
+  requires a.len == m * k_dim and b.len == k_dim * n and c.len == m * n
+  requires i_start <= i1 and i1 <= m and k0 <= k1 and k1 <= k_dim and j0 <= j1 and j1 <= n
+  ensures same_len: c.len == m * n
+{
+  let a_len = a.len
+  let b_len = b.len
+  let c_len = c.len
+  var i = i_start
+  while i < i1
+      invariant hi_t: i <= i1
+      invariant hclen_t: c.len == c_len
+      decreases i1 - i {
+    var k: usize = k0
+    while k < k1
+        invariant hkt: k0 <= k and k <= k1
+        invariant hclen_kt: c.len == c_len
+        decreases k1 - k {
+      let a_idx: usize = t_idx(i, k_dim, k)
+      let a_ik: f32 = if 0 <= a_idx and a_idx < a_len { a[a_idx] } else { 0.0 }
+      let va: Simd<4, f32> = Simd.splat(a_ik)
+      var j: usize = j0
+      while j + 4 <= j1
+          invariant hjt4: j <= j1
+          invariant hclen_jt4: c.len == c_len
+          decreases j1 - j {
+        let vb = Simd.load_f32x4(b, t_idx(k, n, j))
+        let ci = t_idx(i, n, j)
+        let vc = Simd.load_f32x4(c, ci)
+        Simd.store_f32x4(Simd.fmla_f32(vc, va, vb), &c, ci)
+        j += 4
+      }
+      while j < j1
+          invariant hjt1: j <= j1
+          invariant hclen_jt1: c.len == c_len
+          decreases j1 - j {
+        let c_idx: usize = t_idx(i, n, j)
+        let b_idx: usize = t_idx(k, n, j)
+        if 0 <= c_idx and c_idx < c_len and 0 <= b_idx and b_idx < b_len {
+          f32_slice_put(&c, c_idx, c[c_idx] + a_ik * b[b_idx])
+        }
+        j += 1
+      }
+      k += 1
+    }
+    i += 1
+  }
+}
+
+fn gemm_blocked_simd_slice(
+  a: Slice<f32>,
+  b: Slice<f32>,
+  mut c: Slice<f32>,
+  m: usize,
+  k_dim: usize,
+  n: usize,
+)
+  requires m <= 4096 and k_dim <= 4096 and n <= 4096
+  requires a.len == m * k_dim and b.len == k_dim * n and c.len == m * n
+  ensures same_len: c.len == m * n
+{
+  let bm: usize = 32
+  let bk: usize = 64
+  let bn: usize = 64
+  let a_len: usize = a.len
+  let b_len: usize = b.len
+  let c_len: usize = c.len
+  var i0: usize = 0
+  while i0 < m
+      invariant hi0: i0 <= m
+      invariant hclen_i: c.len == c_len
+      decreases m - i0 {
+    let i1: usize = if i0 + bm <= m { i0 + bm } else { m }
+    var k0: usize = 0
+    while k0 < k_dim
+        invariant hk0: k0 <= k_dim
+        invariant hclen_k: c.len == c_len
+        decreases k_dim - k0 {
+      let k1: usize = if k0 + bk <= k_dim { k0 + bk } else { k_dim }
+      var j0: usize = 0
+      while j0 < n
+          invariant hj0: j0 <= n
+          invariant hclen_j: c.len == c_len
+          decreases n - j0 {
+        let j1: usize = if j0 + bn <= n { j0 + bn } else { n }
+        var i: usize = i0
+        while i + 4 <= i1
+            invariant hi_in: i <= i1
+            invariant hclen_in: c.len == c_len
+            decreases i1 - i {
+          var j: usize = j0
+          while j + 8 <= j1
+              invariant hj8: j <= j1
+              invariant hclen_8: c.len == c_len
+              decreases j1 - j {
+            gemm_microkernel_4x8(a, b, &c, m, k_dim, n, i, j, k0, k1)
+            j += 8
+          }
+          while j + 4 <= j1
+              invariant hj4: j <= j1
+              invariant hclen_4: c.len == c_len
+              decreases j1 - j {
+            gemm_microkernel_4x4(a, b, &c, m, k_dim, n, i, j, k0, k1)
+            j += 4
+          }
+          while j < j1
+              invariant hj1: j <= j1
+              invariant hclen_1: c.len == c_len
+              decreases j1 - j {
+            var ii: usize = 0
+            while ii < 4
+                invariant hii: ii <= 4
+                invariant hclen_s: c.len == c_len
+                decreases 4 - ii {
+              let row: usize = i + ii
+              let c_idx: usize = t_idx(row, n, j)
+              var acc: f32 = if 0 <= c_idx and c_idx < c_len { c[c_idx] } else { 0.0 }
+              var k: usize = k0
+              while k < k1
+                  invariant hks: k0 <= k and k <= k1
+                  decreases k1 - k {
+                let a_idx: usize = t_idx(row, k_dim, k)
+                let b_idx: usize = t_idx(k, n, j)
+                if 0 <= a_idx and a_idx < a_len and 0 <= b_idx and b_idx < b_len {
+                  acc = acc + a[a_idx] * b[b_idx]
+                }
+                k += 1
+              }
+              if 0 <= c_idx and c_idx < c_len { f32_slice_put(&c, c_idx, acc) }
+              ii += 1
+            }
+            j += 1
+          }
+          i += 4
+        }
+        if i < i1 {
+          gemm_tile_tail_rows(a, b, &c, m, k_dim, n, i, i1, k0, k1, j0, j1)
+        }
+        j0 = j1
+      }
+      k0 = k1
+    }
+    i0 = i1
+  }
+}
+
+/// Compile-time shape-refined in-place GEMM into a preallocated output slice `out`.
+fn matmul_into(a: Tensor2Checked, b: Tensor2Checked, mut out: Slice<f32>)
+  requires a.cols == b.rows
+  requires a.rows <= 4096 and a.cols <= 4096 and b.cols <= 4096
+  requires out.len == a.rows * b.cols
+  ensures same_len: out.len == a.rows * b.cols
+{
+  gemm_blocked_simd_slice(a.data, b.data, &out, a.rows, a.cols, b.cols)
+}
+
+/// Cache-blocked `(i0, k0, j0)` NEON `Simd<4, f32>` register-tiled `4x8`/`4x4` GEMM.
+@[custom_jvp("matmul_tiled_jvp")]
+@[custom_vjp("matmul_tiled_vjp")]
+@[allow(redundant_prefix)]
+pub fn tensor_matmul_tiled(a: Tensor2, b: Tensor2) -> Tensor2 ! Alloc
+  requires a.cols == b.rows
+  requires a.rows <= 4096 and a.cols <= 4096 and b.cols <= 4096
+  ensures shape_rows: result.rows == a.rows
+  ensures shape_cols: result.cols == b.cols
+{
+  let m: usize = a.rows
+  let k_dim: usize = a.cols
+  let n: usize = b.cols
+  let total: usize = m * n
+  var out: Vec<f32> = Vec.filled(total, 0.0)
+  if a.data.len == m * k_dim and b.data.len == k_dim * n and out.len == total {
+    gemm_blocked_simd_slice(a.data, b.data, &out[..], m, k_dim, n)
+  }
+  { rows: m, cols: n, data: out }
+}
+
+/// Copy a `rows x cols` sub-matrix from raw base pointer `base` (stride `stride`) into `dst`
+/// using 4-byte-aligned `Slice<f32>` row views via `std.dynlib.Dynlib.with_raw_slice`.
+fn pack_raw_submatrix(
+  base: u64,
+  stride: usize,
+  r0: usize,
+  c0: usize,
+  rows: usize,
+  cols: usize,
+  mut dst: Slice<f32>,
+) ! Alloc
+  requires rows <= 64 and cols <= 64
+  requires dst.len == rows * cols
+  ensures same_len: dst.len == rows * cols
+{
+  let dlen: usize = dst.len
+  var r: usize = 0
+  while r < rows
+      invariant hr: r <= rows
+      invariant hlen_r: dst.len == dlen
+      decreases rows - r {
+    let row_addr: u64 = base +% ((r0 as u64 +% (r as u64)) *% (stride as u64) +% (c0 as u64)) *% 4
+    let dst_row: usize = t_mul(r, cols)
+    if dst_row + cols > dlen {
+      return
+    }
+    Dynlib.with_raw_slice(
+      row_addr,
+      cols,
+      (row: Slice<f32>) => {
+        let lim = if row.len < cols { row.len } else { cols }
+        for c in 0..lim
+            invariant hlen_c: dst.len == dlen {
+          dst[dst_row + c] = row[c]
+        }
+      },
+    )
+    r += 1
+  }
+}
+
+/// Write a `rows x cols` L1d output tile `src` back into disjoint rows/cols of raw `C`
+/// using 4-byte-aligned `mut Slice<f32>` row views via `std.dynlib.Dynlib.with_raw_slice_mut`.
+fn store_raw_submatrix(
+  base: u64,
+  stride: usize,
+  r0: usize,
+  c0: usize,
+  rows: usize,
+  cols: usize,
+  src: Slice<f32>,
+) ! Alloc
+  requires rows <= 64 and cols <= 64
+  requires src.len == rows * cols
+{
+  let slen: usize = src.len
+  var r: usize = 0
+  while r < rows
+      invariant hr: r <= rows
+      decreases rows - r {
+    let row_addr: u64 = base +% ((r0 as u64 +% (r as u64)) *% (stride as u64) +% (c0 as u64)) *% 4
+    let src_row: usize = t_mul(r, cols)
+    if src_row + cols <= slen {
+      Dynlib.with_raw_slice_mut(
+        row_addr,
+        cols,
+        (mut row: Slice<f32>) => {
+          let lim = if row.len < cols { row.len } else { cols }
+          for c in 0..lim {
+            row[c] = src[src_row + c]
+          }
+        },
+      )
+    }
+    r += 1
+  }
+}
+
+/// Execute one L1d-resident `rows_t x cols_t` tile of `C += A * B` via NEON `Simd<4, f32>`.
+fn gemm_tile_exec(
+  a_ptr: u64,
+  b_ptr: u64,
+  c_ptr: u64,
+  k_dim: usize,
+  n: usize,
+  r0: usize,
+  rows_t: usize,
+  c0: usize,
+  cols_t: usize,
+) -> Unit ! Alloc
+  requires rows_t <= 64 and cols_t <= 64
+  requires k_dim <= 4096 and n <= 4096 and r0 <= 4096 and c0 <= 4096
+{
+  let c_total: usize = rows_t * cols_t
+  var c_tile: Vec<f32> = Vec.filled(c_total, 0.0)
+  let bk_max: usize = 64
+  var a_blk: Vec<f32> = Vec.filled(rows_t * bk_max, 0.0)
+  var b_blk: Vec<f32> = Vec.filled(bk_max * cols_t, 0.0)
+  if c_tile.len != c_total or a_blk.len < rows_t * bk_max or b_blk.len < bk_max * cols_t {
+    return ()
+  }
+  let ab_len: usize = a_blk.len
+  let bb_len: usize = b_blk.len
+  var k0: usize = 0
+  while k0 < k_dim
+      invariant hk0: k0 <= k_dim
+      invariant hclen_k: c_tile.len == c_total
+      invariant halen_k: a_blk.len == ab_len
+      invariant hblen_k: b_blk.len == bb_len
+      decreases k_dim - k0 {
+    let kc: usize = if k0 + bk_max <= k_dim { bk_max } else { k_dim - k0 }
+    let a_len: usize = t_mul(rows_t, kc)
+    let b_len: usize = t_mul(kc, cols_t)
+    if 0 <= a_len and a_len <= ab_len and 0 <= b_len and b_len <= bb_len {
+      pack_raw_submatrix(a_ptr, k_dim, r0, k0, rows_t, kc, &a_blk[..a_len])
+      pack_raw_submatrix(b_ptr, n, k0, c0, kc, cols_t, &b_blk[..b_len])
+      gemm_blocked_simd_slice(a_blk[..a_len], b_blk[..b_len], &c_tile[..], rows_t, kc, cols_t)
+    }
+    k0 += kc
+  }
+  store_raw_submatrix(c_ptr, n, r0, c0, rows_t, cols_t, c_tile)
+}
+
+// Zero-capture multicore GEMM tile worker invoked via `Task.par_for_mut`.
+// Descriptor layout (10 u64s):
+//   [0] a_ptr, [1] b_ptr, [2] c_ptr, [3] m, [4] k_dim, [5] n,
+//   [6] r0, [7] rows_t, [8] c0, [9] cols_t
+fn gemm_tile_worker(dp: u64) -> Unit ! Alloc {
+  let a_ptr: u64 = Dynlib.load_u64_at(dp, 0)
+  let b_ptr: u64 = Dynlib.load_u64_at(dp, 1)
+  let c_ptr: u64 = Dynlib.load_u64_at(dp, 2)
+  let k_dim: usize = Dynlib.load_u64_at(dp, 4) as usize
+  let n: usize = Dynlib.load_u64_at(dp, 5) as usize
+  let r0: usize = Dynlib.load_u64_at(dp, 6) as usize
+  let rows_t: usize = Dynlib.load_u64_at(dp, 7) as usize
+  let c0: usize = Dynlib.load_u64_at(dp, 8) as usize
+  let cols_t: usize = Dynlib.load_u64_at(dp, 9) as usize
+  if 0 <= a_ptr and
+    a_ptr <= 18446744073709551615 and
+      0 <= b_ptr and
+        b_ptr <= 18446744073709551615 and
+          0 <= c_ptr and
+            c_ptr <= 18446744073709551615 and
+              0 < rows_t and
+                rows_t <= 64 and
+                  0 < cols_t and
+                    cols_t <= 64 and
+                      0 <= k_dim and
+                        k_dim <= 4096 and
+                          0 <= n and
+                            n <= 4096 and 0 <= r0 and r0 <= 4096 and 0 <= c0 and c0 <= 4096 {
+    gemm_tile_exec(a_ptr, b_ptr, c_ptr, k_dim, n, r0, rows_t, c0, cols_t)
+  }
+}
+
+/// Adaptive row tile height (`8`, `16`, or `32`) for `matmul_fast`.
+fn tile_rows(m: usize) -> usize
+  ensures pos: 8 <= result and result <= 32
+{
+  if m >= 256 { 32 } else if m >= 128 { 16 } else { 8 }
+}
+
+/// Adaptive column tile width (`16`, `32`, or `64`) for `matmul_fast`.
+fn tile_cols(n: usize) -> usize
+  ensures pos: 16 <= result and result <= 64
+{
+  if n >= 512 { 64 } else if n >= 256 { 32 } else { 16 }
+}
+
+/// Number of row tiles covering `m` rows under `tile_rows`.
+fn tile_count_rows(m: usize) -> usize
+  requires m <= 4096
+  ensures bnd: result <= 512
+{
+  if m >= 256 { (m + 31) / 32 } else if m >= 128 { (m + 15) / 16 } else { (m + 7) / 8 }
+}
+
+/// Number of column tiles covering `n` columns under `tile_cols`.
+fn tile_count_cols(n: usize) -> usize
+  requires n <= 4096
+  ensures bnd: result <= 256
+{
+  if n >= 512 { (n + 63) / 64 } else if n >= 256 { (n + 31) / 32 } else { (n + 15) / 16 }
+}
+
+/// Multicore `Task.par_for_mut` GEMM over disjoint L1d-resident output tiles
+/// with the NEON `Simd<4, f32>` `4x8` / `4x4` microkernel. Falls back to
+/// `tensor_matmul_tiled` for small shapes or when no task runtime is active.
+@[custom_jvp("matmul_jvp")]
+@[custom_vjp("matmul_vjp")]
+pub fn matmul_fast(a: Tensor2, b: Tensor2) -> Tensor2 ! {Alloc, Task}
+  requires a.cols == b.rows
+  requires a.rows <= 4096 and a.cols <= 4096 and b.cols <= 4096
+  ensures shape_rows: result.rows == a.rows
+  ensures shape_cols: result.cols == b.cols
+{
+  let m: usize = a.rows
+  let k_dim: usize = a.cols
+  let n: usize = b.cols
+  if tcb_self() == 0 or m < 64 or n < 64 or k_dim < 32 {
+    return tensor_matmul_tiled(a, b)
+  }
+  let total: usize = t_mul(m, n)
+  var out: Vec<f32> = Vec.filled(total, 0.0)
+  if a.data.len != t_mul(m, k_dim) or b.data.len != t_mul(k_dim, n) or out.len != total {
+    return { rows: m, cols: n, data: out }
+  }
+  let tm: usize = tile_rows(m)
+  let tn: usize = tile_cols(n)
+  let mr: usize = tile_count_rows(m)
+  let nc: usize = tile_count_cols(n)
+  if mr <= 0 or nc <= 0 {
+    return tensor_matmul_tiled(a, b)
+  }
+  let ntiles: usize = t_mul(mr, nc)
+  var descs: Vec<u64> = Vec.filled(ntiles * 10, 0)
+  var jobs: Vec<u64> = Vec.with_capacity(ntiles)
+  let a_ptr: u64 = slice_ptr(a.data)
+  let b_ptr: u64 = slice_ptr(b.data)
+  let c_ptr: u64 = slice_mut_ptr(&out[..])
+  let d_base: u64 = slice_mut_ptr(&descs[..])
+  var tr: usize = 0
+  var tid: usize = 0
+  while tr < mr
+      invariant htr: tr <= mr
+      decreases mr - tr {
+    let r0: usize = t_mul(tr, tm)
+    let rows_t: usize = if r0 + tm <= m { tm } else if r0 <= m { m - r0 } else { 0 }
+    var tc: usize = 0
+    while tc < nc
+        invariant htc: tc <= nc
+        decreases nc - tc {
+      let c0: usize = t_mul(tc, tn)
+      let cols_t: usize = if c0 + tn <= n { tn } else if c0 <= n { n - c0 } else { 0 }
+      if rows_t > 0 and cols_t > 0 and tid < ntiles {
+        let dp: u64 = d_base +% (tid as u64) *% 80
+        Dynlib.store_u64_at(dp, 0, a_ptr)
+        Dynlib.store_u64_at(dp, 1, b_ptr)
+        Dynlib.store_u64_at(dp, 2, c_ptr)
+        Dynlib.store_u64_at(dp, 3, m as u64)
+        Dynlib.store_u64_at(dp, 4, k_dim as u64)
+        Dynlib.store_u64_at(dp, 5, n as u64)
+        Dynlib.store_u64_at(dp, 6, r0 as u64)
+        Dynlib.store_u64_at(dp, 7, rows_t as u64)
+        Dynlib.store_u64_at(dp, 8, c0 as u64)
+        Dynlib.store_u64_at(dp, 9, cols_t as u64)
+        jobs.push(dp)
+        tid += 1
+      }
+      tc += 1
+    }
+    tr += 1
+  }
+  Task.par_for_mut(&jobs[..], (_idx, mut dp: u64) => gemm_tile_worker(dp))
+  { rows: m, cols: n, data: out }
+}
+
+/// Maximum absolute elementwise difference between two same-shaped tensors.
+pub fn max_abs_diff(a: Tensor2, b: Tensor2) -> f32
+  requires a.rows == b.rows and a.cols == b.cols
+  requires a.rows <= 4096 and a.cols <= 4096
+{
+  let n: usize = if a.data.len <= b.data.len { a.data.len } else { b.data.len }
+  var max_d: f32 = 0.0
+  var i: usize = 0
+  while i < n
+      invariant hi: i <= n
+      decreases n - i {
+    let av: f32 = a.data[i]
+    let bv: f32 = b.data[i]
+    let ad: f32 = if av >= bv { av - bv } else { bv - av }
+    if ad > max_d {
+      max_d = ad
+    }
+    i += 1
+  }
+  max_d
+}
+
+/// Ordered IEEE-754 `f32` bit representation for monotone ULP distance.
+fn f32_ordered_bits(x: f32) -> u32 {
+  let b: u32 = f32.bits(x)
+  if (b & 0x80000000) != 0 { 0x80000000 -% (b & 0x7fffffff) } else { b +% 0x80000000 }
+}
+
+/// Maximum IEEE-754 ULP distance between two same-shaped tensors.
+pub fn max_ulp_diff(a: Tensor2, b: Tensor2) -> u32
+  requires a.rows == b.rows and a.cols == b.cols
+  requires a.rows <= 4096 and a.cols <= 4096
+{
+  let n: usize = if a.data.len <= b.data.len { a.data.len } else { b.data.len }
+  var max_u: u32 = 0
+  var i: usize = 0
+  while i < n
+      invariant hi: i <= n
+      decreases n - i {
+    let oa: u32 = f32_ordered_bits(a.data[i])
+    let ob: u32 = f32_ordered_bits(b.data[i])
+    let d: u32 = if oa >= ob { oa - ob } else { ob - oa }
+    if d > max_u {
+      max_u = d
+    }
+    i += 1
+  }
+  max_u
+}
+
+/// Deep clone a dense `Tensor2`.
+fn clone_tensor(a: Tensor2) -> Tensor2 ! Alloc
+  ensures shape_rows: result.rows == a.rows
+  ensures shape_cols: result.cols == a.cols
+{
+  let n = a.data.len
+  var out: Vec<f32> = Vec.with_capacity(n)
+  for i in 0..n
+      invariant out.len == i { out.push(a.data[i]) }
+  { rows: a.rows, cols: a.cols, data: out }
+}
+
+/// JVP rule for `transpose`: `d(A^T) = (dA)^T`.
+fn transpose_jvp(a: Tensor2, da: Tensor2) -> (Tensor2, Tensor2) ! Alloc {
+  if a.rows <= 4096 and a.cols <= 4096 and da.rows <= 4096 and da.cols <= 4096 {
+    (transpose(a), transpose(da))
+  } else {
+    (clone_tensor(a), clone_tensor(da))
+  }
+}
+
+/// Re-attach primal `(rows, cols)` shape metadata to a cotangent `Tensor2` whose `data`
+/// may be sparsely populated via elementwise scatter (`rows`/`cols` may be `0`, or `data.len`
+/// may be a shorter prefix). Zero-pads any missing suffix up to `rows * cols`.
+fn with_shape(rows: usize, cols: usize, bar_y: Tensor2) -> Tensor2 ! Alloc
+  requires rows <= 4096 and cols <= 4096
+  ensures shape_rows: result.rows == rows
+  ensures shape_cols: result.cols == cols
+  ensures data_len: result.data.len == t_mul(rows, cols)
+{
+  let total = t_mul(rows, cols)
+  let copy_n = if bar_y.data.len <= total { bar_y.data.len } else { total }
+  var out: Vec<f32> = Vec.with_capacity(total)
+  for i in 0..copy_n
+      invariant out.len == i { out.push(bar_y.data[i]) }
+  let pad = total - copy_n
+  for j in 0..pad
+      invariant out.len == copy_n + j { out.push(0.0) }
+  { rows, cols, data: out }
+}
+
+/// VJP rule for `transpose`: `bar_A = (bar_Y)^T`.
+fn transpose_vjp(a: Tensor2, bar_y: Tensor2) -> Tensor2 ! Alloc {
+  if a.rows <= 4096 and a.cols <= 4096 {
+    let by = with_shape(a.cols, a.rows, bar_y)
+    transpose(by)
+  } else {
+    { rows: a.rows, cols: a.cols, data: Vec.filled(a.data.len, 0.0) }
+  }
+}
+
+/// JVP rule for `add`: `d(A + B) = dA + dB`.
+fn add_jvp(a: Tensor2, b: Tensor2, da: Tensor2, db: Tensor2) -> (Tensor2, Tensor2) ! Alloc {
+  if a.rows == b.rows and
+    a.cols == b.cols and
+      a.rows <= 4096 and
+        a.cols <= 4096 and
+          da.rows == db.rows and da.cols == db.cols and da.rows <= 4096 and da.cols <= 4096 {
+    (add(a, b), add(da, db))
+  } else {
+    (clone_tensor(a), clone_tensor(da))
+  }
+}
+
+/// VJP rule for `add`: `bar_A = bar_Y`, `bar_B = bar_Y`.
+fn add_vjp(a: Tensor2, b: Tensor2, bar_y: Tensor2) -> (Tensor2, Tensor2) ! Alloc {
+  if a.rows <= 4096 and a.cols <= 4096 and b.rows <= 4096 and b.cols <= 4096 {
+    (with_shape(a.rows, a.cols, bar_y), with_shape(b.rows, b.cols, bar_y))
+  } else {
+    (
+      { rows: a.rows, cols: a.cols, data: Vec.filled(a.data.len, 0.0) },
+      { rows: b.rows, cols: b.cols, data: Vec.filled(b.data.len, 0.0) },
+    )
+  }
+}
+
+/// JVP rule for tiled/reference GEMM (`! Alloc`): `d(A @ B) = dA @ B + A @ dB`.
+fn matmul_tiled_jvp(
+  a: Tensor2,
+  b: Tensor2,
+  da: Tensor2,
+  db: Tensor2,
+) -> (Tensor2, Tensor2) ! Alloc {
+  if a.cols == b.rows and
+    a.rows <= 4096 and
+      a.cols <= 4096 and
+        b.cols <= 4096 and
+          da.rows == a.rows and da.cols == a.cols and db.rows == b.rows and db.cols == b.cols {
+    let y = tensor_matmul_tiled(a, b)
+    let dy = add(tensor_matmul_tiled(da, b), tensor_matmul_tiled(a, db))
+    (y, dy)
+  } else {
+    (clone_tensor(a), clone_tensor(da))
+  }
+}
+
+/// VJP rule for tiled/reference GEMM (`! Alloc`): `bar_A = bar_C @ B^T`, `bar_B = A^T @ bar_C`.
+fn matmul_tiled_vjp(a: Tensor2, b: Tensor2, bar_c: Tensor2) -> (Tensor2, Tensor2) ! Alloc {
+  if a.cols == b.rows and a.rows <= 4096 and a.cols <= 4096 and b.cols <= 4096 {
+    let bc = with_shape(a.rows, b.cols, bar_c)
+    let bt = transpose(b)
+    let at = transpose(a)
+    let bar_a = tensor_matmul_tiled(bc, bt)
+    let bar_b = tensor_matmul_tiled(at, bc)
+    (bar_a, bar_b)
+  } else {
+    (
+      { rows: a.rows, cols: a.cols, data: Vec.filled(a.data.len, 0.0) },
+      { rows: b.rows, cols: b.cols, data: Vec.filled(b.data.len, 0.0) },
+    )
+  }
+}
+
+/// JVP rule for multicore fast GEMM (`! {Alloc, Task}`): `d(A @ B) = dA @ B + A @ dB`.
+fn matmul_jvp(
+  a: Tensor2,
+  b: Tensor2,
+  da: Tensor2,
+  db: Tensor2,
+) -> (Tensor2, Tensor2) ! {Alloc, Task} {
+  if a.cols == b.rows and
+    a.rows <= 4096 and
+      a.cols <= 4096 and
+        b.cols <= 4096 and
+          da.rows == a.rows and da.cols == a.cols and db.rows == b.rows and db.cols == b.cols {
+    let y = matmul_fast(a, b)
+    let dy = add(matmul_fast(da, b), matmul_fast(a, db))
+    (y, dy)
+  } else {
+    (clone_tensor(a), clone_tensor(da))
+  }
+}
+
+/// VJP rule for multicore fast GEMM (`! {Alloc, Task}`): `bar_A = bar_C @ B^T`,
+/// `bar_B = A^T @ bar_C`.
+fn matmul_vjp(a: Tensor2, b: Tensor2, bar_c: Tensor2) -> (Tensor2, Tensor2) ! {Alloc, Task} {
+  if a.cols == b.rows and a.rows <= 4096 and a.cols <= 4096 and b.cols <= 4096 {
+    let bc = with_shape(a.rows, b.cols, bar_c)
+    let bt = transpose(b)
+    let at = transpose(a)
+    let bar_a = matmul_fast(bc, bt)
+    let bar_b = matmul_fast(at, bc)
+    (bar_a, bar_b)
+  } else {
+    (
+      { rows: a.rows, cols: a.cols, data: Vec.filled(a.data.len, 0.0) },
+      { rows: b.rows, cols: b.cols, data: Vec.filled(b.data.len, 0.0) },
+    )
+  }
+}
+
+/// Exact O(1) `usize -> f32` conversion for bounded tensor element counts (`n <= 16_777_216`).
+inline fn t_usize_to_f32(n: usize) -> f32 {
+  let magic: f32 = f32.of_bits(0x4b400000)
+  let hi: u32 = (n / 4096) as% u32
+  let lo: u32 = (n % 4096) as% u32
+  let f_hi: f32 = f32.of_bits(0x4b400000 +% hi) - magic
+  let f_lo: f32 = f32.of_bits(0x4b400000 +% lo) - magic
+  f_hi * 4096.0 + f_lo
+}
+
+/// Elementwise `Simd<4, f32>` tensor subtraction: `A - B`.
+@[custom_jvp("sub_jvp")]
+@[custom_vjp("sub_vjp")]
+fn sub(a: Tensor2, b: Tensor2) -> Tensor2 ! Alloc
+  requires a.rows == b.rows and a.cols == b.cols
+  requires a.rows <= 4096 and a.cols <= 4096
+  ensures shape_rows: result.rows == a.rows
+  ensures shape_cols: result.cols == a.cols
+{
+  let n = if a.data.len <= b.data.len { a.data.len } else { b.data.len }
+  var out: Vec<f32> = Vec.filled(n, 0.0)
+  var p: usize = 0
+  while p + 4 <= n
+      invariant hp: p <= n and out.len == n
+      decreases n - p {
+    Simd.store_f32x4(Simd.load_f32x4(a.data, p) - Simd.load_f32x4(b.data, p), &out[..], p)
+    p += 4
+  }
+  while p < n
+      invariant hp2: p <= n and out.len == n
+      decreases n - p {
+    out[p] = a.data[p] - b.data[p]
+    p += 1
+  }
+  { rows: a.rows, cols: a.cols, data: out }
+}
+
+/// Elementwise `Simd<4, f32>` Hadamard product: `A * B`.
+@[custom_jvp("mul_jvp")]
+@[custom_vjp("mul_vjp")]
+fn mul(a: Tensor2, b: Tensor2) -> Tensor2 ! Alloc
+  requires a.rows == b.rows and a.cols == b.cols
+  requires a.rows <= 4096 and a.cols <= 4096
+  ensures shape_rows: result.rows == a.rows
+  ensures shape_cols: result.cols == a.cols
+{
+  let n = if a.data.len <= b.data.len { a.data.len } else { b.data.len }
+  var out: Vec<f32> = Vec.filled(n, 0.0)
+  var p: usize = 0
+  while p + 4 <= n
+      invariant hp: p <= n and out.len == n
+      decreases n - p {
+    Simd.store_f32x4(Simd.load_f32x4(a.data, p) * Simd.load_f32x4(b.data, p), &out[..], p)
+    p += 4
+  }
+  while p < n
+      invariant hp2: p <= n and out.len == n
+      decreases n - p {
+    out[p] = a.data[p] * b.data[p]
+    p += 1
+  }
+  { rows: a.rows, cols: a.cols, data: out }
+}
+
+/// `Simd<4, f32>` scalar multiplication: `s * A`.
+@[custom_jvp("scale_jvp")]
+@[custom_vjp("scale_vjp")]
+fn scale(a: Tensor2, s: f32) -> Tensor2 ! Alloc
+  requires a.rows <= 4096 and a.cols <= 4096
+  ensures shape_rows: result.rows == a.rows
+  ensures shape_cols: result.cols == a.cols
+{
+  let n = a.data.len
+  var out: Vec<f32> = Vec.filled(n, 0.0)
+  let vs: Simd<4, f32> = Simd.splat(s)
+  var p: usize = 0
+  while p + 4 <= n
+      invariant hp: p <= n and out.len == n
+      decreases n - p {
+    Simd.store_f32x4(Simd.load_f32x4(a.data, p) * vs, &out[..], p)
+    p += 4
+  }
+  while p < n
+      invariant hp2: p <= n and out.len == n
+      decreases n - p {
+    out[p] = a.data[p] * s
+    p += 1
+  }
+  { rows: a.rows, cols: a.cols, data: out }
+}
+
+/// Elementwise ReLU activation: `max(0, x)`.
+@[custom_jvp("relu_jvp")]
+@[custom_vjp("relu_vjp")]
+fn relu(a: Tensor2) -> Tensor2 ! Alloc
+  requires a.rows <= 4096 and a.cols <= 4096
+  ensures shape_rows: result.rows == a.rows
+  ensures shape_cols: result.cols == a.cols
+{
+  let n = a.data.len
+  var out: Vec<f32> = Vec.with_capacity(n)
+  for v in a.data { out.push(if v > 0.0 { v } else { 0.0 }) }
+  { rows: a.rows, cols: a.cols, data: out }
+}
+
+/// Sum of all tensor elements.
+@[custom_jvp("sum_jvp")]
+@[custom_vjp("sum_vjp")]
+fn sum(a: Tensor2) -> f32 = a.data.fold(0.0, (acc, x) => acc + x)
+
+/// `Simd<4, f32>` mean squared error loss `mean((pred - target)^2)`.
+@[custom_jvp("mse_jvp")]
+@[custom_vjp("mse_vjp")]
+fn mse(pred: Tensor2, target: Tensor2) -> f32
+  requires pred.rows == target.rows and pred.cols == target.cols
+  requires pred.rows <= 4096 and pred.cols <= 4096
+{
+  let n = if pred.data.len <= target.data.len { pred.data.len } else { target.data.len }
+  if n == 0 {
+    return 0.0
+  }
+  var acc_v: Simd<4, f32> = Simd.splat(0.0)
+  var p: usize = 0
+  while p + 4 <= n
+      invariant hp: p <= n
+      decreases n - p {
+    let d = Simd.load_f32x4(pred.data, p) - Simd.load_f32x4(target.data, p)
+    acc_v = Simd.fmla_f32(acc_v, d, d)
+    p += 4
+  }
+  var acc: f32 = Simd.hsum_f32x4(acc_v)
+  while p < n
+      invariant hp2: p <= n
+      decreases n - p {
+    let d: f32 = pred.data[p] - target.data[p]
+    acc = acc + d * d
+    p += 1
+  }
+  acc / t_usize_to_f32(n)
+}
+
+/// JVP rule for `sub`: `d(A - B) = dA - dB`.
+fn sub_jvp(a: Tensor2, b: Tensor2, da: Tensor2, db: Tensor2) -> (Tensor2, Tensor2) ! Alloc {
+  if a.rows == b.rows and
+    a.cols == b.cols and
+      a.rows <= 4096 and
+        a.cols <= 4096 and
+          da.rows == db.rows and da.cols == db.cols and da.rows <= 4096 and da.cols <= 4096 {
+    (sub(a, b), sub(da, db))
+  } else {
+    (clone_tensor(a), clone_tensor(da))
+  }
+}
+
+/// VJP rule for `sub`: `bar_A = bar_Y`, `bar_B = -bar_Y`.
+fn sub_vjp(a: Tensor2, b: Tensor2, bar_y: Tensor2) -> (Tensor2, Tensor2) ! Alloc {
+  if a.rows <= 4096 and a.cols <= 4096 and b.rows <= 4096 and b.cols <= 4096 {
+    let by = with_shape(a.rows, a.cols, bar_y)
+    let n = by.data.len
+    var neg_d: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n
+        invariant neg_d.len == i {
+      let v: f32 = by.data[i]
+      neg_d.push(-v)
+    }
+    (by, { rows: b.rows, cols: b.cols, data: neg_d })
+  } else {
+    (
+      { rows: a.rows, cols: a.cols, data: Vec.filled(a.data.len, 0.0) },
+      { rows: b.rows, cols: b.cols, data: Vec.filled(b.data.len, 0.0) },
+    )
+  }
+}
+
+/// JVP rule for `mul`: `d(A * B) = dA * B + A * dB`.
+fn mul_jvp(a: Tensor2, b: Tensor2, da: Tensor2, db: Tensor2) -> (Tensor2, Tensor2) ! Alloc {
+  if a.rows == b.rows and
+    a.cols == b.cols and
+      a.rows <= 4096 and
+        a.cols <= 4096 and
+          da.rows == b.rows and da.cols == b.cols and db.rows == a.rows and db.cols == a.cols {
+    let y = mul(a, b)
+    let dy = add(mul(da, b), mul(a, db))
+    (y, dy)
+  } else {
+    (clone_tensor(a), clone_tensor(da))
+  }
+}
+
+/// VJP rule for `mul`: `bar_A = bar_Y * B`, `bar_B = bar_Y * A`.
+fn mul_vjp(a: Tensor2, b: Tensor2, bar_y: Tensor2) -> (Tensor2, Tensor2) ! Alloc {
+  if a.rows == b.rows and a.cols == b.cols and a.rows <= 4096 and a.cols <= 4096 {
+    let by = with_shape(a.rows, a.cols, bar_y)
+    (mul(by, b), mul(by, a))
+  } else {
+    (
+      { rows: a.rows, cols: a.cols, data: Vec.filled(a.data.len, 0.0) },
+      { rows: b.rows, cols: b.cols, data: Vec.filled(b.data.len, 0.0) },
+    )
+  }
+}
+
+/// JVP rule for `scale`: `d(s * A) = s * dA + ds * A`.
+fn scale_jvp(a: Tensor2, s: f32, da: Tensor2, ds: f32) -> (Tensor2, Tensor2) ! Alloc {
+  if a.rows <= 4096 and a.cols <= 4096 and da.rows == a.rows and da.cols == a.cols {
+    (scale(a, s), add(scale(da, s), scale(a, ds)))
+  } else {
+    (clone_tensor(a), clone_tensor(da))
+  }
+}
+
+/// VJP rule for `scale`: `bar_A = s * bar_Y`, `bar_s = sum(bar_Y * A)`.
+fn scale_vjp(a: Tensor2, s: f32, bar_y: Tensor2) -> (Tensor2, f32) ! Alloc {
+  let n = a.data.len
+  let m = if n <= bar_y.data.len { n } else { bar_y.data.len }
+  var out_d: Vec<f32> = Vec.with_capacity(n)
+  var bs: f32 = 0.0
+  for i in 0..m
+      invariant out_d.len == i {
+    let av: f32 = a.data[i]
+    let bv: f32 = bar_y.data[i]
+    out_d.push(bv * s)
+    bs = bs + bv * av
+  }
+  let pad = n - m
+  for j in 0..pad
+      invariant out_d.len == m + j { out_d.push(0.0) }
+  ({ rows: a.rows, cols: a.cols, data: out_d }, bs)
+}
+
+/// JVP rule for `relu`: `d(relu(A)) = (A > 0 ? dA : 0)`.
+fn relu_jvp(a: Tensor2, da: Tensor2) -> (Tensor2, Tensor2) ! Alloc {
+  let n = if a.data.len <= da.data.len { a.data.len } else { da.data.len }
+  var y_d: Vec<f32> = Vec.with_capacity(n)
+  var dy_d: Vec<f32> = Vec.with_capacity(n)
+  for i in 0..n
+      invariant y_d.len == i and dy_d.len == i {
+    let av: f32 = a.data[i]
+    let dav: f32 = da.data[i]
+    if av > 0.0 {
+      y_d.push(av)
+      dy_d.push(dav)
+    } else {
+      y_d.push(0.0)
+      dy_d.push(0.0)
+    }
+  }
+  ({ rows: a.rows, cols: a.cols, data: y_d }, { rows: a.rows, cols: a.cols, data: dy_d })
+}
+
+/// VJP rule for `relu`: `bar_A = (A > 0 ? bar_Y : 0)`.
+fn relu_vjp(a: Tensor2, bar_y: Tensor2) -> Tensor2 ! Alloc {
+  let n = a.data.len
+  let m = if n <= bar_y.data.len { n } else { bar_y.data.len }
+  var out_d: Vec<f32> = Vec.with_capacity(n)
+  for i in 0..m
+      invariant out_d.len == i {
+    let av: f32 = a.data[i]
+    let bv: f32 = bar_y.data[i]
+    out_d.push(if av > 0.0 { bv } else { 0.0 })
+  }
+  let pad = n - m
+  for j in 0..pad
+      invariant out_d.len == m + j { out_d.push(0.0) }
+  { rows: a.rows, cols: a.cols, data: out_d }
+}
+
+/// JVP rule for `sum`: `d(sum(A)) = sum(dA)`.
+fn sum_jvp(a: Tensor2, da: Tensor2) -> (f32, f32) = (sum(a), sum(da))
+
+/// VJP rule for `sum`: `bar_A = fill(bar_y)` in `O(N)`.
+fn sum_vjp(a: Tensor2, bar_y: f32) -> Tensor2 ! Alloc {
+  { rows: a.rows, cols: a.cols, data: Vec.filled(a.data.len, bar_y) }
+}
+
+/// JVP rule for `mse`: `d(mean((p - t)^2)) = (2/N) * sum((p - t) * (dp - dt))`.
+fn mse_jvp(pred: Tensor2, target: Tensor2, dpred: Tensor2, dtarget: Tensor2) -> (f32, f32) {
+  let n0 = if pred.data.len <= target.data.len { pred.data.len } else { target.data.len }
+  let n1 = if dpred.data.len <= dtarget.data.len { dpred.data.len } else { dtarget.data.len }
+  let n = if n0 <= n1 { n0 } else { n1 }
+  if n == 0 {
+    return (0.0, 0.0)
+  }
+  var acc: f32 = 0.0
+  var dacc: f32 = 0.0
+  var cnt: f32 = 0.0
+  for i in 0..n {
+    let pv: f32 = pred.data[i]
+    let tv: f32 = target.data[i]
+    let dpv: f32 = dpred.data[i]
+    let dtv: f32 = dtarget.data[i]
+    let d: f32 = pv - tv
+    acc = acc + d * d
+    dacc = dacc + 2.0 * d * (dpv - dtv)
+    cnt = cnt + 1.0
+  }
+  (acc / cnt, dacc / cnt)
+}
+
+/// VJP rule for `mse`: `bar_pred = (2*g/N)*(pred - target)`, `bar_target = -bar_pred`.
+fn mse_vjp(pred: Tensor2, target: Tensor2, bar_y: f32) -> (Tensor2, Tensor2) ! Alloc {
+  let n = if pred.data.len <= target.data.len { pred.data.len } else { target.data.len }
+  if n == 0 {
+    return (
+      { rows: pred.rows, cols: pred.cols, data: Vec.new() },
+      { rows: target.rows, cols: target.cols, data: Vec.new() },
+    )
+  }
+  let cnt: f32 = t_usize_to_f32(n)
+  let scale: f32 = 2.0 * bar_y / cnt
+  var gp: Vec<f32> = Vec.with_capacity(n)
+  var gt: Vec<f32> = Vec.with_capacity(n)
+  for i in 0..n
+      invariant gp.len == i and gt.len == i {
+    let pv: f32 = pred.data[i]
+    let tv: f32 = target.data[i]
+    let g: f32 = scale * (pv - tv)
+    gp.push(g)
+    gt.push(-g)
+  }
+  (
+    { rows: pred.rows, cols: pred.cols, data: gp },
+    { rows: target.rows, cols: target.cols, data: gt },
+  )
+}
+
+test "Tensor2 construction, shape validation, indexing, and transpose" {
+  let z = zeros(2, 3)
+  assert is_valid_shape(z)
+  assert_eq(tensor_get(z, 1, 2), 0.0)
+  var a = tensor_filled(2, 3, 1.0)
+  set(&a, 0, 1, 4.0)
+  set(&a, 1, 2, -2.0)
+  assert_eq(tensor_get(a, 0, 1), 4.0)
+  assert_eq(tensor_get(a, 1, 2), -2.0)
+  let at = transpose(a)
+  assert at.rows == 3 and at.cols == 2
+  assert_eq(tensor_get(at, 1, 0), 4.0)
+  assert_eq(tensor_get(at, 2, 1), -2.0)
+  let att = transpose(at)
+  assert_eq(max_abs_diff(a, att), 0.0)
+  let bad: Tensor2 = { rows: 2, cols: 3, data: Vec.filled(5, 0.0) }
+  assert not is_valid_shape(bad)
+  let chk = from_vec(2, 2, Vec.filled(4, 3.0))
+  assert chk.rows == 2 and chk.cols == 2
+  assert_eq(tensor_get(chk, 1, 1), 3.0)
+}
+
+test "Tensor2 elementwise ops, relu, sum, and mse" {
+  var av: Vec<f32> = Vec.with_capacity(4)
+  av.push(-2.0)
+  av.push(1.0)
+  av.push(3.0)
+  av.push(-1.0)
+  var bv: Vec<f32> = Vec.with_capacity(4)
+  bv.push(2.0)
+  bv.push(4.0)
+  bv.push(-1.0)
+  bv.push(3.0)
+  let a: Tensor2 = { rows: 2, cols: 2, data: av }
+  let b: Tensor2 = { rows: 2, cols: 2, data: bv }
+  let s = add(a, b)
+  assert_eq(tensor_get(s, 0, 0), 0.0)
+  assert_eq(tensor_get(s, 0, 1), 5.0)
+  assert_eq(tensor_get(s, 1, 0), 2.0)
+  assert_eq(tensor_get(s, 1, 1), 2.0)
+  let d = sub(b, a)
+  assert_eq(tensor_get(d, 0, 0), 4.0)
+  assert_eq(tensor_get(d, 1, 0), -4.0)
+  let m = mul(a, b)
+  assert_eq(tensor_get(m, 0, 0), -4.0)
+  assert_eq(tensor_get(m, 0, 1), 4.0)
+  let sc = scale(a, 2.0)
+  assert_eq(tensor_get(sc, 1, 0), 6.0)
+  let r = relu(a)
+  assert_eq(tensor_get(r, 0, 0), 0.0)
+  assert_eq(tensor_get(r, 0, 1), 1.0)
+  assert_eq(tensor_get(r, 1, 0), 3.0)
+  assert_eq(tensor_get(r, 1, 1), 0.0)
+  assert_eq(sum(r), 4.0)
+  assert_eq(mse(a, a), 0.0)
+  assert Ad.approx_eq_f32(mse(a, b), 14.25, 1e-6, 1e-6)
+}
+
+test "matmul_ref, tiled, and into agree across tiled and tail shapes" {
+  let m: usize = 5
+  let k: usize = 6
+  let n: usize = 9
+  let pat_a: [f32; 7] = [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0]
+  var av: Vec<f32> = Vec.with_capacity(m * k)
+  for i in 0..m * k { av.push(pat_a[i % 7]) }
+  let pat_b: [f32; 5] = [-2.0, -1.0, 0.0, 1.0, 2.0]
+  var bv: Vec<f32> = Vec.with_capacity(k * n)
+  for i in 0..k * n { bv.push(pat_b[i % 5]) }
+  let a = from_vec(m, k, av)
+  let b = from_vec(k, n, bv)
+  let c_ref = matmul_ref(a, b)
+  let c_tiled = tensor_matmul_tiled(a, b)
+  assert max_abs_diff(c_ref, c_tiled) <= 1e-5
+  assert max_ulp_diff(c_ref, c_tiled) <= 4
+  var out_buf: Vec<f32> = Vec.filled(m * n, 0.0)
+  matmul_into(a, b, &out_buf[..])
+  let c_into: Tensor2 = { rows: m, cols: n, data: out_buf }
+  assert max_abs_diff(c_ref, c_into) <= 1e-5
+  assert tile_rows(64) == 8 and tile_rows(128) == 16 and tile_rows(256) == 32
+  assert tile_cols(64) == 16 and tile_cols(256) == 32 and tile_cols(512) == 64
+}
+
+test "Tensor2 custom JVP and VJP rules match analytic gradients" {
+  var xv: Vec<f32> = Vec.with_capacity(4)
+  xv.push(1.0)
+  xv.push(2.0)
+  xv.push(3.0)
+  xv.push(4.0)
+  var wv: Vec<f32> = Vec.with_capacity(4)
+  wv.push(1.0)
+  wv.push(2.0)
+  wv.push(3.0)
+  wv.push(4.0)
+  let x: Tensor2 = { rows: 2, cols: 2, data: xv }
+  let w: Tensor2 = { rows: 2, cols: 2, data: wv }
+  let (loss, (gx, gw)) = Ad.value_and_grad(
+    (p: (Tensor2, Tensor2)) => sum(tensor_matmul_tiled(p.0, p.1)),
+    (clone_tensor(x), clone_tensor(w)),
+  )
+  assert Ad.approx_eq_f32(loss, 54.0, 1e-5, 1e-5)
+  assert Ad.approx_eq_f32(tensor_get(gw, 0, 0), 4.0, 1e-5, 1e-5)
+  assert Ad.approx_eq_f32(tensor_get(gw, 0, 1), 4.0, 1e-5, 1e-5)
+  assert Ad.approx_eq_f32(tensor_get(gw, 1, 0), 6.0, 1e-5, 1e-5)
+  assert Ad.approx_eq_f32(tensor_get(gw, 1, 1), 6.0, 1e-5, 1e-5)
+  assert Ad.approx_eq_f32(tensor_get(gx, 0, 0), 3.0, 1e-5, 1e-5)
+  assert Ad.approx_eq_f32(tensor_get(gx, 0, 1), 7.0, 1e-5, 1e-5)
+  let dx = tensor_filled(2, 2, 0.5)
+  let dw = tensor_filled(2, 2, 1.0)
+  let (_, dy) = Ad.jvp(
+    (p: (Tensor2, Tensor2)) => tensor_matmul_tiled(p.0, p.1),
+    (x, w),
+    (clone_tensor(dx), clone_tensor(dw)),
+  )
+  let jvp_dot = sum(dy)
+  let vjp_dot = sum(mul(dx, gx)) + sum(mul(dw, gw))
+  assert Ad.approx_eq_f32(jvp_dot, vjp_dot, 1e-4, 1e-4)
+  let odd_a = tensor_filled(3, 5, 3.0)
+  let odd_b = tensor_filled(3, 5, 1.0)
+  assert_eq(sum(sub(odd_a, odd_b)), 30.0)
+  assert_eq(sum(mul(odd_a, odd_b)), 45.0)
+  assert_eq(sum(scale(odd_b, 2.5)), 37.5)
+  assert Ad.approx_eq_f32(mse(odd_a, odd_b), 4.0, 1e-6, 1e-6)
+}

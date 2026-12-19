@@ -1,0 +1,1394 @@
+//! Line diffing, unified patch formatting/application, and Levenshtein edit distance
+//! (`storage.diff`).
+//!
+//! - `split_lines`: SIMD (`Simd<16, u8>`) newline scanner pairing each line span
+//!   with a 64-bit FNV-1a hash in O(N) time.
+//! - `myers_diff_lines` / `compute_text_edits`: Myers O(ND) shortest-edit-script diff
+//!   with common prefix/suffix trimming and O(D^2) trace backtracking. Edit
+//!   search is bounded by `MYERS_MAX_D = 2048`, gracefully falling back to
+//!   delete-all + insert-all on highly divergent inputs.
+//! - `format_unified_diff` / `parse_unified_diff` / `apply_unified_patch`:
+//!   GNU/Git unified diff formatter, parser, and exact/fuzzy patch applier with
+//!   outward offset search and `\ No newline at end of file` handling.
+//! - `levenshtein` / `levenshtein_bp64` / `levenshtein_dp`: exact byte edit
+//!   distance using Myers 64-bit bit-parallel algorithm (O(N), zero heap alloc)
+//!   when `min(a.len, b.len) <= 64`, else two-row O(min(m, n))-space DP.
+//!
+//! ```godel
+//! import storage.diff.{apply_unified_patch, format_unified_diff, levenshtein}
+//!
+//! let old = "a\nb\nc\n".as_bytes
+//! let new = "a\nx\nc\n".as_bytes
+//! let patch = format_unified_diff("a", "b", old, new, 1)
+//! assert_ok(apply_unified_patch(old, patch, 0))
+//! assert_eq(levenshtein("kitten".as_bytes, "sitting".as_bytes), 3)
+//! ```
+module storage.diff
+import std.bits
+import std.format
+import std.simd.{Simd}
+import std.slice.*
+import std.text
+import std.vec
+
+/// Errors returned by unified diff parsing and patching.
+pub enum DiffErr {
+  InvalidPatchHeader
+  InvalidHunkHeader
+  HunkApplyFailed
+  InputTooLarge
+} deriving(Eq, Show)
+
+/// Byte span of one line in a source buffer, paired with its 64-bit FNV-1a hash.
+struct LineSpan {
+  start: usize
+  len: usize
+  hash: u64
+} deriving(Eq)
+
+/// Atomic edit operation in a Shortest Edit Script over two line/token sequences.
+enum EditOp {
+  Equal(a_idx: usize, b_idx: usize)
+  Delete(a_idx: usize)
+  Insert(b_idx: usize)
+} deriving(Eq)
+
+/// One line inside a parsed unified-diff hunk (`tag` is `b' '`, `b'-'`, or `b'+'`).
+struct HunkLine {
+  tag: u8
+  start: usize
+  len: usize
+  has_nl: bool
+} deriving(Eq)
+
+/// Metadata for one unified-diff hunk (`@@ -old_start,old_count +new_start,new_count @@`).
+struct DiffHunk {
+  old_start: usize
+  old_count: usize
+  new_start: usize
+  new_count: usize
+  lines_start: usize
+  lines_len: usize
+} deriving(Eq)
+
+/// Maximum Myers edit distance before falling back to linear delete+insert (bounds trace to
+/// O(D^2)).
+inline const MYERS_MAX_D: usize = 2048
+
+/// 64-bit FNV-1a hash over `buf[start .. start + len]`.
+fn fnv1a_span(buf: Slice<u8>, start: usize, len: usize) -> u64
+  requires inb: start + len <= buf.len
+{
+  var h: u64 = 0xcbf29ce484222325
+  for i in 0..len {
+    h = (h ^ (buf[start + i] as u64)) *% 0x100000001b3
+  }
+  h
+}
+
+/// Find the next `b'\n'` at or after `from` in `buf` using `Simd<16, u8>` scanning.
+fn find_nl(buf: Slice<u8>, from: usize) -> usize
+  requires inb: from <= buf.len
+  ensures rng: from <= result and result <= buf.len
+{
+  let n = buf.len
+  let vnl: Simd<16, u8> = Simd.splat(b'\n')
+  var i = from
+  while i + 16 <= n
+      invariant hi: from <= i and i <= n
+      decreases n - i {
+    let chunk = Simd.load_u8x16(buf, i)
+    let eq = Simd.cmpeq_u8x16(chunk, vnl)
+    if Simd.any_nonzero_u8x16(eq) {
+      for k in 0..16 {
+        if buf[i + k] == b'\n' {
+          return i + k
+        }
+      }
+    }
+    i += 16
+  }
+  while i < n
+      invariant hi2: from <= i and i <= n
+      decreases n - i {
+    if buf[i] == b'\n' {
+      return i
+    }
+    i += 1
+  }
+  n
+}
+
+/// Split `buf` into `LineSpan`s (each line includes its trailing `'\n'` if present).
+fn split_lines(buf: Slice<u8>) -> Vec<LineSpan> ! Alloc {
+  var lines: Vec<LineSpan> = Vec.new()
+  let n = buf.len
+  var pos: usize = 0
+  while pos < n
+      invariant hp: pos <= n
+      decreases n - pos {
+    let nl = find_nl(buf, pos)
+    let end = if nl < n { nl + 1 } else { n }
+    let len = end - pos
+    let h = fnv1a_span(buf, pos, len)
+    lines.push({ start: pos, len, hash: h })
+    pos = end
+  }
+  lines
+}
+
+/// Exact equality check between two hashed `LineSpan`s from `a_buf` and `b_buf`.
+fn line_span_eq(a_buf: Slice<u8>, sa: LineSpan, b_buf: Slice<u8>, sb: LineSpan) -> bool {
+  if sa.hash != sb.hash or sa.len != sb.len {
+    return false
+  }
+  if sa.start > a_buf.len or
+    sa.len > a_buf.len - sa.start or sb.start > b_buf.len or sb.len > b_buf.len - sb.start {
+    return false
+  }
+  a_buf[sa.start..sa.start + sa.len].eq(b_buf[sb.start..sb.start + sb.len])
+}
+
+/// Append `buf[start .. start + len]` to `out` (bounds-safe).
+fn push_span(mut out: Vec<u8>, buf: Slice<u8>, start: usize, len: usize) ! Alloc {
+  if start > buf.len or len > buf.len - start {
+    return ()
+  }
+  out.extend_from_slice(buf[start..start + len])
+}
+
+/// Advance along the diagonal snake while `a[p + x] == b[p + y]`.
+fn myers_snake(
+  a_buf: Slice<u8>,
+  a_lines: Slice<LineSpan>,
+  b_buf: Slice<u8>,
+  b_lines: Slice<LineSpan>,
+  p: usize,
+  nn: usize,
+  mm: usize,
+  x0: usize,
+  y0: usize,
+) -> usize
+  requires valid: p + nn <= a_lines.len and p + mm <= b_lines.len and x0 <= nn and y0 <= mm
+  ensures rng: x0 <= result and result <= nn and result - x0 <= mm - y0
+{
+  var x = x0
+  var y = y0
+  while x < nn and y < mm
+      invariant hx: x0 <= x and x <= nn and y0 <= y and y <= mm and x - x0 == y - y0
+      decreases nn - x {
+    if not line_span_eq(a_buf, a_lines[p + x], b_buf, b_lines[p + y]) {
+      return x
+    }
+    x += 1
+    y += 1
+  }
+  x
+}
+
+/// One forward Myers step at edit distance `d >= 1`, updating `v` and appending `v[off-d..off+d+1]`
+/// to `trace`. Returns `true` iff `(nn, mm)` is reached.
+fn myers_forward_step(
+  a_buf: Slice<u8>,
+  a_lines: Slice<LineSpan>,
+  b_buf: Slice<u8>,
+  b_lines: Slice<LineSpan>,
+  p: usize,
+  nn: usize,
+  mm: usize,
+  d: usize,
+  off: usize,
+  mut v: Vec<usize>,
+  mut trace: Vec<usize>,
+) -> bool ! Alloc
+  requires valid: p + nn <= a_lines.len and
+    p + mm <= b_lines.len and d >= 1 and d <= off and off + d < v.len
+  ensures keep_v: v.len == old(v).len
+{
+  var reached = false
+  for ki in 0..=d
+      invariant hki: v.len == old(v).len {
+    let k_idx = off + 2 * ki - d
+    let go_down = ki == 0 or ki < d and v[k_idx - 1] < v[k_idx + 1]
+    let x_start = if go_down {
+      v[k_idx + 1]
+    } else if v[k_idx - 1] < nn {
+      v[k_idx - 1] + 1
+    } else {
+      nn
+    }
+    let x_clamped = if x_start <= nn { x_start } else { nn }
+    let y_ok = x_clamped + d >= 2 * ki
+    if y_ok {
+      let y_val = x_clamped + d - 2 * ki
+      if y_val <= mm {
+        let x_end = myers_snake(a_buf, a_lines, b_buf, b_lines, p, nn, mm, x_clamped, y_val)
+        v[k_idx] = x_end
+        let y_end = y_val + (x_end - x_clamped)
+        if x_end >= nn and y_end >= mm {
+          reached = true
+        }
+      } else {
+        v[k_idx] = x_clamped
+      }
+    } else {
+      v[k_idx] = x_clamped
+    }
+  }
+  let span = 2 * d + 1
+  for ti in 0..span
+      invariant hti: v.len == old(v).len { trace.push(v[off - d + ti]) }
+  reached
+}
+
+/// Clamp `v` to at most `lim`.
+inline fn clamp_le(v: usize, lim: usize) -> usize
+  ensures le: result <= lim
+{
+  if v <= lim { v } else { lim }
+}
+
+/// Choose `(mid_x, mid_y, go_down)` for one Myers backtracking step.
+fn myers_choose_prev(
+  trace: Slice<usize>,
+  t_base: usize,
+  d: usize,
+  x_in: usize,
+  y_in: usize,
+  k_plus_d: usize,
+) -> (usize, usize, bool)
+  requires valid: d >= 1 and k_plus_d <= 2 * d
+  ensures rng: result.0 <= x_in and result.1 <= y_in
+{
+  let can_left = k_plus_d >= 2 and t_base <= trace.len and k_plus_d - 2 < trace.len - t_base
+  let can_right = d <= 4611686018427387903 and
+    k_plus_d <= 2 * d - 2 and t_base <= trace.len and k_plus_d < trace.len - t_base
+  let left_x = if can_left { trace[t_base + (k_plus_d - 2)] } else { 0 }
+  let right_x = if can_right { trace[t_base + k_plus_d] } else { 0 }
+  let go_down = not can_left or can_right and left_x < right_x
+  let prev_x = clamp_le(if go_down { right_x } else { left_x }, x_in)
+  let mid_x = if go_down { prev_x } else if prev_x < x_in { prev_x + 1 } else { x_in }
+  let prev_y_raw = if prev_x <= 4611686018427387903 and
+    d <= 4611686018427387903 and k_plus_d <= 4611686018427387903 {
+    if go_down {
+      if prev_x + d >= k_plus_d + 1 { prev_x + d - k_plus_d - 1 } else { 0 }
+    } else if prev_x + d + 1 >= k_plus_d {
+      prev_x + d + 1 - k_plus_d
+    } else {
+      0
+    }
+  } else {
+    0
+  }
+  let prev_y = clamp_le(prev_y_raw, y_in)
+  let mid_y = if go_down {
+    if prev_y < y_in { prev_y + 1 } else { y_in }
+  } else {
+    prev_y
+  }
+  (mid_x, mid_y, go_down)
+}
+
+/// Execute one Myers backtracking step at edit distance `d >= 1`.
+/// Returns `(next_x, next_y, ok)` after emitting snake `Equal` ops and one `Insert`/`Delete`.
+fn myers_backtrack_step(
+  trace: Slice<usize>,
+  t_base: usize,
+  d: usize,
+  p: usize,
+  nn: usize,
+  mm: usize,
+  x_in: usize,
+  y_in: usize,
+  mut rev_ops: Vec<EditOp>,
+) -> (usize, usize, bool) ! Alloc
+  requires valid: d >= 1 and x_in <= nn and y_in <= mm
+  ensures rng: 0 <= result.0 and result.0 <= nn and 0 <= result.1 and result.1 <= mm
+{
+  if d > 4611686018427387903 or x_in > 4611686018427387903 {
+    return (x_in, y_in, false)
+  }
+  let prev_span = 2 * (d - 1) + 1
+  if t_base > trace.len or prev_span > trace.len - t_base {
+    return (x_in, y_in, false)
+  }
+  if x_in + d < y_in {
+    return (x_in, y_in, false)
+  }
+  let k_plus_d = x_in + d - y_in
+  if k_plus_d > 2 * d {
+    return (x_in, y_in, false)
+  }
+  let (mid_x, mid_y, go_down) = myers_choose_prev(trace, t_base, d, x_in, y_in, k_plus_d)
+  var x = x_in
+  var y = y_in
+  while x > mid_x and y > mid_y
+      invariant hsn: x <= nn and y <= mm
+      decreases x {
+    x -= 1
+    y -= 1
+    rev_ops.push(Equal(p +% x, p +% y))
+  }
+  if go_down {
+    if y > 0 {
+      y -= 1
+      rev_ops.push(Insert(p +% y))
+    }
+  } else if x > 0 {
+    x -= 1
+    rev_ops.push(Delete(p +% x))
+  }
+  (x, y, true)
+}
+
+/// Backtrack the saved Myers trace from `(nn, mm)` at `found_d` down to `(0, 0)`,
+/// pushing reversed `EditOp`s into `rev_ops`.
+fn myers_backtrack(
+  trace: Slice<usize>,
+  trace_offs: Slice<usize>,
+  found_d: usize,
+  p: usize,
+  nn: usize,
+  mm: usize,
+  mut rev_ops: Vec<EditOp>,
+) ! Alloc
+  requires valid: found_d < trace_offs.len
+{
+  var x = nn
+  var y = mm
+  var d = found_d
+  while d > 0
+      invariant hd: d <= found_d and x <= nn and y <= mm
+      decreases d {
+    let t_base = trace_offs[d - 1]
+    let (nx, ny, ok) = myers_backtrack_step(trace, t_base, d, p, nn, mm, x, y, &rev_ops)
+    x = nx
+    y = ny
+    if not ok {
+      break
+    }
+    d -= 1
+  }
+  while x > 0 and y > 0
+      invariant h0: x <= nn and y <= mm
+      decreases x {
+    x -= 1
+    y -= 1
+    rev_ops.push(Equal(p +% x, p +% y))
+  }
+  while x > 0
+      invariant hx0: x <= nn
+      decreases x {
+    x -= 1
+    rev_ops.push(Delete(p +% x))
+  }
+  while y > 0
+      invariant hy0: y <= mm
+      decreases y {
+    y -= 1
+    rev_ops.push(Insert(p +% y))
+  }
+}
+
+/// Run bounded Myers O(ND) forward search + trace backtrack on the trimmed middle slice
+/// `(a_lines[pref..pref+nn], b_lines[pref..pref+mm])`, appending edits to `ops`.
+fn myers_search_middle(
+  a_buf: Slice<u8>,
+  a_lines: Slice<LineSpan>,
+  b_buf: Slice<u8>,
+  b_lines: Slice<LineSpan>,
+  pref: usize,
+  nn: usize,
+  mm: usize,
+  mut ops: Vec<EditOp>,
+) ! Alloc
+  requires valid: pref + nn <= a_lines.len and pref + mm <= b_lines.len
+{
+  let max_d = nn + mm
+  let d_lim = if max_d <= MYERS_MAX_D { max_d } else { MYERS_MAX_D }
+  let off = d_lim + 1
+  let v_len = 2 * off + 2
+  var v: Vec<usize> = Vec.filled(v_len, 0)
+  var trace: Vec<usize> = Vec.with_capacity(64)
+  var trace_offs: Vec<usize> = Vec.with_capacity(d_lim + 1)
+  let x0 = myers_snake(a_buf, a_lines, b_buf, b_lines, pref, nn, mm, 0, 0)
+  v[off] = x0
+  trace_offs.push(trace.len)
+  trace.push(x0)
+  var found = x0 >= nn and x0 >= mm
+  var found_d: usize = 0
+  var d: usize = 1
+  while d <= d_lim and not found
+      invariant hd: 1 <= d and
+        d <= d_lim + 1 and v.len == v_len and trace_offs.len == d and found_d < trace_offs.len
+      decreases d_lim + 1 - d {
+    trace_offs.push(trace.len)
+    if myers_forward_step(a_buf, a_lines, b_buf, b_lines, pref, nn, mm, d, off, &v, &trace) {
+      found = true
+      found_d = d
+    }
+    d += 1
+  }
+  if found {
+    var rev_ops: Vec<EditOp> = Vec.with_capacity(nn + mm)
+    myers_backtrack(trace, trace_offs, found_d, pref, nn, mm, &rev_ops)
+    var ri = rev_ops.len
+    while ri > 0
+        invariant hri: ri <= rev_ops.len
+        decreases ri {
+      ri -= 1
+      ops.push(rev_ops[ri])
+    }
+  } else {
+    for di in 0..nn { ops.push(Delete(pref + di)) }
+    for ij in 0..mm { ops.push(Insert(pref + ij)) }
+  }
+}
+
+/// Compute the Myers O(ND) Shortest Edit Script between two pre-split line sequences.
+fn myers_diff_lines(
+  a_buf: Slice<u8>,
+  a_lines: Slice<LineSpan>,
+  b_buf: Slice<u8>,
+  b_lines: Slice<LineSpan>,
+) -> Vec<EditOp> ! Alloc {
+  let n = a_lines.len
+  let m = b_lines.len
+  var pref: usize = 0
+  while pref < n and pref < m
+      invariant hp: pref <= n and pref <= m
+      decreases n - pref {
+    if not line_span_eq(a_buf, a_lines[pref], b_buf, b_lines[pref]) {
+      break
+    }
+    pref += 1
+  }
+  var suff: usize = 0
+  while pref + suff < n and pref + suff < m
+      invariant hs: pref + suff <= n and pref + suff <= m
+      decreases n - pref - suff {
+    if not line_span_eq(a_buf, a_lines[n - 1 - suff], b_buf, b_lines[m - 1 - suff]) {
+      break
+    }
+    suff += 1
+  }
+  let nn = n - pref - suff
+  let mm = m - pref - suff
+  var ops: Vec<EditOp> = Vec.with_capacity(n + m)
+  for pi in 0..pref { ops.push(Equal(pi, pi)) }
+  if nn == 0 {
+    for j in 0..mm { ops.push(Insert(pref + j)) }
+  } else if mm == 0 {
+    for i in 0..nn { ops.push(Delete(pref + i)) }
+  } else {
+    myers_search_middle(a_buf, a_lines, b_buf, b_lines, pref, nn, mm, &ops)
+  }
+  for si in 0..suff {
+    ops.push(Equal(n - suff + si, m - suff + si))
+  }
+  ops
+}
+
+/// Convenience wrapper: split both texts into lines and compute their Myers SES.
+fn compute_text_edits(old_text: Slice<u8>, new_text: Slice<u8>) -> Vec<EditOp> ! Alloc {
+  let a_lines = split_lines(old_text)
+  let b_lines = split_lines(new_text)
+  myers_diff_lines(old_text, a_lines, new_text, b_lines)
+}
+
+/// Emit one unified diff line with `prefix` (`' '`, `'-'`, or `'+'`), adding
+/// `\ No newline at end of file` when the source line lacks a trailing `'\n'`.
+fn emit_line(mut out: Vec<u8>, prefix: u8, buf: Slice<u8>, sp: LineSpan) ! Alloc {
+  out.push(prefix)
+  if sp.start > buf.len or sp.len > buf.len - sp.start {
+    out.push(b'\n')
+    return ()
+  }
+  let has_nl = sp.len > 0 and buf[sp.start + sp.len - 1] == b'\n'
+  let end_off = if has_nl { sp.start + sp.len - 1 } else { sp.start + sp.len }
+  if sp.start <= end_off and end_off <= buf.len {
+    out.extend_from_slice(buf[sp.start..end_off])
+  }
+  out.push(b'\n')
+  if not has_nl {
+    out.extend_from_slice("\\ No newline at end of file\n".as_bytes)
+  }
+}
+
+/// True iff `op` is a non-Equal edit (`Delete` or `Insert`).
+inline fn op_is_change(op: EditOp) -> bool {
+  match op {
+    Equal(_, _) => false
+    Delete(_) => true
+    Insert(_) => true
+  }
+}
+
+/// Compute unified-diff hunk coordinates for `ops[h_start..h_end]`.
+fn hunk_range(ops: Slice<EditOp>, h_start: usize, h_end: usize) -> HunkCoords
+  requires valid: h_start <= h_end and h_end <= ops.len
+{
+  var old_cnt: usize = 0
+  var new_cnt: usize = 0
+  var first_old: usize = 0
+  var first_new: usize = 0
+  var saw_old = false
+  var saw_new = false
+  for i in h_start..h_end
+      invariant hi: old_cnt <= i - h_start and new_cnt <= i - h_start {
+    match ops[i] {
+      Equal(a, b) => {
+        if not saw_old {
+          first_old = a
+          saw_old = true
+        }
+        if not saw_new {
+          first_new = b
+          saw_new = true
+        }
+        old_cnt += 1
+        new_cnt += 1
+      }
+      Delete(a) => {
+        if not saw_old {
+          first_old = a
+          saw_old = true
+        }
+        old_cnt += 1
+      }
+      Insert(b) => {
+        if not saw_new {
+          first_new = b
+          saw_new = true
+        }
+        new_cnt += 1
+      }
+    }
+  }
+  if not saw_old {
+    first_old = 0
+    for k in 0..h_start
+        invariant hk: first_old <= k {
+      match ops[k] {
+        Equal(_, _) => {
+          first_old += 1
+        }
+        Delete(_) => {
+          first_old += 1
+        }
+        Insert(_) => ()
+      }
+    }
+  }
+  if not saw_new {
+    first_new = 0
+    for k in 0..h_start
+        invariant hk: first_new <= k {
+      match ops[k] {
+        Equal(_, _) => {
+          first_new += 1
+        }
+        Insert(_) => {
+          first_new += 1
+        }
+        Delete(_) => ()
+      }
+    }
+  }
+  let old_start = if old_cnt == 0 { first_old } else { first_old +% 1 }
+  let new_start = if new_cnt == 0 { first_new } else { first_new +% 1 }
+  HunkCoords { old_start, old_count: old_cnt, new_start, new_count: new_cnt }
+}
+
+fn scan_hunk_end(ops: Slice<EditOp>, pos: usize, ctx: usize) -> usize
+  requires pos < ops.len
+  ensures ok: pos <= result and result < ops.len
+{
+  let nops = ops.len
+  var last_chg = pos
+  var scan = pos + 1
+  while scan < nops
+      invariant hs: pos <= last_chg and last_chg < scan and scan <= nops
+      decreases nops - scan {
+    if op_is_change(ops[scan]) {
+      last_chg = scan
+      scan += 1
+    } else {
+      let gap = scan - last_chg
+      if gap > ctx and gap - ctx > ctx {
+        return last_chg
+      }
+      scan += 1
+    }
+  }
+  last_chg
+}
+
+/// Format a standard GNU/Git unified diff between `old_text` and `new_text`
+/// with `context_lines` lines of surrounding context (returns empty vec if identical).
+pub fn format_unified_diff(
+  old_name: str,
+  new_name: str,
+  old_text: Slice<u8>,
+  new_text: Slice<u8>,
+  context_lines: usize,
+) -> Vec<u8> ! Alloc {
+  let a_lines = split_lines(old_text)
+  let b_lines = split_lines(new_text)
+  let ops = myers_diff_lines(old_text, a_lines, new_text, b_lines)
+  var out: Vec<u8> = Vec.new()
+  if not ops.any(op => op_is_change(op)) {
+    return out
+  }
+  out.write(f"--- {old_name}\n+++ {new_name}\n")
+  let nops = ops.len
+  var pos: usize = 0
+  while pos < nops
+      invariant hp: pos <= nops
+      decreases nops - pos {
+    let start_pos = pos
+    while pos < nops and not op_is_change(ops[pos])
+        invariant hp2: start_pos <= pos and pos <= nops
+        decreases nops - pos {
+      pos += 1
+    }
+    if pos < nops {
+      let ctx = clamp_le(context_lines, nops)
+      let h_start = if pos >= ctx { pos - ctx } else { 0 }
+      let last_chg = scan_hunk_end(ops, pos, ctx)
+      let h_end = if ctx >= nops - (last_chg + 1) { nops } else { last_chg + 1 + ctx }
+      let hr = hunk_range(ops, h_start, h_end)
+      out.write(
+        f"@@ -{hr.old_start as u64},{hr.old_count as u64} +{hr.new_start as u64},{hr.new_count as u64} @@\n",
+      )
+      for k in h_start..h_end {
+        match ops[k] {
+          Equal(a, _) => if a < a_lines.len { emit_line(&out, b' ', old_text, a_lines[a]) }
+          Delete(a) => if a < a_lines.len { emit_line(&out, b'-', old_text, a_lines[a]) }
+          Insert(b) => if b < b_lines.len { emit_line(&out, b'+', new_text, b_lines[b]) }
+        }
+      }
+      pos = if h_end > pos { h_end } else { pos + 1 }
+    }
+  }
+  out
+}
+
+/// Parsed unified diff representation (flat hunks + hunk lines).
+struct ParsedPatch {
+  hunks: Vec<DiffHunk>
+  lines: Vec<HunkLine>
+} deriving(Eq)
+
+/// Result of parsing a decimal integer at a buffer offset.
+struct DecParse {
+  val: usize
+  next: usize
+} deriving(Eq)
+
+/// Parsed unified-diff hunk header coordinates.
+struct HunkCoords {
+  old_start: usize
+  old_count: usize
+  new_start: usize
+  new_count: usize
+} deriving(Eq)
+
+/// Result of matching a hunk against original lines.
+struct HunkMatch {
+  pos: usize
+  consumed: usize
+  active_s: usize
+  active_e: usize
+} deriving(Eq)
+
+/// Parse an unsigned decimal integer starting at `buf[off..end]`.
+fn parse_dec_at(buf: Slice<u8>, off: usize, end: usize) -> DecParse?
+  requires valid: off <= end and end <= buf.len
+  ensures prog: match result {
+    Some(r) => off < r.next and r.next <= end
+    None => true
+  }
+{
+  var pos = off
+  var acc: usize = 0
+  var digits: usize = 0
+  while pos < end
+      invariant hp: off <= pos and pos <= end and digits == pos - off
+      decreases end - pos {
+    let c = buf[pos]
+    if c >= b'0' and c <= b'9' {
+      if acc > 1000000000 {
+        return None
+      }
+      acc = acc * 10 + (c - b'0' as usize)
+      pos += 1
+      digits += 1
+    } else {
+      return if digits == 0 { None } else { Some({ val: acc, next: pos }) }
+    }
+  }
+  if digits == 0 { None } else { Some({ val: acc, next: pos }) }
+}
+
+/// Parse one `@@ -old_start[,old_count] +new_start[,new_count] @@` header line.
+fn parse_hunk_header(buf: Slice<u8>, start: usize, end: usize) -> HunkCoords?
+  requires valid: start <= end and end <= buf.len
+{
+  if end - start < 8 {
+    return None
+  }
+  if buf[start] != b'@' or
+    buf[start + 1] != b'@' or buf[start + 2] != b' ' or buf[start + 3] != b'-' {
+    return None
+  }
+  let Some(r1) = parse_dec_at(buf, start + 4, end) else {
+    return None
+  }
+  let os = r1.val
+  var p = r1.next
+  var oc: usize = 1
+  if p < end and buf[p] == b',' {
+    let Some(r2) = parse_dec_at(buf, p + 1, end) else {
+      return None
+    }
+    oc = r2.val
+    p = r2.next
+  }
+  if p > end or end - p < 2 or buf[p] != b' ' or buf[p + 1] != b'+' {
+    return None
+  }
+  let Some(r3) = parse_dec_at(buf, p + 2, end) else {
+    return None
+  }
+  let ns = r3.val
+  var p3 = r3.next
+  var nc: usize = 1
+  if p3 < end and buf[p3] == b',' {
+    let Some(r4) = parse_dec_at(buf, p3 + 1, end) else {
+      return None
+    }
+    nc = r4.val
+    p3 = r4.next
+  }
+  if p3 > end or end - p3 < 3 or buf[p3] != b' ' or buf[p3 + 1] != b'@' or buf[p3 + 2] != b'@' {
+    return None
+  }
+  Some({ old_start: os, old_count: oc, new_start: ns, new_count: nc })
+}
+
+/// Compare an original `LineSpan` against a parsed `HunkLine` (accounting for trailing `'\n'`).
+fn orig_matches_hunk_line(orig: Slice<u8>, sp: LineSpan, patch: Slice<u8>, hl: HunkLine) -> bool {
+  if sp.start > orig.len or
+    sp.len > orig.len - sp.start or hl.start > patch.len or hl.len > patch.len - hl.start {
+    return false
+  }
+  let orig_has_nl = sp.len > 0 and orig[sp.start + sp.len - 1] == b'\n'
+  if orig_has_nl != hl.has_nl {
+    return false
+  }
+  let orig_body = if orig_has_nl { sp.len - 1 } else { sp.len }
+  if orig_body != hl.len or sp.start + orig_body > orig.len {
+    return false
+  }
+  orig[sp.start..sp.start + orig_body].eq(patch[hl.start..hl.start + hl.len])
+}
+
+/// Check if the active old-side lines of hunk `[active_start .. active_end)` match `orig_lines`
+/// starting at `at_line`. Returns `Some(consumed_old_lines)` on match, `None` otherwise.
+fn hunk_matches_at(
+  orig: Slice<u8>,
+  orig_lines: Slice<LineSpan>,
+  patch: Slice<u8>,
+  hlines: Slice<HunkLine>,
+  active_start: usize,
+  active_end: usize,
+  at_line: usize,
+) -> usize?
+  requires valid: active_start <= active_end and
+    active_end <= hlines.len and at_line <= orig_lines.len
+{
+  var cur = at_line
+  for i in active_start..active_end
+      invariant hi: at_line <= cur and cur <= orig_lines.len {
+    let hl = hlines[i]
+    if hl.tag == b' ' or hl.tag == b'-' {
+      if cur >= orig_lines.len {
+        return None
+      }
+      if not orig_matches_hunk_line(orig, orig_lines[cur], patch, hl) {
+        return None
+      }
+      cur += 1
+    }
+  }
+  Some(cur - at_line)
+}
+
+/// Count leading context (`' '`) lines in `hlines[start..end]`.
+fn hunk_leading_ctx(hlines: Slice<HunkLine>, start: usize, end: usize) -> usize
+  requires valid: start <= end and end <= hlines.len
+  ensures le_len: result <= end - start
+{
+  let span = end - start
+  for c in 0..span {
+    if hlines[start + c].tag != b' ' {
+      return c
+    }
+  }
+  span
+}
+
+/// Count trailing context (`' '`) lines in `hlines[start..end]`.
+fn hunk_trailing_ctx(hlines: Slice<HunkLine>, start: usize, end: usize) -> usize
+  requires valid: start <= end and end <= hlines.len
+  ensures le_len: result <= end - start
+{
+  let span = end - start
+  for c in 0..span {
+    if hlines[end - 1 - c].tag != b' ' {
+      return c
+    }
+  }
+  span
+}
+
+/// Parse one unified-diff hunk body starting at line index `start_i + 1`.
+fn parse_one_hunk(
+  patch: Slice<u8>,
+  plines: Slice<LineSpan>,
+  start_i: usize,
+  os: usize,
+  oc: usize,
+  ns: usize,
+  nc: usize,
+  mut hunks: Vec<DiffHunk>,
+  mut hlines: Vec<HunkLine>,
+) -> Result<usize, DiffErr> ! Alloc
+  requires valid: start_i < plines.len
+  ensures prog: match result {
+    Ok(nxt) => 0 <= nxt and start_i < nxt and nxt <= plines.len
+    Err(_) => true
+  }
+{
+  let lstart = hlines.len
+  var rem_old = oc
+  var rem_new = nc
+  var i = start_i + 1
+  while i < plines.len and (rem_old > 0 or rem_new > 0)
+      invariant hi2: start_i < i and i <= plines.len and lstart <= hlines.len
+      decreases plines.len - i {
+    let lp = plines[i]
+    if lp.start > patch.len or lp.len > patch.len - lp.start {
+      return Err(InvalidHunkHeader)
+    }
+    let lb_len = if lp.len > 0 and patch[lp.start + lp.len - 1] == b'\n' {
+      lp.len - 1
+    } else {
+      lp.len
+    }
+    if lb_len == 0 {
+      if rem_old == 0 or rem_new == 0 {
+        return Err(InvalidHunkHeader)
+      }
+      hlines.push({ tag: b' ', start: lp.start, len: 0, has_nl: true })
+      rem_old -= 1
+      rem_new -= 1
+      i += 1
+    } else {
+      let tag = patch[lp.start]
+      if tag == b' ' {
+        if rem_old == 0 or rem_new == 0 {
+          return Err(InvalidHunkHeader)
+        }
+        hlines.push({ tag: b' ', start: lp.start + 1, len: lb_len - 1, has_nl: true })
+        rem_old -= 1
+        rem_new -= 1
+        i += 1
+      } else if tag == b'-' {
+        if rem_old == 0 {
+          return Err(InvalidHunkHeader)
+        }
+        hlines.push({ tag: b'-', start: lp.start + 1, len: lb_len - 1, has_nl: true })
+        rem_old -= 1
+        i += 1
+      } else if tag == b'+' {
+        if rem_new == 0 {
+          return Err(InvalidHunkHeader)
+        }
+        hlines.push({ tag: b'+', start: lp.start + 1, len: lb_len - 1, has_nl: true })
+        rem_new -= 1
+        i += 1
+      } else if tag == b'\\' {
+        if hlines.len > lstart {
+          let last_i = hlines.len - 1
+          let prev = hlines[last_i]
+          hlines[last_i] = { tag: prev.tag, start: prev.start, len: prev.len, has_nl: false }
+        }
+        i += 1
+      } else {
+        return Err(InvalidHunkHeader)
+      }
+    }
+  }
+  if i < plines.len {
+    let lp = plines[i]
+    if lp.start < patch.len and lp.len > 0 and patch[lp.start] == b'\\' {
+      if hlines.len > lstart {
+        let last_i = hlines.len - 1
+        let prev = hlines[last_i]
+        hlines[last_i] = { tag: prev.tag, start: prev.start, len: prev.len, has_nl: false }
+      }
+      i += 1
+    }
+  }
+  if rem_old != 0 or rem_new != 0 {
+    return Err(InvalidHunkHeader)
+  }
+  if i <= start_i or i > plines.len {
+    return Err(InvalidHunkHeader)
+  }
+  hunks.push({
+    old_start: os,
+    old_count: oc,
+    new_start: ns,
+    new_count: nc,
+    lines_start: lstart,
+    lines_len: hlines.len - lstart,
+  })
+  Ok(i)
+}
+
+/// Advance one line or one full hunk in `parse_unified_diff`.
+fn parse_unified_step(
+  patch: Slice<u8>,
+  plines: Slice<LineSpan>,
+  i: usize,
+  mut hunks: Vec<DiffHunk>,
+  mut hlines: Vec<HunkLine>,
+) -> Result<usize, DiffErr> ! Alloc
+  requires valid: i < plines.len
+  ensures prog: match result {
+    Ok(nxt) => i < nxt and nxt <= plines.len
+    Err(_) => true
+  }
+{
+  let sp = plines[i]
+  if sp.start > patch.len or sp.len > patch.len - sp.start {
+    return Err(InvalidPatchHeader)
+  }
+  let has_nl = sp.len > 0 and patch[sp.start + sp.len - 1] == b'\n'
+  let body_end = if has_nl { sp.start + sp.len - 1 } else { sp.start + sp.len }
+  if sp.start <= body_end and
+    body_end <= patch.len and
+      body_end - sp.start >= 4 and patch[sp.start] == b'@' and patch[sp.start + 1] == b'@' {
+    let Some(hdr) = parse_hunk_header(patch, sp.start, body_end) else {
+      return Err(InvalidHunkHeader)
+    }
+    let next_i = parse_one_hunk(
+      patch,
+      plines,
+      i,
+      hdr.old_start,
+      hdr.old_count,
+      hdr.new_start,
+      hdr.new_count,
+      &hunks,
+      &hlines,
+    )?
+    if next_i > i and next_i <= plines.len {
+      return Ok(next_i)
+    }
+    return Err(InvalidHunkHeader)
+  }
+  Ok(i + 1)
+}
+
+/// Parse a unified diff into a `ParsedPatch`.
+fn parse_unified_diff(patch: Slice<u8>) -> Result<ParsedPatch, DiffErr> ! Alloc {
+  let plines = split_lines(patch)
+  var hunks: Vec<DiffHunk> = Vec.new()
+  var hlines: Vec<HunkLine> = Vec.new()
+  var i: usize = 0
+  while i < plines.len
+      invariant hi: i <= plines.len
+      decreases plines.len - i {
+    i = parse_unified_step(patch, plines, i, &hunks, &hlines)?
+  }
+  Ok({ hunks, lines: hlines })
+}
+
+/// Search outward from `target` (`>= min_line`) for a match of `hlines[a_start..a_end]`.
+fn find_hunk_position(
+  orig: Slice<u8>,
+  orig_lines: Slice<LineSpan>,
+  patch: Slice<u8>,
+  hlines: Slice<HunkLine>,
+  a_start: usize,
+  a_end: usize,
+  target: usize,
+  min_line: usize,
+) -> HunkMatch?
+  requires valid: a_start <= a_end and a_end <= hlines.len and min_line <= orig_lines.len
+  ensures prog: match result {
+    Some(m) => {
+      min_line <= m.pos and
+        m.pos <= orig_lines.len and
+          m.pos + m.consumed <= orig_lines.len and m.active_s == a_start and m.active_e == a_end
+    }
+    None => true
+  }
+{
+  let n = orig_lines.len
+  let clamped = if target < min_line { min_line } else if target <= n { target } else { n }
+  if let Some(c) = hunk_matches_at(orig, orig_lines, patch, hlines, a_start, a_end, clamped) {
+    if c <= n - clamped {
+      return Some({ pos: clamped, consumed: c, active_s: a_start, active_e: a_end })
+    }
+  }
+  for delta in 1..=n {
+    if delta <= n - clamped {
+      let cand_hi = clamped + delta
+      if let Some(c) = hunk_matches_at(orig, orig_lines, patch, hlines, a_start, a_end, cand_hi) {
+        if c <= n - cand_hi {
+          return Some({ pos: cand_hi, consumed: c, active_s: a_start, active_e: a_end })
+        }
+      }
+    }
+    if clamped >= min_line and delta <= clamped - min_line {
+      let cand_lo = clamped - delta
+      if let Some(c) = hunk_matches_at(orig, orig_lines, patch, hlines, a_start, a_end, cand_lo) {
+        if c <= n - cand_lo {
+          return Some({ pos: cand_lo, consumed: c, active_s: a_start, active_e: a_end })
+        }
+      }
+    }
+  }
+  None
+}
+
+/// Try matching a hunk with `0..=max_fuzz` trimmed context lines.
+fn match_hunk_fuzzy(
+  orig: Slice<u8>,
+  orig_lines: Slice<LineSpan>,
+  patch: Slice<u8>,
+  hlines: Slice<HunkLine>,
+  h_s: usize,
+  h_e: usize,
+  expected: usize,
+  orig_cur: usize,
+  max_fuzz: usize,
+) -> HunkMatch?
+  requires valid: h_s <= h_e and h_e <= hlines.len and orig_cur <= orig_lines.len
+  ensures prog: match result {
+    Some(m) => {
+      orig_cur <= m.pos and
+        m.pos <= orig_lines.len and
+          m.pos + m.consumed <= orig_lines.len and
+            h_s <= m.active_s and m.active_s <= m.active_e and m.active_e <= h_e
+    }
+    None => true
+  }
+{
+  let hlen = h_e - h_s
+  let lead_ctx = hunk_leading_ctx(hlines, h_s, h_e)
+  let trail_ctx = hunk_trailing_ctx(hlines, h_s, h_e)
+  let eff_max_fuzz = if max_fuzz > hlen { hlen } else { max_fuzz }
+  for fuzz in 0..=eff_max_fuzz {
+    let trim_l = if fuzz <= lead_ctx { fuzz } else { lead_ctx }
+    let trim_r = if fuzz <= trail_ctx { fuzz } else { trail_ctx }
+    if trim_l + trim_r <= hlen {
+      let cand_s = h_s + trim_l
+      let cand_e = h_e - trim_r
+      let cand_target = if trim_l > orig_lines.len or expected > orig_lines.len - trim_l {
+        orig_lines.len
+      } else {
+        expected + trim_l
+      }
+      if let Some(m) = find_hunk_position(
+        orig,
+        orig_lines,
+        patch,
+        hlines,
+        cand_s,
+        cand_e,
+        cand_target,
+        orig_cur,
+      ) {
+        return Some(m)
+      }
+    }
+  }
+  None
+}
+
+/// Apply a unified diff `patch` to `orig` with up to `max_fuzz` context lines trimmed on mismatch.
+/// Exact patches succeed with `max_fuzz = 0`; shifted/fuzzy patches succeed with `max_fuzz >= 1`.
+pub fn apply_unified_patch(
+  orig: Slice<u8>,
+  patch: Slice<u8>,
+  max_fuzz: usize,
+) -> Result<Vec<u8>, DiffErr> ! Alloc {
+  let parsed = parse_unified_diff(patch)?
+  let hunks = parsed.hunks
+  let hlines = parsed.lines
+  let orig_lines = split_lines(orig)
+  var out: Vec<u8> = Vec.with_capacity(orig.len)
+  var orig_cur: usize = 0
+  var line_bias: i64 = 0
+  for hi in 0..hunks.len
+      invariant hhi: orig_cur <= orig_lines.len {
+    let hk = hunks[hi]
+    let h_s = hk.lines_start
+    if h_s > hlines.len or hk.lines_len > hlines.len - h_s {
+      return Err(InvalidHunkHeader)
+    }
+    let h_e = h_s + hk.lines_len
+    let base_target: usize = if hk.old_count == 0 {
+      hk.old_start
+    } else if hk.old_start > 0 {
+      hk.old_start - 1
+    } else {
+      0
+    }
+    let shifted_i64: i64 = base_target as% i64 +% line_bias
+    let expected: usize = if shifted_i64 < 0 { 0 } else { shifted_i64 as% usize }
+    let Some(m) = match_hunk_fuzzy(
+      orig,
+      orig_lines,
+      patch,
+      hlines,
+      h_s,
+      h_e,
+      expected,
+      orig_cur,
+      max_fuzz,
+    ) else {
+      return Err(HunkApplyFailed)
+    }
+    let match_pos = m.pos
+    let match_consumed = m.consumed
+    let active_s = m.active_s
+    let active_e = m.active_e
+    while orig_cur < match_pos
+        invariant hoc: orig_cur <= match_pos and match_pos <= orig_lines.len
+        decreases match_pos - orig_cur {
+      let sp = orig_lines[orig_cur]
+      push_span(&out, orig, sp.start, sp.len)
+      orig_cur += 1
+    }
+    for li in active_s..active_e {
+      let hl = hlines[li]
+      if hl.tag == b' ' or hl.tag == b'+' {
+        if hl.start <= patch.len and hl.len <= patch.len - hl.start {
+          push_span(&out, patch, hl.start, hl.len)
+        }
+        if hl.has_nl { out.push(b'\n') }
+      }
+    }
+    orig_cur = match_pos + match_consumed
+    line_bias = line_bias +% (hk.new_count as% i64) -% (hk.old_count as% i64)
+  }
+  while orig_cur < orig_lines.len
+      invariant htail: orig_cur <= orig_lines.len
+      decreases orig_lines.len - orig_cur {
+    let sp = orig_lines[orig_cur]
+    push_span(&out, orig, sp.start, sp.len)
+    orig_cur += 1
+  }
+  Ok(out)
+}
+
+/// Adjust Myers bit-parallel score by `+1`, `-1`, or `0`.
+fn bp64_adj_score(score: usize, inc: bool, dec: bool) -> usize
+  ensures inc1: result <= score + 1
+{
+  if inc {
+    if score < 9223372036854775807 { score + 1 } else { score }
+  } else if dec and score > 0 {
+    score - 1
+  } else {
+    score
+  }
+}
+
+/// Single Myers bit-parallel step returning `(next_pv, next_mv, next_score)`.
+fn bp64_step(pv: u64, mv: u64, eq: u64, hi_bit: u64, score: usize) -> (u64, u64, usize)
+  ensures inc1: result.2 <= score + 1
+{
+  let xv = eq | mv
+  let xh = (((eq & pv) +% pv) ^ pv) | eq
+  let ph = mv | ((xh | pv) ^ 0xffffffffffffffff)
+  let mh = pv & xh
+  let next_score = bp64_adj_score(score, (ph & hi_bit) != 0, (mh & hi_bit) != 0)
+  let ph_s = (ph << 1) | 1
+  let mh_s = mh << 1
+  let next_pv = mh_s | ((xv | ph_s) ^ 0xffffffffffffffff)
+  let next_mv = ph_s & xv
+  (next_pv, next_mv, next_score)
+}
+
+/// Myers 1999 64-bit bit-parallel Levenshtein edit distance for patterns `a.len <= 64`.
+/// Executes O(1) bit operations per byte of `b` with zero heap allocations.
+fn levenshtein_bp64(a: Slice<u8>, b: Slice<u8>) -> usize
+  requires short_pat: a.len <= 64
+  ensures bound: result <= a.len + b.len
+{
+  let m = a.len
+  let n = b.len
+  if m == 0 {
+    return n
+  }
+  if n == 0 {
+    return m
+  }
+  var peq: [u64; 256] = [0; 256]
+  for i in 0..m {
+    let ch = a[i] as usize
+    peq[ch] = peq[ch] | ((1: u64) << (i as% u64))
+  }
+  var pv: u64 = 0xffffffffffffffff
+  var mv: u64 = 0
+  var score: usize = m
+  let hi_bit: u64 = (1: u64) << (m - 1 as% u64)
+  for j in 0..n
+      invariant hj: score <= m + j {
+    let (npv, nmv, nsc) = bp64_step(pv, mv, peq[b[j] as usize], hi_bit, score)
+    pv = npv
+    mv = nmv
+    score = nsc
+  }
+  score
+}
+
+/// Minimum of three `usize` values.
+inline fn min3(a: usize, b: usize, c: usize) -> usize {
+  let ab = if a <= b { a } else { b }
+  if ab <= c { ab } else { c }
+}
+
+/// General two-row O(min(m, n)) space dynamic-programming Levenshtein distance.
+fn levenshtein_dp(a: Slice<u8>, b: Slice<u8>) -> usize ! Alloc {
+  let m = a.len
+  let n = b.len
+  if m == 0 {
+    return n
+  }
+  if n == 0 {
+    return m
+  }
+  var prev: Vec<usize> = Vec.with_capacity(n + 1)
+  for j in 0..n + 1
+      invariant hj: prev.len == j { prev.push(j) }
+  var curr: Vec<usize> = Vec.filled(n + 1, 0)
+  for i in 0..m
+      invariant hi: prev.len == n + 1 and curr.len == n + 1 {
+    curr[0] = i + 1
+    for k in 0..n
+        invariant hk: prev.len == n + 1 and curr.len == n + 1 {
+      let cost: usize = if a[i] == b[k] { 0 } else { 1 }
+      let del_c = prev[k + 1] +% 1
+      let ins_c = curr[k] +% 1
+      let sub_c = prev[k] +% cost
+      curr[k + 1] = min3(del_c, ins_c, sub_c)
+    }
+    for cp in 0..n + 1
+        invariant hcp: prev.len == n + 1 and curr.len == n + 1 {
+      prev[cp] = curr[cp]
+    }
+  }
+  prev[n]
+}
+
+/// Exact Levenshtein edit distance: automatically dispatches to Myers 64-bit
+/// bit-parallel `levenshtein_bp64` when `min(a.len, b.len) <= 64`, else `levenshtein_dp`.
+pub fn levenshtein(a: Slice<u8>, b: Slice<u8>) -> usize ! Alloc {
+  if a.len <= 64 {
+    levenshtein_bp64(a, b)
+  } else if b.len <= 64 {
+    levenshtein_bp64(b, a)
+  } else {
+    levenshtein_dp(a, b)
+  }
+}
+
+test "Myers diff and unified patch exact round-trip including no-EOF-newline" {
+  let old_s = "alpha\nbeta\ngamma\ndelta\n".as_bytes
+  let new_s = "alpha\nbeta_mod\ngamma\ndelta\nepsilon\n".as_bytes
+  let ops = compute_text_edits(old_s, new_s)
+  assert_eq(ops.len, 6)
+  let patch = format_unified_diff("a/file.txt", "b/file.txt", old_s, new_s, 1)
+  assert not patch.is_empty
+  match apply_unified_patch(old_s, patch, 0) {
+    Ok(rebuilt) => {
+      assert_eq(rebuilt.len, new_s.len)
+      for i in 0..new_s.len { assert_eq(rebuilt[i], new_s[i]) }
+    }
+    Err(_) => assert(false)
+  }
+  let empty_patch = format_unified_diff("a", "b", old_s, old_s, 3)
+  assert_eq(empty_patch.len, 0)
+  let no_nl_a = "line1\nline2".as_bytes
+  let no_nl_b = "line1\nline2_b".as_bytes
+  let p_no_nl = format_unified_diff("a", "b", no_nl_a, no_nl_b, 1)
+  match apply_unified_patch(no_nl_a, p_no_nl, 0) {
+    Ok(rebuilt) => {
+      assert_eq(rebuilt.len, no_nl_b.len)
+      for i in 0..no_nl_b.len { assert_eq(rebuilt[i], no_nl_b[i]) }
+    }
+    Err(_) => assert(false)
+  }
+}
+
+test "apply_unified_patch fuzzy matching and invalid patch rejection" {
+  let orig = "h0\na\nb\nc\nd\n".as_bytes
+  let mod_t = "h0\na\nB\nc\nd\n".as_bytes
+  let patch = format_unified_diff("a", "b", orig, mod_t, 1)
+  let shifted = "extra1\nextra2\nh0\na\nb\nc\nd\n".as_bytes
+  let expected = "extra1\nextra2\nh0\na\nB\nc\nd\n".as_bytes
+  match apply_unified_patch(shifted, patch, 1) {
+    Ok(res) => {
+      assert_eq(res.len, expected.len)
+      for i in 0..expected.len { assert_eq(res[i], expected[i]) }
+    }
+    Err(_) => assert(false)
+  }
+  assert_err(apply_unified_patch("unrelated\n".as_bytes, patch, 0))
+  assert_err(parse_unified_diff("@@ bad header @@\n".as_bytes))
+}
+
+test "levenshtein bit-parallel and DP agreement across boundaries" {
+  assert_eq(levenshtein("".as_bytes, "".as_bytes), 0)
+  assert_eq(levenshtein("abc".as_bytes, "".as_bytes), 3)
+  assert_eq(levenshtein("".as_bytes, "abcd".as_bytes), 4)
+  assert_eq(levenshtein("kitten".as_bytes, "sitting".as_bytes), 3)
+  assert_eq(levenshtein_dp("kitten".as_bytes, "sitting".as_bytes), 3)
+  let exact64_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".as_bytes
+  let exact64_b = "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdeX".as_bytes
+  assert_eq(exact64_a.len, 64)
+  assert_eq(levenshtein(exact64_a, exact64_b), levenshtein_dp(exact64_a, exact64_b))
+  assert_eq(levenshtein(exact64_a, exact64_b), 7)
+  let long_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_TAIL1".as_bytes
+  let long_b = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_TAIL23".as_bytes
+  assert_eq(levenshtein(long_a, long_b), 2)
+}
+
+test "multi-hunk unified diff and empty-file patch round-trips" {
+  let old_m = "L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\n".as_bytes
+  let new_m = "L1_mod\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10_mod\n".as_bytes
+  let patch = format_unified_diff("a", "b", old_m, new_m, 1)
+  match apply_unified_patch(old_m, patch, 0) {
+    Ok(rebuilt) => assert(rebuilt.eq(new_m))
+    Err(_) => assert(false)
+  }
+  let p_ins = format_unified_diff("a", "b", b"", "one\ntwo\n".as_bytes, 1)
+  match apply_unified_patch(b"", p_ins, 0) {
+    Ok(rebuilt) => assert(rebuilt.eq("one\ntwo\n".as_bytes))
+    Err(_) => assert(false)
+  }
+  let p_del = format_unified_diff("a", "b", "one\ntwo\n".as_bytes, b"", 1)
+  match apply_unified_patch("one\ntwo\n".as_bytes, p_del, 0) {
+    Ok(rebuilt) => assert_eq(rebuilt.len, 0)
+    Err(_) => assert(false)
+  }
+}

@@ -1,0 +1,378 @@
+//! Zero-`NaN` ARMv8-A NEON and multicore `Task.par_for_mut` transformer kernels:
+//! dot products, matvec, RMSNorm, softmax, RoPE, SwiGLU, and lawful argmax.
+module demos.llm_infer.kernels
+import std.float.{
+  FiniteF64,
+  FiniteF64.lt,
+  FiniteF64.of_f64,
+  Float.abs,
+  Float.is_finite,
+  Float.qnan_bits,
+  Float32.is_finite,
+  Float32.qnan_bits,
+}
+import std.math.{Math.cos, Math.exp, Math.f64_of_i64, Math.ln, Math.sin, Math.sqrt}
+import std.rand.{Rng, Rng.next_f64}
+import std.seq
+import std.simd_vec as SV
+import std.slice
+import std.sync.{atomic_load_u64, slice_ptr, tcb_self}
+import std.task.{Task, Task.par_for_mut}
+import std.vec
+import demos.llm_infer.neon_par as NP
+import demos.llm_infer.spec
+
+// 1. Bit-Deterministic IEEE-754 `f32 <-> f64` & Integer Conversions
+/// Exact lossless IEEE-754 widening `f32 -> f64` (handles normals, subnormals,
+/// signed zeros, infinities, and canonical qNaN).
+pub fn f32_to_f64(x: f32) -> f64 {
+  let b: u32 = x.bits
+  let sign: u64 = (b >> 31 as u64) << 63
+  let exp: u32 = (b >> 23) & 255
+  let mant: u32 = b & 0x7fffff
+  if exp == 255 {
+    if mant == 0 { f64.of_bits(sign | 0x7ff0000000000000) } else { f64.of_bits(Float.qnan_bits) }
+  } else if exp == 0 {
+    if mant == 0 {
+      f64.of_bits(sign)
+    } else {
+      var m: u32 = mant
+      var e: u64 = 897
+      var k: u32 = 0
+      while (m & 0x800000) == 0 and k < 24
+          decreases 24 - k {
+        m = m << 1
+        e = e - 1
+        k = k + 1
+      }
+      let m64: u64 = (m & 0x7fffff as u64) << 29
+      f64.of_bits(sign | (e << 52) | m64)
+    }
+  } else {
+    let e64: u64 = exp as u64 + 896
+    let m64: u64 = (mant as u64) << 29
+    f64.of_bits(sign | (e64 << 52) | m64)
+  }
+}
+
+/// Exact round-to-nearest-even IEEE-754 narrowing `f64 -> f32`.
+pub fn f64_to_f32(x: f64) -> f32 {
+  let b: u64 = x.bits
+  let sign: u32 = (b >> 63 as u32) << 31
+  let exp: u64 = (b >> 52) & 2047
+  let mant: u64 = b & 0xfffffffffffff
+  if exp == 2047 {
+    if mant == 0 { f32.of_bits(sign | 0x7f800000) } else { f32.of_bits(Float32.qnan_bits) }
+  } else if exp == 0 {
+    f32.of_bits(sign)
+  } else if exp >= 1151 {
+    f32.of_bits(sign | 0x7f800000)
+  } else if exp >= 897 {
+    let hi: u32 = ((exp - 896 as u32) << 23) | (mant >> 29 as u32)
+    let rem: u64 = mant & 0x1fffffff
+    let round_up = rem > 0x10000000 or rem == 0x10000000 and (hi & 1) == 1
+    let rounded: u32 = if round_up { hi + 1 } else { hi }
+    if rounded >= 0x7f800000 { f32.of_bits(sign | 0x7f800000) } else { f32.of_bits(sign | rounded) }
+  } else if exp >= 873 {
+    let sig: u64 = 0x10000000000000 | mant
+    let shift: u64 = 897 - exp + 29
+    let q: u64 = sig >> shift
+    let half: u64 = (1: u64) << (shift - 1)
+    let mask: u64 = ((1: u64) << shift) - 1
+    let rem: u64 = sig & mask
+    let round_up = rem > half or rem == half and (q & 1) == 1
+    let rounded: u32 = if round_up { q + 1 } else { q } as u32
+    f32.of_bits(sign | rounded)
+  } else {
+    f32.of_bits(sign)
+  }
+}
+
+/// Exact conversion of a small `usize` (`< 2^51`) into `f64`.
+pub fn f64_of_usize(n: usize) -> f64 = Math.f64_of_i64(n as% i64)
+
+/// Convert `f64` into `FiniteF64`, clamping non-finite values safely to `fallback`.
+pub fn to_finite_f64(x: f64, fallback: FiniteF64) -> FiniteF64 = FiniteF64.of_f64(x) ?: fallback
+
+/// True iff every element of `xs : Slice f32` is finite (zero `NaN`, zero `Inf`).
+pub fn slice_all_finite_f32(xs: Slice<f32>) -> bool = xs.all(x => Float32.is_finite(x))
+
+// 2. Scalar, NEON `Simd 4 f32`, and Multicore `Task.par_for_mut` MatVec
+/// Scalar matrix-vector multiply `out[r] = dot(w[r], x)` using `std.simd_vec.dot_f32`.
+pub fn matvec_f32_scalar(w: Slice<f32>, x: Slice<f32>, mut out: Slice<f32>) -> Unit {
+  let rows = out.len
+  let cols = x.len
+  if cols == 0 or rows * cols > w.len {
+    return ()
+  }
+  for r in 0..rows {
+    let base = r * cols
+    out[r] = SV.dot_f32(w[base..base + cols], x)
+  }
+}
+
+/// Single-core ARMv8-A NEON `Simd 4 f32` (`fmla .4s`) matrix-vector multiply.
+pub fn matvec_f32_neon(w: Slice<f32>, x: Slice<f32>, mut out: Slice<f32>) -> Unit ! FFI {
+  let rows = out.len
+  let cols = x.len
+  if cols == 0 or rows * cols > w.len {
+    return ()
+  }
+  for r in 0..rows {
+    let base = r * cols
+    out[r] = SV.dot_f32_neon(w[base..base + cols], x)
+  }
+}
+
+/// Multicore row-parallel NEON `Simd 4 f32` matrix-vector multiply using
+/// `Task.par_for_mut`. Each output row `r` reduces independently in the exact
+/// 2x-unrolled NEON `ldr q` + `fmla .4s` lane order of `std.simd_vec.dot_f32_neon`,
+/// guaranteeing 100% bit-identical (`0` ULP) results across 1..N worker threads!
+pub fn matvec_f32_par(
+  w: Slice<f32>,
+  x: Slice<f32>,
+  mut out: Slice<f32>,
+  mut row_io: Slice<u64>,
+) -> Unit ! {Task, FFI} {
+  let rows = out.len
+  let cols = x.len
+  if cols == 0 or rows * cols > w.len {
+    return ()
+  }
+  if tcb_self() != 0 and rows >= 64 and rows <= row_io.len {
+    var ctx: [u64; 3] = [slice_ptr(w), slice_ptr(x), cols as u64]
+    let cptr = slice_ptr(ctx)
+    for r in 0..rows {
+      row_io[r] = cptr
+    }
+    Task.par_for_mut(
+      &row_io[0..rows],
+      (row, mut slot: u64) => {
+        let cp = slot
+        let wp = atomic_load_u64(cp)
+        let xp = atomic_load_u64(cp +% 8)
+        let nc = atomic_load_u64(cp +% 16) as usize
+        let row_wp = wp +% (row as u64) *% (nc as u64) *% 4
+        let sum = NP.dot_f32_neon(row_wp, nc, xp, nc)
+        slot = f32.bits(sum) as u64
+      },
+    )
+    for r in 0..rows {
+      out[r] = f32.of_bits(row_io[r] & 0xffffffff as% u32)
+    }
+  } else {
+    matvec_f32_neon(w, x, &out)
+  }
+}
+
+// 3. Zero-`NaN` RMSNorm, Softmax, RoPE, SwiGLU, Lawful Argmax & Sampling
+/// Zero-`NaN` RMSNorm: `out[i] = x[i] * weight[i] / sqrt(mean(x^2) + eps)`.
+/// Uses NEON `l2_norm_sq_f32` (`fmla .4s`) when `use_neon = true` and computes
+/// `inv_rms` in `FiniteF64` with `eps > 0` (`rmsnorm_denom_pos` invariant).
+pub fn rmsnorm_f32(
+  x: Slice<f32>,
+  weight: Slice<f32>,
+  eps: f64,
+  use_neon: bool,
+  mut out: Slice<f32>,
+) -> Unit {
+  let n = x.len
+  if n == 0 or weight.len != n or out.len != n {
+    return ()
+  }
+  let eps_pos: f64 = if Float.is_finite(eps) and eps > 0.0 { eps } else { 1.0e-5 }
+  let ss_f32: f32 = if use_neon { SV.l2_norm_sq_f32(x) } else { SV.l2_norm_sq_f32_scalar(x) }
+  var mean_sq: f64 = 0.0
+  if Float32.is_finite(ss_f32) {
+    mean_sq = f32_to_f64(ss_f32) / f64_of_usize(n)
+  } else {
+    var acc64: f64 = 0.0
+    for i in 0..n {
+      let v = f32_to_f64(x[i])
+      acc64 = acc64 + v * v
+    }
+    mean_sq = acc64 / f64_of_usize(n)
+  }
+  let denom_fin = to_finite_f64(mean_sq + eps_pos, 1.0)
+  let rms: f64 = Math.sqrt(denom_fin)
+  let inv_rms: f64 = if Float.is_finite(rms) and rms > 0.0 { 1.0 / rms } else { 0.0 }
+  for i in 0..n {
+    let v = f32_to_f64(x[i]) * inv_rms * f32_to_f64(weight[i])
+    out[i] = f64_to_f32(v)
+  }
+}
+
+/// Verified-total-order greedy `argmax` over `f32` logits via `FiniteF64.lt` (`std.float`).
+/// Eliminates raw IEEE-754 NaN ordering bugs with deterministic first-index tie-breaking.
+pub fn argmax_f32_lawful(logits: Slice<f32>) -> usize {
+  let n = logits.len
+  if n == 0 {
+    return 0
+  }
+  let zero_fin: FiniteF64 = 0.0
+  var best_idx: usize = 0
+  var best_val: FiniteF64 = to_finite_f64(f32_to_f64(logits[0]), zero_fin)
+  for i in 1..n {
+    let cur: FiniteF64 = to_finite_f64(f32_to_f64(logits[i]), zero_fin)
+    if FiniteF64.lt(best_val, cur) {
+      best_val = cur
+      best_idx = i
+    }
+  }
+  best_idx
+}
+
+/// Zero-`NaN` max-subtracted Softmax over `x[0..n]` using bit-deterministic `Math.exp`:
+/// 1. Finds `max_x` using total order `FiniteF64.lt`.
+/// 2. Evaluates `Math.exp (x[i] - max_x)` where `x[i] - max_x <= 0` (zero `+Inf` overflow).
+/// 3. Divides by `sum_exp >= exp(0) = 1.0 > 0` (`softmax_zero_nan_invariant`).
+pub fn softmax_f32(mut x: Slice<f32>, n: usize) -> Unit {
+  if n == 0 or n > x.len {
+    return ()
+  }
+  let zero_fin: FiniteF64 = 0.0
+  var max_fin: FiniteF64 = to_finite_f64(f32_to_f64(x[0]), zero_fin)
+  for i in 1..n {
+    let cur = to_finite_f64(f32_to_f64(x[i]), zero_fin)
+    if FiniteF64.lt(max_fin, cur) {
+      max_fin = cur
+    }
+  }
+  let max_v: f64 = max_fin
+  var sum_exp: f64 = 0.0
+  for i in 0..n {
+    let xi: f64 = to_finite_f64(f32_to_f64(x[i]), zero_fin)
+    let shifted: f64 = xi - max_v
+    let clamped: FiniteF64 = if shifted < -740.0 {
+      -740.0
+    } else {
+      to_finite_f64(shifted, zero_fin)
+    }
+    let e: f64 = Math.exp(clamped)
+    x[i] = f64_to_f32(e)
+    sum_exp = sum_exp + e
+  }
+  let inv_sum: f64 = if Float.is_finite(sum_exp) and sum_exp > 0.0 { 1.0 / sum_exp } else { 1.0 }
+  for i in 0..n {
+    x[i] = f64_to_f32(f32_to_f64(x[i]) * inv_sum)
+  }
+}
+
+/// Apply Llama-2 Rotary Positional Embeddings (RoPE) in-place to `vec` (`n_heads * head_dim`)
+/// at sequence position `pos`, using bit-deterministic `Math.sin`/`Math.cos`/`Math.exp`/`Math.ln`.
+pub fn rope_apply_f32(mut vec: Slice<f32>, n_heads: usize, head_dim: usize, pos: usize) -> Unit {
+  if head_dim < 2 or n_heads * head_dim > vec.len {
+    return ()
+  }
+  let ln_10000: f64 = Math.ln(10000.0)
+  let pos_f: f64 = f64_of_usize(pos)
+  let hd_f: f64 = f64_of_usize(head_dim)
+  var pair: usize = 0
+  while pair + 1 < head_dim
+      decreases head_dim - pair {
+    let exp_arg: f64 = -(f64_of_usize(pair) / hd_f) * ln_10000
+    let freq: f64 = Math.exp(to_finite_f64(exp_arg, 0.0))
+    let angle: FiniteF64 = to_finite_f64(pos_f * freq, 0.0)
+    let cos_v: f64 = Math.cos(angle)
+    let sin_v: f64 = Math.sin(angle)
+    for h in 0..n_heads {
+      let idx = h * head_dim + pair
+      let v0 = f32_to_f64(vec[idx])
+      let v1 = f32_to_f64(vec[idx + 1])
+      vec[idx] = f64_to_f32(v0 * cos_v - v1 * sin_v)
+      vec[idx + 1] = f64_to_f32(v0 * sin_v + v1 * cos_v)
+    }
+    pair = pair + 2
+  }
+}
+
+/// SwiGLU fused activation: `gate[i] := (gate[i] / (1 + exp(-gate[i]))) * up[i]`.
+/// Clamps `-gate[i]` to prevent `exp` overflow on large negative activations (zero `NaN`).
+pub fn silu_mul_f32(mut gate: Slice<f32>, up: Slice<f32>) -> Unit {
+  let n = gate.len
+  if up.len != n {
+    return ()
+  }
+  for i in 0..n {
+    let g = f32_to_f64(gate[i])
+    let u = f32_to_f64(up[i])
+    var sig: f64 = 0.0
+    if g <= -60.0 {
+      sig = 0.0
+    } else if g >= 60.0 {
+      sig = 1.0
+    } else {
+      let neg_g = to_finite_f64(-g, 0.0)
+      sig = 1.0 / (1.0 + Math.exp(neg_g))
+    }
+    gate[i] = f64_to_f32(g * sig * u)
+  }
+}
+
+/// Deterministic categorical token sampling from probability slice `probs` using `Xoshiro256++`.
+pub fn sample_f32(probs: Slice<f32>, mut rng: Rng) -> usize {
+  let n = probs.len
+  if n == 0 {
+    return 0
+  }
+  let u: f64 = Rng.next_f64(&rng)
+  var cdf: f64 = 0.0
+  for i in 0..n {
+    cdf = cdf + f32_to_f64(probs[i])
+    if u < cdf {
+      return i
+    }
+  }
+  n - 1
+}
+
+// Built-in `godel test` verification suite for `kernels.gl`
+test "f32 <-> f64 exact bit round-trip across normal, negative, zero, and subnormal values" {
+  let xs: [f32; 6] = [0.0, -0.0, 1.0, -3.5, 0.125, f32.of_bits(1)]
+  for i in 0..6 {
+    let x = xs[i]
+    let y = f64_to_f32(f32_to_f64(x))
+    assert_eq(y.bits, x.bits)
+  }
+}
+
+test "zero-NaN softmax on extreme logits [-1e6, +1e6] and RMSNorm on zero vector" {
+  var logits: [f32; 5] = [-1000000.0, -500.0, 0.0, 1000000.0, 999999.0]
+  assert_eq(argmax_f32_lawful(logits), 3)
+  softmax_f32(&logits[..], 5)
+  assert_eq(slice_all_finite_f32(logits), true)
+  assert_eq(argmax_f32_lawful(logits), 3)
+  var psum: f64 = 0.0
+  for i in 0..5 {
+    let p = f32_to_f64(logits[i])
+    assert_eq(p >= 0.0 and p <= 1.0, true)
+    psum = psum + p
+  }
+  assert_eq(Float.abs(psum - 1.0) < 1.0e-5, true)
+  let zeros: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+  let ones: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+  var out: [f32; 4] = [0.0; 4]
+  rmsnorm_f32(zeros, ones, 1.0e-5, true, &out[..])
+  assert_eq(slice_all_finite_f32(out), true)
+  assert_eq(out[0], 0.0)
+}
+
+test "NEON matvec matches scalar matvec and RoPE preserves L2 norm" {
+  let w: [f32; 16] =
+    [1.0, 0.5, -0.5, 0.25, -1.0, 2.0, 0.5, -0.25, 0.25, -0.5, 1.5, 1.0, 0.5, 0.5, 0.5, 0.5]
+  let x: [f32; 4] = [2.0, -1.0, 4.0, 0.5]
+  var y_s: [f32; 4] = [0.0; 4]
+  var y_n: [f32; 4] = [0.0; 4]
+  matvec_f32_scalar(w, x, &y_s[..])
+  matvec_f32_neon(w, x, &y_n[..])
+  for i in 0..4 {
+    let diff = Float.abs(f32_to_f64(y_s[i]) - f32_to_f64(y_n[i]))
+    assert_eq(diff < 1.0e-5, true)
+  }
+  var q: [f32; 4] = [1.0, 2.0, -1.5, 0.5]
+  let n0 = f32_to_f64(SV.l2_norm_sq_f32(q))
+  rope_apply_f32(&q[..], 1, 4, 7)
+  let n1 = f32_to_f64(SV.l2_norm_sq_f32(q))
+  assert_eq(slice_all_finite_f32(q), true)
+  assert_eq(Float.abs(n0 - n1) < 1.0e-4, true)
+}

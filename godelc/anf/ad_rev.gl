@@ -1,0 +1,1334 @@
+//! Reverse-mode AD (`VJP`, `grad`, `value_and_grad`, `error_bound`) over Core ANF.
+//!
+//! Coordinates two stages over Core ANF functions:
+//! 1. Forward staging (`godelc.anf.ad_rev_stage`) residualizes primals and tapes into
+//!    the linearized equation IR (`godelc.anf.ad_rev_ir`).
+//! 2. Linear reversal (`rev_transpose_ops`, below) walks flat `RevOp` slices bottom-up to
+//!    emit cotangent accumulations, read-and-zero mutations, scatter-add reads,
+//!    branch-tag dispatch, reversed loops, and optional roundoff error attribution.
+module godelc.anf.ad_rev
+import std.classes
+import std.graph.{Ref, RefSlice}
+import std.indexmap.{IndexMap}
+import std.seq
+import std.slice.*
+import godelc.anf.ad_core.{
+  AdCustomRule,
+  AdErrorBound,
+  AdErrorBoundEps,
+  AdGrad,
+  AdKind,
+  AdMatchArm,
+  AdMathOp,
+  AdMathPeers,
+  AdRequest,
+  AdSt,
+  AdValueAndGrad,
+  AdVjp,
+  AmAbs,
+  AmAtan,
+  AmAtan2,
+  AmCos,
+  AmExp,
+  AmExpm1,
+  AmLn,
+  AmMaxNum,
+  AmMinNum,
+  AmNone,
+  AmSin,
+  AmSqrt,
+  AmTanh,
+  ad_atom_ty,
+  ad_capture_begin,
+  ad_capture_end,
+  ad_emit_add,
+  ad_emit_add_into,
+  ad_emit_assign,
+  ad_emit_call,
+  ad_emit_clone,
+  ad_emit_conv,
+  ad_emit_fadd,
+  ad_emit_fdiv,
+  ad_emit_field_borrow,
+  ad_emit_fmul,
+  ad_emit_fneg,
+  ad_emit_fsub,
+  ad_emit_index_read,
+  ad_emit_index_set,
+  ad_emit_len,
+  ad_emit_let,
+  ad_emit_prim1,
+  ad_emit_prim2,
+  ad_emit_set,
+  ad_emit_tape_pop_into,
+  ad_emit_var,
+  ad_emit_vec_push,
+  ad_emit_vec_with_cap,
+  ad_emit_zero,
+  ad_ensure_local,
+  ad_finish_builder,
+  ad_float_lit,
+  ad_fresh_label,
+  ad_fresh_local,
+  ad_is_diff_ty,
+  ad_is_float_ty,
+  ad_math_peers_empty,
+  ad_max_label,
+  ad_place_ty,
+  ad_tangent_ty,
+  ad_u8_lit,
+  ad_usize_lit,
+}
+import godelc.anf.ad_rev_ir.{
+  RevFrame,
+  RevMatchArm,
+  RevOp,
+  RevSt,
+  RevTapeSlot,
+  RoArray,
+  RoAssign,
+  RoBox,
+  RoCtor,
+  RoCustomVjp,
+  RoIf,
+  RoLoop,
+  RoMatch,
+  RoMath,
+  RoPopTape,
+  RoPrim,
+  RoRead,
+  RoRepeat,
+  RoSet,
+  RoStruct,
+  RoTuple,
+  RoUnbox,
+  RoUse,
+  RoVecPush,
+  rev_map_local,
+  rev_projs_prefix,
+}
+import godelc.anf.ad_rev_stage.{pe_expr, rev_has_early_return}
+import godelc.anf.anf.{
+  AConst,
+  ALocal,
+  AeIf,
+  AeLet,
+  AeRec,
+  AeVal,
+  AkCell,
+  AkVal,
+  AnfExpr,
+  AnfFn,
+  AnfProgram,
+  Atom,
+  GVal,
+  KBool,
+  KFloat,
+  LocalDecl,
+  LocalId,
+  Param,
+  PjDeref,
+  PjIndex,
+  PjRange,
+  Place,
+  Pos,
+  Proj,
+  RCtor,
+  RMove,
+  RPrim,
+  RRead,
+  RTuple,
+  RUse,
+  lid,
+}
+import godelc.front.ty.{TArray, TBool, TF64, TInt, TNatlit, TSimd, TSlice, TTuple, TUnit, TVec, Ty}
+
+fn rev_scatter_add_place(
+  p: AnfProgram,
+  mut st: RevSt,
+  br: LocalId,
+  projs: Vec<Proj>,
+  ty: Ty,
+  bd: LocalId,
+) ! Alloc {
+  let bpl: Place = { root: br, projs: projs.clone() }
+  let tty = ad_tangent_ty(ty)
+  let cur_l = ad_fresh_local(&st.b, "bcur", tty.clone(), true)
+  st.b.push_let(cur_l, AkVal, RRead(bpl.clone()))
+  let sum = ad_emit_add(&st.b, p, tty, ALocal(cur_l), ALocal(bd))
+  ad_emit_set(&st.b, bpl, sum)
+}
+
+fn rev_grow_prefix_vec_at(
+  p: AnfProgram,
+  mut st: RevSt,
+  br: LocalId,
+  projs: Vec<Proj>,
+  kpi: usize,
+  ix_a: Atom,
+) ! Alloc {
+  let ppl: Place = { root: br, projs: rev_projs_prefix(projs, kpi) }
+  if let TVec(et) = ad_place_ty(p, st.b.locals, ppl) {
+    let need = ad_emit_prim2(&st.b, "ix1", TInt(4u8), "add_wrap", ix_a.clone(), ad_usize_lit(1u64))
+    st.grow_vec_place_bar(p, ppl, et, need)
+  }
+}
+
+fn rev_transpose_read_range(
+  p: AnfProgram,
+  mut st: RevSt,
+  br: LocalId,
+  parent_projs: Vec<Proj>,
+  lo_a: Atom,
+  hi_a: Atom,
+  elem_ty: Ty,
+  bd: LocalId,
+) ! Alloc {
+  let ppl: Place = { root: br, projs: parent_projs.clone() }
+  if ad_place_ty(p, st.b.locals, ppl) is TVec(_) { st.grow_vec_place_bar(p, ppl, elem_ty, hi_a) }
+  let te = ad_tangent_ty(elem_ty)
+  let len_a = ad_emit_prim2(&st.b, "rlen", TInt(4u8), "sub_wrap", hi_a.clone(), lo_a.clone())
+  let bd_len = ad_emit_len(&st.b, ALocal(bd))
+  let bd_shorter = ad_emit_prim2(&st.b, "rsh", TBool, "lt", bd_len.clone(), len_a.clone())
+  let eff_len = ad_emit_var(&st.b, "rel", TInt(4u8), RUse(len_a))
+  let s_sh = ad_capture_begin(&st.b)
+  ad_emit_assign(&st.b, eff_len, bd_len)
+  let sh_ss = ad_capture_end(&st.b, s_sh)
+  st.b.emit_if_only(bd_shorter, sh_ss)
+  let k_l = st.fresh("rk", TInt(4u8), false, false)
+  let saved = ad_capture_begin(&st.b)
+  let src_ix = ad_emit_prim2(&st.b, "rix", TInt(4u8), "add_wrap", lo_a.clone(), ALocal(k_l))
+  let dv = ad_emit_index_read(&st.b, te, bd, ALocal(k_l))
+  if parent_projs.is_empty {
+    let cur = ad_emit_index_read(&st.b, te, br, src_ix)
+    let sum = ad_emit_add(&st.b, p, te, cur, dv)
+    ad_emit_index_set(&st.b, br, src_ix, sum)
+  } else {
+    var eprojs = rev_projs_prefix(parent_projs, parent_projs.len)
+    eprojs.push(PjIndex(src_ix))
+    let epl: Place = { root: br, projs: eprojs }
+    let cur_l = ad_fresh_local(&st.b, "rcur", te.clone(), true)
+    st.b.push_let(cur_l, AkVal, RRead(epl.clone()))
+    let sum = ad_emit_add(&st.b, p, te, ALocal(cur_l), dv)
+    ad_emit_set(&st.b, epl, sum)
+  }
+  let body_ss = ad_capture_end(&st.b, saved)
+  let lb = ad_fresh_label(&st.b)
+  st.b.emit_while(lb, k_l, ALocal(eff_len), false, body_ss)
+}
+
+/// Transpose a single `RoRead(dst, ty, pl)` into scatter-add `bar(pl) += bar(dst)`.
+fn rev_transpose_read(p: AnfProgram, mut st: RevSt, dst: LocalId, ty: Ty, pl: Place) ! Alloc {
+  let Some(bd) = st.ensure_bar(p, dst, Some(ALocal(dst))) else {
+    return
+  }
+  let Some(br) = st.ensure_bar(p, pl.root, Some(ALocal(pl.root))) else {
+    return
+  }
+  if pl.projs.len == 0 {
+    ad_emit_add_into(&st.b, p, ad_tangent_ty(ty), br, ALocal(bd))
+    return
+  }
+  let last_pi = pl.projs.len - 1
+  for kpi in 0..last_pi {
+    if let PjIndex(ix_a) = pl.projs[kpi] {
+      rev_grow_prefix_vec_at(p, &st, br, pl.projs, kpi, ix_a)
+    }
+  }
+  let parent_projs = rev_projs_prefix(pl.projs, last_pi)
+  match pl.projs[last_pi] {
+    PjRange(lo_a, hi_a) => {
+      if let TSlice(elem_ty) = ty {
+        rev_transpose_read_range(p, &st, br, parent_projs, lo_a, hi_a, elem_ty, bd)
+      }
+    }
+    PjIndex(ix_a) => {
+      let ppl: Place = { root: br, projs: parent_projs }
+      if ad_place_ty(p, st.b.locals, ppl) is TVec(_) {
+        let need = ad_emit_prim2(
+          &st.b,
+          "ix1",
+          TInt(4u8),
+          "add_wrap",
+          ix_a.clone(),
+          ad_usize_lit(1u64),
+        )
+        st.grow_vec_place_bar(p, ppl, ty, need)
+      }
+      rev_scatter_add_place(p, &st, br, pl.projs, ty, bd)
+    }
+    _ => rev_scatter_add_place(p, &st, br, pl.projs, ty, bd)
+  }
+}
+
+fn rev_transpose_set_range(
+  p: AnfProgram,
+  mut st: RevSt,
+  br: LocalId,
+  pl: Place,
+  ppl: Place,
+  lo_a: Atom,
+  hi_a: Atom,
+  et: Ty,
+  elem_ty: Ty,
+  src: Atom,
+) ! Alloc {
+  let s_rw = ad_capture_begin(&st.b)
+  let te = ad_tangent_ty(et)
+  let pty = ad_place_ty(p, st.b.locals, ppl)
+  let pv_l = ad_fresh_local(&st.b, "spv", pty, true)
+  st.b.push_let(pv_l, AkVal, RRead(ppl.clone()))
+  let vlen = ad_emit_len(&st.b, ALocal(pv_l))
+  let req_len = ad_emit_prim2(&st.b, "srql", TInt(4u8), "sub_wrap", hi_a.clone(), lo_a.clone())
+  let vbuf = ad_emit_vec_with_cap(&st.b, te, req_len)
+  let k_l = st.fresh("srk", TInt(4u8), false, false)
+  let sb = ad_capture_begin(&st.b)
+  let src_ix = ad_emit_prim2(&st.b, "srix", TInt(4u8), "add_wrap", lo_a.clone(), ALocal(k_l))
+  let in_b = ad_emit_prim2(&st.b, "srib", TBool, "lt", src_ix.clone(), vlen)
+  let z0 = ad_emit_zero(&st.b, p, et, None)
+  let elem_v = ad_emit_var(&st.b, "srev", te.clone(), RUse(z0.clone()))
+  let s_in = ad_capture_begin(&st.b)
+  var eprojs = rev_projs_prefix(ppl.projs, ppl.projs.len)
+  eprojs.push(PjIndex(src_ix))
+  let epl: Place = { root: br, projs: eprojs }
+  let cur_l = ad_fresh_local(&st.b, "srcur", te.clone(), true)
+  st.b.push_let(cur_l, AkVal, RRead(epl.clone()))
+  let cl_v = ad_emit_clone(&st.b, p, te, ALocal(cur_l))
+  ad_emit_assign(&st.b, elem_v, cl_v)
+  ad_emit_set(&st.b, epl, z0)
+  let in_ss = ad_capture_end(&st.b, s_in)
+  st.b.emit_if_only(in_b, in_ss)
+  let mv_e = ad_emit_let(&st.b, "srme", te.clone(), RMove({ root: elem_v, projs: Vec.new() }))
+  ad_emit_vec_push(&st.b, vbuf, mv_e)
+  let lb = ad_fresh_label(&st.b)
+  let b_ss = ad_capture_end(&st.b, sb)
+  st.b.emit_while(lb, k_l, req_len, false, b_ss)
+  let saved_vec = ad_emit_let(&st.b, "srsv", TVec(te), RMove({ root: vbuf, projs: Vec.new() }))
+  st.acc_atom(p, src, elem_ty, saved_vec)
+  let rw_ss = ad_capture_end(&st.b, s_rw)
+  let guarded_rw = st.wrap_vec_prefix_guards(p, br, pl.projs, ppl.projs.len, rw_ss)
+  st.b.stmts.extend_from_slice(guarded_rw)
+}
+
+/// Transpose `RoSet(pl, elem_ty, src)` via read-and-zero with sparse `Vec` prefix guards.
+fn rev_transpose_set(p: AnfProgram, mut st: RevSt, pl: Place, elem_ty: Ty, src: Atom) ! Alloc {
+  let Some(br) = st.ensure_bar(p, pl.root, Some(ALocal(pl.root))) else {
+    return
+  }
+  if pl.projs.len > 0 {
+    let last_pi = pl.projs.len - 1
+    if let (PjRange(lo_a, hi_a), TSlice(et)) = (pl.projs[last_pi], elem_ty) {
+      let ppl: Place = { root: br, projs: rev_projs_prefix(pl.projs, last_pi) }
+      rev_transpose_set_range(p, &st, br, pl, ppl, lo_a, hi_a, et, elem_ty, src)
+      return
+    }
+  }
+  let bpl: Place = { root: br, projs: pl.projs.clone() }
+  let tty = ad_tangent_ty(elem_ty)
+  let s_leaf = ad_capture_begin(&st.b)
+  let sav_b = ad_fresh_local(&st.b, "bsavb", tty.clone(), true)
+  st.b.push_let(sav_b, AkVal, RRead(bpl.clone()))
+  let saved = st.emit_clone_snap(p, "bsav", tty, sav_b)
+  let z = ad_emit_zero(&st.b, p, elem_ty, None)
+  ad_emit_set(&st.b, bpl, z)
+  st.acc_atom(p, src, elem_ty, saved)
+  let leaf_ss = ad_capture_end(&st.b, s_leaf)
+  let guarded = st.wrap_vec_prefix_guards(p, br, pl.projs, pl.projs.len, leaf_ss)
+  st.b.stmts.extend_from_slice(guarded)
+}
+
+fn rev_transpose_prim_simd(
+  p: AnfProgram,
+  mut st: RevSt,
+  ty: Ty,
+  op: Vec<u8>,
+  a0: Atom,
+  bd: LocalId,
+) ! Alloc {
+  let src_ty = ad_atom_ty(st.b.locals, a0)
+  if op.eq(b"simd_splat") {
+    if let TSimd(TNatlit(lanes), elem_ty) = ty {
+      let arr_ty = TArray(elem_ty.clone(), TNatlit(lanes))
+      let arr_a = ad_emit_let(
+        &st.b,
+        "bsa",
+        arr_ty.clone(),
+        RPrim(b"simd_to_array".to_vec(), Vec.new().push(GVal(ALocal(bd)))),
+      )
+      let arr_l = ad_ensure_local(&st.b, arr_ty, arr_a)
+      let acc_l = ad_emit_var(&st.b, "bsum", elem_ty.clone(), RUse(ad_float_lit(elem_ty, "0.0")))
+      for li in 0usize..lanes as usize {
+        let el = ad_emit_index_read(&st.b, elem_ty, arr_l, ad_usize_lit(li as u64))
+        let s = ad_emit_fadd(&st.b, elem_ty, ALocal(acc_l), el)
+        ad_emit_assign(&st.b, acc_l, s)
+      }
+      st.acc_atom(p, a0, src_ty, ALocal(acc_l))
+    }
+  } else if op.eq(b"simd_to_array") {
+    let g0 = ad_emit_let(
+      &st.b,
+      "bsfa",
+      ad_tangent_ty(src_ty),
+      RPrim(b"simd_from_array".to_vec(), Vec.new().push(GVal(ALocal(bd)))),
+    )
+    st.acc_atom(p, a0, src_ty, g0)
+  } else if op.eq(b"simd_from_array") {
+    let g0 = ad_emit_let(
+      &st.b,
+      "bsta",
+      ad_tangent_ty(src_ty),
+      RPrim(b"simd_to_array".to_vec(), Vec.new().push(GVal(ALocal(bd)))),
+    )
+    st.acc_atom(p, a0, src_ty, g0)
+  } else if op.eq(b"simd_load") {
+    if let TSimd(TNatlit(lanes), elem_ty) = ty {
+      let arr_ty = TArray(elem_ty.clone(), TNatlit(lanes))
+      let arr_a = ad_emit_let(
+        &st.b,
+        "bsla",
+        arr_ty.clone(),
+        RPrim(b"simd_to_array".to_vec(), Vec.new().push(GVal(ALocal(bd)))),
+      )
+      let arr_l = ad_ensure_local(&st.b, arr_ty, arr_a)
+      if let ALocal(src_l) = a0 {
+        if let Some(bs) = st.ensure_bar(p, src_l, Some(ALocal(src_l))) {
+          if ad_tangent_ty(src_ty) is TVec(_) {
+            st.grow_vec_bar(p, bs, elem_ty, ad_usize_lit(lanes))
+          }
+          for li in 0usize..lanes as usize {
+            let ix_a = ad_usize_lit(li as u64)
+            let gi = ad_emit_index_read(&st.b, elem_ty, arr_l, ix_a)
+            let cur = ad_emit_index_read(&st.b, elem_ty, bs, ix_a)
+            let sum = ad_emit_fadd(&st.b, elem_ty, cur, gi)
+            ad_emit_index_set(&st.b, bs, ix_a, sum)
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Transpose a scalar or SIMD floating-point primitive op `RoPrim`.
+fn rev_transpose_prim(
+  p: AnfProgram,
+  mut st: RevSt,
+  dst: LocalId,
+  ty: Ty,
+  op: Vec<u8>,
+  args: Vec<Atom>,
+  res: Atom,
+  step_idx: Atom?,
+) ! Alloc {
+  let Some(bd) = st.ensure_bar(p, dst, Some(res.clone())) else {
+    return
+  }
+  let by = ALocal(bd)
+  st.acc_error(ty, by, res)
+  if args.len == 2 {
+    let a0 = args[0]
+    let a1 = args[1]
+    if op.eq(b"add") {
+      st.acc_atom(p, a0, ty, by)
+      st.acc_atom(p, a1, ty, by)
+    } else if op.eq(b"sub") {
+      st.acc_atom(p, a0, ty, by)
+      st.sub_atom(p, a1, ty, by)
+    } else if op.eq(b"mul") {
+      let g0 = ad_emit_fmul(&st.b, ty, by, a1)
+      let g1 = ad_emit_fmul(&st.b, ty, by, a0)
+      st.acc_atom(p, a0, ty, g0)
+      st.acc_atom(p, a1, ty, g1)
+    } else if op.eq(b"div") {
+      let g0 = ad_emit_fdiv(&st.b, ty, by, a1)
+      let g1_num = ad_emit_fmul(&st.b, ty, by, res)
+      let g1 = ad_emit_fdiv(&st.b, ty, g1_num, a1)
+      st.acc_atom(p, a0, ty, g0)
+      st.sub_atom(p, a1, ty, g1)
+    }
+  } else if args.len == 1 {
+    let a0 = args[0]
+    if op.eq(b"neg") {
+      st.sub_atom(p, a0, ty, by)
+    } else if op.eq(b"sqrt") {
+      let denom = ad_emit_fmul(&st.b, ty, ad_float_lit(ty, "2.0"), res)
+      let g0 = ad_emit_fdiv(&st.b, ty, by, denom)
+      st.acc_atom(p, a0, ty, g0)
+    } else if op.eq(b"conv") or op.eq(b"conv_widen") {
+      let src_ty = ad_atom_ty(st.b.locals, a0)
+      if ad_is_float_ty(src_ty) {
+        let g0 = ad_emit_conv(&st.b, src_ty, by)
+        st.acc_atom(p, a0, src_ty, g0)
+      }
+    } else {
+      rev_transpose_prim_simd(p, &st, ty, op, a0, bd)
+    }
+  }
+  st.zero_bar_if_loop(p, bd, ty, None, step_idx)
+}
+
+fn rev_transpose_minmax(
+  p: AnfProgram,
+  mut st: RevSt,
+  ty: Ty,
+  cmp: str,
+  tag: str,
+  a0: Atom,
+  a1: Atom,
+  by: Atom,
+) ! Alloc {
+  let cond = ad_emit_prim2(&st.b, tag, TBool, cmp, a0.clone(), a1.clone())
+  let s0 = ad_capture_begin(&st.b)
+  st.acc_atom(p, a0, ty, by)
+  let ts = ad_capture_end(&st.b, s0)
+  let s1 = ad_capture_begin(&st.b)
+  st.acc_atom(p, a1, ty, by)
+  let es = ad_capture_end(&st.b, s1)
+  st.b.emit_if(cond, ts, es)
+}
+
+/// Transpose a built-in `std.math` / `std.float` call `RoMath`.
+fn rev_transpose_math(
+  p: AnfProgram,
+  mut st: RevSt,
+  dst: LocalId,
+  ty: Ty,
+  op: AdMathOp,
+  args: Vec<Atom>,
+  res: Atom,
+) ! Alloc {
+  let Some(bd) = st.ensure_bar(p, dst, Some(res.clone())) else {
+    return
+  }
+  let by = ALocal(bd)
+  st.acc_error(ty, by, res)
+  if args.is_empty {
+    return
+  }
+  let a0 = args[0]
+  match op {
+    AmExp => st.acc_atom(p, a0, ty, ad_emit_fmul(&st.b, ty, by, res))
+    AmExpm1 => {
+      let yp1 = ad_emit_fadd(&st.b, ty, res, ad_float_lit(ty, "1.0"))
+      st.acc_atom(p, a0, ty, ad_emit_fmul(&st.b, ty, by, yp1))
+    }
+    AmLn => st.acc_atom(p, a0, ty, ad_emit_fdiv(&st.b, ty, by, a0))
+    AmSin => {
+      if let Some(cos_id) = st.peers.cos_fn {
+        let c = ad_emit_call(&st.b, "rcos", ty.clone(), cos_id, Vec.new().push(GVal(a0.clone())))
+        st.acc_atom(p, a0, ty, ad_emit_fmul(&st.b, ty, by, c))
+      }
+    }
+    AmCos => {
+      if let Some(sin_id) = st.peers.sin_fn {
+        let s = ad_emit_call(&st.b, "rsin", ty.clone(), sin_id, Vec.new().push(GVal(a0.clone())))
+        st.sub_atom(p, a0, ty, ad_emit_fmul(&st.b, ty, by, s))
+      }
+    }
+    AmTanh => {
+      let y2 = ad_emit_fmul(&st.b, ty, res, res)
+      let one_m = ad_emit_fsub(&st.b, ty, ad_float_lit(ty, "1.0"), y2)
+      st.acc_atom(p, a0, ty, ad_emit_fmul(&st.b, ty, by, one_m))
+    }
+    AmAtan => {
+      let x2 = ad_emit_fmul(&st.b, ty, a0, a0)
+      let denom = ad_emit_fadd(&st.b, ty, ad_float_lit(ty, "1.0"), x2)
+      st.acc_atom(p, a0, ty, ad_emit_fdiv(&st.b, ty, by, denom))
+    }
+    AmAtan2 => {
+      if args.len >= 2 {
+        let a1 = args[1]
+        let y2 = ad_emit_fmul(&st.b, ty, a0, a0)
+        let x2 = ad_emit_fmul(&st.b, ty, a1, a1)
+        let denom = ad_emit_fadd(&st.b, ty, x2, y2)
+        let gy = ad_emit_fdiv(&st.b, ty, ad_emit_fmul(&st.b, ty, by, a1), denom)
+        let gx = ad_emit_fdiv(&st.b, ty, ad_emit_fmul(&st.b, ty, by, a0), denom)
+        st.acc_atom(p, a0, ty, gy)
+        st.sub_atom(p, a1, ty, gx)
+      }
+    }
+    AmSqrt => {
+      let denom = ad_emit_fmul(&st.b, ty, ad_float_lit(ty, "2.0"), res)
+      st.acc_atom(p, a0, ty, ad_emit_fdiv(&st.b, ty, by, denom))
+    }
+    AmAbs => {
+      let cond = ad_emit_prim2(&st.b, "rabs_c", TBool, "lt", a0.clone(), ad_float_lit(ty, "0.0"))
+      let nby = ad_emit_fneg(&st.b, ty, by)
+      let gx_l = ad_emit_var(&st.b, "rabs_g", ty.clone(), RUse(by))
+      st.b.emit_if_assign(cond, gx_l, nby)
+      st.acc_atom(p, a0, ty, ALocal(gx_l))
+    }
+    AmMinNum => {
+      if args.len >= 2 {
+        rev_transpose_minmax(p, &st, ty, "lt", "rmin_c", a0, args[1], by)
+      }
+    }
+    AmMaxNum => {
+      if args.len >= 2 {
+        rev_transpose_minmax(p, &st, ty, "gt", "rmax_c", a0, args[1], by)
+      }
+    }
+    AmNone => ()
+  }
+}
+
+fn rev_transpose_custom_vjp(
+  p: AnfProgram,
+  mut st: RevSt,
+  dst: LocalId,
+  ty: Ty,
+  rule_fn: usize,
+  args: Vec<Atom>,
+  step_idx: Atom?,
+) ! Alloc {
+  let Some(bd) = st.ensure_bar(p, dst, Some(ALocal(dst))) else {
+    return
+  }
+  if rule_fn < p.fns.len {
+    var cargs = args.map(a => GVal(a.clone())).to_vec()
+    cargs.push(GVal(ALocal(bd)))
+    let r_ret = p.fns[rule_fn].ret.clone()
+    let out_a = ad_emit_call(&st.b, "cvjp", r_ret.clone(), rule_fn, cargs)
+    if args.len == 1 {
+      let a0_ty = ad_atom_ty(st.b.locals, args[0])
+      st.acc_atom(p, args[0], a0_ty, out_a)
+    } else if args.len > 1 {
+      let out_l = ad_ensure_local(&st.b, r_ret, out_a)
+      for i in 0usize..args.len {
+        let ai_ty = ad_atom_ty(st.b.locals, args[i])
+        if ad_is_diff_ty(p, ai_ty) {
+          let gi = ad_emit_field_borrow(&st.b, ad_tangent_ty(ai_ty), out_l, i)
+          st.acc_atom(p, args[i], ai_ty, gi)
+        }
+      }
+    }
+  }
+  st.zero_bar_if_loop(p, bd, ty, None, step_idx)
+}
+
+fn rev_transpose_fields(
+  p: AnfProgram,
+  mut st: RevSt,
+  dst: LocalId,
+  ty: Ty,
+  xs: Vec<Atom>,
+  step_idx: Atom?,
+) ! Alloc {
+  let Some(bd) = st.ensure_bar(p, dst, Some(ALocal(dst))) else {
+    return
+  }
+  for i in 0usize..xs.len {
+    let xty = ad_atom_ty(st.b.locals, xs[i])
+    if ad_is_diff_ty(p, xty) {
+      let gi = ad_emit_field_borrow(&st.b, ad_tangent_ty(xty), bd, i)
+      st.acc_atom(p, xs[i], xty, gi)
+    }
+  }
+  st.zero_bar_if_loop(p, bd, ty, None, step_idx)
+}
+
+fn rev_transpose_array(
+  p: AnfProgram,
+  mut st: RevSt,
+  dst: LocalId,
+  ty: Ty,
+  xs: Vec<Atom>,
+  step_idx: Atom?,
+) ! Alloc {
+  let Some(bd) = st.ensure_bar(p, dst, Some(ALocal(dst))) else {
+    return
+  }
+  for i in 0usize..xs.len {
+    let xty = ad_atom_ty(st.b.locals, xs[i])
+    if ad_is_diff_ty(p, xty) {
+      let gi = ad_emit_index_read(&st.b, ad_tangent_ty(xty), bd, ad_usize_lit(i as u64))
+      st.acc_atom(p, xs[i], xty, gi)
+    }
+  }
+  st.zero_bar_if_loop(p, bd, ty, None, step_idx)
+}
+
+fn rev_transpose_ctor(
+  p: AnfProgram,
+  mut st: RevSt,
+  dst: LocalId,
+  ty: Ty,
+  ci: usize,
+  xs: Vec<Atom>,
+  step_idx: Atom?,
+) ! Alloc {
+  let Some(bd) = st.ensure_bar(p, dst, Some(ALocal(dst))) else {
+    return
+  }
+  var binds: Vec<LocalId> = Vec.with_capacity(xs.len)
+  var xtys: Vec<Ty> = Vec.with_capacity(xs.len)
+  for x in xs {
+    let xty = ad_atom_ty(st.b.locals, x)
+    binds.push(ad_fresh_local(&st.b, "cg", ad_tangent_ty(xty), true))
+    xtys.push(xty)
+  }
+  let s0 = ad_capture_begin(&st.b)
+  for j in 0usize..xs.len {
+    if j < xtys.len and j < binds.len and ad_is_diff_ty(p, xtys[j]) {
+      st.acc_atom(p, xs[j], xtys[j], ALocal(binds[j]))
+    }
+  }
+  let arm_ss = st.b.capture_end_slice(s0)
+  let arms: Vec<AdMatchArm> = Vec.new().push({ ctor: ci, binds, body: arm_ss })
+  st.b.emit_match(ALocal(bd), arms, Some(RefSlice.empty()))
+  st.zero_bar_if_loop(p, bd, ty, None, step_idx)
+}
+
+fn rev_transpose_vec_push(
+  p: AnfProgram,
+  mut st: RevSt,
+  vec_pl: Place,
+  elem_ty: Ty,
+  idx_a: Atom,
+  val: Atom,
+) ! Alloc {
+  let Some(br) = st.ensure_bar(p, vec_pl.root, Some(ALocal(vec_pl.root))) else {
+    return
+  }
+  let s_vp = ad_capture_begin(&st.b)
+  let te = ad_tangent_ty(elem_ty)
+  let bv_pl: Place = { root: br, projs: vec_pl.projs.clone() }
+  let bv_ty = ad_place_ty(p, st.b.locals, bv_pl)
+  let bv_ref = ad_fresh_local(&st.b, "bvr", bv_ty, true)
+  st.b.push_let(bv_ref, AkVal, RRead(bv_pl))
+  let vlen = ad_emit_len(&st.b, ALocal(bv_ref))
+  let cond = ad_emit_prim2(&st.b, "vp_ok", TBool, "lt", idx_a.clone(), vlen)
+  let s0 = ad_capture_begin(&st.b)
+  var elem_projs = rev_projs_prefix(vec_pl.projs, vec_pl.projs.len)
+  elem_projs.push(PjIndex(idx_a.clone()))
+  let epl: Place = { root: br, projs: elem_projs }
+  let g_b = ad_fresh_local(&st.b, "vpgb", te.clone(), true)
+  st.b.push_let(g_b, AkVal, RRead(epl.clone()))
+  let g_elem = st.emit_clone_snap(p, "vpg", te, g_b)
+  let z_e = ad_emit_zero(&st.b, p, elem_ty, None)
+  ad_emit_set(&st.b, epl, z_e)
+  st.acc_atom(p, val, elem_ty, g_elem)
+  let ok_ss = ad_capture_end(&st.b, s0)
+  st.b.emit_if_only(cond, ok_ss)
+  let vp_ss = ad_capture_end(&st.b, s_vp)
+  let guarded_vp = st.wrap_vec_prefix_guards(p, br, vec_pl.projs, vec_pl.projs.len, vp_ss)
+  st.b.stmts.extend_from_slice(guarded_vp)
+}
+
+fn rev_match_bind_field(
+  p: AnfProgram,
+  mut st: RevSt,
+  bind_l: LocalId,
+  bty: Ty,
+  step_idx: Atom?,
+) -> Atom ! Alloc {
+  if not ad_is_diff_ty(p, bty) {
+    return ad_emit_zero(&st.b, p, bty, None)
+  }
+  let Some(bb) = st.ensure_bar(p, bind_l, None) else {
+    return ad_emit_zero(&st.b, p, bty, None)
+  }
+  let btty = ad_tangent_ty(bty)
+  let snap = st.emit_clone_snap(p, "mbs", btty, bb)
+  st.zero_bar_if_loop(p, bb, bty, None, step_idx)
+  snap
+}
+
+fn rev_transpose_match_arm_binds(
+  p: AnfProgram,
+  mut st: RevSt,
+  arm: RevMatchArm,
+  step_idx: Atom?,
+) ! Alloc {
+  if arm.binds.len == 0usize or not ad_is_diff_ty(p, arm.scrut_ty) {
+    return
+  }
+  var any_diff_bind = false
+  for bi in 0usize..arm.binds.len {
+    if bi < arm.bind_tys.len and ad_is_diff_ty(p, arm.bind_tys[bi]) {
+      any_diff_bind = true
+    }
+  }
+  if not any_diff_bind {
+    return
+  }
+  var fvals: Vec<Atom> = Vec.with_capacity(arm.binds.len)
+  for bi in 0usize..arm.binds.len {
+    if bi < arm.bind_tys.len {
+      fvals.push(rev_match_bind_field(p, &st, arm.binds[bi], arm.bind_tys[bi], step_idx))
+    } else {
+      fvals.push(ad_emit_zero(&st.b, p, TUnit, None))
+    }
+  }
+  let stty = ad_tangent_ty(arm.scrut_ty)
+  let g_sc = ad_emit_let(&st.b, "mg", stty, RCtor(arm.scrut_ty.clone(), arm.ctor, fvals))
+  st.acc_atom(p, arm.scrut, arm.scrut_ty, g_sc)
+}
+
+fn rev_transpose_match(
+  p: AnfProgram,
+  mut st: RevSt,
+  tag_l: LocalId,
+  arms: RefSlice<Ref<RevMatchArm>>,
+  dflt: RefSlice<Ref<RevOp>>,
+  step_idx: Atom?,
+  node_limit: usize,
+) ! Alloc
+  decreases (node_limit, 1usize)
+{
+  let arm_n = st.rev_arena.g.arms_slice(arms).len
+  for i in 0..arm_n {
+    let sl = st.rev_arena.g.arms_slice(arms)
+    if i < sl.len {
+      if let Some(arm) = st.rev_arena.g.take_arm(sl[i]) {
+        let cond = ad_emit_prim2(&st.b, "rm_c", TBool, "eq", ALocal(tag_l), ad_u8_lit(i as u64))
+        let s0 = ad_capture_begin(&st.b)
+        rev_transpose_ops(p, &st, arm.ops, step_idx, node_limit)
+        rev_transpose_match_arm_binds(p, &st, arm, step_idx)
+        let arm_ss = ad_capture_end(&st.b, s0)
+        st.b.emit_if_only(cond, arm_ss)
+      }
+    }
+  }
+  if dflt.len > 0u32 {
+    let cond = ad_emit_prim2(&st.b, "rm_d", TBool, "eq", ALocal(tag_l), ad_u8_lit(254u64))
+    let s0 = ad_capture_begin(&st.b)
+    rev_transpose_ops(p, &st, dflt, step_idx, node_limit)
+    let d_ss = ad_capture_end(&st.b, s0)
+    st.b.emit_if_only(cond, d_ss)
+  }
+}
+
+fn rev_loop_transfer_bar(
+  p: AnfProgram,
+  mut st: RevSt,
+  lp: LocalId,
+  pty: Ty,
+  cont_l: LocalId,
+) ! Alloc {
+  if not ad_is_diff_ty(p, pty) {
+    return
+  }
+  let Some(blp) = st.ensure_bar(p, lp, None) else {
+    return
+  }
+  let Some(bcl) = st.ensure_bar(p, cont_l, None) else {
+    return
+  }
+  let tty = ad_tangent_ty(pty)
+  let cur = st.emit_clone_snap(p, "lbc", tty, blp)
+  let z = ad_emit_zero(&st.b, p, pty, None)
+  ad_emit_assign(&st.b, blp, z)
+  ad_emit_assign(&st.b, bcl, cur)
+}
+
+fn rev_transpose_loop(
+  p: AnfProgram,
+  mut st: RevSt,
+  trip_l: LocalId,
+  trip_tape: LocalId?,
+  cont_flag: LocalId,
+  cont_tape: LocalId,
+  tag_tapes: Vec<RevTapeSlot>,
+  lps: Vec<LocalId>,
+  ptys: Vec<Ty>,
+  inits: Vec<Atom>,
+  cont_ls: Vec<LocalId>,
+  body_ops: RefSlice<Ref<RevOp>>,
+  step_idx: Atom?,
+  node_limit: usize,
+) ! Alloc
+  decreases (node_limit, 1usize)
+{
+  if let Some(ttv) = trip_tape {
+    ad_emit_tape_pop_into(&st.b, TInt(4u8), ttv, trip_l)
+  }
+  let step_l = st.fresh("rstep", TInt(4u8), false, false)
+  let saved = ad_capture_begin(&st.b)
+  for tt in tag_tapes {
+    ad_emit_assign(&st.b, tt.restore_l, ad_u8_lit(255u64))
+    ad_emit_tape_pop_into(&st.b, TInt(0u8), tt.tape_v, tt.restore_l)
+  }
+  ad_emit_assign(&st.b, cont_flag, ad_u8_lit(0u64))
+  ad_emit_tape_pop_into(&st.b, TInt(0u8), cont_tape, cont_flag)
+  let took_c = ad_emit_prim2(&st.b, "rltc", TBool, "eq", ALocal(cont_flag), ad_u8_lit(1u64))
+  let s_tr = ad_capture_begin(&st.b)
+  for i in 0..lps.len {
+    if i < ptys.len and i < cont_ls.len {
+      rev_loop_transfer_bar(p, &st, lps[i], ptys[i], cont_ls[i])
+    }
+  }
+  let tr_ss = ad_capture_end(&st.b, s_tr)
+  if tr_ss.len > 0 { st.b.emit_if_only(took_c, tr_ss) }
+  rev_transpose_ops(p, &st, body_ops, Some(ALocal(step_l)), node_limit)
+  let rev_body_ss = ad_capture_end(&st.b, saved)
+  let rev_lb = ad_fresh_label(&st.b)
+  st.b.emit_while(rev_lb, step_l, ALocal(trip_l), true, rev_body_ss)
+  for i in 0..lps.len {
+    if i < ptys.len and i < inits.len and ad_is_diff_ty(p, ptys[i]) {
+      if let Some(blp) = st.ensure_bar(p, lps[i], None) {
+        st.acc_atom(p, inits[i], ptys[i], ALocal(blp))
+        st.zero_bar_if_loop(p, blp, ptys[i], None, step_idx)
+      }
+    }
+  }
+}
+
+fn rev_transpose_one(p: AnfProgram, mut st: RevSt, r: Ref<RevOp>, step_idx: Atom?) ! Alloc
+  decreases (r.raw as usize, 2usize)
+{
+  let ri = r.raw as usize
+  let Some(op) = st.rev_arena.g.get_op(r) else {
+    return
+  }
+  match op {
+    RoUse(d) => {
+      if let Some(n) = st.rev_arena.g.take_use(d) {
+        if let Some(bd) = st.ensure_bar(p, n.dst, Some(ALocal(n.dst))) {
+          st.acc_atom(p, n.src, n.ty, ALocal(bd))
+          st.zero_bar_if_loop(p, bd, n.ty, None, step_idx)
+        }
+      }
+    }
+    RoRead(d) => {
+      if let Some(n) = st.rev_arena.g.take_read(d) {
+        rev_transpose_read(p, &st, n.dst, n.ty, n.pl)
+        if step_idx is Some(_) {
+          if let Some(bd) = st.ensure_bar(p, n.dst, Some(ALocal(n.dst))) {
+            st.zero_bar_if_loop(p, bd, n.ty, Some(ALocal(n.dst)), step_idx)
+          }
+        }
+      }
+    }
+    RoAssign(d) => {
+      if let Some(n) = st.rev_arena.g.take_use(d) {
+        if let Some(br) = st.ensure_bar(p, n.dst, Some(ALocal(n.dst))) {
+          let saved = st.emit_clone_snap(p, "bsav", ad_tangent_ty(n.ty), br)
+          ad_emit_assign(&st.b, br, ad_emit_zero(&st.b, p, n.ty, None))
+          st.acc_atom(p, n.src, n.ty, saved)
+        }
+      }
+    }
+    RoSet(d) => {
+      if let Some(n) = st.rev_arena.g.take_set(d) {
+        rev_transpose_set(p, &st, n.pl, n.elem_ty, n.src)
+      }
+    }
+    RoPrim(d) => {
+      if let Some(n) = st.rev_arena.g.take_prim(d) {
+        rev_transpose_prim(p, &st, n.dst, n.ty, n.op, n.args, n.res, step_idx)
+      }
+    }
+    RoMath(d) => {
+      if let Some(n) = st.rev_arena.g.take_math(d) {
+        rev_transpose_math(p, &st, n.dst, n.ty, n.op, n.args, n.res)
+        if step_idx is Some(_) {
+          if let Some(bd) = st.ensure_bar(p, n.dst, Some(n.res.clone())) {
+            st.zero_bar_if_loop(p, bd, n.ty, None, step_idx)
+          }
+        }
+      }
+    }
+    RoCustomVjp(d) => {
+      if let Some(n) = st.rev_arena.g.take_custom_vjp(d) {
+        rev_transpose_custom_vjp(p, &st, n.dst, n.ty, n.rule_fn, n.args, step_idx)
+      }
+    }
+    RoTuple(d) | RoStruct(d) => {
+      if let Some(n) = st.rev_arena.g.take_agg(d) {
+        rev_transpose_fields(p, &st, n.dst, n.ty, n.xs, step_idx)
+      }
+    }
+    RoArray(d) => {
+      if let Some(n) = st.rev_arena.g.take_agg(d) {
+        rev_transpose_array(p, &st, n.dst, n.ty, n.xs, step_idx)
+      }
+    }
+    RoRepeat(d) => {
+      if let Some(n) = st.rev_arena.g.take_repeat(d) {
+        if let Some(bd) = st.ensure_bar(p, n.dst, Some(ALocal(n.dst))) {
+          let aty = ad_atom_ty(st.b.locals, n.a)
+          if ad_is_diff_ty(p, aty) {
+            let idx_l = st.fresh("ri", TInt(4u8), false, false)
+            let saved = ad_capture_begin(&st.b)
+            let gi = ad_emit_index_read(&st.b, ad_tangent_ty(aty), bd, ALocal(idx_l))
+            st.acc_atom(p, n.a, aty, gi)
+            let lb = ad_fresh_label(&st.b)
+            let rep_ss = ad_capture_end(&st.b, saved)
+            st.b.emit_while(lb, idx_l, ad_usize_lit(n.n), false, rep_ss)
+          }
+        }
+      }
+    }
+    RoCtor(d) => {
+      if let Some(n) = st.rev_arena.g.take_ctor(d) {
+        rev_transpose_ctor(p, &st, n.dst, n.ty, n.ctor, n.xs, step_idx)
+      }
+    }
+    RoVecPush(d) => {
+      if let Some(n) = st.rev_arena.g.take_vec_push(d) {
+        rev_transpose_vec_push(p, &st, n.vec_pl, n.elem_ty, n.idx_a, n.val)
+      }
+    }
+    RoBox(d) => {
+      if let Some(n) = st.rev_arena.g.take_use(d) {
+        if let Some(bd) = st.ensure_bar(p, n.dst, Some(ALocal(n.dst))) {
+          let st_ty = ad_atom_ty(st.b.locals, n.src)
+          let gi = ad_emit_let(
+            &st.b,
+            "bbd",
+            ad_tangent_ty(st_ty),
+            RRead({ root: bd, projs: Vec.new().push(PjDeref) }),
+          )
+          st.acc_atom(p, n.src, st_ty, gi)
+        }
+      }
+    }
+    RoUnbox(d) => {
+      if let Some(n) = st.rev_arena.g.take_use(d) {
+        if let Some(bd) = st.ensure_bar(p, n.dst, Some(ALocal(n.dst))) {
+          let src_ty = ad_atom_ty(st.b.locals, n.src)
+          let boxed_g = ad_emit_prim1(&st.b, "bbx", ad_tangent_ty(src_ty), "box_new", ALocal(bd))
+          st.acc_atom(p, n.src, src_ty, boxed_g)
+        }
+      }
+    }
+    RoPopTape(d) => {
+      if let Some(n) = st.rev_arena.g.take_pop_tape(d) {
+        ad_emit_tape_pop_into(&st.b, n.ty, n.tape_v, n.restore_l)
+      }
+    }
+    RoIf(d) => {
+      if let Some((tag_l, thn, els)) = st.rev_arena.g.get_if(d) {
+        let c1 = ad_emit_prim2(&st.b, "rif_1", TBool, "eq", ALocal(tag_l), ad_u8_lit(1u64))
+        let c0 = ad_emit_prim2(&st.b, "rif_0", TBool, "eq", ALocal(tag_l), ad_u8_lit(0u64))
+        let s0 = ad_capture_begin(&st.b)
+        rev_transpose_ops(p, &st, thn, step_idx, ri)
+        let ts = st.b.capture_end_slice(s0)
+        let s1 = ad_capture_begin(&st.b)
+        rev_transpose_ops(p, &st, els, step_idx, ri)
+        let es = st.b.capture_end_slice(s1)
+        let els_if_r = st.b.arena.add_if(c0, es, RefSlice.empty())
+        let els_if = st.b.pack_ref(els_if_r)
+        st.b.push_if_packed(c1, ts, els_if)
+      }
+    }
+    RoMatch(d) => {
+      if let Some((tl, arms, dflt)) = st.rev_arena.g.get_match(d) {
+        rev_transpose_match(p, &st, tl, arms, dflt, step_idx, ri)
+      }
+    }
+    RoLoop(d) => {
+      if let Some(n) = st.rev_arena.g.take_loop(d) {
+        rev_transpose_loop(
+          p,
+          &st,
+          n.trip_l,
+          n.trip_tape,
+          n.cont_flag,
+          n.cont_tape,
+          n.tag_tapes,
+          n.loop_params,
+          n.param_tys,
+          n.inits,
+          n.cont_locals,
+          n.body_ops,
+          step_idx,
+          ri,
+        )
+      }
+    }
+  }
+}
+
+/// Core reverse-mode `transpose` walk: processes `ops` in reverse order (`len - 1` down to `0`).
+fn rev_transpose_ops(
+  p: AnfProgram,
+  mut st: RevSt,
+  ops: RefSlice<Ref<RevOp>>,
+  step_idx: Atom?,
+  node_limit: usize,
+) ! Alloc
+  decreases (node_limit, 0usize)
+{
+  let n = ops.len as usize
+  for step in 0..n {
+    let k = n - 1 - step
+    let sl = st.rev_arena.g.ops_slice(ops)
+    if k < sl.len {
+      let r = sl[k]
+      if r.raw as usize < node_limit { rev_transpose_one(p, &st, r, step_idx) }
+    }
+  }
+}
+
+fn rev_alloc_orig_locals(mut st: RevSt, own locals: Vec<LocalDecl>) -> Vec<LocalId> ! Alloc {
+  var src = locals
+  var rev: Vec<LocalDecl> = Vec.with_capacity(src.len)
+  while src.len > 0
+      decreases src.len {
+    if let Some(ld) = src.pop() { rev.push(ld) }
+  }
+  var lmap: Vec<LocalId> = Vec.with_capacity(rev.len)
+  while rev.len > 0
+      decreases rev.len {
+    if let Some(ld) = rev.pop() {
+      lmap.push(st.fresh("p", ld.ty, ld.borrowed, false))
+    }
+  }
+  lmap
+}
+
+fn rev_build_final_ret(
+  p: AnfProgram,
+  mut st: RevSt,
+  req: AdRequest,
+  orig_ret: Ty,
+  ret_l: LocalId,
+  x_orig_l: LocalId,
+  bar_x_opt: LocalId?,
+) -> (Ty, Atom) ! Alloc {
+  let grad_atom: Atom = if let Some(bx) = bar_x_opt {
+    ALocal(bx)
+  } else {
+    ad_emit_zero(&st.b, p, req.in_ty, Some(ALocal(x_orig_l)))
+  }
+  match req.kind {
+    AdGrad => (req.tan_in_ty.clone(), grad_atom)
+    AdValueAndGrad | AdVjp => {
+      let pt = TTuple(Vec.new().push(orig_ret.clone()).push(req.tan_in_ty.clone()))
+      let pa = ad_emit_let(
+        &st.b,
+        "vg_ret",
+        pt.clone(),
+        RTuple(Vec.new().push(ALocal(ret_l)).push(grad_atom)),
+      )
+      (pt, pa)
+    }
+    AdErrorBound | AdErrorBoundEps => {
+      let ea: Atom = if let Some(el) = st.err_acc { ALocal(el) } else { ad_float_lit(TF64, "0.0") }
+      let pt = TTuple(Vec.new().push(orig_ret.clone()).push(TF64))
+      let pa = ad_emit_let(
+        &st.b,
+        "eb_ret",
+        pt.clone(),
+        RTuple(Vec.new().push(ALocal(ret_l)).push(ea)),
+      )
+      (pt, pa)
+    }
+    _ => (orig_ret.clone(), ALocal(ret_l))
+  }
+}
+
+/// Synthesize a reverse-mode AD function (`AdVjp`, `AdGrad`, `AdValueAndGrad`,
+/// `AdErrorBound`, or `AdErrorBoundEps`) from `p.fns[req.target_fn]` into `p.fns[req.synth_fn]`.
+pub fn ad_run_rev_request(
+  mut p: AnfProgram,
+  rules: Vec<AdCustomRule>,
+  peers: AdMathPeers,
+  req: AdRequest,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  if req.target_fn >= p.fns.len or req.synth_fn >= p.fns.len {
+    return Err(b"ad_rev: request function index out of bounds".to_vec())
+  }
+  let orig = p.fns[req.target_fn].clone()
+  let sname = p.fns[req.synth_fn].name.clone()
+  let err_mode = req.kind == AdErrorBound or req.kind == AdErrorBoundEps
+  var st = RevSt.new(ad_max_label(orig.body) +% 10u32, rules.clone(), peers.clone(), err_mode)
+  let lmap = rev_alloc_orig_locals(&st, orig.locals)
+  var sparams: Vec<Param> = Vec.new()
+  if orig.params.len > 0 {
+    let p0 = orig.params[0]
+    sparams.push({ l: rev_map_local(lmap, p0.l), mode: p0.mode })
+  }
+  let dy_local_opt: LocalId? = match req.kind {
+    AdVjp => {
+      let dl = st.fresh_ty("dy", req.tan_out_ty, true, false)
+      sparams.push({ l: dl, mode: 0u8 })
+      Some(dl)
+    }
+    AdErrorBoundEps => {
+      let el = st.fresh("eps", TF64, true, false)
+      sparams.push({ l: el, mode: 0u8 })
+      st.err_eps = Some(ALocal(el))
+      None
+    }
+    _ => None
+  }
+  for pi in 1..orig.params.len {
+    let pr = orig.params[pi]
+    sparams.push({ l: rev_map_local(lmap, pr.l), mode: pr.mode })
+  }
+  let ret_l = st.fresh_ty("y_out", orig.ret, false, true)
+  let ret_z = ad_emit_zero(&st.b, p, orig.ret, None)
+  st.b.push_let(ret_l, AkCell, RUse(ret_z))
+  st.ret_local = Some(ret_l)
+  if rev_has_early_return(orig.body, false) {
+    let top_ret_lb = ad_fresh_label(&st.b)
+    let s_top = ad_capture_begin(&st.b)
+    st.ret_join_lb = Some(top_ret_lb)
+    st.ret_frame_depth = st.frames.len
+    st.frames.push(RevFrame { join_label: top_ret_lb, .. })
+    pe_expr(p, &st, orig.body, lmap)?
+    let _ = st.frames.pop()
+    let top_body = ad_capture_end(&st.b, s_top)
+    st.b.emit_join(top_ret_lb, top_body)
+  } else {
+    st.ret_join_lb = None
+    pe_expr(p, &st, orig.body, lmap)?
+  }
+  let fwd_stmts = st.b.stmts
+  st.b.stmts = Vec.new()
+  if err_mode {
+    st.err_acc = Some(ad_emit_var(&st.b, "err_acc", TF64, RUse(ad_float_lit(TF64, "0.0"))))
+  }
+  let x_orig_l = if orig.params.len > 0 { rev_map_local(lmap, orig.params[0].l) } else { lid(0u32) }
+  st.mark_shape_safe(x_orig_l)
+  st.mark_shape_safe(ret_l)
+  for sp in sparams { st.mark_shape_safe(sp.l) }
+  let bar_x_opt = st.ensure_bar(p, x_orig_l, Some(ALocal(x_orig_l)))
+  if let Some(bar_y) = st.ensure_bar(p, ret_l, Some(ALocal(ret_l))) {
+    if let Some(dy_l) = dy_local_opt {
+      let cloned_dy = ad_emit_clone(&st.b, p, req.tan_out_ty, ALocal(dy_l))
+      ad_emit_assign(&st.b, bar_y, cloned_dy)
+    } else if ad_is_float_ty(orig.ret) {
+      ad_emit_assign(&st.b, bar_y, ad_float_lit(orig.ret, "1.0"))
+    }
+  }
+  let fwd_ops = st.take_ops_slice()
+  let rev_lim = st.rev_arena.g.len_RevOp()
+  rev_transpose_ops(p, &st, fwd_ops, None, rev_lim)
+  let rev_stmts = st.b.stmts
+  let f_inits = st.fwd_inits
+  let b_inits = st.bar_inits
+  st.fwd_inits = Vec.new()
+  st.bar_inits = Vec.new()
+  var combined: Vec<Ref<AdSt>> =
+    Vec.with_capacity(f_inits.len + fwd_stmts.len + b_inits.len + rev_stmts.len)
+  combined.extend_from_slice(f_inits)
+  combined.extend_from_slice(fwd_stmts)
+  combined.extend_from_slice(b_inits)
+  combined.extend_from_slice(rev_stmts)
+  st.b.stmts = combined
+  let (final_ret_ty, final_atom) =
+    rev_build_final_ret(p, &st, req, orig.ret, ret_l, x_orig_l, bar_x_opt)
+  let (final_locals, final_body) = ad_finish_builder(st.b, AeVal(final_atom, None))
+  p.fns[req.synth_fn] = {
+    g: req.synth_fn,
+    name: sname.clone(),
+    display: sname,
+    params: sparams,
+    ret: final_ret_ty,
+    locals: final_locals,
+    pos: orig.pos,
+    consts: orig.consts,
+    body: final_body,
+  }
+  Ok()
+}
+
+fn rev_test_fn(g: usize, name: str, own body: AnfExpr) -> AnfFn ! Alloc {
+  var locals: Vec<LocalDecl> = Vec.new()
+  locals.push({ name: b"x".to_vec(), ty: TF64, borrowed: true, lent: None })
+  locals.push({ name: b"y".to_vec(), ty: TF64, borrowed: false, lent: None })
+  var params: Vec<Param> = Vec.new()
+  params.push({ l: lid(0u32), mode: 0u8 })
+  {
+    g,
+    name: Vec.from_slice(name.as_bytes()),
+    display: Vec.from_slice(name.as_bytes()),
+    params,
+    ret: TF64,
+    locals,
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body,
+  }
+}
+
+fn rev_test_prog(own body: AnfExpr) -> AnfProgram ! Alloc {
+  var fns: Vec<AnfFn> = Vec.new()
+  fns.push(rev_test_fn(0usize, "f", body))
+  fns.push(rev_test_fn(1usize, "f_rev", AeVal(ALocal(lid(0u32)), None)))
+  {
+    main: 0usize,
+    files: Vec.new(),
+    adts: Vec.new(),
+    adt_keys: IndexMap.new(),
+    check_ids: Vec.new(),
+    consts: Vec.new(),
+    statics: Vec.new(),
+    aborts: Vec.new(),
+    tail_calls: Vec.new(),
+    fns,
+    copy_params: Vec.new(),
+    fn_flags: Vec.new(),
+  }
+}
+
+fn rev_test_req(kind: AdKind) -> AdRequest {
+  {
+    kind,
+    target_fn: 0usize,
+    synth_fn: 1usize,
+    n_caps: 0usize,
+    in_ty: TF64,
+    out_ty: TF64,
+    tan_in_ty: TF64,
+    tan_out_ty: TF64,
+  }
+}
+
+test "ad_run_rev_request synthesizes grad, value_and_grad, vjp, and error_bound" {
+  let sq_body = AeLet(
+    lid(1u32),
+    AkVal,
+    RPrim(b"mul".to_vec(), Vec.new().push(GVal(ALocal(lid(0u32)))).push(GVal(ALocal(lid(0u32))))),
+    None,
+    AeVal(ALocal(lid(1u32)), None),
+  )
+  var p_grad = rev_test_prog(sq_body.clone())
+  assert_ok(ad_run_rev_request(&p_grad, Vec.new(), ad_math_peers_empty(), rev_test_req(AdGrad)))
+  assert_eq(p_grad.fns[1].params.len, 1usize)
+  assert_eq(p_grad.fns[1].ret is TF64, true)
+  assert_eq(p_grad.fns[1].locals.len > 2usize, true)
+  var p_vjp = rev_test_prog(sq_body.clone())
+  assert_ok(ad_run_rev_request(&p_vjp, Vec.new(), ad_math_peers_empty(), rev_test_req(AdVjp)))
+  assert_eq(p_vjp.fns[1].params.len, 2usize)
+  assert_eq(p_vjp.fns[1].ret is TTuple(_), true)
+  var p_eb = rev_test_prog(sq_body)
+  assert_ok(
+    ad_run_rev_request(&p_eb, Vec.new(), ad_math_peers_empty(), rev_test_req(AdErrorBoundEps)),
+  )
+  assert_eq(p_eb.fns[1].params.len, 2usize)
+  assert_eq(p_eb.fns[1].ret is TTuple(_), true)
+}
+
+test "ad_run_rev_request handles branches, loops, and out-of-bounds indices" {
+  let cond = AConst(KBool(true), TBool)
+  let b_thn = AeLet(
+    lid(1u32),
+    AkVal,
+    RPrim(
+      b"add".to_vec(),
+      Vec.new().push(GVal(ALocal(lid(0u32)))).push(GVal(AConst(KFloat(b"1.0".to_vec()), TF64))),
+    ),
+    None,
+    AeVal(ALocal(lid(1u32)), None),
+  )
+  let b_els = AeVal(ALocal(lid(0u32)), None)
+  let loop_body = AeRec(1u32, Vec.new(), Vec.new(), None, AeIf(cond, None, b_thn, b_els))
+  var p = rev_test_prog(loop_body)
+  assert_ok(ad_run_rev_request(&p, Vec.new(), ad_math_peers_empty(), rev_test_req(AdValueAndGrad)))
+  assert_eq(p.fns[1].ret is TTuple(_), true)
+  let bad_req = AdRequest {
+    kind: AdGrad,
+    target_fn: 99usize,
+    synth_fn: 1usize,
+    n_caps: 0usize,
+    in_ty: TF64,
+    out_ty: TF64,
+    tan_in_ty: TF64,
+    tan_out_ty: TF64,
+  }
+  assert_err(ad_run_rev_request(&p, Vec.new(), ad_math_peers_empty(), bad_req))
+}

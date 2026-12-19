@@ -1,0 +1,970 @@
+//! Linear-type `io_uring`-style DMA buffer-ring ownership state machine
+//! (`LeaseBuf`, `InFlightSqe`, `RingPool`).
+//!
+//! This module is a pure, syscall-free, formally verified ownership model — it
+//! does **not** issue Linux `io_uring_setup` or `io_uring_enter` syscalls itself.
+//! Instead, callers wrap their kernel or user-space ring transport in its linear
+//! tokens to guarantee zero use-after-submit, zero double-release, and exact
+//! DMA slot conservation across every control-flow path (including early returns,
+//! error branches, and cancellation). For real async socket/epoll I/O on Linux,
+//! use `std.net` or `std.net_fiber`.
+//!
+//! Because `LeaseBuf` and `InFlightSqe` are `linear struct`s, only `std.uring`
+//! can construct or consume them:
+//! - `RingPool.acquire`: free slot -> `LeaseBuf` (caller owns DMA slot)
+//! - `RingPool.submit_recv` / `submit_send`: `own LeaseBuf` -> `InFlightSqe` (slot marked in flight)
+//! - `RingPool.mark_cancel`: `own InFlightSqe` -> `InFlightSqe` (cancel recorded; still in flight)
+//! - `RingPool.harvest_cqe`: `own InFlightSqe` + `Cqe` -> `LeaseBuf` (completion reclaimed)
+//! - `RingPool.release`: `own LeaseBuf` -> `Unit` (slot returned to free ring)
+//!
+//! All storage is fixed-capacity inline arrays (`Uring.max_slots = 64`,
+//! `Uring.buf_size = 4096`, 256 KiB DMA arena) with zero heap allocation and
+//! proved bounds, conservation, and disjointness invariants.
+module std.uring
+import std.bits
+import std.slice
+import std.text
+
+/// Fixed-capacity `io_uring` DMA ring constants.
+pub struct Uring {
+}
+
+impl Uring {
+  /// Maximum number of DMA slots per `RingPool` (`64`).
+  pub const max_slots: usize = 64
+
+  /// Fixed size of each DMA slot buffer in bytes (`4096`).
+  pub const buf_size: usize = 4096
+
+  /// Total DMA arena size in bytes (`64 * 4096 = 262144`).
+  pub const arena_bytes: usize = 262144
+}
+
+/// Operation kind for a submission queue entry (SQE).
+/// Prefixed with `sqe_` so constructors never shadow `std.net` effect operations.
+pub enum SqeOp {
+  SqeNop
+  SqeAccept
+  SqeRecv
+  SqeSend
+  SqeCancel
+  SqeClose
+} deriving(Eq, Show)
+
+/// Lifecycle state of each DMA buffer slot in `RingPool`.
+pub enum SlotState {
+  Free
+  Leased
+  InFlight
+} deriving(Eq, Show)
+
+/// Completion queue entry (CQE) returned by the kernel for an in-flight SQE.
+pub struct Cqe {
+  ring_id: u32
+  bid: usize
+  gen: u32
+  sqe_id: u64
+  res: i32
+  cancelled: bool
+}
+
+/// Linear ownership token for a DMA buffer leased to user space.
+/// Cannot be copied or implicitly dropped outside `std.uring`.
+pub linear struct LeaseBuf {
+  ring_id: u32
+  bid: usize
+  cap: usize
+  len: usize
+  gen: u32
+}
+
+/// Result of a fallible acquisition from a `RingPool`. Because `leased` holds
+/// a `LeaseBuf`, `AcquireResult` is linear and must be matched on every path.
+pub linear enum AcquireResult {
+  Empty
+  Leased(buf: LeaseBuf)
+}
+
+/// Linear ownership token for a DMA buffer currently lent to the kernel via an SQE.
+/// Even after cancellation (`mark_cancel`), this value remains linear and MUST be
+/// reclaimed via `harvest_cqe` once the kernel posts the matching CQE.
+pub linear struct InFlightSqe {
+  ring_id: u32
+  bid: usize
+  cap: usize
+  gen: u32
+  sqe_id: u64
+  op: SqeOp
+  cancel_sent: bool
+}
+
+/// Fixed-capacity, heap-free `io_uring` DMA buffer-ring pool.
+pub struct RingPool {
+  ring_id: u32
+  cap: usize
+  states: [SlotState; 64]
+  gens: [u32; 64]
+  sqe_ids: [u64; 64]
+  free_stack: [usize; 64]
+  free_top: usize
+  free_count: usize
+  leased_count: usize
+  in_flight_count: usize
+  next_sqe_id: u64
+  submitted_total: u64
+  harvested_total: u64
+  cancelled_total: u64
+}
+
+// Specifications: conservation, disjointness, and token matching
+/// Exact conservation of buffer slots across the three mutually exclusive states.
+pub spec fn RingPool.conserved(p: RingPool) -> Prop {
+  p.free_count + p.leased_count + p.in_flight_count == p.cap
+}
+
+/// Representation invariant: valid capacity, slot conservation, and free-stack
+/// integrity (every entry on `free_stack` is in-bounds, `free`, and pairwise distinct).
+pub spec fn RingPool.wf(p: RingPool) -> Prop {
+  0 < p.cap and
+    p.cap <= 64 and
+      p.free_count + p.leased_count + p.in_flight_count == p.cap and
+        p.free_top == p.free_count and
+          (forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap) and
+            (forall (i: Nat) => i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free) and
+              (forall (i: Nat, j: Nat) =>
+                i < p.free_top ==> j < p.free_top ==> i != j ==> p.free_stack[i] != p.free_stack[j])
+}
+
+/// Well-formedness of a user-owned DMA lease.
+pub spec fn LeaseBuf.wf(b: LeaseBuf) -> Prop = b.bid < 64 and b.cap <= 4096 and b.len <= b.cap
+
+/// `b` is the live user-space lease for slot `b.bid` of pool `p`.
+pub spec fn RingPool.matches_lease(p: RingPool, b: LeaseBuf) -> Prop {
+  b.ring_id == p.ring_id and
+    b.bid < p.cap and
+      b.cap <= 4096 and
+        b.len <= b.cap and p.states[b.bid] == SlotState.Leased and p.gens[b.bid] == b.gen
+}
+
+/// `s` is the live in-flight SQE for slot `s.bid` of pool `p`.
+pub spec fn RingPool.matches_sqe(p: RingPool, s: InFlightSqe) -> Prop {
+  s.ring_id == p.ring_id and
+    s.bid < p.cap and
+      s.cap <= 4096 and
+        p.states[s.bid] == SlotState.InFlight and
+          p.gens[s.bid] == s.gen and p.sqe_ids[s.bid] == s.sqe_id
+}
+
+/// `c` is the exact kernel CQE completing `s`.
+pub spec fn Cqe.matches_sqe(c: Cqe, s: InFlightSqe) -> Prop {
+  c.ring_id == s.ring_id and c.bid == s.bid and c.gen == s.gen and c.sqe_id == s.sqe_id
+}
+
+// Bounds-free DMA offset helpers and core disjointness theorems
+impl Uring {
+  /// Byte offset of DMA buffer slot `bid` in the 256 KiB arena.
+  pub fn dma_offset(bid: usize) -> usize
+    requires bid < 64
+    ensures value: result == bid * 4096
+    ensures room: result + 4096 <= 262144
+  { bid * 4096 }
+
+  /// Exclusive byte end of DMA buffer slot `bid` in the 256 KiB arena.
+  pub fn dma_end(bid: usize) -> usize
+    requires bid < 64
+    ensures value: result == (bid + 1) * 4096
+    ensures bound: result <= 262144
+  { (bid + 1) * 4096 }
+}
+
+/// Any two distinct DMA buffer IDs occupy strictly disjoint byte ranges in the arena.
+pub theorem Uring.dma_disjoint(b1: usize, b2: usize, h1: b1 < 64, h2: b2 < 64, hne: b1 != b2): (b1 +
+  1) * 4096 <= b2 * 4096 or (b2 + 1) * 4096 <= b1 * 4096 { by lia }
+
+/// A single slot cannot simultaneously be leased to user space and in flight in kernel DMA.
+theorem RingPool.lease_sqe_disjoint(p: RingPool, b: LeaseBuf, s: InFlightSqe)
+  requires hb: b.ring_id == p.ring_id and
+    b.bid < p.cap and p.states[b.bid] == SlotState.Leased and p.gens[b.bid] == b.gen
+  requires hs: s.ring_id == p.ring_id and
+    s.bid < p.cap and
+      p.states[s.bid] == SlotState.InFlight and
+        p.gens[s.bid] == s.gen and p.sqe_ids[s.bid] == s.sqe_id
+  ensures disj: b.bid != s.bid
+{ () }
+
+/// Every entry on the free stack is a valid slot index below `p.cap`.
+theorem RingPool.free_stack_lt(p: RingPool, i: Nat)
+  requires hwf: 0 < p.cap and
+    p.cap <= 64 and
+      p.free_top == p.free_count and (forall (j: Nat) => j < p.free_top ==> p.free_stack[j] < p.cap)
+  requires hi: i < p.free_top
+  ensures lt: p.free_stack[i] < p.cap
+{ () }
+
+/// No slot on the free stack can match an active user-space `LeaseBuf`.
+theorem RingPool.free_lease_disjoint(p: RingPool, b: LeaseBuf, i: Nat)
+  requires hwf1: 0 < p.cap and p.cap <= 64
+  requires hwf2: forall (j: Nat) => j < p.free_top ==> p.free_stack[j] < p.cap
+  requires hwf3: forall (j: Nat) => j < p.free_top ==> p.states[p.free_stack[j]] == SlotState.Free
+  requires hb: b.bid < p.cap and p.states[b.bid] == SlotState.Leased
+  requires hi: i < p.free_top
+  ensures disj: p.free_stack[i] != b.bid
+{
+  assert hst: p.states[p.free_stack[i]] == SlotState.Free
+  ()
+}
+
+/// No slot on the free stack can match an in-flight kernel `InFlightSqe`.
+theorem RingPool.free_sqe_disjoint(p: RingPool, s: InFlightSqe, i: Nat)
+  requires hwf1: 0 < p.cap and p.cap <= 64
+  requires hwf2: forall (j: Nat) => j < p.free_top ==> p.free_stack[j] < p.cap
+  requires hwf3: forall (j: Nat) => j < p.free_top ==> p.states[p.free_stack[j]] == SlotState.Free
+  requires hs: s.bid < p.cap and p.states[s.bid] == SlotState.InFlight
+  requires hi: i < p.free_top
+  ensures disj: p.free_stack[i] != s.bid
+{
+  assert hst: p.states[p.free_stack[i]] == SlotState.Free
+  ()
+}
+
+// Borrowed accessors and zero-copy DMA arena reads/writes on `LeaseBuf`
+impl LeaseBuf {
+  /// Return the owning ring identifier of `b`.
+  pub fn ring_of(b: LeaseBuf) -> u32
+    ensures value: result == b.ring_id
+  { b.ring_id }
+
+  /// Return the DMA buffer slot index of `b`.
+  pub fn bid_of(b: LeaseBuf) -> usize
+    ensures value: result == b.bid
+  { b.bid }
+
+  /// Return the byte capacity of `b`.
+  pub fn cap_of(b: LeaseBuf) -> usize
+    ensures value: result == b.cap
+  { b.cap }
+
+  /// Return the valid byte length currently stored in `b`.
+  pub fn len_of(b: LeaseBuf) -> usize
+    ensures value: result == b.len
+  { b.len }
+
+  /// Return the generation counter of `b`.
+  pub fn gen_of(b: LeaseBuf) -> u32
+    ensures value: result == b.gen
+  { b.gen }
+
+  /// Update the valid byte length of `b` to `n <= b.cap`.
+  pub fn set_len(own b: LeaseBuf, n: usize) -> LeaseBuf
+    requires b.bid < 64 and b.cap <= 4096 and b.len <= b.cap
+    requires n <= b.cap
+    ensures wf: result.bid < 64 and result.cap <= 4096 and result.len <= result.cap
+    ensures len: result.len == n
+    ensures same_id: result.ring_id == b.ring_id and
+      result.bid == b.bid and result.cap == b.cap and result.gen == b.gen
+  {
+    let rid = b.ring_id
+    let bid = b.bid
+    let cap = b.cap
+    let gen = b.gen
+    let LeaseBuf.mk(_, _, _, _, _) = b
+    { ring_id: rid, bid, cap, len: n, gen }
+  }
+
+  /// Write `src` into the leased DMA slot inside `arena` without allocation or bounds traps.
+  /// Proves strict DMA isolation: only bytes inside `[off, off + src.len)` are written.
+  pub fn write_from(own b: LeaseBuf, mut arena: Slice<u8>, src: Slice<u8>) -> LeaseBuf
+    requires b.bid < 64 and b.cap <= 4096 and b.len <= b.cap
+    requires arena.len >= 262144
+    requires src.len <= b.cap
+    ensures wf: result.bid < 64 and result.cap <= 4096 and result.len <= result.cap
+    ensures wrote: result.len == src.len
+    ensures len_eq: arena.len == old(arena).len
+    ensures isolated: forall (k: Nat) =>
+      k < arena.len ==>
+        k < b.bid * 4096 or b.bid * 4096 + src.len <= k ==> arena[k] == old(arena)[k]
+    ensures same_id: result.ring_id == b.ring_id and
+      result.bid == b.bid and result.cap == b.cap and result.gen == b.gen
+  {
+    let rid = b.ring_id
+    let bid = b.bid
+    let cap = b.cap
+    let gen = b.gen
+    let LeaseBuf.mk(_, _, _, _, _) = b
+    let off = Uring.dma_offset(bid)
+    let n = src.len
+    for i in 0..n
+        invariant hlen: arena.len == old(arena).len and off + n <= arena.len
+        invariant hiso: forall (k: Nat) =>
+          k < arena.len ==> k < off or off + i <= k ==> arena[k] == old(arena)[k] {
+      arena[off + i] = src[i]
+    }
+    { ring_id: rid, bid, cap, len: n, gen }
+  }
+
+  /// Copy the valid bytes of a leased DMA slot out of `arena` into `dst`.
+  pub fn read_into(b: LeaseBuf, arena: Slice<u8>, mut dst: Slice<u8>) -> usize
+    requires b.bid < 64 and b.cap <= 4096 and b.len <= b.cap
+    requires arena.len >= 262144
+    requires b.len <= dst.len
+    ensures count: result == b.len
+    ensures len_eq: dst.len == old(dst).len
+  {
+    let off = Uring.dma_offset(b.bid)
+    let n = b.len
+    for i in 0..n
+        invariant hlen: dst.len == old(dst).len and off + n <= arena.len and n <= dst.len {
+      dst[i] = arena[off + i]
+    }
+    n
+  }
+}
+
+impl InFlightSqe {
+  /// Return the DMA buffer slot index of `s`.
+  pub fn bid_of(s: InFlightSqe) -> usize
+    ensures value: result == s.bid
+  { s.bid }
+
+  /// Return the monotonic submission queue identifier of `s`.
+  pub fn sqe_id_of(s: InFlightSqe) -> u64
+    ensures value: result == s.sqe_id
+  { s.sqe_id }
+
+  /// Return the slot generation counter of `s`.
+  pub fn gen_of(s: InFlightSqe) -> u32
+    ensures value: result == s.gen
+  { s.gen }
+
+  /// True iff cancellation has been requested for `s`.
+  pub fn is_cancelled(s: InFlightSqe) -> bool
+    ensures value: result == s.cancel_sent
+  { s.cancel_sent }
+}
+
+// Pool lifecycle: new -> acquire -> submit -> [cancel] -> harvest -> release
+fn uring_set_state(s: [SlotState; 64], idx: usize, v: SlotState) -> [SlotState; 64]
+  requires idx < 64
+  ensures at_idx: result[idx] == v
+  ensures other: forall (k: Nat) => k < 64 ==> k != idx ==> result[k] == s[k]
+{
+  var st = s
+  st[idx] = v
+  st
+}
+
+fn uring_set_u32(s: [u32; 64], idx: usize, v: u32) -> [u32; 64]
+  requires idx < 64
+  ensures at_idx: result[idx] == v
+  ensures other: forall (k: Nat) => k < 64 ==> k != idx ==> result[k] == s[k]
+{
+  var st = s
+  st[idx] = v
+  st
+}
+
+fn uring_set_u64(s: [u64; 64], idx: usize, v: u64) -> [u64; 64]
+  requires idx < 64
+  ensures at_idx: result[idx] == v
+  ensures other: forall (k: Nat) => k < 64 ==> k != idx ==> result[k] == s[k]
+{
+  var st = s
+  st[idx] = v
+  st
+}
+
+fn uring_set_usize(s: [usize; 64], idx: usize, v: usize) -> [usize; 64]
+  requires idx < 64
+  ensures at_idx: result[idx] == v
+  ensures other: forall (k: Nat) => k < 64 ==> k != idx ==> result[k] == s[k]
+{
+  var st = s
+  st[idx] = v
+  st
+}
+
+theorem uring_stack_lt_same(a: List<usize>, b: List<usize>, top1: usize, top2: usize, cap: usize)
+  requires a == b and top2 <= top1
+  requires forall (i: Nat) => i < top1 ==> a[i] < cap
+  ensures ok: forall (i: Nat) => i < top2 ==> b[i] < cap
+{ () }
+
+theorem uring_stack_lt_push(fs1: List<usize>, fs2: List<usize>, top: usize, cap: usize, bid: usize)
+  requires top < 64 and bid < cap
+  requires forall (i: Nat) => i < top ==> fs1[i] < cap
+  requires fs2[top] == bid
+  requires forall (k: Nat) => k < 64 ==> k != top ==> fs2[k] == fs1[k]
+  ensures ok: forall (i: Nat) => i < top + 1 ==> fs2[i] < cap
+{ () }
+
+theorem uring_stack_free_same(
+  fs1: List<usize>,
+  fs2: List<usize>,
+  st1: List<SlotState>,
+  st2: List<SlotState>,
+  top: usize,
+)
+  requires fs1 == fs2 and st1 == st2
+  requires forall (i: Nat) => i < top ==> st1[fs1[i]] == SlotState.Free
+  ensures ok: forall (i: Nat) => i < top ==> st2[fs2[i]] == SlotState.Free
+{ () }
+
+theorem uring_stack_free_upd(
+  fs1: List<usize>,
+  fs2: List<usize>,
+  st1: List<SlotState>,
+  st2: List<SlotState>,
+  top: usize,
+  cap: usize,
+  bid: usize,
+)
+  requires fs1 == fs2 and cap <= 64 and bid < cap and st1[bid] != SlotState.Free
+  requires forall (i: Nat) => i < top ==> fs1[i] < cap
+  requires forall (i: Nat) => i < top ==> st1[fs1[i]] == SlotState.Free
+  requires forall (k: Nat) => k < 64 ==> k != bid ==> st2[k] == st1[k]
+  ensures ok: forall (i: Nat) => i < top ==> st2[fs2[i]] == SlotState.Free
+{ () }
+
+theorem uring_stack_free_push(
+  fs1: List<usize>,
+  fs2: List<usize>,
+  st1: List<SlotState>,
+  st2: List<SlotState>,
+  top: usize,
+  cap: usize,
+  bid: usize,
+)
+  requires top < 64 and cap <= 64 and bid < cap
+  requires forall (i: Nat) => i < top ==> fs1[i] < cap
+  requires forall (i: Nat) => i < top ==> st1[fs1[i]] == SlotState.Free
+  requires fs2[top] == bid
+  requires forall (k: Nat) => k < 64 ==> k != top ==> fs2[k] == fs1[k]
+  requires st2[bid] == SlotState.Free
+  requires forall (k: Nat) => k < 64 ==> k != bid ==> st2[k] == st1[k]
+  ensures ok: forall (i: Nat) => i < top + 1 ==> st2[fs2[i]] == SlotState.Free
+{
+  assert h4: st2[fs2[top]] == SlotState.Free
+  assert h1: forall (i: Nat) =>
+    i < top ==> fs2[i] == fs1[i] and fs1[i] < cap and st1[fs1[i]] == SlotState.Free
+  assert h3: forall (i: Nat) => i < top ==> st2[fs2[i]] == SlotState.Free
+  ()
+}
+
+impl RingPool {
+  /// Create a fresh fixed-capacity DMA buffer-ring pool with `cap` free slots (1..=64).
+  pub fn new(ring_id: u32, cap: usize) -> RingPool
+    requires 0 < cap and cap <= 64
+    ensures wf: 0 < result.cap and
+      result.cap <= 64 and
+        result.free_count + result.leased_count + result.in_flight_count == result.cap and
+          result.free_top == result.free_count
+    ensures stack_lt: forall (i: Nat) => i < result.free_top ==> result.free_stack[i] < result.cap
+    ensures stack_free: forall (i: Nat) =>
+      i < result.free_top ==> result.states[result.free_stack[i]] == SlotState.Free
+    ensures counts: result.free_count == cap and
+      result.leased_count == 0 and result.in_flight_count == 0
+    ensures id: result.ring_id == ring_id and result.cap == cap
+  {
+    var stack: [usize; 64] = [0; 64]
+    var st: [SlotState; 64] = [SlotState.Free; 64]
+    var i: usize = 0
+    while i < cap
+        invariant hi: i <= cap
+        invariant hstack: forall (k: Nat) => k < i ==> stack[k] == k
+        invariant hst: forall (k: Nat) => k < i ==> st[k] == SlotState.Free
+        decreases cap - i {
+      stack[i] = i
+      st[i] = SlotState.Free
+      i += 1
+    }
+    {
+      ring_id,
+      cap,
+      states: st,
+      gens: [1; 64],
+      sqe_ids: [0; 64],
+      free_stack: stack,
+      free_top: cap,
+      free_count: cap,
+      leased_count: 0,
+      in_flight_count: 0,
+      next_sqe_id: 1,
+      submitted_total: 0,
+      harvested_total: 0,
+      cancelled_total: 0,
+    }
+  }
+
+  /// Number of free DMA buffer slots available for acquisition.
+  pub fn available(p: RingPool) -> usize
+    requires 0 < p.cap and
+      p.cap <= 64 and p.free_count + p.leased_count + p.in_flight_count == p.cap
+    ensures value: result == p.free_count and result <= p.cap
+  { p.free_count }
+
+  /// Number of DMA buffer slots currently leased to user space.
+  pub fn leased(p: RingPool) -> usize
+    requires 0 < p.cap and
+      p.cap <= 64 and p.free_count + p.leased_count + p.in_flight_count == p.cap
+    ensures value: result == p.leased_count and result <= p.cap
+  { p.leased_count }
+
+  /// Number of DMA buffer slots currently in flight in kernel operations.
+  pub fn in_flight(p: RingPool) -> usize
+    requires 0 < p.cap and
+      p.cap <= 64 and p.free_count + p.leased_count + p.in_flight_count == p.cap
+    ensures value: result == p.in_flight_count and result <= p.cap
+  { p.in_flight_count }
+
+  /// Read slot index `idx` from the free stack with a proved upper bound below `p.cap`.
+  fn peek_free(p: RingPool, idx: usize) -> usize
+    requires 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    requires forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    requires idx < p.free_top
+    ensures value: result == p.free_stack[idx] and result < p.cap
+  { p.free_stack[idx] }
+
+  /// Acquire one free DMA buffer slot from the ring, producing a linear `LeaseBuf`.
+  /// The precondition `room` guarantees a slot is free, so acquisition never fails.
+  pub fn acquire(mut p: RingPool) -> LeaseBuf
+    requires 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    requires forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    requires forall (i: Nat) => i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    requires p.free_count > 0
+    ensures wf: 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    ensures stack_lt: forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    ensures conserved: p.free_count + p.leased_count + p.in_flight_count == p.cap
+    ensures cap_eq: p.cap == old(p).cap and p.ring_id == old(p).ring_id
+    ensures lease_ok: result.ring_id == p.ring_id and
+      result.bid < p.cap and
+        result.bid < 64 and
+          result.cap == 4096 and
+            result.len == 0 and
+              p.states[result.bid] == SlotState.Leased and p.gens[result.bid] == result.gen
+    ensures counts: p.free_count + 1 == old(p).free_count and
+      p.leased_count == old(p).leased_count + 1 and p.in_flight_count == old(p).in_flight_count
+  {
+    let p0 = p
+    let top = p.free_top - 1
+    let bid = RingPool.peek_free(p, top)
+    let g = p.gens[bid]
+    let rid = p.ring_id
+    let st = uring_set_state(p.states, bid, SlotState.Leased)
+    p.free_top = top
+    p.free_count = top
+    p.leased_count += 1
+    p.states = st
+    proof {
+      uring_stack_lt_same(p0.free_stack, p.free_stack, p0.free_top, p.free_top, p.cap)
+    }
+    { ring_id: rid, bid, cap: 4096, len: 0, gen: g }
+  }
+
+  /// Try to acquire a free DMA buffer slot; returns `AcquireResult.Empty` when the ring is
+  /// exhausted.
+  pub fn try_acquire(mut p: RingPool) -> AcquireResult
+    requires 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    requires forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    requires forall (i: Nat) => i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    ensures wf: 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    ensures stack_lt: forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    ensures conserved: p.free_count + p.leased_count + p.in_flight_count == p.cap
+    ensures cap_eq: p.cap == old(p).cap and p.ring_id == old(p).ring_id
+    ensures empty_iff: result == AcquireResult.Empty <==> old(p).free_count == 0
+    ensures counts_empty: old(p).free_count == 0 ==>
+      p.free_count == old(p).free_count and
+        p.leased_count == old(p).leased_count and p.in_flight_count == old(p).in_flight_count
+    ensures counts_leased: old(p).free_count > 0 ==>
+      p.free_count + 1 == old(p).free_count and
+        p.leased_count == old(p).leased_count + 1 and p.in_flight_count == old(p).in_flight_count
+  {
+    if p.free_count == 0 {
+      return AcquireResult.Empty
+    } else {
+      let p0 = p
+      let top = p.free_top - 1
+      let bid = RingPool.peek_free(p, top)
+      let g = p.gens[bid]
+      let rid = p.ring_id
+      let st = uring_set_state(p.states, bid, SlotState.Leased)
+      p.free_top = top
+      p.free_count = top
+      p.leased_count += 1
+      p.states = st
+      proof {
+        uring_stack_lt_same(p0.free_stack, p.free_stack, p0.free_top, p.free_top, p.cap)
+      }
+      return AcquireResult.Leased({ ring_id: rid, bid, cap: 4096, len: 0, gen: g })
+    }
+  }
+
+  /// Submit an SQE for `op`, consuming `own buf : LeaseBuf` and handing back a linear
+  /// `InFlightSqe`. The user can no longer access or drop the buffer while DMA is active.
+  pub fn submit_sqe(mut p: RingPool, own buf: LeaseBuf, op: SqeOp) -> InFlightSqe
+    requires 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    requires forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    requires forall (i: Nat) => i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    requires buf.ring_id == p.ring_id and
+      buf.bid < p.cap and
+        buf.cap <= 4096 and
+          buf.len <= buf.cap and
+            p.states[buf.bid] == SlotState.Leased and p.gens[buf.bid] == buf.gen
+    requires p.leased_count > 0
+    ensures wf: 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    ensures stack_lt: forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    ensures stack_free: forall (i: Nat) =>
+      i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    ensures conserved: p.free_count + p.leased_count + p.in_flight_count == p.cap
+    ensures cap_eq: p.cap == old(p).cap and p.ring_id == old(p).ring_id
+    ensures sqe_ok: result.ring_id == p.ring_id and
+      result.bid < p.cap and
+        result.cap <= 4096 and
+          p.states[result.bid] == SlotState.InFlight and
+            p.gens[result.bid] == result.gen and
+              p.sqe_ids[result.bid] == result.sqe_id and
+                result.bid == buf.bid and
+                  result.gen == buf.gen and result.op == op and result.cancel_sent == false
+    ensures counts: p.free_count == old(p).free_count and
+      p.leased_count + 1 == old(p).leased_count and p.in_flight_count == old(p).in_flight_count + 1
+  {
+    let p0 = p
+    let rid = buf.ring_id
+    let bid = buf.bid
+    let cap = buf.cap
+    let gen = buf.gen
+    let LeaseBuf.mk(_, _, _, _, _) = buf
+    let sid = p.next_sqe_id
+    let st = uring_set_state(p.states, bid, SlotState.InFlight)
+    let sids = uring_set_u64(p.sqe_ids, bid, sid)
+    p.next_sqe_id = sid +% 1
+    p.submitted_total = p.submitted_total +% 1
+    p.states = st
+    p.sqe_ids = sids
+    p.leased_count -= 1
+    p.in_flight_count += 1
+    proof {
+      uring_stack_lt_same(p0.free_stack, p.free_stack, p0.free_top, p.free_top, p.cap)
+      uring_stack_free_upd(p0.free_stack, p.free_stack, p0.states, p.states, p.free_top, p.cap, bid)
+    }
+    { ring_id: rid, bid, cap, gen, sqe_id: sid, op, cancel_sent: false }
+  }
+
+  /// Convenience wrapper: submit a zero-copy `IORING_OP_RECV` SQE.
+  pub fn submit_recv(mut p: RingPool, own buf: LeaseBuf) -> InFlightSqe
+    requires 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    requires forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    requires forall (i: Nat) => i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    requires buf.ring_id == p.ring_id and
+      buf.bid < p.cap and
+        buf.cap <= 4096 and
+          buf.len <= buf.cap and
+            p.states[buf.bid] == SlotState.Leased and p.gens[buf.bid] == buf.gen
+    requires p.leased_count > 0
+    ensures wf: 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    ensures stack_lt: forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    ensures stack_free: forall (i: Nat) =>
+      i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    ensures conserved: p.free_count + p.leased_count + p.in_flight_count == p.cap
+    ensures sqe_ok: result.ring_id == p.ring_id and
+      result.bid < p.cap and
+        result.cap <= 4096 and
+          p.states[result.bid] == SlotState.InFlight and
+            p.gens[result.bid] == result.gen and
+              p.sqe_ids[result.bid] == result.sqe_id and
+                result.bid == buf.bid and result.op == SqeOp.SqeRecv
+    ensures counts: p.free_count == old(p).free_count and
+      p.leased_count + 1 == old(p).leased_count and p.in_flight_count == old(p).in_flight_count + 1
+  { RingPool.submit_sqe(&p, buf, SqeOp.SqeRecv) }
+
+  /// Convenience wrapper: submit a zero-copy `IORING_OP_SEND` SQE.
+  pub fn submit_send(mut p: RingPool, own buf: LeaseBuf) -> InFlightSqe
+    requires 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    requires forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    requires forall (i: Nat) => i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    requires buf.ring_id == p.ring_id and
+      buf.bid < p.cap and
+        buf.cap <= 4096 and
+          buf.len <= buf.cap and
+            p.states[buf.bid] == SlotState.Leased and p.gens[buf.bid] == buf.gen
+    requires p.leased_count > 0
+    ensures wf: 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    ensures stack_lt: forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    ensures stack_free: forall (i: Nat) =>
+      i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    ensures conserved: p.free_count + p.leased_count + p.in_flight_count == p.cap
+    ensures sqe_ok: result.ring_id == p.ring_id and
+      result.bid < p.cap and
+        result.cap <= 4096 and
+          p.states[result.bid] == SlotState.InFlight and
+            p.gens[result.bid] == result.gen and
+              p.sqe_ids[result.bid] == result.sqe_id and
+                result.bid == buf.bid and result.op == SqeOp.SqeSend
+    ensures counts: p.free_count == old(p).free_count and
+      p.leased_count + 1 == old(p).leased_count and p.in_flight_count == old(p).in_flight_count + 1
+  { RingPool.submit_sqe(&p, buf, SqeOp.SqeSend) }
+
+  /// Request async cancellation of an in-flight SQE (`IORING_OP_ASYNC_CANCEL`).
+  /// Crucially, this does NOT reclaim or free the DMA buffer: the returned linear
+  /// `InFlightSqe` MUST still be held until `harvest_cqe` observes the kernel CQE
+  /// (either normal completion or `-ECANCELED`).
+  pub fn mark_cancel(mut p: RingPool, own sqe: InFlightSqe) -> InFlightSqe
+    requires 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    requires forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    requires forall (i: Nat) => i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    requires sqe.ring_id == p.ring_id and
+      sqe.bid < p.cap and
+        sqe.cap <= 4096 and
+          p.states[sqe.bid] == SlotState.InFlight and
+            p.gens[sqe.bid] == sqe.gen and p.sqe_ids[sqe.bid] == sqe.sqe_id
+    ensures wf: 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    ensures stack_lt: forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    ensures stack_free: forall (i: Nat) =>
+      i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    ensures conserved: p.free_count + p.leased_count + p.in_flight_count == p.cap
+    ensures sqe_ok: result.ring_id == p.ring_id and
+      result.bid < p.cap and
+        result.cap <= 4096 and
+          p.states[result.bid] == SlotState.InFlight and
+            p.gens[result.bid] == result.gen and
+              p.sqe_ids[result.bid] == result.sqe_id and
+                result.bid == sqe.bid and result.sqe_id == sqe.sqe_id and result.cancel_sent == true
+    ensures counts: p.free_count == old(p).free_count and
+      p.leased_count == old(p).leased_count and p.in_flight_count == old(p).in_flight_count
+  {
+    let p0 = p
+    let rid = sqe.ring_id
+    let bid = sqe.bid
+    let cap = sqe.cap
+    let gen = sqe.gen
+    let sid = sqe.sqe_id
+    let op = sqe.op
+    let InFlightSqe.mk(_, _, _, _, _, _, _) = sqe
+    p.cancelled_total = p.cancelled_total +% 1
+    proof {
+      uring_stack_lt_same(p0.free_stack, p.free_stack, p0.free_top, p.free_top, p.cap)
+      uring_stack_free_same(p0.free_stack, p.free_stack, p0.states, p.states, p.free_top)
+    }
+    { ring_id: rid, bid, cap, gen, sqe_id: sid, op, cancel_sent: true }
+  }
+
+  /// Harvest a matching kernel CQE, consuming `own sqe : InFlightSqe` and reclaiming
+  /// exclusive user-space ownership of the DMA slot as a linear `LeaseBuf`.
+  /// Works identically for normal completions (`res >= 0`) and cancelled/error CQEs
+  /// (`cancelled = true` or `res < 0`, setting `len = 0`).
+  pub fn harvest_cqe(mut p: RingPool, own sqe: InFlightSqe, cqe: Cqe) -> LeaseBuf
+    requires 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    requires forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    requires forall (i: Nat) => i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    requires sqe.ring_id == p.ring_id and
+      sqe.bid < p.cap and
+        sqe.cap <= 4096 and
+          p.states[sqe.bid] == SlotState.InFlight and
+            p.gens[sqe.bid] == sqe.gen and p.sqe_ids[sqe.bid] == sqe.sqe_id
+    requires cqe.ring_id == sqe.ring_id and
+      cqe.bid == sqe.bid and cqe.gen == sqe.gen and cqe.sqe_id == sqe.sqe_id
+    requires p.in_flight_count > 0
+    ensures wf: 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    ensures stack_lt: forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    ensures stack_free: forall (i: Nat) =>
+      i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    ensures conserved: p.free_count + p.leased_count + p.in_flight_count == p.cap
+    ensures cap_eq: p.cap == old(p).cap and p.ring_id == old(p).ring_id
+    ensures lease_ok: result.ring_id == p.ring_id and
+      result.bid < p.cap and
+        result.bid < 64 and
+          result.cap <= 4096 and
+            result.len <= result.cap and
+              p.states[result.bid] == SlotState.Leased and
+                p.gens[result.bid] == result.gen and result.bid == sqe.bid and result.gen == sqe.gen
+    ensures counts: p.free_count == old(p).free_count and
+      p.leased_count == old(p).leased_count + 1 and p.in_flight_count + 1 == old(p).in_flight_count
+  {
+    let p0 = p
+    let rid = sqe.ring_id
+    let bid = sqe.bid
+    let cap = sqe.cap
+    let gen = sqe.gen
+    let InFlightSqe.mk(_, _, _, _, _, _, _) = sqe
+    let st = uring_set_state(p.states, bid, SlotState.Leased)
+    p.states = st
+    p.in_flight_count -= 1
+    p.leased_count += 1
+    p.harvested_total = p.harvested_total +% 1
+    proof {
+      uring_stack_lt_same(p0.free_stack, p.free_stack, p0.free_top, p.free_top, p.cap)
+      uring_stack_free_upd(p0.free_stack, p.free_stack, p0.states, p.states, p.free_top, p.cap, bid)
+    }
+    let n: usize = {
+      if cqe.cancelled or cqe.res <= 0 {
+        0
+      } else {
+        let r = cqe.res as usize
+        if r <= cap { r } else { cap }
+      }
+    }
+    { ring_id: rid, bid, cap, len: n, gen }
+  }
+
+  /// Release a user-owned `LeaseBuf` back to the pool's free ring and advance the
+  /// slot's generation so no stale handle or CQE can ever match this slot again.
+  pub fn release(mut p: RingPool, own buf: LeaseBuf)
+    requires 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    requires forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    requires forall (i: Nat) => i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    requires buf.ring_id == p.ring_id and
+      buf.bid < p.cap and
+        buf.cap <= 4096 and
+          buf.len <= buf.cap and
+            p.states[buf.bid] == SlotState.Leased and p.gens[buf.bid] == buf.gen
+    requires p.leased_count > 0
+    ensures wf: 0 < p.cap and
+      p.cap <= 64 and
+        p.free_count + p.leased_count + p.in_flight_count == p.cap and p.free_top == p.free_count
+    ensures stack_lt: forall (i: Nat) => i < p.free_top ==> p.free_stack[i] < p.cap
+    ensures stack_free: forall (i: Nat) =>
+      i < p.free_top ==> p.states[p.free_stack[i]] == SlotState.Free
+    ensures conserved: p.free_count + p.leased_count + p.in_flight_count == p.cap
+    ensures cap_eq: p.cap == old(p).cap and p.ring_id == old(p).ring_id
+    ensures slot_free: p.states[buf.bid] == SlotState.Free
+    ensures counts: p.free_count == old(p).free_count + 1 and
+      p.leased_count + 1 == old(p).leased_count and p.in_flight_count == old(p).in_flight_count
+  {
+    let p0 = p
+    let bid = buf.bid
+    let gen = buf.gen
+    let LeaseBuf.mk(_, _, _, _, _) = buf
+    let top = p.free_top
+    let st = uring_set_state(p.states, bid, SlotState.Free)
+    let gs = uring_set_u32(p.gens, bid, gen +% 1)
+    let fs = uring_set_usize(p.free_stack, top, bid)
+    p.states = st
+    p.gens = gs
+    p.free_stack = fs
+    p.free_top = top + 1
+    p.free_count = top + 1
+    p.leased_count -= 1
+    proof {
+      uring_stack_lt_push(p0.free_stack, p.free_stack, top, p.cap, bid)
+      uring_stack_free_push(p0.free_stack, p.free_stack, p0.states, p.states, top, p.cap, bid)
+    }
+  }
+
+  /// Construct a `Cqe` matching an in-flight SQE (borrowed read, does not consume `sqe`).
+  pub fn cqe_for(sqe: InFlightSqe, res: i32, cancelled: bool) -> Cqe
+    ensures matched: result.ring_id == sqe.ring_id and
+      result.bid == sqe.bid and
+        result.gen == sqe.gen and
+          result.sqe_id == sqe.sqe_id and result.res == res and result.cancelled == cancelled
+  {
+    { ring_id: sqe.ring_id, bid: sqe.bid, gen: sqe.gen, sqe_id: sqe.sqe_id, res, cancelled }
+  }
+}
+
+// Unit tests
+test "linear recv-harvest-release conservation" {
+  var p = RingPool.new(7, 4)
+  assert_eq(RingPool.available(p), 4)
+  assert_eq(RingPool.leased(p), 0)
+  assert_eq(RingPool.in_flight(p), 0)
+  let b0 = RingPool.acquire(&p)
+  let a1 = RingPool.available(p)
+  let l1 = RingPool.leased(p)
+  let bid = LeaseBuf.bid_of(b0)
+  let sqe = RingPool.submit_recv(&p, b0)
+  let l2 = RingPool.leased(p)
+  let f2 = RingPool.in_flight(p)
+  let cqe = RingPool.cqe_for(sqe, 128, false)
+  let b1 = RingPool.harvest_cqe(&p, sqe, cqe)
+  let bid1 = LeaseBuf.bid_of(b1)
+  let len1 = LeaseBuf.len_of(b1)
+  RingPool.release(&p, b1)
+  assert_eq(a1, 3)
+  assert_eq(l1, 1)
+  assert_eq(l2, 0)
+  assert_eq(f2, 1)
+  assert_eq(bid1, bid)
+  assert_eq(len1, 128)
+  assert_eq(RingPool.available(p), 4)
+  assert_eq(RingPool.leased(p), 0)
+  assert_eq(RingPool.in_flight(p), 0)
+}
+
+test "linear cancellation cannot free DMA buffer before CQE harvest" {
+  var p = RingPool.new(9, 2)
+  var arena: [u8; 262144] = [0; 262144]
+  let b0 = RingPool.acquire(&p)
+  let b = LeaseBuf.write_from(b0, &arena[..], "GET / HTTP/1.1\r\n".as_bytes)
+  let blen = LeaseBuf.len_of(b)
+  var dst: [u8; 32] = [0; 32]
+  let got = LeaseBuf.read_into(b, arena, &dst[..])
+  let sqe0 = RingPool.submit_send(&p, b)
+  let sqe1 = RingPool.mark_cancel(&p, sqe0)
+  let cancelled = InFlightSqe.is_cancelled(sqe1)
+  let inf1 = RingPool.in_flight(p)
+  let cqe = RingPool.cqe_for(sqe1, -125, true)
+  let b_reclaimed = RingPool.harvest_cqe(&p, sqe1, cqe)
+  let rlen = LeaseBuf.len_of(b_reclaimed)
+  RingPool.release(&p, b_reclaimed)
+  assert_eq(blen, 16)
+  assert_eq(got, 16)
+  assert_eq(dst[0], 71)
+  assert cancelled
+  assert_eq(inf1, 1)
+  assert_eq(rlen, 0)
+  assert_eq(RingPool.available(p), 2)
+  assert_eq(RingPool.in_flight(p), 0)
+}
+
+test "exhaust pool and reclaim all slots with distinct DMA offsets" {
+  var p = RingPool.new(1, 2)
+  let b1 = RingPool.acquire(&p)
+  let b2 = RingPool.acquire(&p)
+  let o3 = RingPool.try_acquire(&p)
+  let was_empty = match o3 {
+    AcquireResult.Leased(b3) => {
+      RingPool.release(&p, b3)
+      false
+    }
+    AcquireResult.Empty => RingPool.available(p) == 0
+  }
+  let id1 = LeaseBuf.bid_of(b1)
+  let id2 = LeaseBuf.bid_of(b2)
+  RingPool.release(&p, b2)
+  RingPool.release(&p, b1)
+  assert was_empty
+  assert_ne(id1, id2)
+  assert_ne(Uring.dma_offset(id1), Uring.dma_offset(id2))
+  assert_eq(RingPool.available(p), 2)
+}

@@ -1,0 +1,953 @@
+//! Embedded transactional key-value store (`storage.kvstore`).
+//!
+//! - `KvStore`: durable or in-memory key-value store backed by a hybrid
+//!   `HashMap` + `BTreeMap` in-memory table (`KvIndex`) and an append-only
+//!   `CRC32C`-framed Write-Ahead Log (`Wal`). Membership checks (`contains`)
+//!   are O(1) zero-allocation; point lookups, inserts, and deletes are O(log N);
+//!   range and prefix scans (`scan`, `scan_prefix`) return matching entries in
+//!   sorted lexicographic key order in O(log N + k).
+//! - `WriteBatch`: groups puts and deletes into one atomic `CRC32C`-checked WAL
+//!   frame. On `KvStore.open`, `Wal.replay_into` replays all valid prefix frames,
+//!   stops cleanly at any truncated or corrupted tail without applying partial
+//!   operations, and atomically heals the WAL via `renameat`.
+//! - `KvStore.compact`: rewrites only live entries into a single snapshot frame
+//!   and swaps it in atomically (`fsync` + `renameat`).
+//!
+//! Pick `KvStore` for small-to-medium embedded ordered datasets that need crash-
+//! safe durability and range/prefix scans; pick `std.hashmap.HashMap` or
+//! `std.btreemap.BTreeMap` for purely ephemeral in-memory tables.
+//!
+//! ```godel
+//! import storage.kvstore.{KvStore}
+//!
+//! var store = KvStore.open_in_memory()
+//! assert_ok(KvStore.put(&store, b"user:1", b"alice"))
+//! assert_eq(KvStore.len(store), 1)
+//! ```
+module storage.kvstore
+import std.bits
+import std.btreemap.{BTreeMap}
+import std.hash_fast.{Crc32c}
+import std.hashmap.{HashMap}
+import std.io.{IO}
+import std.slice.*
+import std.sync.{slice_mut_ptr, slice_ptr}
+import std.sys.{
+  SYS_AT_FDCWD,
+  SYS_EINTR,
+  SYS_ENOSYS,
+  SYS_O_APPEND,
+  SYS_O_CLOEXEC,
+  SYS_O_CREAT,
+  SYS_O_RDONLY,
+  SYS_O_TRUNC,
+  SYS_O_WRONLY,
+  SysIo,
+}
+import std.text.*
+
+/// 4-byte WAL batch frame magic (`"KVB1"` in little-endian: 0x3142564b).
+const KV_WAL_MAGIC: u32 = 0x3142564b
+
+/// Op tag for `Put(key, val)`.
+const KV_OP_PUT: u8 = 1
+
+/// Op tag for `Delete(key)`.
+const KV_OP_DELETE: u8 = 2
+
+/// Fixed 16-byte WAL frame header: magic(4) + crc32c(4) + payload_len(4) + op_count(4).
+const KV_FRAME_HDR_LEN: usize = 16
+
+/// Fixed 9-byte per-op header: tag(1) + key_len(4) + val_len(4).
+const KV_OP_HDR_LEN: usize = 9
+
+/// Maximum single WAL read loop iterations (4 KiB/chunk -> 256 MiB max WAL file).
+const KV_MAX_READ_CHUNKS: usize = 65536
+
+/// Errors returned by `KvStore` operations.
+pub enum KvError {
+  KvInvalidPath
+  KvIoError(errno: i64)
+  KvShortWrite
+  KvBatchTooLarge
+} deriving(Eq, Show)
+
+/// Lexicographic three-way comparison of two byte slices (`-1`, `0`, `1`).
+fn kv_bytes_cmp(a: Slice<u8>, b: Slice<u8>) -> i32
+  ensures rng: result == -1 or result == 0 or result == 1
+{
+  let n = if a.len <= b.len { a.len } else { b.len }
+  for i in 0..n {
+    if a[i] < b[i] {
+      return -1
+    }
+    if a[i] > b[i] {
+      return 1
+    }
+  }
+  if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Append a little-endian `u32` to `out`.
+fn kv_push_u32_le(mut out: Vec<u8>, v: u32) ! Alloc {
+  out.push(v & 0xff as u8)
+  out.push((v >> 8) & 0xff as u8)
+  out.push((v >> 16) & 0xff as u8)
+  out.push((v >> 24) & 0xff as u8)
+}
+
+/// Write a little-endian `u32` into `out[off..off+4]`.
+fn kv_put_u32_le(mut out: Vec<u8>, off: usize, v: u32)
+  requires off + 4 <= out.len
+  ensures len_eq: out.len == old(out).len
+{
+  out[off] = v & 0xff as u8
+  out[off + 1] = (v >> 8) & 0xff as u8
+  out[off + 2] = (v >> 16) & 0xff as u8
+  out[off + 3] = (v >> 24) & 0xff as u8
+}
+
+/// Read a little-endian `u32` from `buf[off..off+4]`.
+fn kv_read_u32_le(buf: Slice<u8>, off: usize) -> u32
+  requires off + 4 <= buf.len
+{
+  buf[off] as u32 | ((buf[off + 1] as u32) << 8) | ((buf[off + 2] as u32) << 16) |
+    ((buf[off + 3] as u32) << 24)
+}
+
+/// One owned `(key, val)` pair stored in the index or returned by sorted scans.
+pub struct KvEntry {
+  key: Vec<u8>
+  val: Vec<u8>
+} deriving(Eq, Ord)
+
+/// Compute the smallest byte vector strictly greater than all keys starting with `prefix`,
+/// or `None` when `prefix` is empty or all `0xff` bytes.
+fn kv_prefix_upper_bound(prefix: Slice<u8>) -> Vec<u8>? ! Alloc {
+  var i = prefix.len
+  while i > 0
+      decreases i {
+    i -= 1
+    if prefix[i] < 0xffu8 {
+      var ub: Vec<u8> = Vec.with_capacity(i +% 1)
+      for j in 0..i { ub.push(prefix[j]) }
+      ub.push(prefix[i] +% 1u8)
+      return Some(ub)
+    }
+  }
+  None
+}
+
+/// Hybrid O(1) `HashMap` + O(log N + k) `BTreeMap` in-memory key-value table.
+struct KvIndex {
+  by_key: HashMap<Vec<u8>, Unit>
+  ordered: BTreeMap<Vec<u8>, Vec<u8>>
+}
+
+impl KvIndex {
+  /// Construct an empty index.
+  fn new() -> KvIndex = { by_key: HashMap.new(), ordered: BTreeMap.new() }
+
+  /// Number of live keys in the index.
+  fn len(self) -> usize = self.by_key.len
+
+  /// Look up `key` in `self` in O(log N), returning a cloned value if present.
+  fn get(self, key: Slice<u8>) -> Vec<u8>? ! Alloc {
+    if not self.by_key.contains(key) {
+      return None
+    }
+    BTreeMap.get_clone(self.ordered, Vec.from_slice(key))
+  }
+
+  /// True iff `key` is present in `self` (O(1), zero allocation).
+  fn contains(self, key: Slice<u8>) -> bool = self.by_key.contains(key)
+
+  /// Insert or overwrite `(key, val)` in O(log N) time.
+  fn put(mut self, key: Slice<u8>, val: Slice<u8>) ! Alloc {
+    let _ = self.by_key.insert(Vec.from_slice(key), ())
+    let _ = BTreeMap.insert(&self.ordered, Vec.from_slice(key), Vec.from_slice(val))
+  }
+
+  /// Remove `key` from `self` in O(log N) time. Returns `true` if `key` existed.
+  fn delete(mut self, key: Slice<u8>) -> bool ! Alloc {
+    let existed = self.by_key.swap_remove(key) is Some(_)
+    if existed {
+      let _ = BTreeMap.remove(&self.ordered, Vec.from_slice(key))
+    }
+    existed
+  }
+
+  /// Return all entries with `lo <= key < hi` in sorted order in O(log N + k) time.
+  /// If `hi` is empty, scans all keys `>= lo`.
+  fn scan(self, lo: Slice<u8>, hi: Slice<u8>) -> Vec<KvEntry> ! Alloc {
+    if BTreeMap.is_empty(self.ordered) {
+      return Vec.new()
+    }
+    let bounded_hi = not hi.is_empty
+    let hi_vec = if bounded_hi {
+      Vec.from_slice(hi)
+    } else {
+      let Some(mk) = BTreeMap.max_key(self.ordered) else {
+        return Vec.new()
+      }
+      mk
+    }
+    var pairs = BTreeMap.range(self.ordered, Vec.from_slice(lo), hi_vec)
+    pairs.reverse()
+    let n = pairs.len
+    var out: Vec<KvEntry> = Vec.with_capacity(n)
+    for _ in 0..n {
+      if let Some((k, v)) = pairs.pop() {
+        if not bounded_hi or kv_bytes_cmp(k, hi) < 0 { out.push({ key: k, val: v }) }
+      }
+    }
+    out
+  }
+
+  /// Return all entries whose key starts with `prefix` in sorted order in O(log N + k) time.
+  fn scan_prefix(self, prefix: Slice<u8>) -> Vec<KvEntry> ! Alloc {
+    if prefix.is_empty {
+      return self.scan(b"", b"")
+    }
+    match kv_prefix_upper_bound(prefix) {
+      Some(ub) => self.scan(prefix, ub)
+      None => self.scan(prefix, b"")
+    }
+  }
+}
+
+/// One operation inside an atomic `WriteBatch`.
+pub struct KvBatchOp {
+  is_delete: bool
+  key: Vec<u8>
+  val: Vec<u8>
+}
+
+/// Atomic batch of `Put` and `Delete` operations written under a single `CRC32C` WAL frame.
+pub struct WriteBatch {
+  ops: Vec<KvBatchOp>
+}
+
+impl WriteBatch {
+  /// Construct an empty `WriteBatch`.
+  pub fn new() -> WriteBatch = { ops: Vec.new() }
+
+  /// Number of queued operations in `batch`.
+  pub fn len(self) -> usize = self.ops.len
+
+  /// True iff `batch` contains no operations.
+  pub fn is_empty(self) -> bool = self.ops.len == 0
+
+  /// Queue a `Put(key, val)` operation into `batch`.
+  pub fn put(mut self, key: Slice<u8>, val: Slice<u8>) ! Alloc {
+    self.ops.push({ is_delete: false, key: Vec.from_slice(key), val: Vec.from_slice(val) })
+  }
+
+  /// Queue a `Delete(key)` operation into `batch`.
+  pub fn delete(mut self, key: Slice<u8>) ! Alloc {
+    self.ops.push({ is_delete: true, key: Vec.from_slice(key), val: Vec.new() })
+  }
+}
+
+/// Statistics returned by deterministic WAL crash-recovery replay.
+struct WalReplayStats {
+  valid_bytes: usize
+  frames_applied: usize
+  ops_applied: usize
+  discarded_tail_bytes: usize
+  saw_torn_tail: bool
+} deriving(Eq, Show)
+
+/// Validate that `payload` contains exactly `op_count` well-formed WAL operations.
+fn wal_validate_ops(payload: Slice<u8>, op_count: usize) -> bool {
+  var p: usize = 0
+  for _seen in 0..op_count
+      invariant hp: p <= payload.len {
+    if payload.len - p < KV_OP_HDR_LEN {
+      return false
+    }
+    let tag = payload[p]
+    if tag != KV_OP_PUT and tag != KV_OP_DELETE {
+      return false
+    }
+    let klen = kv_read_u32_le(payload, p + 1) as usize
+    let vlen = kv_read_u32_le(payload, p + 5) as usize
+    if tag == KV_OP_DELETE and vlen != 0 {
+      return false
+    }
+    p = p + KV_OP_HDR_LEN
+    if payload.len - p < klen {
+      return false
+    }
+    p = p + klen
+    if payload.len - p < vlen {
+      return false
+    }
+    p = p + vlen
+  }
+  p == payload.len
+}
+
+/// Apply a pre-validated WAL batch payload (`op_count` ops) atomically to `idx`.
+fn wal_apply_ops(payload: Slice<u8>, op_count: usize, mut idx: KvIndex) -> usize ! Alloc {
+  var p: usize = 0
+  for applied in 0..op_count
+      invariant hp: p <= payload.len {
+    if payload.len - p < KV_OP_HDR_LEN {
+      return applied
+    }
+    let tag = payload[p]
+    let klen = kv_read_u32_le(payload, p + 1) as usize
+    let vlen = kv_read_u32_le(payload, p + 5) as usize
+    p = p + KV_OP_HDR_LEN
+    if payload.len - p < klen {
+      return applied
+    }
+    let k_start = p
+    p = p + klen
+    if payload.len - p < vlen {
+      return applied
+    }
+    let v_start = p
+    p = p + vlen
+    if tag == KV_OP_PUT {
+      idx.put(payload[k_start..k_start + klen], payload[v_start..v_start + vlen])
+    } else if tag == KV_OP_DELETE {
+      let _ = idx.delete(payload[k_start..k_start + klen])
+    }
+  }
+  op_count
+}
+
+/// `Wal` entry points and operations.
+pub struct Wal {
+}
+
+impl Wal {
+  /// Encode a `WriteBatch` into a single `CRC32C`-framed WAL record.
+  /// Frame layout:
+  ///   `[0..4]`  magic `0x3142564b` (`"KVB1"`)
+  ///   `[4..8]`  `CRC32C(frame[8..end])`
+  ///   `[8..12]` `payload_len: u32`
+  ///   `[12..16]` `op_count: u32`
+  ///   `[16..16+payload_len]` ops (`tag: u8`, `key_len: u32`, `val_len: u32`, `key`, `val`)
+  fn encode_batch(batch: WriteBatch) -> Result<Vec<u8>, KvError> ! Alloc {
+    var payload_len: usize = 0
+    for i in 0..batch.ops.len {
+      let klen = batch.ops[i].key.len
+      let vlen = if batch.ops[i].is_delete { 0 } else { batch.ops[i].val.len }
+      if klen > 268435455 or vlen > 268435455 {
+        return Err(KvBatchTooLarge)
+      }
+      let op_sz = KV_OP_HDR_LEN + klen + vlen
+      if payload_len > 1073741824 - op_sz {
+        return Err(KvBatchTooLarge)
+      }
+      payload_len = payload_len + op_sz
+    }
+    if batch.ops.len > 10000000 or payload_len > 1073741824 {
+      return Err(KvBatchTooLarge)
+    }
+    var frame: Vec<u8> = Vec.with_capacity(KV_FRAME_HDR_LEN + payload_len)
+    kv_push_u32_le(&frame, KV_WAL_MAGIC)
+    kv_push_u32_le(&frame, 0)
+    kv_push_u32_le(&frame, payload_len as u32)
+    kv_push_u32_le(&frame, batch.ops.len as u32)
+    for i in 0..batch.ops.len {
+      if batch.ops[i].is_delete {
+        frame.push(KV_OP_DELETE)
+        kv_push_u32_le(&frame, batch.ops[i].key.len as u32)
+        kv_push_u32_le(&frame, 0)
+        frame.extend_from_slice(batch.ops[i].key)
+      } else {
+        frame.push(KV_OP_PUT)
+        kv_push_u32_le(&frame, batch.ops[i].key.len as u32)
+        kv_push_u32_le(&frame, batch.ops[i].val.len as u32)
+        frame.extend_from_slice(batch.ops[i].key)
+        frame.extend_from_slice(batch.ops[i].val)
+      }
+    }
+    if frame.len < 16 {
+      return Err(KvBatchTooLarge)
+    }
+    let crc = Crc32c.hash(frame[8..frame.len])
+    kv_put_u32_le(&frame, 4, crc)
+    Ok(frame)
+  }
+
+  /// Deterministically replay `CRC32C`-verified WAL frames from `wal_bytes` into `idx`.
+  /// On any truncated header/payload, bad magic, CRC32C mismatch, or malformed batch,
+  /// stops immediately at the last committed frame boundary without applying partial ops.
+  fn replay_into(wal_bytes: Slice<u8>, mut idx: KvIndex) -> WalReplayStats ! Alloc
+    ensures valid_le: result.valid_bytes <= wal_bytes.len
+    ensures sum_eq: result.valid_bytes + result.discarded_tail_bytes == wal_bytes.len
+  {
+    var pos: usize = 0
+    var frames: usize = 0
+    var ops_total: usize = 0
+    while pos < wal_bytes.len
+        invariant hp: pos <= wal_bytes.len
+        decreases wal_bytes.len - pos {
+      if wal_bytes.len - pos < KV_FRAME_HDR_LEN {
+        return {
+          valid_bytes: pos,
+          frames_applied: frames,
+          ops_applied: ops_total,
+          discarded_tail_bytes: wal_bytes.len - pos,
+          saw_torn_tail: true,
+        }
+      }
+      let magic = kv_read_u32_le(wal_bytes, pos)
+      if magic != KV_WAL_MAGIC {
+        return {
+          valid_bytes: pos,
+          frames_applied: frames,
+          ops_applied: ops_total,
+          discarded_tail_bytes: wal_bytes.len - pos,
+          saw_torn_tail: true,
+        }
+      }
+      let expect_crc = kv_read_u32_le(wal_bytes, pos + 4)
+      let payload_len = kv_read_u32_le(wal_bytes, pos + 8) as usize
+      let op_count = kv_read_u32_le(wal_bytes, pos + 12) as usize
+      let body_start = pos + KV_FRAME_HDR_LEN
+      if wal_bytes.len - body_start < payload_len {
+        return {
+          valid_bytes: pos,
+          frames_applied: frames,
+          ops_applied: ops_total,
+          discarded_tail_bytes: wal_bytes.len - pos,
+          saw_torn_tail: true,
+        }
+      }
+      let frame_end = body_start + payload_len
+      let got_crc = Crc32c.hash(wal_bytes[pos + 8..frame_end])
+      if got_crc != expect_crc {
+        return {
+          valid_bytes: pos,
+          frames_applied: frames,
+          ops_applied: ops_total,
+          discarded_tail_bytes: wal_bytes.len - pos,
+          saw_torn_tail: true,
+        }
+      }
+      let payload = wal_bytes[body_start..frame_end]
+      if not wal_validate_ops(payload, op_count) {
+        return {
+          valid_bytes: pos,
+          frames_applied: frames,
+          ops_applied: ops_total,
+          discarded_tail_bytes: wal_bytes.len - pos,
+          saw_torn_tail: true,
+        }
+      }
+      let n_ops = wal_apply_ops(payload, op_count, &idx)
+      ops_total = ops_total +% n_ops
+      frames = frames +% 1
+      pos = frame_end
+    }
+    {
+      valid_bytes: pos,
+      frames_applied: frames,
+      ops_applied: ops_total,
+      discarded_tail_bytes: 0,
+      saw_torn_tail: false,
+    }
+  }
+}
+
+/// Validate a filesystem path (non-empty, no embedded NUL, `< 4080` bytes for `.tmp` suffix).
+fn kv_path_valid(path: Slice<u8>) -> bool {
+  if path.is_empty or path.len >= 4080 {
+    return false
+  }
+  for elem in path {
+    if elem == 0 {
+      return false
+    }
+  }
+  true
+}
+
+/// Build a NUL-terminated path buffer for Linux `openat` / `renameat`.
+fn kv_path_cstr(path: Slice<u8>) -> Vec<u8> ! Alloc {
+  var out: Vec<u8> = Vec.with_capacity(path.len + 1)
+  out.extend_from_slice(path)
+  out.push(0)
+  out
+}
+
+/// Build a NUL-terminated `<path>.compact.tmp` path buffer for atomic snapshot compaction.
+fn kv_tmp_path_cstr(path: Slice<u8>) -> Vec<u8> ! Alloc {
+  let suf = ".compact.tmp".as_bytes
+  var out: Vec<u8> = Vec.with_capacity(path.len + suf.len + 1)
+  out.extend_from_slice(path)
+  out.extend_from_slice(suf)
+  out.push(0)
+  out
+}
+
+/// Write all bytes of `data` to `fd` (bounded retries on `EINTR`), then `fsync(fd)`.
+fn kv_write_all_fd(fd: u64, data: Slice<u8>) -> Result<Unit, KvError> ! IO {
+  var off: usize = 0
+  var retries: usize = 0
+  while off < data.len and retries < 65536
+      invariant hoff: off <= data.len
+      invariant hret: retries <= 65536
+      decreases data.len - off + (65536 - retries) {
+    let rem = data.len - off
+    let ptr = slice_ptr(data[off..data.len])
+    let wr = SysIo.write(fd, ptr, rem as u64)
+    if wr == SYS_EINTR {
+      retries += 1
+    } else if wr <= 0 {
+      return Err(KvIoError(wr))
+    } else {
+      let step = wr as usize
+      if step > rem {
+        return Err(KvShortWrite)
+      }
+      off = off + step
+    }
+  }
+  if off < data.len {
+    return Err(KvShortWrite)
+  }
+  let sr = SysIo.fsync(fd)
+  if sr < 0 and sr != SYS_ENOSYS {
+    return Err(KvIoError(sr))
+  }
+  Ok()
+}
+
+/// Clamp a positive `read(2)` return count to `[1, 4096]`.
+fn kv_clamp_chunk(n_i: i64) -> usize
+  requires n_i > 0
+  ensures le: result <= 4096
+{
+  if n_i > 4096 { 4096 } else { n_i as usize }
+}
+
+/// Read an entire file at `path`. Returns an empty `Vec<u8>` if the file does not exist
+/// (`-ENOENT`).
+fn kv_read_file_or_empty(path: Slice<u8>) -> Result<Vec<u8>, KvError> ! {IO, Alloc} {
+  if not kv_path_valid(path) {
+    return Err(KvInvalidPath)
+  }
+  let cpath = kv_path_cstr(path)
+  let fd_i = SysIo.openat(SYS_AT_FDCWD, slice_ptr(cpath), SYS_O_RDONLY | SYS_O_CLOEXEC, 0)
+  if fd_i == -2 {
+    return Ok(Vec.new())
+  }
+  if fd_i < 0 {
+    return Err(KvIoError(fd_i))
+  }
+  let fd = fd_i as u64
+  var out: Vec<u8> = Vec.new()
+  var chunk: [u8; 4096] = [0; 4096]
+  var iters: usize = 0
+  while iters < KV_MAX_READ_CHUNKS
+      invariant hi: iters <= KV_MAX_READ_CHUNKS
+      decreases KV_MAX_READ_CHUNKS - iters {
+    let n_i = SysIo.read(fd, slice_mut_ptr(&chunk[..]), 4096)
+    if n_i == SYS_EINTR {
+      iters += 1
+    } else if n_i < 0 {
+      let _ = SysIo.close(fd)
+      return Err(KvIoError(n_i))
+    } else if n_i == 0 {
+      let _ = SysIo.close(fd)
+      return Ok(out)
+    } else {
+      let got = kv_clamp_chunk(n_i)
+      out.extend_from_slice(chunk[0..got])
+      iters += 1
+    }
+  }
+  let _ = SysIo.close(fd)
+  Ok(out)
+}
+
+/// Append `data` to `path` (`O_WRONLY | O_CREAT | O_APPEND`) and `fsync`.
+fn kv_append_sync(path: Slice<u8>, data: Slice<u8>) -> Result<Unit, KvError> ! {IO, Alloc} {
+  if not kv_path_valid(path) {
+    return Err(KvInvalidPath)
+  }
+  let cpath = kv_path_cstr(path)
+  let flags: u64 = SYS_O_WRONLY | SYS_O_CREAT | SYS_O_APPEND | SYS_O_CLOEXEC
+  let fd_i = SysIo.openat(SYS_AT_FDCWD, slice_ptr(cpath), flags, 420)
+  if fd_i < 0 {
+    return Err(KvIoError(fd_i))
+  }
+  let fd = fd_i as u64
+  let wr = kv_write_all_fd(fd, data)
+  let _ = SysIo.close(fd)
+  wr
+}
+
+/// Atomically replace `path` with `data` via `<path>.compact.tmp` -> `fsync` -> `renameat`.
+fn kv_write_atomic_sync(path: Slice<u8>, data: Slice<u8>) -> Result<Unit, KvError> ! {IO, Alloc} {
+  if not kv_path_valid(path) {
+    return Err(KvInvalidPath)
+  }
+  let tmp_c = kv_tmp_path_cstr(path)
+  let dst_c = kv_path_cstr(path)
+  let flags: u64 = SYS_O_WRONLY | SYS_O_CREAT | SYS_O_TRUNC | SYS_O_CLOEXEC
+  let fd_i = SysIo.openat(SYS_AT_FDCWD, slice_ptr(tmp_c), flags, 420)
+  if fd_i < 0 {
+    return Err(KvIoError(fd_i))
+  }
+  let fd = fd_i as u64
+  let wr = kv_write_all_fd(fd, data)
+  let _ = SysIo.close(fd)
+  wr?
+  let rr = SysIo.renameat(SYS_AT_FDCWD, slice_ptr(tmp_c), SYS_AT_FDCWD, slice_ptr(dst_c))
+  if rr < 0 {
+    return Err(KvIoError(rr))
+  }
+  Ok()
+}
+
+/// Transactional embedded Key-Value store backed by a sorted index and a
+/// `CRC32C`-framed append-only Write-Ahead Log on disk.
+pub struct KvStore {
+  path: String
+  in_memory: bool
+  index: KvIndex
+  wal_bytes: usize
+  recovered_frames: usize
+  discarded_tail_bytes: usize
+  saw_torn_tail: bool
+}
+
+impl KvStore {
+  /// Open (or create) a `KvStore` backed by the WAL file at `path`.
+  /// Replays all valid `CRC32C`-verified batch frames deterministically; if a torn
+  /// write or corrupted tail is detected, discards the torn tail and atomically
+  /// heals the WAL file to the last committed boundary.
+  pub fn open(path: str) -> Result<KvStore, KvError> ! {IO, Alloc} {
+    let raw_path = path.as_bytes
+    if not kv_path_valid(raw_path) {
+      return Err(KvInvalidPath)
+    }
+    let wal_data = kv_read_file_or_empty(raw_path)?
+    var idx = KvIndex.new()
+    let stats = Wal.replay_into(wal_data, &idx)
+    if stats.saw_torn_tail {
+      kv_write_atomic_sync(raw_path, wal_data[0..stats.valid_bytes])?
+    }
+    Ok({
+      path: path.to_string(),
+      in_memory: false,
+      index: idx,
+      wal_bytes: stats.valid_bytes,
+      recovered_frames: stats.frames_applied,
+      discarded_tail_bytes: stats.discarded_tail_bytes,
+      saw_torn_tail: stats.saw_torn_tail,
+    })
+  }
+
+  /// Construct a pure in-memory `KvStore` (no disk I/O).
+  pub fn open_in_memory() -> KvStore {
+    {
+      path: String.new(),
+      in_memory: true,
+      index: KvIndex.new(),
+      wal_bytes: 0,
+      recovered_frames: 0,
+      discarded_tail_bytes: 0,
+      saw_torn_tail: false,
+    }
+  }
+
+  /// Number of live keys in `self`.
+  pub fn len(self) -> usize = self.index.len()
+
+  /// Look up `key` in `self`.
+  pub fn get(self, key: Slice<u8>) -> Vec<u8>? ! Alloc = self.index.get(key)
+
+  /// True iff `key` exists in `self`.
+  pub fn contains(self, key: Slice<u8>) -> bool = self.index.contains(key)
+
+  /// Sorted range scan `[lo, hi)` (unbounded above if `hi` is empty).
+  pub fn scan(self, lo: Slice<u8>, hi: Slice<u8>) -> Vec<KvEntry> ! Alloc = self.index.scan(lo, hi)
+
+  /// Sorted prefix scan returning all entries whose key begins with `prefix`.
+  pub fn scan_prefix(self, prefix: Slice<u8>) -> Vec<KvEntry> ! Alloc {
+    self.index.scan_prefix(prefix)
+  }
+
+  /// Atomically commit a `WriteBatch` to the WAL (`fsync`) and apply it to the sorted index.
+  /// Returns the number of WAL bytes written for this batch.
+  pub fn commit_batch(mut self, batch: WriteBatch) -> Result<usize, KvError> ! {IO, Alloc} {
+    if batch.ops.is_empty {
+      return Ok(0)
+    }
+    let frame = Wal.encode_batch(batch)?
+    if not self.in_memory { kv_append_sync(self.path.as_bytes, frame)? }
+    for i in 0..batch.ops.len {
+      if batch.ops[i].is_delete {
+        let _ = self.index.delete(batch.ops[i].key)
+      } else {
+        self.index.put(batch.ops[i].key, batch.ops[i].val)
+      }
+    }
+    self.wal_bytes = self.wal_bytes +% frame.len
+    Ok(frame.len)
+  }
+
+  /// Durably insert or overwrite `(key, val)`.
+  pub fn put(mut self, key: Slice<u8>, val: Slice<u8>) -> Result<Unit, KvError> ! {IO, Alloc} {
+    var b = WriteBatch.new()
+    b.put(key, val)
+    let _ = self.commit_batch(b)?
+    Ok()
+  }
+
+  /// Durably delete `key`. Returns `Ok(true)` if `key` existed before deletion.
+  pub fn delete(mut self, key: Slice<u8>) -> Result<bool, KvError> ! {IO, Alloc} {
+    let existed = self.index.contains(key)
+    var b = WriteBatch.new()
+    b.delete(key)
+    let _ = self.commit_batch(b)?
+    Ok(existed)
+  }
+
+  /// Compact the WAL on disk into a minimal `CRC32C`-framed snapshot containing only
+  /// the current live sorted entries, atomically swapped in via `renameat`.
+  /// Returns the compacted WAL size in bytes.
+  pub fn compact(mut self) -> Result<usize, KvError> ! {IO, Alloc} {
+    var snap_bytes: Vec<u8> = Vec.new()
+    if not BTreeMap.is_empty(self.index.ordered) {
+      let live = BTreeMap.entries(self.index.ordered)
+      var b = WriteBatch.new()
+      for i in 0..live.len { b.put(live[i].0, live[i].1) }
+      snap_bytes = Wal.encode_batch(b)?
+    }
+    if not self.in_memory {
+      kv_write_atomic_sync(self.path.as_bytes, snap_bytes)?
+    }
+    self.wal_bytes = snap_bytes.len
+    self.discarded_tail_bytes = 0
+    self.saw_torn_tail = false
+    Ok(snap_bytes.len)
+  }
+}
+
+test "KvStore in-memory put, overwrite, get, delete, and scans" {
+  var store = KvStore.open_in_memory()
+  assert_eq(KvStore.len(store), 0)
+  assert_none(KvStore.get(store, b"missing"))
+  assert_eq(KvStore.delete(&store, b"missing"), Ok(false))
+  assert_ok(KvStore.put(&store, b"user:2", b"bob"))
+  assert_ok(KvStore.put(&store, b"user:1", b"alice"))
+  assert_ok(KvStore.put(&store, b"cfg:a", b"on"))
+  assert_ok(KvStore.put(&store, b"user:3", b"carol"))
+  assert_eq(KvStore.len(store), 4)
+  assert KvStore.contains(store, b"user:1")
+  assert_ok(KvStore.put(&store, b"user:1", b"alicia"))
+  assert_eq(KvStore.len(store), 4)
+  match KvStore.get(store, b"user:1") {
+    Some(v) => assert_eq(kv_bytes_cmp(v, b"alicia"), 0)
+    None => assert(false)
+  }
+  let rng = KvStore.scan(store, b"user:1", b"user:3")
+  assert_eq(rng.len, 2)
+  assert_eq(kv_bytes_cmp(rng[0].key, b"user:1"), 0)
+  assert_eq(kv_bytes_cmp(rng[1].key, b"user:2"), 0)
+  let pref = KvStore.scan_prefix(store, b"user:")
+  assert_eq(pref.len, 3)
+  assert_eq(kv_bytes_cmp(pref[2].key, b"user:3"), 0)
+  assert_eq(KvStore.delete(&store, b"user:2"), Ok(true))
+  assert_eq(KvStore.delete(&store, b"user:2"), Ok(false))
+  assert not KvStore.contains(store, b"user:2")
+  assert_eq(KvStore.len(store), 3)
+}
+
+test "WriteBatch WAL encode, replay, and torn-tail crash recovery" {
+  var b1 = WriteBatch.new()
+  assert WriteBatch.is_empty(b1)
+  WriteBatch.put(&b1, b"a", b"1")
+  WriteBatch.put(&b1, b"b", b"2")
+  assert_eq(WriteBatch.len(b1), 2)
+  let f1 = match Wal.encode_batch(b1) {
+    Ok(f) => f
+    Err(_) => {
+      assert false
+      Vec.new()
+    }
+  }
+  var b2 = WriteBatch.new()
+  WriteBatch.put(&b2, b"a", b"10")
+  WriteBatch.delete(&b2, b"b")
+  WriteBatch.put(&b2, b"c", b"3")
+  let f2 = match Wal.encode_batch(b2) {
+    Ok(f) => f
+    Err(_) => {
+      assert false
+      Vec.new()
+    }
+  }
+  var wal: Vec<u8> = Vec.new()
+  Vec.extend_from_slice(&wal, f1)
+  Vec.extend_from_slice(&wal, f2)
+  let clean_len = wal.len
+  var idx = KvIndex.new()
+  let st = Wal.replay_into(wal, &idx)
+  assert_eq(st.frames_applied, 2)
+  assert_eq(st.ops_applied, 5)
+  assert_eq(st.valid_bytes, clean_len)
+  assert_eq(st.discarded_tail_bytes, 0)
+  assert not st.saw_torn_tail
+  assert_eq(KvIndex.len(idx), 2)
+  assert not KvIndex.contains(idx, b"b")
+  match KvIndex.get(idx, b"a") {
+    Some(v) => assert_eq(kv_bytes_cmp(v, b"10"), 0)
+    None => assert(false)
+  }
+  var b3 = WriteBatch.new()
+  WriteBatch.put(&b3, b"ghost", b"bad")
+  var f3 = match Wal.encode_batch(b3) {
+    Ok(f) => f
+    Err(_) => {
+      assert false
+      Vec.new()
+    }
+  }
+  if f3.len > 0 {
+    f3[f3.len - 1] = f3[f3.len - 1] ^ 0xff
+  }
+  Vec.extend_from_slice(&wal, f3)
+  var recovered = KvIndex.new()
+  let st2 = Wal.replay_into(wal, &recovered)
+  assert st2.saw_torn_tail
+  assert_eq(st2.frames_applied, 2)
+  assert_eq(st2.valid_bytes, clean_len)
+  assert_eq(st2.discarded_tail_bytes, f3.len)
+  assert not KvIndex.contains(recovered, b"ghost")
+  assert_eq(KvIndex.len(recovered), 2)
+}
+
+test "KvStore path validation and in-memory compaction" {
+  match KvStore.open("") {
+    Err(e) => assert_eq(e, KvInvalidPath)
+    Ok(_) => assert(false)
+  }
+  match KvStore.open("a\x00b") {
+    Err(e) => assert_eq(e, KvInvalidPath)
+    Ok(_) => assert(false)
+  }
+  var store = KvStore.open_in_memory()
+  assert_ok(KvStore.put(&store, b"k1", b"v1"))
+  assert_ok(KvStore.put(&store, b"k2", b"v2"))
+  assert_ok(KvStore.delete(&store, b"k1"))
+  let compacted = KvStore.compact(&store)
+  assert_ok(compacted)
+  match compacted {
+    Ok(sz) => assert(sz > KV_FRAME_HDR_LEN)
+    Err(_) => assert(false)
+  }
+  assert_eq(KvStore.len(store), 1)
+  assert KvStore.contains(store, b"k2")
+}
+
+test "KvIndex O(1) bulk insert, overwrite, swap-remove delete, and sorted scans" {
+  var idx = KvIndex.new()
+  for i in 0..200 {
+    let k: [u8; 4] =
+      [b'k', b'0' + (i / 100 % 10 as% u8), b'0' + (i / 10 % 10 as% u8), b'0' + (i % 10 as% u8)]
+    let v: [u8; 2] = [b'v', i & 255 as% u8]
+    idx.put(k, v)
+  }
+  assert_eq(idx.len(), 200)
+  for i in 0..200 {
+    if i % 2 == 0 {
+      let k: [u8; 4] =
+        [b'k', b'0' + (i / 100 % 10 as% u8), b'0' + (i / 10 % 10 as% u8), b'0' + (i % 10 as% u8)]
+      let v: [u8; 2] = [b'w', (i + 1) & 255 as% u8]
+      idx.put(k, v)
+    }
+  }
+  assert_eq(idx.len(), 200)
+  for i in 0..100 {
+    let k: [u8; 4] =
+      [b'k', b'0' + (i / 100 % 10 as% u8), b'0' + (i / 10 % 10 as% u8), b'0' + (i % 10 as% u8)]
+    assert idx.delete(k)
+  }
+  assert_eq(idx.len(), 100)
+  assert not idx.contains(b"k000")
+  assert idx.contains(b"k100")
+  match idx.get(b"k100") {
+    Some(v) => {
+      assert_eq(v.len, 2)
+      assert_eq(v[0], b'w')
+      assert_eq(v[1], 101)
+    }
+    None => assert(false)
+  }
+  let s = KvIndex.scan_prefix(idx, b"k15")
+  assert_eq(s.len, 10)
+  assert_eq(kv_bytes_cmp(s[0].key, b"k150"), 0)
+  assert_eq(kv_bytes_cmp(s[9].key, b"k159"), 0)
+}
+
+test "KvIndex tail-element deletion (pos == last for 2-entry and 1-entry tables)" {
+  var idx = KvIndex.new()
+  idx.put(b"alpha", b"1")
+  idx.put(b"beta", b"2")
+  assert_eq(idx.len(), 2)
+  assert idx.delete(b"beta")
+  assert_eq(idx.len(), 1)
+  assert not idx.contains(b"beta")
+  assert_none(idx.get(b"beta"))
+  match idx.get(b"alpha") {
+    Some(v) => assert_eq(kv_bytes_cmp(v, b"1"), 0)
+    None => assert(false)
+  }
+  idx.put(b"alpha", b"11")
+  let sc1 = KvIndex.scan(idx, b"", b"")
+  assert_eq(sc1.len, 1)
+  assert_eq(kv_bytes_cmp(sc1[0].val, b"11"), 0)
+  assert idx.delete(b"alpha")
+  assert_eq(idx.len(), 0)
+  assert not idx.contains(b"alpha")
+  assert_none(idx.get(b"alpha"))
+  assert_eq(KvIndex.scan(idx, b"", b"").len, 0)
+  idx.put(b"gamma", b"3")
+  assert_eq(idx.len(), 1)
+  match idx.get(b"gamma") {
+    Some(v) => assert_eq(kv_bytes_cmp(v, b"3"), 0)
+    None => assert(false)
+  }
+  let sc2 = idx.scan(b"", b"")
+  assert_eq(sc2.len, 1)
+  assert_eq(kv_bytes_cmp(sc2[0].key, b"gamma"), 0)
+}
+
+test "KvStore 0xff prefix scan, empty batch commit, and truncated WAL recovery" {
+  var store = KvStore.open_in_memory()
+  let empty_b = WriteBatch.new()
+  assert_eq(store.commit_batch(empty_b), Ok(0))
+  let ff_k1: [u8; 3] = [0xff, 0xff, 0x01]
+  let ff_k2: [u8; 3] = [0xff, 0xff, 0x02]
+  let ff_pref: [u8; 2] = [0xff, 0xff]
+  assert_ok(store.put(ff_k1, b"v1"))
+  assert_ok(store.put(ff_k2, b"v2"))
+  assert_ok(store.put(b"aa", b"v0"))
+  let ff_res = store.scan_prefix(ff_pref)
+  assert_eq(ff_res.len, 2)
+  assert_eq(kv_bytes_cmp(ff_res[0].key, ff_k1), 0)
+  assert_eq(kv_bytes_cmp(ff_res[1].key, ff_k2), 0)
+  let short_hdr: [u8; 5] = [0x4b, 0x56, 0x42, 0x31, 0x00]
+  var idx1 = KvIndex.new()
+  let st1 = Wal.replay_into(short_hdr, &idx1)
+  assert st1.saw_torn_tail
+  assert_eq(st1.valid_bytes, 0)
+  assert_eq(st1.discarded_tail_bytes, 5)
+  let bad_magic: [u8; 16] = [0; 16]
+  var idx2 = KvIndex.new()
+  let st2 = Wal.replay_into(bad_magic, &idx2)
+  assert st2.saw_torn_tail
+  assert_eq(st2.valid_bytes, 0)
+  assert_eq(st2.discarded_tail_bytes, 16)
+}

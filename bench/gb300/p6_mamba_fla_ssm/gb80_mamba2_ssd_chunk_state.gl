@@ -1,0 +1,268 @@
+module bench.gb300.p6_mamba_fla_ssm.gb80_mamba2_ssd_chunk_state
+import std.gpu.{Block, DevMem, Gpu, Simt, Vec2U32, Vec4U32}
+import std.gpu.tensor.{MmaAccF32x4, MmaFragA, TensorCore}
+
+/* GB300 Pack 6 — Deliverable GB80: Mamba-2 SSD intra-chunk state computation on Tensor Cores, exact
+   semantics of `mamba_ssm.ops.triton.ssd_chunk_state._chunk_state_fwd(B, x, dt, dA_cumsum)`
+   (`ngroups = 1`, no `seq_idx`, FP32 states):
+
+     scale_l = exp(min(dA_cumsum[b, h, c, 255] - dA_cumsum[b, h, c, l], 0)) * dt[b, h, c, l]
+     states[b, c, h, p, n] = sum_{l < 256} x[b, 256c + l, h, p] * bf16(B[b, 256c + l, 0, n] * scale_l)
+
+   `x: [B = 8, L = 16384, H = 64, P = 64]` BF16 (`1 GiB`), `B: [B, L, 1, N = 64]` BF16,
+   `dt, dA_cumsum: [B, H, C = 64, 256]` FP32, `states: [B, C, H, P, N]` FP32.
+
+   Tensor Core design (`mma.sync.m16n8k16` BF16 -> FP32), one CTA of 4 warps per `(b, c, h)`:
+     - The 256-token chunk streams through a 2-stage `cp.async.cg` pipeline of 64-token sub-tiles
+       (`x` and raw `B`, `144 B`-strided bank-conflict-free rows): while sub-tile `i` is scaled and
+       multiplied, sub-tile `i + 1` is in flight. `dt` / `dA_cumsum` for the chunk land in SMEM once.
+     - `B` is scaled in place by `scale_l` in FP32 and rounded to BF16 exactly like upstream.
+     - Warp `w` computes the `16 x 64` slab `p = 16w .. 16w + 16` over all 256 tokens: the `x^T`
+       A-fragments come from pairs of `ldmatrix.x2.trans` (the token axis is the SMEM row axis), the
+       `B` fragments from `ldmatrix.x2.trans`, `8` FP32 accumulator tiles stay in registers.
+     - FP32 states leave as `8 B` streaming `st.global.cs.v2` stores straight from the accumulators.
+     - CTAs are ordered head-fastest so the `B` tile of a chunk is re-read from L2 by all 64 heads.
+     - Grid `32768` CTAs x `128` threads, `38,912 B` SMEM (5 CTAs per SM). */
+/// Verified byte offset of `x[b, 256c + l, h, 8j .. 8j + 8]` (`8 KiB` per token row, `1 GiB`
+/// total).
+@[gpu_device]
+fn gb80_x_off(b: u32, c: u32, h: u32, l: u32, j: u32) -> u32
+  requires b < 8
+  requires c < 64
+  requires h < 64
+  requires l < 256
+  requires j < 8
+  ensures bound: result < 1073741824
+{
+  (((b * 64 + c) * 256 + l) * 64 + h) * 128 + j * 16
+}
+
+/// Verified `16 B`-vector index of `B[b, 256c + l, 0, 8j ..]` (`8` vectors per token).
+@[gpu_device]
+fn gb80_b_idx(b: u32, c: u32, l: u32, j: u32) -> u32
+  requires b < 8
+  requires c < 64
+  requires l < 256
+  requires j < 8
+  ensures bound: result < 1048576
+{ ((b * 64 + c) * 256 + l) * 8 + j }
+
+/// Verified index of `dt[b, h, c, l]` / `dA_cumsum[b, h, c, l]`.
+@[gpu_device]
+fn gb80_dt_idx(b: u32, h: u32, c: u32, l: u32) -> u32
+  requires b < 8
+  requires h < 64
+  requires c < 64
+  requires l < 256
+  ensures bound: result < 8388608
+{ ((b * 64 + h) * 64 + c) * 256 + l }
+
+/// Verified `8 B`-pair index of `states[b, c, h, p, n .. n + 2]` (`n` even).
+@[gpu_device]
+fn gb80_st_idx(bch: u32, p: u32, n2: u32) -> u32
+  requires bch < 32768
+  requires p < 64
+  requires n2 < 32
+  ensures bound: result < 67108864
+{ (bch * 64 + p) * 32 + n2 }
+
+/// Verified padded SMEM byte offset of sub-tile row `l`, 16 B chunk `j` (`144 B` rows) at `base`.
+@[gpu_device]
+fn gb80_sm(base: u32, l: u32, j: u32) -> u32
+  requires base <= 27648
+  requires l < 64
+  requires j < 9
+  ensures bound: result < 36864
+{ base + l * 144 + j * 16 }
+
+/// Verified SMEM byte offset of pipeline stage `s` (`x` at `+0`, `B` at `+9216`).
+@[gpu_device]
+fn gb80_stage(s: u32) -> u32
+  requires s < 2
+  ensures bound: result <= 18432
+{ s * 18432 }
+
+/// Upstream chunk-state token scale `exp(min(dA_last - dA_l, 0)) * dt_l`.
+@[gpu_device]
+fn gb80_sc(da: f32, dt: f32, da_last: f32) -> f32 ! DevMem {
+  DevMem.exp2_ftz_f32(DevMem.min_f32(da_last - da, 0.0) * 1.442695) * dt
+}
+
+/// `bf16(b * s)` on 8 packed BF16 values.
+@[gpu_device]
+fn gb80_scale2(w: u32, s: f32) -> u32 ! TensorCore {
+  TensorCore.cvt_f32x2_to_bf16x2(
+    TensorCore.cvt_bf16_lo_to_f32(w) * s,
+    TensorCore.cvt_bf16_hi_to_f32(w) * s,
+  )
+}
+
+@[gpu_device]
+fn gb80_scale8(v: Vec4U32, s: f32) -> Vec4U32 ! TensorCore {
+  { x: gb80_scale2(v.x, s), y: gb80_scale2(v.y, s), z: gb80_scale2(v.z, s), w: gb80_scale2(v.w, s) }
+}
+
+/// Pack two FP32 accumulators into an `8 B` store payload.
+@[gpu_device]
+fn gb80_pair(a: f32, b: f32) -> Vec2U32 ! DevMem {
+  { x: DevMem.f32_to_bits(a), y: DevMem.f32_to_bits(b) }
+}
+
+@[gpu_kernel("sm_103a")]
+@[reqntid(128)]
+@[max_smem(38912)]
+@[maxnreg_hint(128)]
+fn gb80_mamba2_ssd_chunk_state(
+  x_ptr: u64,
+  b_ptr: u64,
+  dt_ptr: u64,
+  da_ptr: u64,
+  st_ptr: u64,
+) -> Unit ! {Simt, Block, DevMem, TensorCore} {
+  @[shared]
+  var tile: [u32; 9728] = [0; 9728]
+  let bch = Gpu.block_x() % 32768
+  let h = bch % 64
+  let c = bch / 64 % 64
+  let b = bch / 4096
+  let tid = Gpu.thread_x() % 128
+  let lane = tid % 32
+  let w = tid / 32
+  let dt0 = gb80_dt_idx(b, h, c, 0)
+  if tid < 64 {
+    TensorCore.cp_async_cg_16b(36864 + tid * 16, dt_ptr, dt0 * 4 + tid * 16)
+  } else {
+    TensorCore.cp_async_cg_16b(37888 + (tid - 64) * 16, da_ptr, dt0 * 4 + (tid - 64) * 16)
+  }
+  for i in 0..4 {
+    let ci = tid + i * 128
+    TensorCore.cp_async_cg_16b(
+      gb80_sm(0, ci / 8, ci % 8),
+      x_ptr,
+      gb80_x_off(b, c, h, ci / 8, ci % 8),
+    )
+    TensorCore.cp_async_cg_16b(
+      gb80_sm(9216, ci / 8, ci % 8),
+      b_ptr,
+      gb80_b_idx(b, c, ci / 8, ci % 8) * 16,
+    )
+  }
+  TensorCore.cp_async_commit()
+  var acc0: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var acc1: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var acc2: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var acc3: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var acc4: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var acc5: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var acc6: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  var acc7: MmaAccF32x4 = { c0: 0.0, c1: 0.0, c2: 0.0, c3: 0.0 }
+  let a_row = lane % 8
+  let a_col = w * 2 + lane / 8 % 2
+  let b_row = lane % 16
+  var sb: u32 = 0
+  while sb < 4
+      invariant sb <= 4
+      decreases 4 - sb {
+    TensorCore.cp_async_wait_0()
+    Block.sync()
+    let stg = gb80_stage(sb % 2)
+    if sb + 1 < 4 {
+      let nst = gb80_stage((sb + 1) % 2)
+      for i in 0..4 {
+        let ci = tid + i * 128
+        let l = (sb + 1) * 64 + ci / 8
+        TensorCore.cp_async_cg_16b(
+          gb80_sm(nst, ci / 8, ci % 8),
+          x_ptr,
+          gb80_x_off(b, c, h, l, ci % 8),
+        )
+        TensorCore.cp_async_cg_16b(
+          gb80_sm(nst + 9216, ci / 8, ci % 8),
+          b_ptr,
+          gb80_b_idx(b, c, l, ci % 8) * 16,
+        )
+      }
+    }
+    TensorCore.cp_async_commit()
+    let da_last = DevMem.ld_shared_f32(9727)
+    for i in 0..4 {
+      let ci = tid + i * 128
+      let l = sb * 64 + ci / 8
+      let off = gb80_sm(stg + 9216, ci / 8, ci % 8)
+      TensorCore.st_shared_b_v4_u32(
+        off,
+        gb80_scale8(
+          TensorCore.ld_shared_v4_u32(off / 16),
+          gb80_sc(DevMem.ld_shared_f32(9472 + l), DevMem.ld_shared_f32(9216 + l), da_last),
+        ),
+      )
+    }
+    Block.sync()
+    for ks in 0..4 {
+      let k0 = ks * 16
+      let lo = TensorCore.ldmatrix_x2_trans(gb80_sm(stg, k0 + a_row, a_col))
+      let hi = TensorCore.ldmatrix_x2_trans(gb80_sm(stg, k0 + 8 + a_row, a_col))
+      let fa: MmaFragA = { a0: lo.b0, a1: lo.b1, a2: hi.b0, a3: hi.b1 }
+      let br = k0 + b_row
+      acc0 = TensorCore.mma_m16n8k16_bf16(
+        acc0,
+        fa,
+        TensorCore.ldmatrix_x2_trans(gb80_sm(stg + 9216, br, 0)),
+      )
+      acc1 = TensorCore.mma_m16n8k16_bf16(
+        acc1,
+        fa,
+        TensorCore.ldmatrix_x2_trans(gb80_sm(stg + 9216, br, 1)),
+      )
+      acc2 = TensorCore.mma_m16n8k16_bf16(
+        acc2,
+        fa,
+        TensorCore.ldmatrix_x2_trans(gb80_sm(stg + 9216, br, 2)),
+      )
+      acc3 = TensorCore.mma_m16n8k16_bf16(
+        acc3,
+        fa,
+        TensorCore.ldmatrix_x2_trans(gb80_sm(stg + 9216, br, 3)),
+      )
+      acc4 = TensorCore.mma_m16n8k16_bf16(
+        acc4,
+        fa,
+        TensorCore.ldmatrix_x2_trans(gb80_sm(stg + 9216, br, 4)),
+      )
+      acc5 = TensorCore.mma_m16n8k16_bf16(
+        acc5,
+        fa,
+        TensorCore.ldmatrix_x2_trans(gb80_sm(stg + 9216, br, 5)),
+      )
+      acc6 = TensorCore.mma_m16n8k16_bf16(
+        acc6,
+        fa,
+        TensorCore.ldmatrix_x2_trans(gb80_sm(stg + 9216, br, 6)),
+      )
+      acc7 = TensorCore.mma_m16n8k16_bf16(
+        acc7,
+        fa,
+        TensorCore.ldmatrix_x2_trans(gb80_sm(stg + 9216, br, 7)),
+      )
+    }
+    sb = sb + 1
+  }
+  let p0 = w * 16 + lane / 4
+  let n2 = lane % 4
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0, n2), gb80_pair(acc0.c0, acc0.c1))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0 + 8, n2), gb80_pair(acc0.c2, acc0.c3))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0, n2 + 4), gb80_pair(acc1.c0, acc1.c1))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0 + 8, n2 + 4), gb80_pair(acc1.c2, acc1.c3))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0, n2 + 8), gb80_pair(acc2.c0, acc2.c1))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0 + 8, n2 + 8), gb80_pair(acc2.c2, acc2.c3))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0, n2 + 12), gb80_pair(acc3.c0, acc3.c1))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0 + 8, n2 + 12), gb80_pair(acc3.c2, acc3.c3))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0, n2 + 16), gb80_pair(acc4.c0, acc4.c1))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0 + 8, n2 + 16), gb80_pair(acc4.c2, acc4.c3))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0, n2 + 20), gb80_pair(acc5.c0, acc5.c1))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0 + 8, n2 + 20), gb80_pair(acc5.c2, acc5.c3))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0, n2 + 24), gb80_pair(acc6.c0, acc6.c1))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0 + 8, n2 + 24), gb80_pair(acc6.c2, acc6.c3))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0, n2 + 28), gb80_pair(acc7.c0, acc7.c1))
+  DevMem.st_cs_v2_u32(st_ptr, gb80_st_idx(bch, p0 + 8, n2 + 28), gb80_pair(acc7.c2, acc7.c3))
+}

@@ -1,0 +1,2006 @@
+//! Smart automatic physical layout engine for `std.graph` (`[pub] graph Name { ... }`)
+//! and `--explain-layout` report renderer.
+//!
+//! Runs after Pass 2 zone/store discovery and before Pass 4 AST lowering to automatically
+//! select cache-oriented physical layouts for inline `struct` and `enum` graph members:
+//! - Explicit overrides always win: `@[unique]` (`InternStore`), `@[row]` (AoS `ArenaStore`),
+//!   `@[columnar]` (full SoA + `bool` bitplane upgrade), `@[cold(f1, ...)]` (forced cold fields).
+//! - Narrow `Copy` structs (`1..=4` fields, no whole-row `&mut` borrow, no direct `RefSlice<S>`):
+//!   automatic SoA columns with 1-bit `Vec<u64>` bitplanes for unborrowed `bool` fields.
+//! - Wide `Copy` structs (`>= 5` fields): loop-weighted hot/cold vertical partitioning isolating
+//!   `@[cold]`, `Span`, and zero-loop-weight fields into cold side-storage.
+//! - Packable enums (`<= 255` variants, known primitive/handle payloads, no whole-row `&mut`
+//!   borrow): 1-byte `__tag_<E>` + 8-byte `__pay_<E>` + optional cold `__ovf_<E>` overflow table.
+module godelc.elab.spec.ref_lower_layout
+import std.format.{format}
+import std.seq
+import std.slice.*
+import std.text.*
+import std.vec.*
+import godelc.elab.spec.ref_lower_core.{
+  COL_GRP_BITS,
+  COL_GRP_COLD,
+  COL_GRP_HOT,
+  COL_GRP_OWN,
+  ColumnarField,
+  ColumnarSpec,
+  ENUM_VAR_DUAL28,
+  ENUM_VAR_OVERFLOW,
+  LocalBind,
+  OwNone,
+  OwVar,
+  RL_FUEL,
+  RTy,
+  RlCtx,
+  RtArray,
+  RtNamed,
+  RtOption,
+  RtRef,
+  RtRefBytes,
+  RtRefSlice,
+  RtResult,
+  RtSlice,
+  RtSym,
+  RtTuple,
+  RtUnknown,
+  RtVec,
+  RtWeak,
+  RtZone,
+  rl_bits_field_name,
+  rl_build_enum_col_spec,
+  rl_col_field_name,
+  rl_cold_field_name,
+  rl_decl_has_graph_def_attr,
+  rl_enum_ovf_field_name,
+  rl_enum_pay_field_name,
+  rl_enum_tag_field_name,
+  rl_finalize_columnar_spec,
+  rl_hot_field_name,
+  rl_pop_to,
+  rl_store_key_to_rty,
+  rl_strip_parens,
+  rl_type_head_name,
+  rl_vec_has,
+  rl_vec_push_uniq,
+}
+import godelc.elab.spec.ref_lower_scan.{
+  rl_bind_pat_locals,
+  rl_collect_ref_units,
+  rl_index_imported_type_aliases,
+  rl_index_unit_aliases,
+  rl_index_unit_fns,
+  rl_index_unit_struct_headers,
+  rl_index_unit_types,
+  rl_infer_expr_ty_quick,
+  rl_infer_zone_params_and_closure,
+  rl_link_unit_imported_zones,
+  rl_scan_all_fns,
+}
+import godelc.front.senv as SE
+import godelc.front.syn.{
+  Alt,
+  Block,
+  CaBinder,
+  CaField,
+  Decl,
+  DkData,
+  DkStruct,
+  DkTest,
+  EkApp,
+  EkArr,
+  EkAscribe,
+  EkBin,
+  EkBlock,
+  EkDot,
+  EkFormat,
+  EkFun,
+  EkHandle,
+  EkId,
+  EkIf,
+  EkIndex,
+  EkList,
+  EkMatch,
+  EkParen,
+  EkRange,
+  EkRecord,
+  EkRow,
+  EkTuple,
+  EkUn,
+  EkUnit,
+  EkUpdate,
+  Expr,
+  FbBinder,
+  FbPat,
+  FbPlain,
+  FieldInit,
+  FormatPiece,
+  FpHole,
+  FunBinder,
+  MMut,
+  MOwn,
+  MbName,
+  SkAssign,
+  SkExpr,
+  SkFor,
+  SkLet,
+  SkReturn,
+  SkVar,
+  SkWhile,
+  Stmt,
+}
+
+/// Per-field loop-weighted access & borrow statistics collected across defining units.
+struct FieldAccessStat {
+  struct_name: Vec<u8>
+  field_name: Vec<u8>
+  loop_weight: u64 = 0u64
+  non_loop: u64 = 0u64
+  mut_borrowed: bool = false
+} deriving(Clone)
+
+/// Per-type borrow and whole-row mutation flags collected across defining units.
+struct TypeBorrowStat {
+  type_name: Vec<u8>
+  whole_row_mut_borrowed: bool = false
+  non_alloc_row_assign: bool = false
+} deriving(Clone)
+
+/// Aggregated access and safety statistics for auto-layout inference.
+struct LayoutUsageStats {
+  field_stats: Vec<FieldAccessStat> = Vec.new()
+  type_stats: Vec<TypeBorrowStat> = Vec.new()
+  direct_slice_types: Vec<Vec<u8>> = Vec.new()
+} deriving(Clone)
+
+impl LayoutUsageStats {
+  fn record_field(
+    mut self,
+    tn: Slice<u8>,
+    fnm: Slice<u8>,
+    loop_depth: usize,
+    in_cold: bool,
+    is_mut_borrow: bool,
+  ) ! Alloc {
+    let w: u64 = if loop_depth > 0 and not in_cold {
+      let sh: u64 = if loop_depth > 8 { 8u64 } else { loop_depth as u64 }
+      1u64 << sh
+    } else {
+      0u64
+    }
+    for i in 0..self.field_stats.len {
+      if self.field_stats[i].struct_name.eq(tn) and self.field_stats[i].field_name.eq(fnm) {
+        self.field_stats[i].loop_weight = self.field_stats[i].loop_weight +% w
+        if w == 0u64 {
+          self.field_stats[i].non_loop = self.field_stats[i].non_loop +% 1u64
+        }
+        if is_mut_borrow {
+          self.field_stats[i].mut_borrowed = true
+        }
+        return
+      }
+    }
+    self
+      .field_stats
+      .push(FieldAccessStat {
+        struct_name: Vec.from_slice(tn),
+        field_name: Vec.from_slice(fnm),
+        loop_weight: w,
+        non_loop: if w == 0u64 { 1u64 } else { 0u64 },
+        mut_borrowed: is_mut_borrow,
+      })
+  }
+
+  fn mark_whole_row_borrow(mut self, tn: Slice<u8>) ! Alloc {
+    for i in 0..self.type_stats.len {
+      if self.type_stats[i].type_name.eq(tn) {
+        self.type_stats[i].whole_row_mut_borrowed = true
+        return
+      }
+    }
+    self
+      .type_stats
+      .push(TypeBorrowStat {
+        type_name: Vec.from_slice(tn),
+        whole_row_mut_borrowed: true,
+        non_alloc_row_assign: false,
+      })
+  }
+
+  fn mark_non_alloc_assign(mut self, tn: Slice<u8>) ! Alloc {
+    for i in 0..self.type_stats.len {
+      if self.type_stats[i].type_name.eq(tn) {
+        self.type_stats[i].non_alloc_row_assign = true
+        return
+      }
+    }
+    self
+      .type_stats
+      .push(TypeBorrowStat {
+        type_name: Vec.from_slice(tn),
+        whole_row_mut_borrowed: false,
+        non_alloc_row_assign: true,
+      })
+  }
+
+  fn field_loop_weight(self, tn: Slice<u8>, fnm: Slice<u8>) -> u64 {
+    for fs in self.field_stats {
+      if fs.struct_name.eq(tn) and fs.field_name.eq(fnm) {
+        return fs.loop_weight
+      }
+    }
+    0u64
+  }
+
+  fn field_is_mut_borrowed(self, tn: Slice<u8>, fnm: Slice<u8>) -> bool {
+    self.field_stats.any(fs => fs.struct_name.eq(tn) and fs.field_name.eq(fnm) and fs.mut_borrowed)
+  }
+
+  fn is_whole_row_mut_borrowed(self, tn: Slice<u8>) -> bool {
+    self.type_stats.any(ts => ts.type_name.eq(tn) and ts.whole_row_mut_borrowed)
+  }
+
+  fn has_non_alloc_row_assign(self, tn: Slice<u8>) -> bool {
+    self.type_stats.any(ts => ts.type_name.eq(tn) and ts.non_alloc_row_assign)
+  }
+
+  fn has_direct_slice(self, tn: Slice<u8>) -> bool = rl_vec_has(self.direct_slice_types, tn)
+}
+
+/// Human-readable layout summary for one `struct` or `enum` member of a `graph`.
+pub struct MemberLayoutReport {
+  is_enum: bool
+  name: Vec<u8>
+  mode_label: Vec<u8>
+  detail_lines: Vec<Vec<u8>>
+  hot_bits_per_node: u64
+  aos_bytes_per_node: u64
+} deriving(Clone)
+
+/// Human-readable layout summary for one `graph` declaration (`--explain-layout`).
+pub struct GraphLayoutReport {
+  graph_name: Vec<u8>
+  mod_name: Vec<u8>
+  unit: usize
+  members: Vec<MemberLayoutReport>
+} deriving(Clone)
+
+fn rl_is_seq_loop_method(m: Slice<u8>) -> bool {
+  m.eq("for_each".as_bytes()) or
+    m.eq("map".as_bytes()) or
+      m.eq("filter".as_bytes()) or
+        m.eq("filter_map".as_bytes()) or
+          m.eq("fold".as_bytes()) or
+            m.eq("fold2".as_bytes()) or
+              m.eq("any".as_bytes()) or
+                m.eq("all".as_bytes()) or m.eq("zip".as_bytes()) or m.eq("enumerate".as_bytes())
+}
+
+fn rl_expr_is_err_ctor(e: Expr) -> bool ! Alloc {
+  match rl_strip_parens(e).kind {
+    EkApp(h, _) => {
+      match rl_strip_parens(h).kind {
+        EkId(n) => n.eq("Err".as_bytes())
+        EkDot(_, MbName(m)) => m.name.eq("Err".as_bytes())
+        _ => false
+      }
+    }
+    _ => false
+  }
+}
+
+fn rl_block_is_cold_err_branch(b: Block) -> bool ! Alloc {
+  if b.stmts.is_empty {
+    return false
+  }
+  match b.stmts[b.stmts.len - 1].kind {
+    SkReturn(Some(e)) | SkExpr(e) => rl_expr_is_err_ctor(e)
+    _ => false
+  }
+}
+
+fn rl_rty_collect_direct_slices(cx: RlCtx, rt: RTy, mut out: Vec<Vec<u8>>, fuel: usize) ! Alloc
+  decreases fuel
+{
+  if fuel == 0 {
+    return
+  }
+  let nf = fuel - 1
+  match rt {
+    RtRefSlice(_, key) => {
+      if not key.starts_with("ref_".as_bytes()) {
+        rl_vec_push_uniq(&out, cx.resolve_store_key(key))
+      }
+    }
+    RtOption(a) | RtVec(a) | RtSlice(a) | RtArray(a) => {
+      rl_rty_collect_direct_slices(cx, cx.rt_get(a), &out, nf)
+    }
+    RtResult(a, b) => {
+      rl_rty_collect_direct_slices(cx, cx.rt_get(a), &out, nf)
+      rl_rty_collect_direct_slices(cx, cx.rt_get(b), &out, nf)
+    }
+    RtTuple(items) => {
+      for r in cx.rt_tuple_items(items) {
+        rl_rty_collect_direct_slices(cx, cx.rt_get(r), &out, nf)
+      }
+    }
+    _ => ()
+  }
+}
+
+const LAYOUT_TYPE_DEPTH: usize = 16usize
+const LAYOUT_SIZE_DEPTH: usize = 8usize
+
+fn rl_collect_all_direct_slices(cx: RlCtx, mut stats: LayoutUsageStats) ! Alloc {
+  for st in cx.structs {
+    for f in st.fields {
+      rl_rty_collect_direct_slices(cx, f.ty, &stats.direct_slice_types, LAYOUT_TYPE_DEPTH)
+    }
+  }
+  for c in cx.ctors {
+    for f in c.fields {
+      rl_rty_collect_direct_slices(cx, f.ty, &stats.direct_slice_types, LAYOUT_TYPE_DEPTH)
+    }
+  }
+  for f in cx.fns {
+    for pt in f.param_tys {
+      rl_rty_collect_direct_slices(cx, pt, &stats.direct_slice_types, LAYOUT_TYPE_DEPTH)
+    }
+    rl_rty_collect_direct_slices(cx, f.ret_ty, &stats.direct_slice_types, LAYOUT_TYPE_DEPTH)
+  }
+}
+
+fn rl_decl_has_alloc_eff(d: Decl) -> bool ! Alloc {
+  if d.kind is DkTest {
+    return true
+  }
+  let Some(te) = d.ty else {
+    return false
+  }
+  let EkBin(op, _, row_e) = rl_strip_parens(te).kind else {
+    return false
+  }
+  if not op.eq("!".as_bytes()) {
+    return false
+  }
+  rl_expr_mentions_alloc(row_e)
+}
+
+fn rl_expr_mentions_alloc(root: Expr) -> bool ! Alloc {
+  var stack: Vec<Expr> = Vec.with_capacity(8).push(root.clone())
+  var steps: usize = RL_FUEL
+  while not stack.is_empty and steps > 0
+      decreases steps {
+    steps -= 1
+    if let Some(e) = stack.pop() {
+      match e.kind {
+        EkId(n) => {
+          if n.eq("Alloc".as_bytes()) {
+            return true
+          }
+        }
+        EkParen(x) => stack.push(x.clone())
+        EkApp(h, _) => stack.push(h.clone())
+        EkRow(es, _) | EkTuple(es) => {
+          for x in es { stack.push(x.clone()) }
+        }
+        EkBin(_, a, b) => {
+          stack.push(a.clone())
+          stack.push(b.clone())
+        }
+        _ => {
+          if let Some(hn) = rl_type_head_name(e) {
+            if hn.eq("Alloc".as_bytes()) {
+              return true
+            }
+          }
+        }
+      }
+    }
+  }
+  false
+}
+
+fn rl_layout_scan_block(
+  mut cx: RlCtx,
+  unit: usize,
+  fn_has_alloc: bool,
+  mut locals: Vec<LocalBind>,
+  mut stats: LayoutUsageStats,
+  b: Block,
+  loop_depth: usize,
+  in_cold: bool,
+  fuel: usize,
+) ! Alloc
+  decreases fuel * 2 + 1
+{
+  if fuel == 0 {
+    return
+  }
+  let nf = fuel - 1
+  let sv = locals.len
+  for st in b.stmts {
+    rl_layout_scan_stmt(&cx, unit, fn_has_alloc, &locals, &stats, st, loop_depth, in_cold, nf)
+  }
+  rl_pop_to(&locals, sv)
+}
+
+fn rl_layout_scan_stmt(
+  mut cx: RlCtx,
+  unit: usize,
+  fn_has_alloc: bool,
+  mut locals: Vec<LocalBind>,
+  mut stats: LayoutUsageStats,
+  st: Stmt,
+  loop_depth: usize,
+  in_cold: bool,
+  fuel: usize,
+) ! Alloc
+  decreases fuel * 2
+{
+  if fuel == 0 {
+    return
+  }
+  let nf = fuel - 1
+  match st.kind {
+    SkLet(pat, ty_opt, e) => {
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, e, loop_depth, in_cold, nf)
+      let exp = if let Some(te) = ty_opt { cx.parse_resolved_rty_in(unit, te) } else { RtUnknown }
+      let (et, eo) = rl_infer_expr_ty_quick(&cx, unit, locals, e, exp.clone())
+      let bind_ty = if exp is RtUnknown { et } else { exp }
+      rl_bind_pat_locals(&cx, pat, bind_ty, eo, false, false, &locals)
+    }
+    SkVar(id, ty_opt, e) => {
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, e, loop_depth, in_cold, nf)
+      let exp = if let Some(te) = ty_opt { cx.parse_resolved_rty_in(unit, te) } else { RtUnknown }
+      let (et, eo) = rl_infer_expr_ty_quick(&cx, unit, locals, e, exp.clone())
+      let bind_ty = if exp is RtUnknown { et } else { exp }
+      locals.push(LocalBind {
+        name: id.name.clone(),
+        ty: bind_ty,
+        owner: eo,
+        writable: true,
+        is_local_zone_owner: false,
+      })
+    }
+    SkAssign(lhs, _, rhs) => {
+      if not fn_has_alloc {
+        if let Some(tn) = rl_layout_whole_row_target(&cx, unit, locals, lhs) {
+          stats.mark_non_alloc_assign(tn)
+        }
+      }
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, lhs, loop_depth, in_cold, nf)
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, rhs, loop_depth, in_cold, nf)
+    }
+    SkExpr(e) => {
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, e, loop_depth, in_cold, nf)
+    }
+    SkReturn(Some(e)) => {
+      let c = in_cold or rl_expr_is_err_ctor(e)
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, e, loop_depth, c, nf)
+    }
+    SkFor(_, pat, iter_e, _, body) => {
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, iter_e, loop_depth, in_cold, nf)
+      let sv = locals.len
+      let (it, io) = rl_infer_expr_ty_quick(&cx, unit, locals, iter_e, RtUnknown)
+      let elem_ty = rl_layout_seq_elem_rty(cx, it) ?: RtUnknown
+      rl_bind_pat_locals(&cx, pat, elem_ty, io, false, false, &locals)
+      rl_layout_scan_block(
+        &cx,
+        unit,
+        fn_has_alloc,
+        &locals,
+        &stats,
+        body,
+        loop_depth +% 1,
+        in_cold,
+        nf,
+      )
+      rl_pop_to(&locals, sv)
+    }
+    SkWhile(cond, _, body) => {
+      rl_layout_scan_expr(
+        &cx,
+        unit,
+        fn_has_alloc,
+        &locals,
+        &stats,
+        cond,
+        loop_depth +% 1,
+        in_cold,
+        nf,
+      )
+      rl_layout_scan_block(
+        &cx,
+        unit,
+        fn_has_alloc,
+        &locals,
+        &stats,
+        body,
+        loop_depth +% 1,
+        in_cold,
+        nf,
+      )
+    }
+    _ => ()
+  }
+}
+
+fn rl_mark_unknown_index_whole_row_borrow(
+  mut cx: RlCtx,
+  unit: usize,
+  locals: Slice<LocalBind>,
+  e: Expr,
+  mut stats: LayoutUsageStats,
+) ! Alloc {
+  if let EkIndex(zb, ix) = rl_strip_parens(e).kind {
+    let (zbt, _) = rl_infer_expr_ty_quick(&cx, unit, locals, zb, RtUnknown)
+    if let RtZone(ztag) = zbt {
+      let (ixt, _) = rl_infer_expr_ty_quick(&cx, unit, locals, ix, RtUnknown)
+      if ixt is RtUnknown {
+        if let Some(zi) = cx.find_zone(ztag) {
+          let stores = cx.zones[zi].stores.clone()
+          for st in stores { stats.mark_whole_row_borrow(st) }
+        }
+      }
+    }
+  }
+}
+
+fn rl_layout_whole_row_target(
+  mut cx: RlCtx,
+  unit: usize,
+  locals: Slice<LocalBind>,
+  e: Expr,
+) -> Vec<u8>? ! Alloc {
+  match rl_strip_parens(e).kind {
+    EkIndex(zb, ix) => {
+      let (zbt, _) = rl_infer_expr_ty_quick(&cx, unit, locals, zb, RtUnknown)
+      if zbt is RtZone(_) {
+        let (ixt, _) = rl_infer_expr_ty_quick(&cx, unit, locals, ix, RtUnknown)
+        if let RtRef(_, tn) = ixt {
+          return Some(cx.resolve_store_key(tn))
+        }
+      }
+      None
+    }
+    EkDot(rb, MbName(m)) => {
+      if m.name.eq("get".as_bytes()) {
+        let (rbt, _) = rl_infer_expr_ty_quick(&cx, unit, locals, rb, RtUnknown)
+        if let RtRef(_, tn) = rbt {
+          return Some(cx.resolve_store_key(tn))
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn rl_layout_field_target(
+  mut cx: RlCtx,
+  unit: usize,
+  locals: Slice<LocalBind>,
+  e: Expr,
+) -> (Vec<u8>, Vec<u8>)? ! Alloc {
+  let EkDot(base, MbName(m)) = rl_strip_parens(e).kind else {
+    return None
+  }
+  if m.name.eq("get".as_bytes()) or m.name.eq("raw".as_bytes()) or m.name.eq("index".as_bytes()) {
+    return None
+  }
+  match rl_strip_parens(base).kind {
+    EkIndex(zb, ix) => {
+      let (zbt, _) = rl_infer_expr_ty_quick(&cx, unit, locals, zb, RtUnknown)
+      if zbt is RtZone(_) {
+        let (ixt, _) = rl_infer_expr_ty_quick(&cx, unit, locals, ix, RtUnknown)
+        if let RtRef(_, tn) = ixt {
+          let ckey = cx.resolve_store_key(tn)
+          if cx.field_ty(ckey, m.name) is Some(_) {
+            return Some((ckey, m.name.clone()))
+          }
+        }
+      }
+      None
+    }
+    _ => {
+      let (bt, _) = rl_infer_expr_ty_quick(&cx, unit, locals, base, RtUnknown)
+      if let RtRef(_, tn) = bt {
+        let ckey = cx.resolve_store_key(tn)
+        if cx.field_ty(ckey, m.name) is Some(_) {
+          return Some((ckey, m.name.clone()))
+        }
+      }
+      None
+    }
+  }
+}
+
+fn rl_layout_seq_elem_rty(cx: RlCtx, rt: RTy) -> RTy? ! Alloc {
+  match rt {
+    RtVec(a) | RtSlice(a) | RtArray(a) => Some(cx.rt_get(a))
+    RtRefSlice(zg, key) => Some(rl_store_key_to_rty(zg.clone(), key))
+    _ => None
+  }
+}
+
+fn rl_layout_scan_fun(
+  mut cx: RlCtx,
+  unit: usize,
+  fn_has_alloc: bool,
+  mut locals: Vec<LocalBind>,
+  mut stats: LayoutUsageStats,
+  bs: Slice<FunBinder>,
+  b: Block,
+  param_hints: Slice<RTy>,
+  loop_depth: usize,
+  in_cold: bool,
+  nf: usize,
+) ! Alloc
+  decreases nf * 2 + 1
+{
+  let sv = locals.len
+  var pi: usize = 0
+  for fb in bs {
+    match fb {
+      FbBinder(bdr) => {
+        let annot = if let Some(te) = bdr.ty {
+          Some(cx.parse_resolved_rty_in(unit, te))
+        } else {
+          None
+        }
+        let wr = bdr.mode is Some(MMut) or bdr.mode is Some(MOwn)
+        for nm in bdr.names {
+          let pty = if let Some(at) = annot {
+            at.clone()
+          } else if pi < param_hints.len {
+            param_hints[pi].clone()
+          } else {
+            RtUnknown
+          }
+          let ow = if let RtZone(g) = pty { OwVar(g.clone(), nm.name.clone()) } else { OwNone }
+          locals.push(LocalBind {
+            name: nm.name.clone(),
+            ty: pty,
+            owner: ow,
+            writable: wr,
+            is_local_zone_owner: false,
+          })
+          pi = pi +% 1
+        }
+      }
+      FbPlain(pat) | FbPat(pat) => {
+        let pty = if pi < param_hints.len { param_hints[pi].clone() } else { RtUnknown }
+        rl_bind_pat_locals(&cx, pat, pty, OwNone, false, false, &locals)
+        pi = pi +% 1
+      }
+    }
+  }
+  rl_layout_scan_block(&cx, unit, fn_has_alloc, &locals, &stats, b, loop_depth, in_cold, nf)
+  rl_pop_to(&locals, sv)
+}
+
+fn rl_layout_closure_hints(
+  mut cx: RlCtx,
+  unit: usize,
+  locals: Slice<LocalBind>,
+  recv: Expr,
+  mname: Slice<u8>,
+  args: Slice<Expr>,
+) -> Vec<RTy> ! Alloc {
+  var hints: Vec<RTy> = Vec.new()
+  let (rt, _) = rl_infer_expr_ty_quick(&cx, unit, locals, recv, RtUnknown)
+  if (mname.eq("read".as_bytes()) or mname.eq("run".as_bytes())) and rt is RtZone(_) {
+    hints.push(rt)
+    return hints
+  }
+  if rl_is_seq_loop_method(mname) {
+    if let Some(et) = rl_layout_seq_elem_rty(cx, rt) {
+      if mname.eq("fold".as_bytes()) and not args.is_empty {
+        let (acc_t, _) = rl_infer_expr_ty_quick(&cx, unit, locals, args[0], RtUnknown)
+        hints.push(acc_t)
+        hints.push(et)
+      } else {
+        hints.push(et)
+      }
+    }
+  }
+  hints
+}
+
+fn rl_layout_scan_app(
+  mut cx: RlCtx,
+  unit: usize,
+  fn_has_alloc: bool,
+  mut locals: Vec<LocalBind>,
+  mut stats: LayoutUsageStats,
+  h: Expr,
+  args: Slice<Expr>,
+  loop_depth: usize,
+  in_cold: bool,
+  nf: usize,
+) ! Alloc
+  decreases nf * 2
+{
+  let is_err = rl_expr_is_err_ctor(Expr {
+    kind: EkApp(h.clone(), args.map(a => a.clone()).to_vec()),
+    span: h.span,
+  })
+  let arg_cold = in_cold or is_err
+  var arg_loop = loop_depth
+  var closure_hints: Vec<RTy> = Vec.new()
+  if let EkDot(recv, MbName(m)) = rl_strip_parens(h).kind {
+    if rl_is_seq_loop_method(m.name) {
+      arg_loop = loop_depth +% 1
+    }
+    closure_hints = rl_layout_closure_hints(&cx, unit, locals, recv, m.name, args)
+    if (m.name.eq("add_slice".as_bytes()) or
+      m.name.eq("add_vec".as_bytes()) or
+        m.name.eq("alloc_slice".as_bytes()) or m.name.eq("alloc_vec".as_bytes())) and
+      args.len == 1 {
+      let (at, _) = rl_infer_expr_ty_quick(&cx, unit, locals, args[0], RtUnknown)
+      if let Some(ek) = cx.slice_elem_name(at, RtUnknown) {
+        if not ek.starts_with("ref_".as_bytes()) {
+          rl_vec_push_uniq(&stats.direct_slice_types, cx.resolve_store_key(ek))
+        }
+      }
+    }
+    if let Some(tn) = rl_layout_whole_row_target(&cx, unit, locals, recv) {
+      if cx.field_ty(tn, m.name) is None {
+        let mfn = format(f"{tn}.{m.name}")
+        if let Some(cfi) = cx.find_fn_in_unit(unit, mfn) {
+          if not cx.fns[cfi].param_mut.is_empty and cx.fns[cfi].param_mut[0] {
+            stats.mark_whole_row_borrow(tn)
+          }
+        }
+      }
+    }
+    rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, recv, loop_depth, in_cold, nf)
+  } else {
+    rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, h, loop_depth, in_cold, nf)
+  }
+  for a in args {
+    match rl_strip_parens(a).kind {
+      EkFun(bs, b) => {
+        rl_layout_scan_fun(
+          &cx,
+          unit,
+          fn_has_alloc,
+          &locals,
+          &stats,
+          bs,
+          b,
+          closure_hints,
+          arg_loop,
+          arg_cold,
+          nf,
+        )
+      }
+      _ => {
+        rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, a, loop_depth, arg_cold, nf)
+      }
+    }
+  }
+}
+
+fn rl_layout_scan_match(
+  mut cx: RlCtx,
+  unit: usize,
+  fn_has_alloc: bool,
+  mut locals: Vec<LocalBind>,
+  mut stats: LayoutUsageStats,
+  ss: Slice<Expr>,
+  alts: Slice<Alt>,
+  loop_depth: usize,
+  in_cold: bool,
+  nf: usize,
+) ! Alloc
+  decreases nf * 2 + 1
+{
+  var stys: Vec<RTy> = Vec.with_capacity(ss.len)
+  for scr in ss {
+    rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, scr, loop_depth, in_cold, nf)
+    let (st, _) = rl_infer_expr_ty_quick(&cx, unit, locals, scr, RtUnknown)
+    stys.push(st)
+  }
+  for alt in alts {
+    let sv = locals.len
+    for pi in 0..alt.pats.len {
+      let pt = if pi < stys.len { stys[pi].clone() } else { RtUnknown }
+      rl_bind_pat_locals(&cx, alt.pats[pi], pt, OwNone, false, false, &locals)
+    }
+    let ac = in_cold or rl_block_is_cold_err_branch(alt.body)
+    rl_layout_scan_block(&cx, unit, fn_has_alloc, &locals, &stats, alt.body, loop_depth, ac, nf)
+    rl_pop_to(&locals, sv)
+  }
+}
+
+fn rl_layout_scan_field_inits(
+  mut cx: RlCtx,
+  unit: usize,
+  fn_has_alloc: bool,
+  mut locals: Vec<LocalBind>,
+  mut stats: LayoutUsageStats,
+  inits: Slice<FieldInit>,
+  loop_depth: usize,
+  in_cold: bool,
+  nf: usize,
+) ! Alloc
+  decreases nf * 2 + 1
+{
+  for fi in inits {
+    rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, fi.value, loop_depth, in_cold, nf)
+  }
+}
+
+fn rl_layout_scan_format(
+  mut cx: RlCtx,
+  unit: usize,
+  fn_has_alloc: bool,
+  mut locals: Vec<LocalBind>,
+  mut stats: LayoutUsageStats,
+  parts: Slice<FormatPiece>,
+  loop_depth: usize,
+  in_cold: bool,
+  nf: usize,
+) ! Alloc
+  decreases nf * 2 + 1
+{
+  for p in parts {
+    if let FpHole(he) = p {
+      rl_layout_scan_expr(
+        &cx,
+        unit,
+        fn_has_alloc,
+        &locals,
+        &stats,
+        he.expr,
+        loop_depth,
+        in_cold,
+        nf,
+      )
+    }
+  }
+}
+
+fn rl_layout_scan_if(
+  mut cx: RlCtx,
+  unit: usize,
+  fn_has_alloc: bool,
+  mut locals: Vec<LocalBind>,
+  mut stats: LayoutUsageStats,
+  cond: Expr,
+  tb: Block,
+  eb_opt: Block?,
+  loop_depth: usize,
+  in_cold: bool,
+  nf: usize,
+) ! Alloc
+  decreases nf * 2 + 1
+{
+  rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, cond, loop_depth, in_cold, nf)
+  let tc = in_cold or rl_block_is_cold_err_branch(tb)
+  rl_layout_scan_block(&cx, unit, fn_has_alloc, &locals, &stats, tb, loop_depth, tc, nf)
+  if let Some(eb) = eb_opt {
+    let ec = in_cold or rl_block_is_cold_err_branch(eb)
+    rl_layout_scan_block(&cx, unit, fn_has_alloc, &locals, &stats, eb, loop_depth, ec, nf)
+  }
+}
+
+fn rl_layout_scan_agg_expr(
+  mut cx: RlCtx,
+  unit: usize,
+  fn_has_alloc: bool,
+  mut locals: Vec<LocalBind>,
+  mut stats: LayoutUsageStats,
+  e: Expr,
+  loop_depth: usize,
+  in_cold: bool,
+  nf: usize,
+) ! Alloc
+  decreases nf * 2 + 1
+{
+  match e.kind {
+    EkTuple(es) | EkList(es) => {
+      for x in es {
+        rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, x, loop_depth, in_cold, nf)
+      }
+    }
+    EkRecord(inits) => {
+      rl_layout_scan_field_inits(
+        &cx,
+        unit,
+        fn_has_alloc,
+        &locals,
+        &stats,
+        inits,
+        loop_depth,
+        in_cold,
+        nf,
+      )
+    }
+    EkUpdate(base, inits) => {
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, base, loop_depth, in_cold, nf)
+      rl_layout_scan_field_inits(
+        &cx,
+        unit,
+        fn_has_alloc,
+        &locals,
+        &stats,
+        inits,
+        loop_depth,
+        in_cold,
+        nf,
+      )
+    }
+    EkFormat(parts) => {
+      rl_layout_scan_format(
+        &cx,
+        unit,
+        fn_has_alloc,
+        &locals,
+        &stats,
+        parts,
+        loop_depth,
+        in_cold,
+        nf,
+      )
+    }
+    EkRange(lo, hi) => {
+      if let Some(x) = lo {
+        rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, x, loop_depth, in_cold, nf)
+      }
+      if let Some(x) = hi {
+        rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, x, loop_depth, in_cold, nf)
+      }
+    }
+    _ => ()
+  }
+}
+
+fn rl_layout_scan_expr(
+  mut cx: RlCtx,
+  unit: usize,
+  fn_has_alloc: bool,
+  mut locals: Vec<LocalBind>,
+  mut stats: LayoutUsageStats,
+  e: Expr,
+  loop_depth: usize,
+  in_cold: bool,
+  fuel: usize,
+) ! Alloc
+  decreases fuel * 2
+{
+  if fuel == 0 {
+    return
+  }
+  let nf = fuel - 1
+  if let EkDot(_, MbName(_)) = e.kind {
+    if let Some((tn, fnm)) = rl_layout_field_target(&cx, unit, locals, e) {
+      stats.record_field(tn, fnm, loop_depth, in_cold, false)
+    }
+  }
+  match e.kind {
+    EkParen(x) | EkAscribe(x, _) => {
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, x, loop_depth, in_cold, nf)
+    }
+    EkUn(op, x) => {
+      if op.eq("&".as_bytes()) {
+        if let Some(tn) = rl_layout_whole_row_target(&cx, unit, locals, x) {
+          stats.mark_whole_row_borrow(tn)
+        } else if let Some((tn, fnm)) = rl_layout_field_target(&cx, unit, locals, x) {
+          stats.record_field(tn, fnm, loop_depth, in_cold, true)
+        } else {
+          rl_mark_unknown_index_whole_row_borrow(&cx, unit, locals, x, &stats)
+        }
+      }
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, x, loop_depth, in_cold, nf)
+    }
+    EkDot(base, _) => {
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, base, loop_depth, in_cold, nf)
+    }
+    EkIndex(b, ix) => {
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, b, loop_depth, in_cold, nf)
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, ix, loop_depth, in_cold, nf)
+    }
+    EkBin(_, a, b) => {
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, a, loop_depth, in_cold, nf)
+      rl_layout_scan_expr(&cx, unit, fn_has_alloc, &locals, &stats, b, loop_depth, in_cold, nf)
+    }
+    EkApp(h, args) => {
+      rl_layout_scan_app(&cx, unit, fn_has_alloc, &locals, &stats, h, args, loop_depth, in_cold, nf)
+    }
+    EkIf(_, cond, tb, eb_opt, _) => {
+      rl_layout_scan_if(
+        &cx,
+        unit,
+        fn_has_alloc,
+        &locals,
+        &stats,
+        cond,
+        tb,
+        eb_opt,
+        loop_depth,
+        in_cold,
+        nf,
+      )
+    }
+    EkMatch(ss, alts, _) | EkHandle(ss, alts, _) => {
+      rl_layout_scan_match(
+        &cx,
+        unit,
+        fn_has_alloc,
+        &locals,
+        &stats,
+        ss,
+        alts,
+        loop_depth,
+        in_cold,
+        nf,
+      )
+    }
+    EkBlock(b) => {
+      rl_layout_scan_block(&cx, unit, fn_has_alloc, &locals, &stats, b, loop_depth, in_cold, nf)
+    }
+    EkFun(bs, b) => {
+      rl_layout_scan_fun(
+        &cx,
+        unit,
+        fn_has_alloc,
+        &locals,
+        &stats,
+        bs,
+        b,
+        [][..],
+        loop_depth,
+        in_cold,
+        nf,
+      )
+    }
+    EkTuple(_) | EkList(_) | EkRecord(_) | EkUpdate(_, _) | EkFormat(_) | EkRange(_, _) => {
+      rl_layout_scan_agg_expr(&cx, unit, fn_has_alloc, &locals, &stats, e, loop_depth, in_cold, nf)
+    }
+    _ => ()
+  }
+}
+
+fn rl_collect_layout_usage(mut cx: RlCtx, env: SE.Env) -> LayoutUsageStats ! Alloc {
+  var stats = LayoutUsageStats {}
+  rl_collect_all_direct_slices(cx, &stats)
+  let nfns = cx.fns.len
+  for fi in 0..nfns {
+    if fi < cx.fns.len {
+      let u = cx.fns[fi].unit
+      let di = cx.fns[fi].decl
+      if u < env.units.len and
+        not env.units[u].interface and
+          not env.units[u].label.starts_with("<rmeta>/".as_bytes()) and
+            di < env.units[u].file.decls.len {
+        let d = env.units[u].file.decls[di]
+        let has_alloc = rl_decl_has_alloc_eff(d)
+        var locals: Vec<LocalBind> = Vec.with_capacity(cx.fns[fi].param_names.len)
+        for pi in 0..cx.fns[fi].param_names.len {
+          if pi < cx.fns[fi].param_tys.len and pi < cx.fns[fi].param_mut.len {
+            let pnm = cx.fns[fi].param_names[pi]
+            let pt = cx.fns[fi].param_tys[pi].clone()
+            let ow = if let RtZone(g) = pt { OwVar(g.clone(), pnm.clone()) } else { OwNone }
+            locals.push(LocalBind {
+              name: pnm.clone(),
+              ty: pt,
+              owner: ow,
+              writable: cx.fns[fi].param_mut[pi],
+              is_local_zone_owner: false,
+            })
+          }
+        }
+        if let Some(b) = d.body {
+          rl_layout_scan_block(&cx, u, has_alloc, &locals, &stats, b, 0usize, false, RL_FUEL)
+        }
+        if let Some(e) = d.expr_body {
+          rl_layout_scan_expr(&cx, u, has_alloc, &locals, &stats, e, 0usize, false, RL_FUEL)
+        }
+      }
+    }
+  }
+  stats
+}
+
+fn rl_unit_decl_derives_copy(decls: Slice<Decl>, tn: Slice<u8>) -> bool {
+  decls.any(d => {
+    if not (d.kind is DkStruct or d.kind is DkData) {
+      return false
+    }
+    if let Some(dn) = d.name {
+      if dn.eq(tn) {
+        return d
+          .attrs
+          .any(a => {
+            a.name.name.eq("deriving".as_bytes()) and a.args.any(x => x.eq("Copy".as_bytes()))
+          })
+      }
+    }
+    false
+  })
+}
+
+/// True iff type expression `te` is a known `Copy`-compatible scalar/handle/tuple/small-Copy type
+/// safe for automatic SoA / Hot-Cold columnar splitting.
+fn rl_ty_is_copy_for_col(
+  mut cx: RlCtx,
+  u: usize,
+  decls: Slice<Decl>,
+  te: Expr,
+  fuel: usize,
+) -> bool ! Alloc
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  let nf = fuel - 1
+  let e = rl_strip_parens(te)
+  match e.kind {
+    EkUnit => true
+    EkTuple(es) => es.all(x => rl_ty_is_copy_for_col(&cx, u, decls, x, nf))
+    EkArr(elem, _) => rl_ty_is_copy_for_col(&cx, u, decls, elem, nf)
+    _ => {
+      let rt = cx.resolve_alias(cx.parse_rty_in(u, e))
+      match rt {
+        RtRef(_, _) | RtRefSlice(_, _) | RtRefBytes(_) | RtSym | RtWeak(_) => true
+        RtOption(a) => rl_rty_is_copy_for_col(cx, decls, cx.rt_get(a), nf)
+        RtTuple(items) => {
+          cx.rt_tuple_items(items).all(r => rl_rty_is_copy_for_col(cx, decls, cx.rt_get(r), nf))
+        }
+        RtNamed(nm) => rl_named_is_copy_for_col(decls, nm)
+        _ => false
+      }
+    }
+  }
+}
+
+fn rl_rty_is_copy_for_col(cx: RlCtx, decls: Slice<Decl>, rt: RTy, fuel: usize) -> bool ! Alloc
+  decreases fuel
+{
+  if fuel == 0 {
+    return false
+  }
+  let nf = fuel - 1
+  match rt {
+    RtRef(_, _) | RtRefSlice(_, _) | RtRefBytes(_) | RtSym | RtWeak(_) => true
+    RtOption(a) => rl_rty_is_copy_for_col(cx, decls, cx.rt_get(a), nf)
+    RtTuple(items) => {
+      cx.rt_tuple_items(items).all(r => rl_rty_is_copy_for_col(cx, decls, cx.rt_get(r), nf))
+    }
+    RtNamed(nm) => rl_named_is_copy_for_col(decls, nm)
+    _ => false
+  }
+}
+
+fn rl_named_is_copy_for_col(decls: Slice<Decl>, nm: Slice<u8>) -> bool {
+  let prims: [str; 20] = [
+    "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "usize", "isize", "f32", "f64", "bool",
+    "Bool", "char", "Char", "Unit", "Sym", "RefBytes", "Span",
+  ]
+  prims.any(p => nm.eq(p.as_bytes())) or rl_unit_decl_derives_copy(decls, nm)
+}
+
+fn rl_ty_is_bool(mut cx: RlCtx, u: usize, te: Expr) -> bool ! Alloc {
+  let rt = cx.resolve_alias(cx.parse_rty_in(u, te))
+  match rt {
+    RtNamed(nm) => nm.eq("bool".as_bytes()) or nm.eq("Bool".as_bytes())
+    _ => false
+  }
+}
+
+fn rl_ty_is_span(mut cx: RlCtx, u: usize, te: Expr) -> bool ! Alloc {
+  let rt = cx.resolve_alias(cx.parse_rty_in(u, te))
+  match rt {
+    RtNamed(nm) => nm.eq("Span".as_bytes())
+    _ => false
+  }
+}
+
+/// Estimated `(size_bytes, align_bytes)` for a rewritten type expression (64-bit target).
+fn rl_ty_size_align(mut cx: RlCtx, u: usize, te: Expr, fuel: usize) -> (u64, u64) ! Alloc
+  decreases fuel
+{
+  if fuel == 0 {
+    return (8u64, 8u64)
+  }
+  let nf = fuel - 1
+  let e = rl_strip_parens(te)
+  match e.kind {
+    EkUnit => (0u64, 1u64)
+    EkTuple(es) => {
+      var off: u64 = 0u64
+      var max_a: u64 = 1u64
+      for x in es {
+        let (sz, al) = rl_ty_size_align(&cx, u, x, nf)
+        if al > max_a {
+          max_a = al
+        }
+        off = rl_align_up(off, al) +% sz
+      }
+      (rl_align_up(off, max_a), max_a)
+    }
+    _ => {
+      let rt = cx.resolve_alias(cx.parse_rty_in(u, e))
+      match rt {
+        RtRef(_, _) | RtSym => (4u64, 4u64)
+        RtRefSlice(_, _) | RtRefBytes(_) | RtWeak(_) => (8u64, 8u64)
+        RtVec(_) => (24u64, 8u64)
+        RtSlice(_) => (16u64, 8u64)
+        RtOption(a) => {
+          let (sz, al) = rl_rty_size_align(cx, cx.rt_get(a), nf)
+          (rl_align_up(sz +% al, al), al)
+        }
+        RtNamed(nm) => rl_named_size_align(nm)
+        _ => (8u64, 8u64)
+      }
+    }
+  }
+}
+
+fn rl_rty_size_align(cx: RlCtx, rt: RTy, fuel: usize) -> (u64, u64)
+  decreases fuel
+{
+  if fuel == 0 {
+    return (8u64, 8u64)
+  }
+  match rt {
+    RtRef(_, _) | RtSym => (4u64, 4u64)
+    RtRefSlice(_, _) | RtRefBytes(_) | RtWeak(_) => (8u64, 8u64)
+    RtVec(_) => (24u64, 8u64)
+    RtSlice(_) => (16u64, 8u64)
+    RtNamed(nm) => rl_named_size_align(nm)
+    _ => (8u64, 8u64)
+  }
+}
+
+fn rl_named_size_align(nm: Slice<u8>) -> (u64, u64) {
+  if nm.eq("bool".as_bytes()) or
+    nm.eq("Bool".as_bytes()) or nm.eq("u8".as_bytes()) or nm.eq("i8".as_bytes()) {
+    (1u64, 1u64)
+  } else if nm.eq("u16".as_bytes()) or nm.eq("i16".as_bytes()) {
+    (2u64, 2u64)
+  } else if nm.eq("u32".as_bytes()) or
+    nm.eq("i32".as_bytes()) or
+      nm.eq("f32".as_bytes()) or nm.eq("char".as_bytes()) or nm.eq("Sym".as_bytes()) {
+    (4u64, 4u64)
+  } else if nm.eq("Span".as_bytes()) {
+    (16u64, 4u64)
+  } else if nm.eq("String".as_bytes()) {
+    (24u64, 8u64)
+  } else if nm.eq("Unit".as_bytes()) {
+    (0u64, 1u64)
+  } else {
+    (8u64, 8u64)
+  }
+}
+
+fn rl_align_up(off: u64, align: u64) -> u64 {
+  if align <= 1u64 {
+    return off
+  }
+  let rem = off % align
+  if rem == 0u64 { off } else { off +% (align -% rem) }
+}
+
+fn rl_struct_aos_bytes(mut cx: RlCtx, u: usize, d: Decl) -> u64 ! Alloc {
+  var off: u64 = 0u64
+  var max_a: u64 = 1u64
+  for fd in d.field_decls {
+    let (sz, al) = rl_ty_size_align(&cx, u, fd.ty, LAYOUT_SIZE_DEPTH)
+    if al > max_a {
+      max_a = al
+    }
+    off = rl_align_up(off, al) +% sz
+  }
+  let res = rl_align_up(off, max_a)
+  if res == 0u64 { 1u64 } else { res }
+}
+
+fn rl_enum_aos_bytes(mut cx: RlCtx, u: usize, d: Decl) -> u64 ! Alloc {
+  var max_pay: u64 = 0u64
+  var max_a: u64 = 1u64
+  for c in d.ctors {
+    var off: u64 = 0u64
+    var ca: u64 = 1u64
+    for arg in c.args {
+      match arg {
+        CaBinder(b) => {
+          if let Some(te) = b.ty {
+            let (sz, al) = rl_ty_size_align(&cx, u, te, LAYOUT_SIZE_DEPTH)
+            if al > ca {
+              ca = al
+            }
+            for _ in 0..b.names.len {
+              off = rl_align_up(off, al) +% sz
+            }
+          }
+        }
+        CaField(fe) => {
+          let (sz, al) = rl_ty_size_align(&cx, u, fe, LAYOUT_SIZE_DEPTH)
+          if al > ca {
+            ca = al
+          }
+          off = rl_align_up(off, al) +% sz
+        }
+      }
+    }
+    let v_sz = rl_align_up(off, ca)
+    if v_sz > max_pay {
+      max_pay = v_sz
+    }
+    if ca > max_a {
+      max_a = ca
+    }
+  }
+  rl_align_up(rl_align_up(1u64, max_a) +% max_pay, max_a)
+}
+
+fn rl_fmt_ty_short(te: Expr, fuel: usize) -> Vec<u8> ! Alloc
+  decreases fuel
+{
+  if fuel == 0 {
+    return b"_".to_vec()
+  }
+  let nf = fuel - 1
+  match rl_strip_parens(te).kind {
+    EkId(n) => n.clone()
+    EkApp(h, args) => {
+      var out = rl_fmt_ty_short(h, nf)
+      out.push(b'<')
+      for i in 0..args.len {
+        if i > 0 { out.extend_from_slice(", ".as_bytes()) }
+        out.extend_from_slice(rl_fmt_ty_short(args[i], nf))
+      }
+      out.push(b'>')
+      out
+    }
+    EkTuple(es) => {
+      var out = b"(".to_vec()
+      for i in 0..es.len {
+        if i > 0 { out.extend_from_slice(", ".as_bytes()) }
+        out.extend_from_slice(rl_fmt_ty_short(es[i], nf))
+      }
+      out.push(b')')
+      out
+    }
+    _ => b"_".to_vec()
+  }
+}
+
+fn rl_fmt_bytes_from_bits(bits: u64) -> Vec<u8> ! Alloc {
+  let whole = bits / 8u64
+  let rem = bits % 8u64
+  if rem == 0u64 {
+    format(f"{whole}")
+  } else {
+    let tenths = (rem *% 10u64 +% 4u64) / 8u64
+    format(f"{whole}.{tenths}")
+  }
+}
+
+fn rl_build_struct_col_report(
+  mut cx: RlCtx,
+  u: usize,
+  d: Decl,
+  cs: ColumnarSpec,
+  aos_bytes: u64,
+  is_explicit: bool,
+) -> MemberLayoutReport ! Alloc {
+  let tn = cs.type_name
+  var hot_cols: Vec<Vec<u8>> = Vec.new()
+  var bit_cols: Vec<Vec<u8>> = Vec.new()
+  var cold_items: Vec<Vec<u8>> = Vec.new()
+  var hot_bits: u64 = 0u64
+  var cold_bytes: u64 = 0u64
+  var hot_struct_bytes: u64 = 0u64
+  var hot_struct_align: u64 = 1u64
+  var cold_struct_align: u64 = 1u64
+  for cf in cs.fields {
+    let (sz, al) = rl_ty_size_align(&cx, u, cf.ty_expr, LAYOUT_SIZE_DEPTH)
+    let ts = rl_fmt_ty_short(cf.ty_expr, LAYOUT_SIZE_DEPTH)
+    if cf.group == COL_GRP_BITS {
+      bit_cols.push(format(f"{rl_bits_field_name(tn, cf.name)} (BitPlane, 0.125 B/node)"))
+      if not cf.is_cold {
+        hot_bits = hot_bits +% 1u64
+      } else {
+        cold_bytes = cold_bytes +% 1u64
+      }
+    } else if cf.group == COL_GRP_HOT {
+      if al > hot_struct_align {
+        hot_struct_align = al
+      }
+      hot_struct_bytes = rl_align_up(hot_struct_bytes, al) +% sz
+    } else if cf.group == COL_GRP_COLD {
+      if al > cold_struct_align {
+        cold_struct_align = al
+      }
+      cold_bytes = rl_align_up(cold_bytes, al) +% sz
+      cold_items.push(ts)
+    } else if cf.is_cold {
+      cold_bytes = cold_bytes +% sz
+      cold_items.push(format(f"{rl_col_field_name(tn, cf.name)} (Vec<{ts}>)"))
+    } else {
+      hot_bits = hot_bits +% sz *% 8u64
+      hot_cols.push(format(f"{rl_col_field_name(tn, cf.name)} (Vec<{ts}>)"))
+    }
+  }
+  if cs.has_hot_struct {
+    let hsz = rl_align_up(hot_struct_bytes, hot_struct_align)
+    hot_bits = hot_bits +% hsz *% 8u64
+    hot_cols.push(format(f"{rl_hot_field_name(tn)} (HotStruct, {hsz} B/node)"))
+  }
+  if cs.has_cold_struct {
+    cold_bytes = rl_align_up(cold_bytes, cold_struct_align)
+  }
+  let has_cold = not cold_items.is_empty
+  let mode_label = if is_explicit {
+    if cs.has_bitplane {
+      b"Explicit: Columnar SoA + BitPlane".to_vec()
+    } else {
+      b"Explicit: Columnar SoA".to_vec()
+    }
+  } else if has_cold {
+    if cs.has_bitplane {
+      b"Auto: Hot/Cold Split + BitPlane".to_vec()
+    } else {
+      b"Auto: Hot/Cold Split".to_vec()
+    }
+  } else if cs.has_bitplane {
+    b"Auto: SoA Columnar + BitPlane".to_vec()
+  } else {
+    b"Auto: SoA Columnar".to_vec()
+  }
+  var lines: Vec<Vec<u8>> = Vec.new()
+  if not hot_cols.is_empty {
+    var ln = b"hot columns:  ".to_vec()
+    for i in 0..hot_cols.len {
+      if i > 0 { ln.extend_from_slice(", ".as_bytes()) }
+      ln.extend_from_slice(hot_cols[i])
+    }
+    let h_only_b = (hot_bits -% (if cs.has_bitplane { bit_cols.len as u64 } else { 0u64 })) / 8u64
+    ln.extend_from_slice(format(f"  [{h_only_b} B/node]"))
+    lines.push(ln)
+  }
+  if not bit_cols.is_empty {
+    var ln = b"bitplanes:    ".to_vec()
+    for i in 0..bit_cols.len {
+      if i > 0 { ln.extend_from_slice(", ".as_bytes()) }
+      ln.extend_from_slice(bit_cols[i])
+    }
+    lines.push(ln)
+  }
+  if not cold_items.is_empty {
+    var ln = if cs.has_cold_struct {
+      format(f"cold columns: {rl_cold_field_name(tn)} (")
+    } else {
+      b"cold columns: ".to_vec()
+    }
+    for i in 0..cold_items.len {
+      if i > 0 { ln.extend_from_slice(", ".as_bytes()) }
+      ln.extend_from_slice(cold_items[i])
+    }
+    if cs.has_cold_struct { ln.push(b')') }
+    ln.extend_from_slice(format(f" [{cold_bytes} B/node, isolated]"))
+    lines.push(ln)
+  }
+  MemberLayoutReport {
+    is_enum: false,
+    name: tn.clone(),
+    mode_label,
+    detail_lines: lines,
+    hot_bits_per_node: hot_bits,
+    aos_bytes_per_node: aos_bytes,
+  }
+}
+
+fn rl_analyze_wide_struct_hot_cold(
+  mut cx: RlCtx,
+  zi: usize,
+  u: usize,
+  d: Decl,
+  tn: Slice<u8>,
+  tag: Vec<u8>,
+  aos_bytes: u64,
+  stats: LayoutUsageStats,
+) -> MemberLayoutReport ! Alloc
+  requires zi < cx.zones.len
+{
+  let n_fields = d.field_decls.len
+  var any_hot_loop = false
+  for fd in d.field_decls {
+    if stats.field_loop_weight(tn, fd.name.name) > 0u64 {
+      any_hot_loop = true
+    }
+  }
+  var cold_flags: Vec<bool> = Vec.with_capacity(n_fields)
+  var n_hot: usize = 0
+  var n_cold: usize = 0
+  for fd in d.field_decls {
+    let rty_e = cx.rewrite_type_expr_in(u, fd.ty, 64)
+    let explicit_cold = cx.zone_field_is_marked_cold(zi, tn, fd.name.name)
+    let is_sp = rl_ty_is_span(&cx, u, rty_e)
+    let zero_loop_cold = any_hot_loop and stats.field_loop_weight(tn, fd.name.name) == 0u64
+    let is_c = explicit_cold or is_sp or zero_loop_cold
+    cold_flags.push(is_c)
+    if is_c {
+      n_cold += 1
+    } else {
+      n_hot += 1
+    }
+  }
+  if n_hot == 0 or n_cold == 0 {
+    return MemberLayoutReport {
+      is_enum: false,
+      name: Vec.from_slice(tn),
+      mode_label: b"Auto: Row AoS (uniformly accessed wide struct)".to_vec(),
+      detail_lines: Vec.with_capacity(1).push(
+        format(f"store:        __store_{tn} (ArenaStore<{tn}>)"),
+      ),
+      hot_bits_per_node: aos_bytes *% 8u64,
+      aos_bytes_per_node: aos_bytes,
+    }
+  }
+  let pack_hot_struct = n_hot >= 5
+  let pack_cold_struct = n_cold >= 2
+  var cfs: Vec<ColumnarField> = Vec.with_capacity(n_fields)
+  for fi in 0..n_fields {
+    let fd = d.field_decls[fi]
+    let rty_e = cx.rewrite_type_expr_in(u, fd.ty, 64)
+    let is_c = fi < cold_flags.len and cold_flags[fi]
+    let is_b = rl_ty_is_bool(&cx, u, rty_e.clone())
+    let can_bp = is_b and
+      not stats.field_is_mut_borrowed(tn, fd.name.name) and
+        not cx.zone_field_is_indexed(tag.clone(), tn, fd.name.name)
+    let grp: u8 = if is_c {
+      if pack_cold_struct { COL_GRP_COLD } else if can_bp { COL_GRP_BITS } else { COL_GRP_OWN }
+    } else if can_bp {
+      COL_GRP_BITS
+    } else if pack_hot_struct {
+      COL_GRP_HOT
+    } else {
+      COL_GRP_OWN
+    }
+    cfs.push(ColumnarField {
+      name: fd.name.name.clone(),
+      ty_expr: rty_e,
+      group: grp,
+      is_cold: is_c,
+    })
+  }
+  let cs = rl_finalize_columnar_spec(ColumnarSpec {
+    type_name: Vec.from_slice(tn),
+    fields: cfs,
+    is_auto: true,
+    ..
+  })
+  cx.zone_set_columnar(zi, cs.clone())
+  rl_build_struct_col_report(&cx, u, d, cs, aos_bytes, false)
+}
+
+fn rl_build_soa_columnar_spec(
+  mut cx: RlCtx,
+  zi: usize,
+  u: usize,
+  d: Decl,
+  tn: Slice<u8>,
+  tag: Vec<u8>,
+  stats: LayoutUsageStats,
+  is_auto: bool,
+) -> ColumnarSpec ! Alloc
+  requires zi < cx.zones.len
+{
+  var n_cold: usize = 0
+  for fd in d.field_decls {
+    if cx.zone_field_is_marked_cold(zi, tn, fd.name.name) {
+      n_cold += 1
+    }
+  }
+  let pack_cold_struct = n_cold >= 2 and n_cold < d.field_decls.len
+  var cfs: Vec<ColumnarField> = Vec.with_capacity(d.field_decls.len)
+  for fd in d.field_decls {
+    let rty_e = cx.rewrite_type_expr_in(u, fd.ty, 64)
+    let is_c = cx.zone_field_is_marked_cold(zi, tn, fd.name.name)
+    let is_b = rl_ty_is_bool(&cx, u, rty_e.clone())
+    let can_bp = is_b and
+      not stats.field_is_mut_borrowed(tn, fd.name.name) and
+        not cx.zone_field_is_indexed(tag.clone(), tn, fd.name.name)
+    let grp: u8 = if is_c and pack_cold_struct {
+      COL_GRP_COLD
+    } else if can_bp {
+      COL_GRP_BITS
+    } else {
+      COL_GRP_OWN
+    }
+    cfs.push(ColumnarField {
+      name: fd.name.name.clone(),
+      ty_expr: rty_e,
+      group: grp,
+      is_cold: is_c,
+    })
+  }
+  rl_finalize_columnar_spec(ColumnarSpec {
+    type_name: Vec.from_slice(tn),
+    fields: cfs,
+    is_auto,
+    ..
+  })
+}
+
+fn rl_analyze_one_struct_member(
+  mut cx: RlCtx,
+  zi: usize,
+  u: usize,
+  decls: Slice<Decl>,
+  d: Decl,
+  tn: Slice<u8>,
+  stats: LayoutUsageStats,
+) -> MemberLayoutReport ! Alloc
+  requires zi < cx.zones.len
+{
+  let aos_bytes = rl_struct_aos_bytes(&cx, u, d)
+  let tag = cx.zones[zi].tag.clone()
+  if cx.zone_store_is_unique(zi, tn) {
+    return MemberLayoutReport {
+      is_enum: false,
+      name: Vec.from_slice(tn),
+      mode_label: b"Explicit: Unique InternStore".to_vec(),
+      detail_lines: Vec.with_capacity(1).push(
+        format(f"store:        __store_{tn} (InternStore<{tn}>)"),
+      ),
+      hot_bits_per_node: aos_bytes *% 8u64,
+      aos_bytes_per_node: aos_bytes,
+    }
+  }
+  if cx.zone_store_is_row(zi, tn) {
+    return MemberLayoutReport {
+      is_enum: false,
+      name: Vec.from_slice(tn),
+      mode_label: b"Explicit: Row AoS (@[row])".to_vec(),
+      detail_lines: Vec.with_capacity(1).push(
+        format(f"store:        __store_{tn} (ArenaStore<{tn}>)"),
+      ),
+      hot_bits_per_node: aos_bytes *% 8u64,
+      aos_bytes_per_node: aos_bytes,
+    }
+  }
+  let is_explicit_col = cx.zone_find_columnar(zi, tn) is Some(_)
+  if is_explicit_col {
+    let cs = rl_build_soa_columnar_spec(&cx, zi, u, d, tn, tag, stats, false)
+    cx.zone_set_columnar(zi, cs.clone())
+    return rl_build_struct_col_report(&cx, u, d, cs, aos_bytes, true)
+  }
+  let row_reason: Vec<u8>? = if not d.binders.is_empty {
+    Some(b"generic struct".to_vec())
+  } else if d.field_decls.is_empty {
+    Some(b"empty struct".to_vec())
+  } else if cx.zone_store_is_slot(zi, tn) {
+    Some(b"SlotStore (delete/Weak)".to_vec())
+  } else if stats.has_direct_slice(tn) {
+    Some(b"direct RefSlice<T>".to_vec())
+  } else if stats.is_whole_row_mut_borrowed(tn) {
+    Some(b"whole-row &mut g[r] borrow".to_vec())
+  } else {
+    var bad_f = false
+    for fd in d.field_decls {
+      let rty_e = cx.rewrite_type_expr_in(u, fd.ty, RL_FUEL)
+      if not rl_ty_is_copy_for_col(&cx, u, decls, rty_e, LAYOUT_TYPE_DEPTH) {
+        bad_f = true
+      }
+    }
+    if bad_f { Some(b"non-Copy field".to_vec()) } else { None }
+  }
+  if let Some(reason) = row_reason {
+    return MemberLayoutReport {
+      is_enum: false,
+      name: Vec.from_slice(tn),
+      mode_label: format(f"Auto: Row AoS ({reason})"),
+      detail_lines: Vec.with_capacity(1).push(
+        format(f"store:        __store_{tn} (ArenaStore<{tn}>)"),
+      ),
+      hot_bits_per_node: aos_bytes *% 8u64,
+      aos_bytes_per_node: aos_bytes,
+    }
+  }
+  let n_fields = d.field_decls.len
+  if n_fields <= 4 {
+    let cs = rl_build_soa_columnar_spec(&cx, zi, u, d, tn, tag, stats, true)
+    cx.zone_set_columnar(zi, cs.clone())
+    return rl_build_struct_col_report(&cx, u, d, cs, aos_bytes, false)
+  }
+  rl_analyze_wide_struct_hot_cold(&cx, zi, u, d, tn, tag, aos_bytes, stats)
+}
+
+fn rl_enum_row_report(
+  en: Slice<u8>,
+  own mode_label: Vec<u8>,
+  store_kind: str,
+  aos_bytes: u64,
+) -> MemberLayoutReport ! Alloc {
+  MemberLayoutReport {
+    is_enum: true,
+    name: Vec.from_slice(en),
+    mode_label,
+    detail_lines: Vec.with_capacity(1).push(
+      format(f"store:        __store_{en} ({store_kind}<{en}>)"),
+    ),
+    hot_bits_per_node: aos_bytes *% 8u64,
+    aos_bytes_per_node: aos_bytes,
+  }
+}
+
+fn rl_analyze_one_enum_member(
+  mut cx: RlCtx,
+  zi: usize,
+  u: usize,
+  d: Decl,
+  en: Slice<u8>,
+  stats: LayoutUsageStats,
+) -> MemberLayoutReport ! Alloc
+  requires zi < cx.zones.len
+{
+  let aos_bytes = rl_enum_aos_bytes(&cx, u, d)
+  if cx.zone_store_is_unique(zi, en) {
+    return rl_enum_row_report(
+      en,
+      b"Explicit: Unique InternStore".to_vec(),
+      "InternStore",
+      aos_bytes,
+    )
+  }
+  if cx.zone_store_is_row(zi, en) {
+    return rl_enum_row_report(en, b"Explicit: Row AoS (@[row])".to_vec(), "ArenaStore", aos_bytes)
+  }
+  let skip_reason: Vec<u8>? = if not d.binders.is_empty {
+    Some(b"generic enum".to_vec())
+  } else if d.ctors.is_empty {
+    Some(b"empty enum".to_vec())
+  } else if d.ctors.len > 255 {
+    Some(b"> 255 variants".to_vec())
+  } else if cx.zone_store_is_slot(zi, en) {
+    Some(b"SlotStore (delete/Weak)".to_vec())
+  } else if stats.has_direct_slice(en) {
+    Some(b"direct RefSlice<E>".to_vec())
+  } else if stats.is_whole_row_mut_borrowed(en) {
+    Some(b"whole-row &mut g[r] borrow".to_vec())
+  } else {
+    None
+  }
+  if let Some(reason) = skip_reason {
+    return rl_enum_row_report(en, format(f"Auto: Row AoS ({reason})"), "ArenaStore", aos_bytes)
+  }
+  let Some(ec) = rl_build_enum_col_spec(&cx, u, d) else {
+    return rl_enum_row_report(
+      en,
+      b"Auto: Row AoS (non-primitive payload or > 255 tag budget)".to_vec(),
+      "ArenaStore",
+      aos_bytes,
+    )
+  }
+  if ec.has_overflow and stats.has_non_alloc_row_assign(en) {
+    return rl_enum_row_report(
+      en,
+      b"Auto: Row AoS (non-Alloc whole-row assign)".to_vec(),
+      "ArenaStore",
+      aos_bytes,
+    )
+  }
+  let tag = cx.zones[zi].tag.clone()
+  cx.zone_add_enum_col(tag, ec.clone(), u)
+  var n_fat: usize = 0
+  var n_dual: usize = 0
+  for v in ec.variants {
+    if v.mode == ENUM_VAR_OVERFLOW {
+      n_fat += 1
+    } else if v.mode == ENUM_VAR_DUAL28 {
+      n_dual += 1
+    }
+  }
+  let n_vars = ec.variants.len
+  let mode_label = if ec.has_overflow {
+    b"Auto: Compact Tag + 8B Payload + Cold Overflow".to_vec()
+  } else {
+    b"Auto: Compact Tag + 8B Inline Payload".to_vec()
+  }
+  let col_line = if ec.has_overflow {
+    let ovf_note = if n_dual > 0 {
+      format(f"{n_fat as u64}/{n_vars as u64} fat, {n_dual as u64} inline-28b")
+    } else {
+      format(f"{n_fat as u64}/{n_vars as u64} fat variants")
+    }
+    format(
+      f"columns:      {rl_enum_tag_field_name(en)} (Vec<u8>), {rl_enum_pay_field_name(en)} (Vec<u64>), {rl_enum_ovf_field_name(en)} ({ovf_note})",
+    )
+  } else {
+    format(
+      f"columns:      {rl_enum_tag_field_name(en)} (Vec<u8>), {rl_enum_pay_field_name(en)} (Vec<u64>) [0 overflow]",
+    )
+  }
+  MemberLayoutReport {
+    is_enum: true,
+    name: Vec.from_slice(en),
+    mode_label,
+    detail_lines: Vec.with_capacity(1).push(col_line),
+    hot_bits_per_node: 72u64,
+    aos_bytes_per_node: aos_bytes,
+  }
+}
+
+fn rl_decl_is_inline_graph_member(d: Decl, graph_raw_name: Slice<u8>) -> bool {
+  d
+    .attrs
+    .any(a => {
+      (a.name.name.eq("__in_graph".as_bytes()) or
+        a.name.name.eq("derived".as_bytes()) and
+          a.args.len >= 2 and a.args[0].eq("InGraph".as_bytes())) and
+        (if a.name.name.eq("__in_graph".as_bytes()) {
+          not a.args.is_empty and a.args[0].eq(graph_raw_name)
+        } else {
+          a.args[1].eq(graph_raw_name)
+        })
+    })
+}
+
+/// Analyze all non-prelowered `graph` declarations in `cx`, synthesize optimal physical layouts
+/// (SoA Columnar, BitPlane, Hot/Cold Split, Compact Enum, or Row AoS fallback) into `cx.zones`,
+/// and return structured reports for `--explain-layout`.
+pub fn rl_analyze_and_apply_auto_layouts(
+  mut cx: RlCtx,
+  env: SE.Env,
+) -> Vec<GraphLayoutReport> ! Alloc {
+  let stats = rl_collect_layout_usage(&cx, env)
+  var reports: Vec<GraphLayoutReport> = Vec.new()
+  let nz = cx.zones.len
+  for zi in 0..nz {
+    if zi < cx.zones.len and cx.zones[zi].is_graph and not cx.zones[zi].is_prelowered {
+      let u = cx.zones[zi].unit
+      if u < env.units.len and
+        not env.units[u].interface and not env.units[u].label.starts_with("<rmeta>/".as_bytes()) {
+        let gname = cx.zones[zi].raw_name.clone()
+        let mname = if let Some(m) = env.units[u].file.module {
+          m.clone()
+        } else {
+          env.units[u].label.clone()
+        }
+        let decls = env.units[u].file.decls
+        var m_reps: Vec<MemberLayoutReport> = Vec.new()
+        for d in decls {
+          if rl_decl_is_inline_graph_member(d, gname) {
+            match (d.kind, d.name) {
+              (DkStruct, Some(sn)) => {
+                if zi < cx.zones.len {
+                  m_reps.push(rl_analyze_one_struct_member(&cx, zi, u, decls, d, sn, stats))
+                }
+              }
+              (DkData, Some(en)) => {
+                if zi < cx.zones.len {
+                  m_reps.push(rl_analyze_one_enum_member(&cx, zi, u, d, en, stats))
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        reports.push(GraphLayoutReport {
+          graph_name: gname,
+          mod_name: mname,
+          unit: u,
+          members: m_reps,
+        })
+      }
+    }
+  }
+  reports
+}
+
+/// Format auto-layout analysis reports into a crisp human-readable `--explain-layout` block.
+fn rl_format_layout_reports(reports: Slice<GraphLayoutReport>) -> Vec<u8> ! Alloc {
+  var out = b"=== std.graph Auto-Layout Report ===\n".to_vec()
+  if reports.is_empty {
+    out.extend_from_slice("(no graph declarations found)\n".as_bytes())
+    return out
+  }
+  for gr in reports {
+    out.extend_from_slice(format(f"graph {gr.graph_name} (module {gr.mod_name}):\n"))
+    for mr in gr.members {
+      let kind_s = if mr.is_enum { "enum" } else { "struct" }
+      out.extend_from_slice(format(f"  {kind_s} {mr.name} [{mr.mode_label}]\n"))
+      for dl in mr.detail_lines { out.extend_from_slice(format(f"    {dl}\n")) }
+      let aos_bits = mr.aos_bytes_per_node *% 8u64
+      let hot_s = rl_fmt_bytes_from_bits(mr.hot_bits_per_node)
+      if aos_bits > 0u64 and mr.hot_bits_per_node < aos_bits {
+        let saved_x10 =
+          ((aos_bits -% mr.hot_bits_per_node) *% 1000u64 +% aos_bits / 2u64) / aos_bits
+        let pct_w = saved_x10 / 10u64
+        let pct_d = saved_x10 % 10u64
+        out.extend_from_slice(
+          format(
+            f"    hot working set: {hot_s} B/node vs {mr.aos_bytes_per_node} B AoS (-{pct_w}.{pct_d}%)\n",
+          ),
+        )
+      } else {
+        out.extend_from_slice(
+          format(f"    hot working set: {hot_s} B/node vs {mr.aos_bytes_per_node} B AoS (0.0%)\n"),
+        )
+      }
+    }
+  }
+  out
+}
+
+/// Run Phases 1–4.5 on parsed `env` (without modifying `env`) and return the formatted
+/// `--explain-layout` report for all `graph` declarations in `target_unit` (or all non-`std`
+/// units when `target_unit` is `None`).
+pub fn explain_graph_layouts_env(env: SE.Env, target_unit: usize?) -> Vec<u8> ! Alloc {
+  let ref_units = rl_collect_ref_units(env)
+  if ref_units.is_empty {
+    return rl_format_layout_reports([][..])
+  }
+  var cx = RlCtx.new()
+  for u in 0..env.units.len {
+    if let Some(m) = env.units[u].file.module { cx.register_unit_mod(m, u) }
+  }
+  for u in ref_units {
+    if u < env.units.len {
+      let unit = env.units[u]
+      if unit.file.decls.any(d => rl_decl_has_graph_def_attr(d)) { cx.mark_graph_unit(u) }
+      rl_index_unit_aliases(&cx, u, unit.file)
+      rl_index_unit_struct_headers(&cx, u, unit.file.decls)
+    }
+  }
+  rl_index_imported_type_aliases(&cx, env, ref_units)
+  for u in ref_units {
+    if u < env.units.len {
+      rl_link_unit_imported_zones(&cx, u, env.units[u].file)
+      rl_index_unit_types(&cx, u, env.units[u].file.decls)
+    }
+  }
+  for u in ref_units {
+    if u < env.units.len {
+      rl_index_unit_fns(&cx, u, env.units[u].file.decls)
+    }
+  }
+  let scans = rl_scan_all_fns(&cx, env)
+  rl_infer_zone_params_and_closure(&cx, scans)
+  let all_reps = rl_analyze_and_apply_auto_layouts(&cx, env)
+  let filtered: Vec<GraphLayoutReport> = if let Some(tu) = target_unit {
+    all_reps.filter(r => r.unit == tu).map(r => r.clone()).to_vec()
+  } else {
+    all_reps
+  }
+  rl_format_layout_reports(filtered)
+}
+
+test "rl_fmt_bytes_from_bits formats whole bytes and 1-bit bitplane fractions cleanly" {
+  assert_eq(rl_fmt_bytes_from_bits(64u64), b"8".to_vec())
+  assert_eq(rl_fmt_bytes_from_bits(65u64), b"8.1".to_vec())
+  assert_eq(rl_fmt_bytes_from_bits(72u64), b"9".to_vec())
+  assert_eq(rl_align_up(5u64, 4u64), 8u64)
+  assert_eq(rl_align_up(8u64, 8u64), 8u64)
+}
+
+test "rl_format_layout_reports renders savings percentage and empty fallback" {
+  let empty = rl_format_layout_reports([][..])
+  assert_eq(empty.find("no graph declarations".as_bytes()) is Some(_), true)
+  var grs: Vec<GraphLayoutReport> = Vec.new()
+  grs.push(GraphLayoutReport {
+    graph_name: b"Scene".to_vec(),
+    mod_name: b"demo".to_vec(),
+    unit: 0usize,
+    members: Vec.new().push(MemberLayoutReport {
+      is_enum: false,
+      name: b"Transform".to_vec(),
+      mode_label: b"Auto: Hot/Cold Split + BitPlane".to_vec(),
+      detail_lines: Vec.new().push(
+        b"hot columns:  __col_Transform_x (Vec<f32>)  [4 B/node]".to_vec(),
+      ),
+      hot_bits_per_node: 65u64,
+      aos_bytes_per_node: 32u64,
+    }),
+  })
+  let rendered = rl_format_layout_reports(grs)
+  assert_eq(rendered.find("graph Scene (module demo):".as_bytes()) is Some(_), true)
+  assert_eq(rendered.find("8.1 B/node vs 32 B AoS (-74.6%)".as_bytes()) is Some(_), true)
+}

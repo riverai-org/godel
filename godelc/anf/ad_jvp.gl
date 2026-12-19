@@ -1,0 +1,1966 @@
+//! Forward-mode automatic differentiation (`jvp`) over Core ANF.
+//!
+//! Transforms any monomorphic Core ANF function `f(p_0, ..., p_{k-1}) -> R` into
+//! `f_jvp(p_0, [dp_0], ..., p_{k-1}, [dp_{k-1}]) -> (R, Tangent<R>)`:
+//! - Exact chain-rule JVP for scalar and SIMD float primitives (`+`, `-`, `*`, `/`, `neg`,
+//!   `sqrt`, `conv`).
+//! - Exact closed-form JVP rules for `std.math` (`exp`, `expm1`, `ln`, `sin`, `cos`, `tanh`,
+//!   `atan`, `atan2`, `sqrt`) and `std.float` (`abs`, `min_num`, `max_num`).
+//! - `@[custom_jvp("...")]` dispatch and `Ad.stop_gradient` tangent zeroing.
+//! - Full support for structs, enums (`AeMatch`), tuples, arrays, `Vec`, `Slice`, `Box`,
+//!   in-place mutation (`AeAssign`/`AeSet`), `AeIf`, `AeJoin`/`AeJump`, `AeRec` loops,
+//!   helper calls, and recursion.
+module godelc.anf.ad_jvp
+import std.classes
+import std.format.{format}
+import std.graph.{Ref}
+import std.indexmap.{IndexMap}
+import std.seq
+import std.slice.*
+import std.text
+import godelc.anf.ad_core.{
+  AdBuilder,
+  AdCustomRule,
+  AdMathOp,
+  AdMathPeers,
+  AdRequest,
+  AdSt,
+  ad_atom_ty,
+  ad_build_stmts,
+  ad_emit_call,
+  ad_emit_conv,
+  ad_emit_fadd,
+  ad_emit_fdiv,
+  ad_emit_fmul,
+  ad_emit_fneg,
+  ad_emit_fsub,
+  ad_emit_len,
+  ad_emit_let,
+  ad_emit_prim1,
+  ad_emit_prim2,
+  ad_emit_var,
+  ad_emit_zero,
+  ad_ensure_local,
+  ad_find_custom_rule,
+  ad_float_lit,
+  ad_is_diff_ty,
+  ad_is_float_simd_ty,
+  ad_is_float_ty,
+  ad_math_op_of,
+  ad_max_label,
+  ad_place_ty,
+  ad_tangent_ty,
+  ad_usize_lit,
+}
+import godelc.anf.anf.{
+  AnfArm,
+  AnfBind,
+  AnfExpr,
+  AnfFn,
+  AnfJoin,
+  AnfKind,
+  AnfProgram,
+  Arg,
+  Atom,
+  LocalDecl,
+  LocalId,
+  Param,
+  Place,
+  Pos,
+  Proj,
+  Rvalue,
+  lid,
+  reversed,
+}
+import godelc.front.ty.{Ty}
+
+/// Memoized mapping from `(orig_fn, active_param_mask)` to its synthesized JVP function index.
+pub struct JvpEntry {
+  orig_fn: usize
+  mask: u64
+  jvp_fn: usize
+} deriving(Copy, Eq, Clone)
+
+/// Queued JVP specialization awaiting body synthesis.
+pub struct JvpPending {
+  orig_fn: usize
+  mask: u64
+  dst_id: usize
+  dst_name: Vec<u8>
+  ret_is_diff: bool
+}
+
+/// Program-wide JVP synthesis cache, custom JVP rules, and resolved elementary math peers.
+pub struct JvpCtx {
+  entries: Vec<JvpEntry>
+  rules: Vec<AdCustomRule>
+  peers: AdMathPeers
+  pending: Vec<JvpPending> = Vec.new()
+}
+
+impl JvpCtx {
+  /// Return the memoized JVP function index for `(orig_fn, mask)`, if already synthesized.
+  pub fn lookup(self, orig_fn: usize, mask: u64) -> usize? {
+    for entry in self.entries {
+      if entry.orig_fn == orig_fn and entry.mask == mask {
+        return Some(entry.jvp_fn)
+      }
+    }
+    None
+  }
+}
+
+/// Construct an empty `JvpCtx` with resolved custom JVP rules and elementary math peers.
+pub fn jvp_ctx_new(own rules: Vec<AdCustomRule>, own peers: AdMathPeers) -> JvpCtx {
+  { entries: Vec.new(), rules, peers, .. }
+}
+
+/// De Bruijn frame mirroring an enclosing `AeJoin` or `AeRec` block during JVP lowering.
+enum JvpFrame {
+  Join(tan_cell: LocalId?, tan_ty: Ty)
+  Loop(param_has_tan: Vec<bool>, param_tys: Vec<Ty>)
+}
+
+/// Per-function shadow tangent state during JVP lowering.
+struct JvpFnSt {
+  b: AdBuilder
+  tan_of: Vec<LocalId?>
+  frames: Vec<JvpFrame>
+}
+
+spec fn JvpFnSt.wf(st: JvpFnSt) -> Prop {
+  st.b.locals.len <= 4294967295 and st.tan_of.len <= st.b.locals.len
+}
+
+impl JvpFnSt {
+  fn new(own locals: Vec<LocalDecl>, own tan_of: Vec<LocalId?>, next_label: u32) -> JvpFnSt {
+    JvpFnSt { b: AdBuilder { locals, next_label, .. }, tan_of, frames: Vec.new() }
+  }
+
+  fn fresh(mut self, name: str, own ty: Ty, borrowed: bool) -> LocalId ! Alloc {
+    self.b.fresh_local(name, ty, borrowed)
+  }
+
+  fn set_tan(mut self, orig: LocalId, t_opt: LocalId?) {
+    let ix = orig.ix()
+    if ix < self.tan_of.len {
+      self.tan_of[ix] = t_opt
+    }
+  }
+
+  fn get_tan(self, orig: LocalId) -> LocalId? {
+    let ix = orig.ix()
+    if ix < self.tan_of.len { self.tan_of[ix] } else { None }
+  }
+
+  fn restore_tan(mut self, saved: Vec<LocalId?>) {
+    let n = if self.tan_of.len < saved.len { self.tan_of.len } else { saved.len }
+    for i in 0..n {
+      self.tan_of[i] = saved[i]
+    }
+  }
+
+  fn orig_ty(self, orig: LocalId) -> Ty ! Alloc {
+    let ix = orig.ix()
+    if ix < self.tan_of.len and ix < self.b.locals.len {
+      self.b.locals[ix].ty.clone()
+    } else {
+      .TUnit
+    }
+  }
+
+  fn atom_tan_lid(self, a: Atom) -> LocalId? {
+    match a {
+      .ALocal(l) => self.get_tan(l)
+      .AConst(_, _) => None
+    }
+  }
+
+  fn atom_tan(self, a: Atom) -> Atom? {
+    if let Some(dl) = self.atom_tan_lid(a) { Some(.ALocal(dl)) } else { None }
+  }
+
+  fn tan_place(self, pl: Place) -> Place? ! Alloc {
+    if let Some(dr) = self.get_tan(pl.root) {
+      Some(Place { root: dr, projs: pl.projs.clone() })
+    } else {
+      None
+    }
+  }
+
+  fn emit_let(
+    mut self,
+    mut pre: Vec<Ref<AdSt>>,
+    l: LocalId,
+    kind: AnfKind,
+    own rv: Rvalue,
+  ) ! Alloc = pre.push(self.b.arena.add_let(l, kind, rv))
+
+  fn emit_call(
+    mut self,
+    mut pre: Vec<Ref<AdSt>>,
+    l: LocalId,
+    g: usize,
+    own args: Vec<Arg>,
+  ) ! Alloc = pre.push(self.b.arena.add_call(l, g, args))
+
+  fn emit_assign(mut self, mut pre: Vec<Ref<AdSt>>, root: LocalId, own a: Atom) ! Alloc {
+    pre.push(self.b.arena.add_assign(root, a))
+  }
+
+  fn emit_set(mut self, mut pre: Vec<Ref<AdSt>>, own pl: Place, own a: Atom) ! Alloc {
+    pre.push(self.b.arena.add_set(pl, a))
+  }
+
+  fn atom_tan_or_zero(
+    mut self,
+    p: AnfProgram,
+    a: Atom,
+    ty: Ty,
+    mut pre: Vec<Ref<AdSt>>,
+  ) -> Atom ! Alloc {
+    if let Some(da) = self.atom_tan(a) {
+      return da
+    }
+    let saved = self.b.stmts
+    self.b.stmts = pre
+    let z = ad_emit_zero(&self.b, p, ty, Some(a.clone()))
+    pre = self.b.stmts
+    self.b.stmts = saved
+    z
+  }
+
+  fn wrap_pre(mut self, own pre: Vec<Ref<AdSt>>, own tail: AnfExpr) -> AnfExpr ! Alloc {
+    if pre.is_empty {
+      return tail
+    }
+    ad_build_stmts(&self.b, pre, 0usize, tail)
+  }
+
+  fn call_mask(self, args: Vec<Arg>) -> u64 {
+    var m = 0u64
+    let lim = if args.len < 64usize { args.len } else { 64usize }
+    for i in 0..lim {
+      let act = match args[i] {
+        .GVal(a) | .GOwn(a) => self.atom_tan_lid(a) is Some(_)
+        .GMut(pl) => self.get_tan(pl.root) is Some(_)
+      }
+      if act {
+        m = m | (1u64 << (i as u64))
+      }
+    }
+    m
+  }
+}
+
+fn arg_atom(arg: Arg) -> Atom ! Alloc {
+  match arg {
+    .GVal(x) | .GOwn(x) => x.clone()
+    .GMut(pl) => .ALocal(pl.root)
+  }
+}
+
+fn atom_tan_or_zero_b(mut st: JvpFnSt, p: AnfProgram, a: Atom, ty: Ty) -> Atom ! Alloc {
+  if let Some(da) = st.atom_tan(a) { da } else { ad_emit_zero(&st.b, p, ty, Some(a.clone())) }
+}
+
+fn pair_ty(own a: Ty, own b: Ty) -> Ty ! Alloc = .TTuple(Vec.new().push(a).push(b))
+
+fn emit_cell_zero(
+  mut st: JvpFnSt,
+  p: AnfProgram,
+  l: LocalId,
+  ty: Ty,
+  mut pre: Vec<Ref<AdSt>>,
+) ! Alloc {
+  let z = st.atom_tan_or_zero(p, .ALocal(l), ty, &pre)
+  let dt_l = st.fresh("dt", ad_tangent_ty(ty), false)
+  st.emit_let(&pre, dt_l, .AkCell, .RUse(z))
+  st.set_tan(l, Some(dt_l))
+}
+
+fn jvp_emit_float_bin_tan(
+  mut st: JvpFnSt,
+  name: Slice<u8>,
+  args: Vec<Arg>,
+  res_atom: Atom,
+  res_ty: Ty,
+) -> Atom? ! Alloc
+  requires args.len == 2
+{
+  let a0 = arg_atom(args[0])
+  let a1 = arg_atom(args[1])
+  let da0 = st.atom_tan(a0)
+  let da1 = st.atom_tan(a1)
+  if da0 is None and da1 is None {
+    return None
+  }
+  if name.eq("add".as_bytes()) {
+    match (da0, da1) {
+      (Some(d0), Some(d1)) => Some(ad_emit_fadd(&st.b, res_ty, d0, d1))
+      (Some(d0), None) => Some(d0)
+      (None, Some(d1)) => Some(d1)
+      (None, None) => None
+    }
+  } else if name.eq("sub".as_bytes()) {
+    match (da0, da1) {
+      (Some(d0), Some(d1)) => Some(ad_emit_fsub(&st.b, res_ty, d0, d1))
+      (Some(d0), None) => Some(d0)
+      (None, Some(d1)) => Some(ad_emit_fneg(&st.b, res_ty, d1))
+      (None, None) => None
+    }
+  } else if name.eq("mul".as_bytes()) {
+    match (da0, da1) {
+      (Some(d0), Some(d1)) => {
+        let t0 = ad_emit_fmul(&st.b, res_ty, d0, a1)
+        let t1 = ad_emit_fmul(&st.b, res_ty, a0, d1)
+        Some(ad_emit_fadd(&st.b, res_ty, t0, t1))
+      }
+      (Some(d0), None) => Some(ad_emit_fmul(&st.b, res_ty, d0, a1))
+      (None, Some(d1)) => Some(ad_emit_fmul(&st.b, res_ty, a0, d1))
+      (None, None) => None
+    }
+  } else if name.eq("div".as_bytes()) {
+    match (da0, da1) {
+      (Some(d0), Some(d1)) => {
+        let yd1 = ad_emit_fmul(&st.b, res_ty, res_atom, d1)
+        let num = ad_emit_fsub(&st.b, res_ty, d0, yd1)
+        Some(ad_emit_fdiv(&st.b, res_ty, num, a1))
+      }
+      (Some(d0), None) => Some(ad_emit_fdiv(&st.b, res_ty, d0, a1))
+      (None, Some(d1)) => {
+        let yd1 = ad_emit_fmul(&st.b, res_ty, res_atom, d1)
+        let num = ad_emit_fneg(&st.b, res_ty, yd1)
+        Some(ad_emit_fdiv(&st.b, res_ty, num, a1))
+      }
+      (None, None) => None
+    }
+  } else {
+    None
+  }
+}
+
+fn jvp_emit_float_unary_tan(
+  mut st: JvpFnSt,
+  name: Slice<u8>,
+  args: Vec<Arg>,
+  res_atom: Atom,
+  res_ty: Ty,
+) -> Atom? ! Alloc
+  requires args.len == 1
+{
+  let a0 = arg_atom(args[0])
+  let Some(d0) = st.atom_tan(a0) else {
+    return None
+  }
+  if name.eq("neg".as_bytes()) {
+    Some(ad_emit_fneg(&st.b, res_ty, d0))
+  } else if name.eq("sqrt".as_bytes()) {
+    let two = ad_float_lit(res_ty, "2.0")
+    let denom = ad_emit_fmul(&st.b, res_ty, two, res_atom)
+    Some(ad_emit_fdiv(&st.b, res_ty, d0, denom))
+  } else if name.eq("conv".as_bytes()) or name.eq("conv_widen".as_bytes()) {
+    if ad_is_float_ty(ad_atom_ty(st.b.locals, a0)) {
+      Some(ad_emit_conv(&st.b, res_ty, d0))
+    } else {
+      None
+    }
+  } else {
+    None
+  }
+}
+
+fn jvp_emit_vec_prim_tan(
+  mut st: JvpFnSt,
+  p: AnfProgram,
+  name: Slice<u8>,
+  args: Vec<Arg>,
+  res_ty: Ty,
+) -> Atom? ! Alloc {
+  if name.eq("vec_new".as_bytes()) {
+    if not ad_is_diff_ty(p, res_ty) {
+      return None
+    }
+    return Some(
+      ad_emit_let(
+        &st.b,
+        "dv",
+        ad_tangent_ty(res_ty),
+        .RPrim("vec_new".as_bytes().to_vec(), Vec.new()),
+      ),
+    )
+  }
+  if name.eq("vec_with_capacity".as_bytes()) and args.len == 1usize {
+    if not ad_is_diff_ty(p, res_ty) {
+      return None
+    }
+    return Some(
+      ad_emit_let(
+        &st.b,
+        "dv",
+        ad_tangent_ty(res_ty),
+        .RPrim("vec_with_capacity".as_bytes().to_vec(), args.clone()),
+      ),
+    )
+  }
+  if name.eq("vec_push".as_bytes()) and args.len == 2usize {
+    match (args[0], args[1]) {
+      (.GMut(pl), .GVal(x)) | (.GMut(pl), .GOwn(x)) => {
+        if let Some(dpl) = st.tan_place(pl) {
+          let xty = ad_atom_ty(st.b.locals, x)
+          let dx = atom_tan_or_zero_b(&st, p, x, xty)
+          let _ = ad_emit_let(
+            &st.b,
+            "dvp",
+            .TUnit,
+            .RPrim("vec_push".as_bytes().to_vec(), Vec.new().push(Arg.GMut(dpl)).push(.GVal(dx))),
+          )
+        }
+      }
+      _ => ()
+    }
+    return None
+  }
+  if name.eq("vec_pop".as_bytes()) and args.len == 1usize {
+    if let .GMut(pl) = args[0] {
+      if let Some(dpl) = st.tan_place(pl) {
+        return Some(
+          ad_emit_let(
+            &st.b,
+            "dvpop",
+            ad_tangent_ty(res_ty),
+            .RPrim("vec_pop".as_bytes().to_vec(), Vec.new().push(Arg.GMut(dpl))),
+          ),
+        )
+      }
+    }
+    return None
+  }
+  if name.eq("vec_truncate".as_bytes()) and args.len == 2usize {
+    if let .GMut(pl) = args[0] {
+      if let Some(dpl) = st.tan_place(pl) {
+        let _ = ad_emit_let(
+          &st.b,
+          "dvtr",
+          .TUnit,
+          .RPrim(
+            "vec_truncate".as_bytes().to_vec(),
+            Vec.new().push(Arg.GMut(dpl)).push(args[1].clone()),
+          ),
+        )
+      }
+    }
+    return None
+  }
+  None
+}
+
+fn jvp_emit_slice_copy_tan(mut st: JvpFnSt, p: AnfProgram, args: Vec<Arg>) ! Alloc
+  requires args.len == 2
+{
+  let (.GMut(pd), .GVal(src)) = (args[0], args[1]) else {
+    return ()
+  }
+  let Some(dpd) = st.tan_place(pd) else {
+    return ()
+  }
+  if let Some(dsrc) = st.atom_tan(src) {
+    let _ = ad_emit_let(
+      &st.b,
+      "dsc",
+      .TUnit,
+      .RPrim("slice_copy".as_bytes().to_vec(), Vec.new().push(Arg.GMut(dpd)).push(.GVal(dsrc))),
+    )
+    return ()
+  }
+  let dst_ty = ad_place_ty(p, st.b.locals, dpd)
+  let elem_ty = match dst_ty {
+    .TSlice(e) | .TVec(e) | .TArray(e, _) => e
+    _ => ad_atom_ty(st.b.locals, src)
+  }
+  let src_ty = ad_atom_ty(st.b.locals, src)
+  let dzero = ad_emit_zero(&st.b, p, src_ty, Some(src.clone()))
+  let copy_src = match src_ty {
+    .TSlice(_) | .TVec(_) => {
+      let dz_l = ad_ensure_local(&st.b, ad_tangent_ty(src_ty), dzero)
+      let dz_n = ad_emit_len(&st.b, .ALocal(dz_l))
+      ad_emit_let(
+        &st.b,
+        "dzs",
+        .TSlice(ad_tangent_ty(elem_ty)),
+        .RRead(Place { root: dz_l, projs: Vec.new().push(Proj.PjRange(ad_usize_lit(0u64), dz_n)) }),
+      )
+    }
+    _ => dzero
+  }
+  let _ = ad_emit_let(
+    &st.b,
+    "dscz",
+    .TUnit,
+    .RPrim("slice_copy".as_bytes().to_vec(), Vec.new().push(Arg.GMut(dpd)).push(.GVal(copy_src))),
+  )
+}
+
+fn is_simd_lane_prim(name: Slice<u8>) -> bool {
+  name.eq("simd_splat".as_bytes()) or
+    name.eq("simd_from_array".as_bytes()) or
+      name.eq("simd_to_array".as_bytes()) or name.eq("simd_load".as_bytes())
+}
+
+fn jvp_emit_prim_tan_b(
+  mut st: JvpFnSt,
+  p: AnfProgram,
+  name: Slice<u8>,
+  args: Vec<Arg>,
+  res_atom: Atom,
+  res_ty: Ty,
+) -> Atom? ! Alloc {
+  let is_f = ad_is_float_ty(res_ty) or ad_is_float_simd_ty(res_ty)
+  if is_f and args.len == 2 {
+    jvp_emit_float_bin_tan(&st, name, args, res_atom, res_ty)
+  } else if args.len == 1 and is_simd_lane_prim(name) {
+    if let Some(d0) = st.atom_tan(arg_atom(args[0])) {
+      Some(
+        ad_emit_let(
+          &st.b,
+          "sd",
+          ad_tangent_ty(res_ty),
+          .RPrim(name.to_vec(), Vec.new().push(Arg.GVal(d0))),
+        ),
+      )
+    } else {
+      None
+    }
+  } else if is_f and args.len == 1 {
+    jvp_emit_float_unary_tan(&st, name, args, res_atom, res_ty)
+  } else if name.starts_with("vec_".as_bytes()) {
+    jvp_emit_vec_prim_tan(&st, p, name, args, res_ty)
+  } else if args.len == 1 and (name.eq("box_new".as_bytes()) or name.eq("unbox".as_bytes())) {
+    if let Some(d0) = st.atom_tan(arg_atom(args[0])) {
+      let (vname, prim) = if name.eq("box_new".as_bytes()) {
+        ("dbox", "box_new")
+      } else {
+        ("dunbox", "unbox")
+      }
+      Some(ad_emit_prim1(&st.b, vname, ad_tangent_ty(res_ty), prim, d0))
+    } else {
+      None
+    }
+  } else if args.len == 2 and name.eq("swap".as_bytes()) {
+    if let (.GMut(p0), .GMut(p1)) = (args[0], args[1]) {
+      if let (Some(dp0), Some(dp1)) = (st.tan_place(p0), st.tan_place(p1)) {
+        let _ = ad_emit_let(
+          &st.b,
+          "dsw",
+          .TUnit,
+          .RPrim("swap".as_bytes().to_vec(), Vec.new().push(Arg.GMut(dp0)).push(.GMut(dp1))),
+        )
+      }
+    }
+    None
+  } else if args.len == 2 and name.eq("slice_copy".as_bytes()) {
+    jvp_emit_slice_copy_tan(&st, p, args)
+    None
+  } else {
+    None
+  }
+}
+
+fn jvp_emit_prim_tan(
+  mut st: JvpFnSt,
+  p: AnfProgram,
+  name: Slice<u8>,
+  args: Vec<Arg>,
+  res_atom: Atom,
+  res_ty: Ty,
+  mut pre: Vec<Ref<AdSt>>,
+) -> Atom? ! Alloc {
+  if name.eq("ad_stop_grad".as_bytes()) {
+    return None
+  }
+  let saved = st.b.stmts
+  st.b.stmts = pre
+  let out = jvp_emit_prim_tan_b(&st, p, name, args, res_atom, res_ty)
+  pre = st.b.stmts
+  st.b.stmts = saved
+  out
+}
+
+fn jvp_emit_atan2_tan(
+  mut b: AdBuilder,
+  a0: Atom,
+  a1: Atom,
+  da0: Atom?,
+  da1: Atom?,
+  res_ty: Ty,
+) -> Atom? ! Alloc {
+  let y2 = ad_emit_fmul(&b, res_ty, a0, a0)
+  let x2 = ad_emit_fmul(&b, res_ty, a1, a1)
+  let denom = ad_emit_fadd(&b, res_ty, x2, y2)
+  match (da0, da1) {
+    (Some(dy), Some(dx)) => {
+      let t0 = ad_emit_fmul(&b, res_ty, a1, dy)
+      let t1 = ad_emit_fmul(&b, res_ty, a0, dx)
+      Some(ad_emit_fdiv(&b, res_ty, ad_emit_fsub(&b, res_ty, t0, t1), denom))
+    }
+    (Some(dy), None) => Some(ad_emit_fdiv(&b, res_ty, ad_emit_fmul(&b, res_ty, a1, dy), denom))
+    (None, Some(dx)) => {
+      Some(
+        ad_emit_fdiv(&b, res_ty, ad_emit_fneg(&b, res_ty, ad_emit_fmul(&b, res_ty, a0, dx)), denom),
+      )
+    }
+    (None, None) => None
+  }
+}
+
+fn jvp_emit_minmax_tan(
+  mut b: AdBuilder,
+  a0: Atom,
+  a1: Atom,
+  own da0: Atom?,
+  own da1: Atom?,
+  res_ty: Ty,
+  is_min: bool,
+) -> Atom ! Alloc {
+  let d0 = da0 ?: ad_float_lit(res_ty, "0.0")
+  let d1 = da1 ?: ad_float_lit(res_ty, "0.0")
+  let (cname, cmp, vname) = if is_min { ("min_c", "lt", "dmin") } else { ("max_c", "gt", "dmax") }
+  let cond = ad_emit_prim2(&b, cname, .TBool, cmp, a0.clone(), a1.clone())
+  let out_l = ad_emit_var(&b, vname, res_ty.clone(), .RUse(d1))
+  b.emit_if_assign(cond, out_l, d0)
+  .ALocal(out_l)
+}
+
+fn jvp_emit_math_unary_tan(
+  mut b: AdBuilder,
+  peers: AdMathPeers,
+  op: AdMathOp,
+  a0: Atom,
+  own d0: Atom,
+  res_atom: Atom,
+  res_ty: Ty,
+) -> Atom? ! Alloc {
+  match op {
+    .AmExp => Some(ad_emit_fmul(&b, res_ty, res_atom, d0))
+    .AmExpm1 => {
+      let yp1 = ad_emit_fadd(&b, res_ty, res_atom, ad_float_lit(res_ty, "1.0"))
+      Some(ad_emit_fmul(&b, res_ty, yp1, d0))
+    }
+    .AmLn => Some(ad_emit_fdiv(&b, res_ty, d0, a0))
+    .AmSin => {
+      let Some(cos_id) = peers.cos_fn else {
+        return None
+      }
+      let c = ad_emit_call(&b, "jcos", res_ty.clone(), cos_id, Vec.new().push(Arg.GVal(a0.clone())))
+      Some(ad_emit_fmul(&b, res_ty, c, d0))
+    }
+    .AmCos => {
+      let Some(sin_id) = peers.sin_fn else {
+        return None
+      }
+      let s = ad_emit_call(&b, "jsin", res_ty.clone(), sin_id, Vec.new().push(Arg.GVal(a0.clone())))
+      Some(ad_emit_fmul(&b, res_ty, ad_emit_fneg(&b, res_ty, s), d0))
+    }
+    .AmTanh => {
+      let y2 = ad_emit_fmul(&b, res_ty, res_atom, res_atom)
+      let one_m = ad_emit_fsub(&b, res_ty, ad_float_lit(res_ty, "1.0"), y2)
+      Some(ad_emit_fmul(&b, res_ty, one_m, d0))
+    }
+    .AmAtan => {
+      let x2 = ad_emit_fmul(&b, res_ty, a0, a0)
+      let denom = ad_emit_fadd(&b, res_ty, ad_float_lit(res_ty, "1.0"), x2)
+      Some(ad_emit_fdiv(&b, res_ty, d0, denom))
+    }
+    .AmSqrt => {
+      let denom = ad_emit_fmul(&b, res_ty, ad_float_lit(res_ty, "2.0"), res_atom)
+      Some(ad_emit_fdiv(&b, res_ty, d0, denom))
+    }
+    .AmAbs => {
+      let cond = ad_emit_prim2(&b, "abs_c", .TBool, "lt", a0.clone(), ad_float_lit(res_ty, "0.0"))
+      let nd0 = ad_emit_fneg(&b, res_ty, d0)
+      let out_l = ad_emit_var(&b, "dabs", res_ty.clone(), .RUse(d0))
+      b.emit_if_assign(cond, out_l, nd0)
+      Some(.ALocal(out_l))
+    }
+    _ => None
+  }
+}
+
+fn jvp_emit_math_tan(
+  mut st: JvpFnSt,
+  peers: AdMathPeers,
+  op: AdMathOp,
+  a0: Atom,
+  a1_opt: Atom?,
+  res_atom: Atom,
+  res_ty: Ty,
+  mut pre: Vec<Ref<AdSt>>,
+) -> Atom? ! Alloc {
+  let da0 = st.atom_tan(a0)
+  let da1 = if let Some(x) = a1_opt { st.atom_tan(x) } else { None }
+  let saved = st.b.stmts
+  st.b.stmts = pre
+  let out: Atom? = match op {
+    .AmAtan2 => {
+      if let Some(a1) = a1_opt {
+        jvp_emit_atan2_tan(&st.b, a0, a1, da0, da1, res_ty)
+      } else {
+        None
+      }
+    }
+    .AmMinNum => {
+      if let Some(a1) = a1_opt {
+        Some(jvp_emit_minmax_tan(&st.b, a0, a1, da0, da1, res_ty, true))
+      } else {
+        None
+      }
+    }
+    .AmMaxNum => {
+      if let Some(a1) = a1_opt {
+        Some(jvp_emit_minmax_tan(&st.b, a0, a1, da0, da1, res_ty, false))
+      } else {
+        None
+      }
+    }
+    .AmNone => None
+    _ => {
+      if let Some(d0) = da0 {
+        jvp_emit_math_unary_tan(&st.b, peers, op, a0, d0, res_atom, res_ty)
+      } else {
+        None
+      }
+    }
+  }
+  pre = st.b.stmts
+  st.b.stmts = saved
+  out
+}
+
+fn jvp_emit_custom_call(
+  p: AnfProgram,
+  mut st: JvpFnSt,
+  dst: LocalId,
+  kind: AnfKind,
+  dst_ty: Ty,
+  rule_fn: usize,
+  own args: Vec<Arg>,
+  mut pre: Vec<Ref<AdSt>>,
+) ! Alloc {
+  var rargs = args.clone()
+  let n = args.len
+  var work = reversed(args)
+  for _ in 0..n {
+    if let Some(arg) = work.pop() {
+      match arg {
+        .GVal(a) => {
+          let da = st.atom_tan_or_zero(p, a, ad_atom_ty(st.b.locals, a), &pre)
+          rargs.push(.GVal(da))
+        }
+        .GOwn(a) => {
+          let da = st.atom_tan_or_zero(p, a, ad_atom_ty(st.b.locals, a), &pre)
+          rargs.push(.GOwn(da))
+        }
+        .GMut(pl) => rargs.push(.GMut(st.tan_place(pl) ?: pl))
+      }
+    }
+  }
+  let tan_ty = ad_tangent_ty(dst_ty)
+  let pair_l = st.fresh("cjvp", pair_ty(dst_ty.clone(), tan_ty.clone()), false)
+  st.emit_call(&pre, pair_l, rule_fn, rargs)
+  st.emit_let(
+    &pre,
+    dst,
+    kind,
+    .RRead(Place { root: pair_l, projs: Vec.new().push(Proj.PjField(0usize)) }),
+  )
+  if ad_is_diff_ty(p, dst_ty) {
+    let dt_l = st.fresh("djvp", tan_ty, false)
+    st.emit_let(
+      &pre,
+      dt_l,
+      kind,
+      .RRead(Place { root: pair_l, projs: Vec.new().push(Proj.PjField(1usize)) }),
+    )
+    st.set_tan(dst, Some(dt_l))
+  } else {
+    st.set_tan(dst, None)
+  }
+}
+
+fn jvp_emit_math_call(
+  p: AnfProgram,
+  peers: AdMathPeers,
+  mut st: JvpFnSt,
+  dst: LocalId,
+  kind: AnfKind,
+  own dst_ty: Ty,
+  g: usize,
+  mop: AdMathOp,
+  mask: u64,
+  own args: Vec<Arg>,
+  mut pre: Vec<Ref<AdSt>>,
+) ! Alloc {
+  let want = mask != 0u64 and ad_is_diff_ty(p, dst_ty)
+  let a0_opt: Atom? = if want and args.len >= 1 { Some(arg_atom(args[0])) } else { None }
+  let a1_opt: Atom? = if want and args.len >= 2 { Some(arg_atom(args[1])) } else { None }
+  st.emit_call(&pre, dst, g, args)
+  if let Some(a0) = a0_opt {
+    if let Some(dt_a) = jvp_emit_math_tan(&st, peers, mop, a0, a1_opt, .ALocal(dst), dst_ty, &pre) {
+      let dt_l = st.fresh("dm", dst_ty, false)
+      st.emit_let(&pre, dt_l, kind, .RUse(dt_a))
+      st.set_tan(dst, Some(dt_l))
+      return ()
+    }
+  }
+  st.set_tan(dst, None)
+}
+
+fn jvp_build_jvp_args(
+  p: AnfProgram,
+  mut st: JvpFnSt,
+  mask: u64,
+  own args: Vec<Arg>,
+  mut pre: Vec<Ref<AdSt>>,
+) -> Result<Vec<Arg>, Vec<u8>> ! Alloc {
+  let n = args.len
+  var jargs: Vec<Arg> = Vec.with_capacity(n * 2)
+  var work = reversed(args)
+  for i in 0..n {
+    if let Some(arg) = work.pop() {
+      let active = i < 64 and ((mask >> (i as u64)) & 1u64) == 1u64
+      if active {
+        match arg {
+          .GVal(a) => {
+            let da = st.atom_tan_or_zero(p, a, ad_atom_ty(st.b.locals, a), &pre)
+            jargs.push(.GVal(a))
+            jargs.push(.GVal(da))
+          }
+          .GOwn(a) => {
+            let da = st.atom_tan_or_zero(p, a, ad_atom_ty(st.b.locals, a), &pre)
+            jargs.push(.GOwn(a))
+            jargs.push(.GOwn(da))
+          }
+          .GMut(pl) => {
+            let Some(dpl) = st.tan_place(pl) else {
+              return Err(
+                "ad_jvp: missing tangent place for active mut argument".as_bytes().to_vec(),
+              )
+            }
+            jargs.push(.GMut(pl))
+            jargs.push(.GMut(dpl))
+          }
+        }
+      } else {
+        jargs.push(arg)
+      }
+    }
+  }
+  Ok(jargs)
+}
+
+fn jvp_emit_call(
+  mut p: AnfProgram,
+  mut ctx: JvpCtx,
+  mut st: JvpFnSt,
+  dst: LocalId,
+  kind: AnfKind,
+  g: usize,
+  own args: Vec<Arg>,
+  mut pre: Vec<Ref<AdSt>>,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  if g >= p.fns.len {
+    return Err("ad_jvp: callee index out of bounds".as_bytes().to_vec())
+  }
+  let dst_ty = st.orig_ty(dst)
+  let mask = st.call_mask(args)
+  if let Some(rule_fn) = ad_find_custom_rule(ctx.rules, g, 0u8) {
+    if mask != 0u64 and rule_fn < p.fns.len {
+      jvp_emit_custom_call(p, &st, dst, kind, dst_ty, rule_fn, args, &pre)
+      return Ok()
+    }
+  }
+  let mop = ad_math_op_of(ctx.peers, g)
+  if mop != .AmNone {
+    jvp_emit_math_call(p, ctx.peers, &st, dst, kind, dst_ty, g, mop, mask, args, &pre)
+    return Ok()
+  }
+  if mask == 0u64 {
+    st.emit_call(&pre, dst, g, args)
+    st.set_tan(dst, None)
+    return Ok()
+  }
+  let jvp_id = jvp_ensure_fn(&p, &ctx, g, mask)?
+  let jargs = jvp_build_jvp_args(p, &st, mask, args, &pre)?
+  if ad_is_diff_ty(p, dst_ty) {
+    let tan_ty = ad_tangent_ty(dst_ty)
+    let pair_l = st.fresh("jres", pair_ty(dst_ty.clone(), tan_ty.clone()), false)
+    st.emit_call(&pre, pair_l, jvp_id, jargs)
+    st.emit_let(
+      &pre,
+      dst,
+      kind,
+      .RRead(Place { root: pair_l, projs: Vec.new().push(Proj.PjField(0usize)) }),
+    )
+    let dt_l = st.fresh("dt", tan_ty, false)
+    st.emit_let(
+      &pre,
+      dt_l,
+      kind,
+      .RRead(Place { root: pair_l, projs: Vec.new().push(Proj.PjField(1usize)) }),
+    )
+    st.set_tan(dst, Some(dt_l))
+  } else {
+    st.emit_call(&pre, dst, jvp_id, jargs)
+    st.set_tan(dst, None)
+  }
+  Ok()
+}
+
+fn jvp_build_agg_tans(
+  p: AnfProgram,
+  mut st: JvpFnSt,
+  own xs: Vec<Atom>,
+  preserve_non_diff: bool,
+  mut pre: Vec<Ref<AdSt>>,
+) -> Vec<Atom> ! Alloc {
+  let n = xs.len
+  var dxs: Vec<Atom> = Vec.with_capacity(n)
+  var work = reversed(xs)
+  for _ in 0..n {
+    if let Some(x) = work.pop() {
+      let xty = ad_atom_ty(st.b.locals, x)
+      if preserve_non_diff and not ad_is_diff_ty(p, xty) {
+        dxs.push(x)
+      } else {
+        dxs.push(st.atom_tan_or_zero(p, x, xty, &pre))
+      }
+    }
+  }
+  dxs
+}
+
+fn jvp_let_read(
+  p: AnfProgram,
+  mut st: JvpFnSt,
+  l: LocalId,
+  kind: AnfKind,
+  lty: Ty,
+  own pl: Place,
+  mut pre: Vec<Ref<AdSt>>,
+) ! Alloc {
+  let dpl_opt = if ad_is_diff_ty(p, lty) { st.tan_place(pl) } else { None }
+  st.emit_let(&pre, l, kind, .RRead(pl))
+  if let Some(dpl) = dpl_opt {
+    let is_bor = l.ix() < st.b.locals.len and st.b.locals[l.ix()].borrowed
+    let dt_l = st.fresh("dt", ad_tangent_ty(lty), is_bor)
+    st.emit_let(&pre, dt_l, kind, .RRead(dpl))
+    st.set_tan(l, Some(dt_l))
+  } else if kind == .AkCell and ad_is_diff_ty(p, lty) {
+    emit_cell_zero(&st, p, l, lty, &pre)
+  } else {
+    st.set_tan(l, None)
+  }
+}
+
+fn jvp_let_prim(
+  p: AnfProgram,
+  mut st: JvpFnSt,
+  l: LocalId,
+  kind: AnfKind,
+  lty: Ty,
+  own name: Vec<u8>,
+  own args: Vec<Arg>,
+  mut pre: Vec<Ref<AdSt>>,
+) ! Alloc {
+  if name.eq("ad_stop_grad".as_bytes()) and args.len == 1usize {
+    st.emit_let(&pre, l, kind, .RPrim(name, args))
+    st.set_tan(l, None)
+    return ()
+  }
+  st.emit_let(&pre, l, kind, .RPrim(name.clone(), args.clone()))
+  if let Some(da) = jvp_emit_prim_tan(&st, p, name, args, .ALocal(l), lty, &pre) {
+    let dt_l = st.fresh("dt", ad_tangent_ty(lty), false)
+    st.emit_let(&pre, dt_l, kind, .RUse(da))
+    st.set_tan(l, Some(dt_l))
+  } else if kind == .AkCell and ad_is_diff_ty(p, lty) {
+    emit_cell_zero(&st, p, l, lty, &pre)
+  } else {
+    st.set_tan(l, None)
+  }
+}
+
+fn jvp_let_agg(
+  p: AnfProgram,
+  mut st: JvpFnSt,
+  l: LocalId,
+  kind: AnfKind,
+  lty: Ty,
+  own rv: Rvalue,
+  mut pre: Vec<Ref<AdSt>>,
+) ! Alloc {
+  let is_diff = ad_is_diff_ty(p, lty)
+  match rv {
+    .RTuple(xs) => {
+      if is_diff and (kind == .AkCell or xs.any(x => st.atom_tan_lid(x) is Some(_))) {
+        st.emit_let(&pre, l, kind, .RTuple(xs.clone()))
+        let dxs = jvp_build_agg_tans(p, &st, xs, false, &pre)
+        let dt_l = st.fresh("dtup", ad_tangent_ty(lty), false)
+        st.emit_let(&pre, dt_l, kind, .RTuple(dxs))
+        st.set_tan(l, Some(dt_l))
+      } else {
+        st.emit_let(&pre, l, kind, .RTuple(xs))
+        st.set_tan(l, None)
+      }
+    }
+    .RArray(xs) => {
+      if is_diff and (kind == .AkCell or xs.any(x => st.atom_tan_lid(x) is Some(_))) {
+        st.emit_let(&pre, l, kind, .RArray(xs.clone()))
+        let dxs = jvp_build_agg_tans(p, &st, xs, false, &pre)
+        let dt_l = st.fresh("darr", ad_tangent_ty(lty), false)
+        st.emit_let(&pre, dt_l, kind, .RArray(dxs))
+        st.set_tan(l, Some(dt_l))
+      } else {
+        st.emit_let(&pre, l, kind, .RArray(xs))
+        st.set_tan(l, None)
+      }
+    }
+    .RStruct(st_ty, xs) => {
+      if is_diff and (kind == .AkCell or xs.any(x => st.atom_tan_lid(x) is Some(_))) {
+        st.emit_let(&pre, l, kind, .RStruct(st_ty.clone(), xs.clone()))
+        let dxs = jvp_build_agg_tans(p, &st, xs, true, &pre)
+        let dt_l = st.fresh("dst", ad_tangent_ty(lty), false)
+        st.emit_let(&pre, dt_l, kind, .RStruct(st_ty, dxs))
+        st.set_tan(l, Some(dt_l))
+      } else {
+        st.emit_let(&pre, l, kind, .RStruct(st_ty, xs))
+        st.set_tan(l, None)
+      }
+    }
+    .RCtor(dt_ty, ci, xs) => {
+      if is_diff and (kind == .AkCell or xs.any(x => st.atom_tan_lid(x) is Some(_))) {
+        st.emit_let(&pre, l, kind, .RCtor(dt_ty.clone(), ci, xs.clone()))
+        let dxs = jvp_build_agg_tans(p, &st, xs, true, &pre)
+        let dt_l = st.fresh("dct", ad_tangent_ty(lty), false)
+        st.emit_let(&pre, dt_l, kind, .RCtor(dt_ty, ci, dxs))
+        st.set_tan(l, Some(dt_l))
+      } else {
+        st.emit_let(&pre, l, kind, .RCtor(dt_ty, ci, xs))
+        st.set_tan(l, None)
+      }
+    }
+    _ => {
+      st.emit_let(&pre, l, kind, rv)
+      st.set_tan(l, None)
+    }
+  }
+}
+
+fn jvp_let_noncall(
+  p: AnfProgram,
+  mut st: JvpFnSt,
+  l: LocalId,
+  kind: AnfKind,
+  lty: Ty,
+  own rv: Rvalue,
+  mut pre: Vec<Ref<AdSt>>,
+) ! Alloc {
+  match rv {
+    .RUse(a) => {
+      if kind == .AkCell and ad_is_diff_ty(p, lty) {
+        let da = st.atom_tan_or_zero(p, a, lty, &pre)
+        st.emit_let(&pre, l, kind, .RUse(a))
+        let dt_l = st.fresh("dt", ad_tangent_ty(lty), false)
+        st.emit_let(&pre, dt_l, .AkCell, .RUse(da))
+        st.set_tan(l, Some(dt_l))
+      } else {
+        let tan_l = st.atom_tan_lid(a)
+        st.emit_let(&pre, l, kind, .RUse(a))
+        st.set_tan(l, tan_l)
+      }
+    }
+    .RRead(pl) => jvp_let_read(p, &st, l, kind, lty, pl, &pre)
+    .RMove(pl) => {
+      let dpl_opt = if ad_is_diff_ty(p, lty) { st.tan_place(pl) } else { None }
+      st.emit_let(&pre, l, kind, .RMove(pl))
+      if let Some(dpl) = dpl_opt {
+        let dt_l = st.fresh("dt", ad_tangent_ty(lty), false)
+        st.emit_let(&pre, dt_l, kind, .RMove(dpl))
+        st.set_tan(l, Some(dt_l))
+      } else {
+        st.set_tan(l, None)
+      }
+    }
+    .RPrim(name, args) => jvp_let_prim(p, &st, l, kind, lty, name, args, &pre)
+    .RRepeat(a, n) => {
+      if ad_is_diff_ty(p, lty) and (st.atom_tan_lid(a) is Some(_) or kind == .AkCell) {
+        let aty = ad_atom_ty(st.b.locals, a)
+        st.emit_let(&pre, l, kind, .RRepeat(a.clone(), n))
+        let da = st.atom_tan_or_zero(p, a, aty, &pre)
+        let dt_l = st.fresh("drep", ad_tangent_ty(lty), false)
+        st.emit_let(&pre, dt_l, kind, .RRepeat(da, n))
+        st.set_tan(l, Some(dt_l))
+      } else {
+        st.emit_let(&pre, l, kind, .RRepeat(a, n))
+        st.set_tan(l, None)
+      }
+    }
+    .RTuple(_) | .RArray(_) | .RStruct(_, _) | .RCtor(_, _, _) => {
+      jvp_let_agg(p, &st, l, kind, lty, rv, &pre)
+    }
+    .RExt(_, _) | .RStatic(_) | .RCall(_, _) => {
+      st.emit_let(&pre, l, kind, rv)
+      st.set_tan(l, None)
+    }
+  }
+}
+
+fn jvp_expr_match_arm(
+  mut p: AnfProgram,
+  mut ctx: JvpCtx,
+  mut st: JvpFnSt,
+  dsc_lid: LocalId?,
+  pos: Pos?,
+  own arm: AnfArm,
+  ret_ty: Ty,
+  ret_is_diff: bool,
+) -> Result<AnfArm, Vec<u8>> ! Alloc
+  decreases (arm.anf_body.size, 2)
+{
+  var any_diff_bind = false
+  for bl in arm.anf_binds {
+    if ad_is_diff_ty(p, st.orig_ty(bl)) {
+      any_diff_bind = true
+    }
+  }
+  let body_jvp = if let Some(dsc_l) = dsc_lid {
+    if any_diff_bind {
+      var dbinds: Vec<LocalId> = Vec.with_capacity(arm.anf_binds.len)
+      for bl in arm.anf_binds {
+        let bty = st.orig_ty(bl)
+        let dbl = st.fresh("db", ad_tangent_ty(bty), false)
+        dbinds.push(dbl)
+        if ad_is_diff_ty(p, bty) { st.set_tan(bl, Some(dbl)) }
+      }
+      let inner = jvp_expr(&p, &ctx, &st, arm.anf_body, ret_ty, ret_is_diff)?
+      let d_arms =
+        Vec.new().push(AnfArm { anf_ctor: arm.anf_ctor, anf_binds: dbinds, anf_body: inner })
+      AnfExpr.AeMatch(.ALocal(dsc_l), pos, d_arms, Some(.AeUnreach))
+    } else {
+      jvp_expr(&p, &ctx, &st, arm.anf_body, ret_ty, ret_is_diff)?
+    }
+  } else {
+    jvp_expr(&p, &ctx, &st, arm.anf_body, ret_ty, ret_is_diff)?
+  }
+  Ok(AnfArm { anf_ctor: arm.anf_ctor, anf_binds: arm.anf_binds, anf_body: body_jvp })
+}
+
+fn jvp_expr_match(
+  mut p: AnfProgram,
+  mut ctx: JvpCtx,
+  mut st: JvpFnSt,
+  own sc: Atom,
+  pos: Pos?,
+  own arms: Vec<AnfArm>,
+  own dflt: AnfExpr?,
+  ret_ty: Ty,
+  ret_is_diff: bool,
+) -> Result<AnfExpr, Vec<u8>> ! Alloc
+  decreases (arms.size + dflt.size, 0)
+{
+  let saved_tan = st.tan_of.clone()
+  let dsc_lid = st.atom_tan_lid(sc)
+  var src = arms
+  var out_arms: Vec<AnfArm> = Vec.with_capacity(src.len)
+  var k: usize = 0
+  while k < src.len
+      invariant k <= src.len
+      invariant src.len == arms.len
+      invariant forall (j: usize) => k <= j and j < src.len ==> src[j] == arms[j]
+      decreases src.len - k {
+    let arm = replace(&src[k], { anf_ctor: 0, anf_binds: Vec.new(), anf_body: .AeUnreach })
+    st.restore_tan(saved_tan)
+    out_arms.push(jvp_expr_match_arm(&p, &ctx, &st, dsc_lid, pos, arm, ret_ty, ret_is_diff)?)
+    k = k + 1
+  }
+  st.tan_of = saved_tan
+  let nd: AnfExpr? = if let Some(d) = dflt {
+    Some(jvp_expr(&p, &ctx, &st, d, ret_ty, ret_is_diff)?)
+  } else {
+    None
+  }
+  Ok(.AeMatch(sc, pos, out_arms, nd))
+}
+
+fn jvp_expr_join(
+  mut p: AnfProgram,
+  mut ctx: JvpCtx,
+  mut st: JvpFnSt,
+  kind: AnfJoin,
+  own ps: Vec<AnfBind>,
+  pos: Pos?,
+  own jbody: AnfExpr,
+  own body: AnfExpr,
+  ret_ty: Ty,
+  ret_is_diff: bool,
+) -> Result<AnfExpr, Vec<u8>> ! Alloc
+  decreases (jbody.size + body.size, 0)
+{
+  var pre: Vec<Ref<AdSt>> = Vec.new()
+  let (j_cell, j_tty): (LocalId?, Ty) = if let .AjBlock(_, true) = kind {
+    if ps.len > 0usize {
+      let rty = st.orig_ty(lid(ps[0].local_id))
+      if ad_is_diff_ty(p, rty) {
+        let tty = ad_tangent_ty(rty)
+        let saved = st.b.stmts
+        st.b.stmts = pre
+        let z = ad_emit_zero(&st.b, p, rty, None)
+        let cl = ad_emit_var(&st.b, "jtan", tty.clone(), .RUse(z))
+        pre = st.b.stmts
+        st.b.stmts = saved
+        (Some(cl), tty)
+      } else {
+        (None, .TUnit)
+      }
+    } else {
+      (None, .TUnit)
+    }
+  } else {
+    (None, .TUnit)
+  }
+  let saved_tan = st.tan_of.clone()
+  if let Some(cl) = j_cell {
+    if ps.len > 0usize { st.set_tan(lid(ps[0].local_id), Some(cl)) }
+  }
+  let jb_jvp = jvp_expr(&p, &ctx, &st, jbody, ret_ty, ret_is_diff)?
+  st.tan_of = saved_tan
+  st.frames.push(.Join(j_cell, j_tty))
+  let b_jvp = jvp_expr(&p, &ctx, &st, body, ret_ty, ret_is_diff)?
+  let _ = st.frames.pop()
+  Ok(st.wrap_pre(pre, .AeJoin(kind, ps, pos, jb_jvp, b_jvp)))
+}
+
+fn jvp_expr_rec(
+  mut p: AnfProgram,
+  mut ctx: JvpCtx,
+  mut st: JvpFnSt,
+  lb: u32,
+  own ps: Vec<AnfBind>,
+  own inits: Vec<Atom>,
+  pos: Pos?,
+  own body: AnfExpr,
+  ret_ty: Ty,
+  ret_is_diff: bool,
+) -> Result<AnfExpr, Vec<u8>> ! Alloc
+  decreases (body.size, 0)
+{
+  var pre: Vec<Ref<AdSt>> = Vec.new()
+  let orig_ps_len = ps.len
+  var new_ps = ps
+  var new_inits = inits
+  while new_inits.len > orig_ps_len
+      decreases new_inits.len {
+    let _ = new_inits.pop()
+  }
+  let orig_inits_len = new_inits.len
+  var has_tan: Vec<bool> = Vec.with_capacity(orig_ps_len)
+  var param_tys: Vec<Ty> = Vec.with_capacity(orig_ps_len)
+  let saved_tan = st.tan_of.clone()
+  for i in 0..orig_ps_len {
+    let bind = new_ps[i]
+    let pl = lid(bind.local_id)
+    let pty = st.orig_ty(pl)
+    let want = bind.kind == .AkVal and i < orig_inits_len and ad_is_diff_ty(p, pty)
+    has_tan.push(want)
+    if want {
+      let dpl = st.fresh("dlp", ad_tangent_ty(pty), false)
+      let dinit = st.atom_tan_or_zero(p, new_inits[i], pty, &pre)
+      new_ps.push(AnfBind { local_id: dpl.raw, kind: .AkVal })
+      new_inits.push(dinit)
+      st.set_tan(pl, Some(dpl))
+    }
+    param_tys.push(pty)
+  }
+  st.frames.push(.Loop(has_tan, param_tys))
+  let b_jvp = jvp_expr(&p, &ctx, &st, body, ret_ty, ret_is_diff)?
+  let _ = st.frames.pop()
+  st.tan_of = saved_tan
+  Ok(st.wrap_pre(pre, .AeRec(lb, new_ps, new_inits, pos, b_jvp)))
+}
+
+fn jvp_expr_jump(
+  p: AnfProgram,
+  mut st: JvpFnSt,
+  j: usize,
+  own args: Vec<Atom>,
+  fall: bool,
+  pos: Pos?,
+) -> AnfExpr ! Alloc {
+  if j < st.frames.len {
+    let fr_ix = st.frames.len - 1 - j
+    var pre: Vec<Ref<AdSt>> = Vec.new()
+    match st.frames[fr_ix] {
+      .Join(tan_cell, tan_ty) => {
+        if let Some(cl) = tan_cell {
+          if not args.is_empty {
+            let da = st.atom_tan_or_zero(p, args[0], tan_ty, &pre)
+            st.emit_assign(&pre, cl, da)
+          }
+        }
+        st.wrap_pre(pre, .AeJump(j, args, fall, pos))
+      }
+      .Loop(has_tan, param_tys) => {
+        let orig_len = args.len
+        var nargs = args
+        for i in 0..has_tan.len {
+          if has_tan[i] and i < orig_len and i < param_tys.len {
+            let da = st.atom_tan_or_zero(p, nargs[i], param_tys[i], &pre)
+            nargs.push(da)
+          }
+        }
+        st.wrap_pre(pre, .AeJump(j, nargs, fall, pos))
+      }
+    }
+  } else {
+    .AeJump(j, args, fall, pos)
+  }
+}
+
+fn jvp_emit_assign(
+  p: AnfProgram,
+  mut st: JvpFnSt,
+  r: LocalId,
+  own a: Atom,
+  mut pre: Vec<Ref<AdSt>>,
+) ! Alloc {
+  if let Some(dr) = st.get_tan(r) {
+    let da = st.atom_tan_or_zero(p, a, st.orig_ty(r), &pre)
+    st.emit_assign(&pre, r, a)
+    st.emit_assign(&pre, dr, da)
+  } else {
+    st.emit_assign(&pre, r, a)
+  }
+}
+
+fn jvp_emit_set(
+  p: AnfProgram,
+  mut st: JvpFnSt,
+  own pl: Place,
+  own a: Atom,
+  mut pre: Vec<Ref<AdSt>>,
+) ! Alloc {
+  let dpl_opt = st.tan_place(pl)
+  let pty_opt: Ty? = if dpl_opt is Some(_) { Some(ad_place_ty(p, st.b.locals, pl)) } else { None }
+  if let (Some(dpl), Some(pty)) = (dpl_opt, pty_opt) {
+    if ad_is_diff_ty(p, pty) {
+      let da = st.atom_tan_or_zero(p, a, pty, &pre)
+      st.emit_set(&pre, pl, a)
+      st.emit_set(&pre, dpl, da)
+    } else {
+      st.emit_set(&pre, pl, a)
+    }
+  } else {
+    st.emit_set(&pre, pl, a)
+  }
+}
+
+fn jvp_emit_val(
+  p: AnfProgram,
+  mut st: JvpFnSt,
+  own a: Atom,
+  pos: Pos?,
+  ret_ty: Ty,
+  ret_is_diff: bool,
+) -> AnfExpr ! Alloc {
+  if not ret_is_diff {
+    return .AeVal(a, pos)
+  }
+  var pre: Vec<Ref<AdSt>> = Vec.new()
+  let da = st.atom_tan_or_zero(p, a, ret_ty, &pre)
+  let pair_l = st.fresh("jret", pair_ty(ret_ty.clone(), ad_tangent_ty(ret_ty)), false)
+  st.emit_let(&pre, pair_l, .AkVal, .RTuple(Vec.new().push(a).push(da)))
+  st.wrap_pre(pre, .AeVal(.ALocal(pair_l), pos))
+}
+
+fn jvp_expr(
+  mut p: AnfProgram,
+  mut ctx: JvpCtx,
+  mut st: JvpFnSt,
+  own e: AnfExpr,
+  ret_ty: Ty,
+  ret_is_diff: bool,
+) -> Result<AnfExpr, Vec<u8>> ! Alloc
+  decreases (e.size, 1)
+{
+  match e {
+    .AeVal(a, pos) => Ok(jvp_emit_val(p, &st, a, pos, ret_ty, ret_is_diff))
+    .AeUnreach => Ok(.AeUnreach)
+    .AeTrap(msg, pos) => Ok(.AeTrap(msg, pos))
+    .AeDrop(pl, body) => Ok(.AeDrop(pl, jvp_expr(&p, &ctx, &st, body, ret_ty, ret_is_diff)?))
+    .AeTook(r, pos, body) => {
+      Ok(.AeTook(r, pos, jvp_expr(&p, &ctx, &st, body, ret_ty, ret_is_diff)?))
+    }
+    .AeFixup(id, body) => Ok(.AeFixup(id, jvp_expr(&p, &ctx, &st, body, ret_ty, ret_is_diff)?))
+    .AeAssign(r, a, _pos, body) => {
+      var pre: Vec<Ref<AdSt>> = Vec.new()
+      jvp_emit_assign(p, &st, r, a, &pre)
+      Ok(st.wrap_pre(pre, jvp_expr(&p, &ctx, &st, body, ret_ty, ret_is_diff)?))
+    }
+    .AeSet(pl, a, _pos, body) => {
+      var pre: Vec<Ref<AdSt>> = Vec.new()
+      jvp_emit_set(p, &st, pl, a, &pre)
+      Ok(st.wrap_pre(pre, jvp_expr(&p, &ctx, &st, body, ret_ty, ret_is_diff)?))
+    }
+    .AeCall(l, g, args, _pos, body) => {
+      var pre: Vec<Ref<AdSt>> = Vec.new()
+      jvp_emit_call(&p, &ctx, &st, l, .AkVal, g, args, &pre)?
+      Ok(st.wrap_pre(pre, jvp_expr(&p, &ctx, &st, body, ret_ty, ret_is_diff)?))
+    }
+    .AeLet(l, kind, rv, _pos, body) => {
+      let lty = st.orig_ty(l)
+      var pre: Vec<Ref<AdSt>> = Vec.new()
+      match rv {
+        .RCall(g, args) => jvp_emit_call(&p, &ctx, &st, l, kind, g, args, &pre)?
+        _ => jvp_let_noncall(p, &st, l, kind, lty, rv, &pre)
+      }
+      Ok(st.wrap_pre(pre, jvp_expr(&p, &ctx, &st, body, ret_ty, ret_is_diff)?))
+    }
+    .AeIf(c, pos, thn, els) => {
+      let saved_tan = st.tan_of.clone()
+      let t_e = jvp_expr(&p, &ctx, &st, thn, ret_ty, ret_is_diff)?
+      st.tan_of = saved_tan
+      let e_e = jvp_expr(&p, &ctx, &st, els, ret_ty, ret_is_diff)?
+      Ok(.AeIf(c, pos, t_e, e_e))
+    }
+    .AeMatch(sc, pos, arms, dflt) => {
+      let r = jvp_expr_match(&p, &ctx, &st, sc, pos, arms, dflt, ret_ty, ret_is_diff)
+      r
+    }
+    .AeJoin(kind, ps, pos, jbody, body) => {
+      let r = jvp_expr_join(&p, &ctx, &st, kind, ps, pos, jbody, body, ret_ty, ret_is_diff)
+      r
+    }
+    .AeRec(lb, ps, inits, pos, body) => {
+      let r = jvp_expr_rec(&p, &ctx, &st, lb, ps, inits, pos, body, ret_ty, ret_is_diff)
+      r
+    }
+    .AeJump(j, args, fall, pos) => Ok(jvp_expr_jump(p, &st, j, args, fall, pos))
+  }
+}
+
+fn jvp_ensure_fn(
+  mut p: AnfProgram,
+  mut ctx: JvpCtx,
+  orig_fn: usize,
+  mask: u64,
+) -> Result<usize, Vec<u8>> ! Alloc {
+  if let Some(id) = ctx.lookup(orig_fn, mask) {
+    return Ok(id)
+  }
+  if orig_fn >= p.fns.len {
+    return Err("ad_jvp: function index out of bounds".as_bytes().to_vec())
+  }
+  let orig = p.fns[orig_fn].clone()
+  let ret_is_diff = ad_is_diff_ty(p, orig.ret)
+  let jvp_ret = if ret_is_diff {
+    pair_ty(orig.ret.clone(), ad_tangent_ty(orig.ret))
+  } else {
+    orig.ret.clone()
+  }
+  let jvp_id = p.fns.len
+  let jvp_name = format(f"{orig.name}__jvp_{jvp_id}")
+  ctx.entries.push(JvpEntry { orig_fn, mask, jvp_fn: jvp_id })
+  p
+    .fns
+    .push(AnfFn {
+      g: jvp_id,
+      name: jvp_name.clone(),
+      display: jvp_name.clone(),
+      params: Vec.new(),
+      ret: jvp_ret,
+      locals: Vec.new(),
+      pos: orig.pos,
+      consts: orig.consts.clone(),
+      body: .AeUnreach,
+    })
+  ctx.pending.push({ orig_fn, mask, dst_id: jvp_id, dst_name: jvp_name, ret_is_diff })
+  Ok(jvp_id)
+}
+
+fn jvp_build_fn(
+  mut p: AnfProgram,
+  mut ctx: JvpCtx,
+  own orig: AnfFn,
+  dst_id: usize,
+  own dst_name: Vec<u8>,
+  mask: u64,
+  ret_is_diff: bool,
+) -> Result<AnfFn, Vec<u8>> ! Alloc {
+  let n_orig = orig.locals.len
+  let next_label = ad_max_label(orig.body) +% 1u32
+  var st = JvpFnSt.new(orig.locals, Vec.filled(n_orig, None), next_label)
+  var jparams: Vec<Param> = Vec.with_capacity(orig.params.len * 2usize)
+  for i in 0..orig.params.len {
+    let pr = orig.params[i]
+    jparams.push(pr)
+    if i < 64usize and ((mask >> (i as u64)) & 1u64) == 1u64 {
+      let tty = ad_tangent_ty(st.orig_ty(pr.l))
+      let dl = st.fresh("dx", tty, pr.mode == 0u8)
+      jparams.push(Param { l: dl, mode: pr.mode })
+      st.set_tan(pr.l, Some(dl))
+    }
+  }
+  let jbody = jvp_expr(&p, &ctx, &st, orig.body, orig.ret, ret_is_diff)?
+  let jret = if ret_is_diff {
+    pair_ty(orig.ret.clone(), ad_tangent_ty(orig.ret))
+  } else {
+    orig.ret
+  }
+  Ok(AnfFn {
+    g: dst_id,
+    name: dst_name.clone(),
+    display: dst_name,
+    params: jparams,
+    ret: jret,
+    locals: st.b.locals,
+    pos: orig.pos,
+    consts: orig.consts,
+    body: jbody,
+  })
+}
+
+fn jvp_max_mask_pairs(fns: Slice<AnfFn>) -> usize {
+  var total: usize = 0usize
+  for f in fns {
+    let np = f.params.len
+    let states: usize = if np >= 60usize { usize.max } else { 1usize << np }
+    total = if total <= usize.max - states { total + states } else { usize.max }
+  }
+  total
+}
+
+/// Fulfill an `AdJvp` request by synthesizing the JVP body into `p.fns[req.synth_fn]`.
+pub fn ad_run_jvp_request(
+  mut p: AnfProgram,
+  mut ctx: JvpCtx,
+  req: AdRequest,
+) -> Result<Unit, Vec<u8>> ! Alloc {
+  if req.target_fn >= p.fns.len or req.synth_fn >= p.fns.len {
+    return Err("ad_jvp: request function index out of bounds".as_bytes().to_vec())
+  }
+  var steps_left = jvp_max_mask_pairs(p.fns)
+  let orig = p.fns[req.target_fn].clone()
+  let sname = p.fns[req.synth_fn].name.clone()
+  let built = jvp_build_fn(&p, &ctx, orig, req.synth_fn, sname, 1u64, true)?
+  p.fns[req.synth_fn] = built
+  while ctx.pending.len > 0 and steps_left > 0
+      decreases steps_left {
+    steps_left -= 1usize
+    if let Some(job) = ctx.pending.pop() {
+      if job.orig_fn < p.fns.len and job.dst_id < p.fns.len {
+        let jorig = p.fns[job.orig_fn].clone()
+        let jbuilt =
+          jvp_build_fn(&p, &ctx, jorig, job.dst_id, job.dst_name, job.mask, job.ret_is_diff)?
+        if job.dst_id < p.fns.len {
+          p.fns[job.dst_id] = jbuilt
+        }
+      }
+    }
+  }
+  if not ctx.pending.is_empty {
+    return Err("ad_jvp: specialization worklist did not converge".as_bytes().to_vec())
+  }
+  Ok()
+}
+
+fn test_empty_prog(own fns: Vec<AnfFn>) -> AnfProgram ! Alloc {
+  AnfProgram {
+    main: 0usize,
+    files: Vec.new(),
+    adts: Vec.new(),
+    adt_keys: IndexMap.new(),
+    check_ids: Vec.new(),
+    consts: Vec.new(),
+    statics: Vec.new(),
+    aborts: Vec.new(),
+    tail_calls: Vec.new(),
+    fns,
+    copy_params: Vec.new(),
+    fn_flags: Vec.new(),
+  }
+}
+
+fn test_fn_stub(
+  g: usize,
+  name: str,
+  own params: Vec<Param>,
+  own ret: Ty,
+  own locals: Vec<LocalDecl>,
+  own body: AnfExpr,
+) -> AnfFn ! Alloc {
+  let nb = name.as_bytes().to_vec()
+  AnfFn {
+    g,
+    name: nb.clone(),
+    display: nb,
+    params,
+    ret,
+    locals,
+    pos: Pos { .. },
+    consts: Vec.new(),
+    body,
+  }
+}
+
+/// Construct a scalar `f64 -> f64` JVP synthesis request for unit tests.
+pub fn test_req(target_fn: usize, synth_fn: usize) -> AdRequest {
+  AdRequest {
+    kind: .AdJvp,
+    target_fn,
+    synth_fn,
+    n_caps: 0usize,
+    in_ty: .TF64,
+    out_ty: .TF64,
+    tan_in_ty: .TF64,
+    tan_out_ty: .TF64,
+  }
+}
+
+fn test_local(name: str, own ty: Ty) -> LocalDecl ! Alloc {
+  LocalDecl { name: name.as_bytes().to_vec(), ty, borrowed: false, lent: None }
+}
+
+fn test_count_prim(e: AnfExpr, target: str) -> usize {
+  match e {
+    .AeLet(_, _, .RPrim(name, _), _, body) => {
+      let here: usize = if name.eq(target.as_bytes()) { 1 } else { 0 }
+      here +% test_count_prim(body, target)
+    }
+    .AeLet(_, _, _, _, body) => test_count_prim(body, target)
+    .AeCall(_, _, _, _, body) => test_count_prim(body, target)
+    .AeAssign(_, _, _, body) => test_count_prim(body, target)
+    .AeSet(_, _, _, body) => test_count_prim(body, target)
+    .AeDrop(_, body) => test_count_prim(body, target)
+    .AeTook(_, _, body) => test_count_prim(body, target)
+    .AeFixup(_, body) => test_count_prim(body, target)
+    .AeRec(_, _, _, _, body) => test_count_prim(body, target)
+    .AeIf(_, _, t, el) => test_count_prim(t, target) +% test_count_prim(el, target)
+    .AeJoin(_, _, _, t, el) => test_count_prim(t, target) +% test_count_prim(el, target)
+    .AeMatch(_, _, arms, dflt) => {
+      var n: usize = 0
+      for i in 0..arms.len {
+        n = n +% test_count_prim(arms[i].anf_body, target)
+      }
+      if let Some(d) = dflt { n +% test_count_prim(d, target) } else { n }
+    }
+    .AeVal(_, _) | .AeUnreach | .AeTrap(_, _) | .AeJump(_, _, _, _) => 0
+  }
+}
+
+test "JvpCtx lookup and JvpFnSt shadow state, restore_tan, and call_mask" {
+  let peers = AdMathPeers { sin_fn: None, cos_fn: None, exp_fn: None, fn_ops: Vec.new() }
+  var ctx = jvp_ctx_new(Vec.new(), peers)
+  assert_eq(ctx.lookup(0usize, 1u64), None)
+  ctx.entries.push(JvpEntry { orig_fn: 2usize, mask: 3u64, jvp_fn: 7usize })
+  assert_eq(ctx.lookup(2usize, 3u64), Some(7usize))
+  assert_eq(ctx.lookup(2usize, 1u64), None)
+  var locals: Vec<LocalDecl> = Vec.new()
+  locals.push(test_local("x", .TF64))
+  locals.push(test_local("k", .TInt(3u8)))
+  var st = JvpFnSt.new(locals, Vec.filled(2usize, None), 1u32)
+  let dx = st.fresh("dx", .TF64, false)
+  assert_eq(dx.raw, 2u32)
+  st.set_tan(lid(0u32), Some(dx))
+  assert_eq(st.get_tan(lid(0u32)), Some(dx))
+  assert_eq(st.get_tan(lid(1u32)), None)
+  let saved = st.tan_of.clone()
+  st.set_tan(lid(0u32), None)
+  assert_eq(st.get_tan(lid(0u32)), None)
+  st.restore_tan(saved)
+  assert_eq(st.get_tan(lid(0u32)), Some(dx))
+  let args = Vec.new()
+    .push(Arg.GVal(.ALocal(lid(0u32))))
+    .push(Arg.GVal(.ALocal(lid(1u32))))
+    .push(Arg.GMut(Place { root: lid(0u32), projs: Vec.new() }))
+  assert_eq(st.call_mask(args), 5u64)
+}
+
+test "ad_run_jvp_request differentiates scalar mul and zeros ad_stop_grad" {
+  let x_l = lid(0u32)
+  let y_l = lid(1u32)
+  let f_body = AnfExpr.AeLet(
+    y_l,
+    .AkVal,
+    .RPrim(
+      "mul".as_bytes().to_vec(),
+      Vec.new().push(Arg.GVal(.ALocal(x_l))).push(.GVal(.ALocal(x_l))),
+    ),
+    None,
+    .AeVal(.ALocal(y_l), None),
+  )
+  let f_fn = test_fn_stub(
+    0usize,
+    "sq",
+    Vec.new().push(Param { l: x_l, mode: 0u8 }),
+    .TF64,
+    Vec.new().push(test_local("x", .TF64)).push(test_local("y", .TF64)),
+    f_body,
+  )
+  let sg_body = AnfExpr.AeLet(
+    y_l,
+    .AkVal,
+    .RPrim("ad_stop_grad".as_bytes().to_vec(), Vec.new().push(Arg.GVal(.ALocal(x_l)))),
+    None,
+    .AeVal(.ALocal(y_l), None),
+  )
+  let sg_fn = test_fn_stub(
+    1usize,
+    "sg",
+    Vec.new().push(Param { l: x_l, mode: 0u8 }),
+    .TF64,
+    Vec.new().push(test_local("x", .TF64)).push(test_local("y", .TF64)),
+    sg_body,
+  )
+  let synth_sq = test_fn_stub(2usize, "sq_jvp", Vec.new(), .TUnit, Vec.new(), .AeUnreach)
+  let synth_sg = test_fn_stub(3usize, "sg_jvp", Vec.new(), .TUnit, Vec.new(), .AeUnreach)
+  var p = test_empty_prog(Vec.new().push(f_fn).push(sg_fn).push(synth_sq).push(synth_sg))
+  var ctx = jvp_ctx_new(
+    Vec.new(),
+    AdMathPeers { sin_fn: None, cos_fn: None, exp_fn: None, fn_ops: Vec.new() },
+  )
+  assert_ok(ad_run_jvp_request(&p, &ctx, test_req(0usize, 2usize)))
+  assert_eq(p.fns[2usize].params.len, 2usize)
+  assert_eq(p.fns[2usize].ret is .TTuple(_), true)
+  assert_eq(test_count_prim(p.fns[2usize].body, "mul"), 3usize)
+  assert_eq(test_count_prim(p.fns[2usize].body, "add"), 1usize)
+  assert_ok(ad_run_jvp_request(&p, &ctx, test_req(1usize, 3usize)))
+  assert_eq(p.fns[3usize].params.len, 2usize)
+  assert_eq(test_count_prim(p.fns[3usize].body, "ad_stop_grad"), 1usize)
+  assert_eq(test_count_prim(p.fns[3usize].body, "mul"), 0usize)
+}
+
+test "ad_run_jvp_request handles helper recursion cache, custom JVP, and math peers" {
+  let x_l = lid(0u32)
+  let y_l = lid(1u32)
+  let g_fn = test_fn_stub(
+    0usize,
+    "dbl",
+    Vec.new().push(Param { l: x_l, mode: 0u8 }),
+    .TF64,
+    Vec.new().push(test_local("x", .TF64)).push(test_local("y", .TF64)),
+    .AeLet(
+      y_l,
+      .AkVal,
+      .RPrim(
+        "add".as_bytes().to_vec(),
+        Vec.new().push(Arg.GVal(.ALocal(x_l))).push(.GVal(.ALocal(x_l))),
+      ),
+      None,
+      .AeVal(.ALocal(y_l), None),
+    ),
+  )
+  let z_l = lid(2u32)
+  let w_l = lid(3u32)
+  let h_body = AnfExpr.AeCall(
+    y_l,
+    0usize,
+    Vec.new().push(Arg.GVal(.ALocal(x_l))),
+    None,
+    .AeCall(
+      z_l,
+      0usize,
+      Vec.new().push(Arg.GVal(.ALocal(x_l))),
+      None,
+      .AeLet(
+        w_l,
+        .AkVal,
+        .RPrim(
+          "add".as_bytes().to_vec(),
+          Vec.new().push(Arg.GVal(.ALocal(y_l))).push(.GVal(.ALocal(z_l))),
+        ),
+        None,
+        .AeVal(.ALocal(w_l), None),
+      ),
+    ),
+  )
+  let h_fn = test_fn_stub(
+    1usize,
+    "caller",
+    Vec.new().push(Param { l: x_l, mode: 0u8 }),
+    .TF64,
+    Vec.new()
+      .push(test_local("x", .TF64))
+      .push(test_local("y", .TF64))
+      .push(test_local("z", .TF64))
+      .push(test_local("w", .TF64)),
+    h_body,
+  )
+  let sin_fn = test_fn_stub(
+    2usize,
+    "Math.sin",
+    Vec.new().push(Param { l: x_l, mode: 0u8 }),
+    .TF64,
+    Vec.new().push(test_local("x", .TF64)),
+    .AeVal(.ALocal(x_l), None),
+  )
+  let cos_fn = test_fn_stub(
+    3usize,
+    "Math.cos",
+    Vec.new().push(Param { l: x_l, mode: 0u8 }),
+    .TF64,
+    Vec.new().push(test_local("x", .TF64)),
+    .AeVal(.ALocal(x_l), None),
+  )
+  let sw_fn = test_fn_stub(
+    4usize,
+    "sin_wrap",
+    Vec.new().push(Param { l: x_l, mode: 0u8 }),
+    .TF64,
+    Vec.new().push(test_local("x", .TF64)).push(test_local("y", .TF64)),
+    .AeCall(y_l, 2usize, Vec.new().push(Arg.GVal(.ALocal(x_l))), None, .AeVal(.ALocal(y_l), None)),
+  )
+  let s5 = test_fn_stub(5usize, "caller_jvp", Vec.new(), .TUnit, Vec.new(), .AeUnreach)
+  let s6 = test_fn_stub(6usize, "sin_wrap_jvp", Vec.new(), .TUnit, Vec.new(), .AeUnreach)
+  var p = test_empty_prog(
+    Vec.new().push(g_fn).push(h_fn).push(sin_fn).push(cos_fn).push(sw_fn).push(s5).push(s6),
+  )
+  let fn_ops = Vec.new()
+    .push(AdMathOp.AmNone)
+    .push(.AmNone)
+    .push(.AmSin)
+    .push(.AmCos)
+    .push(.AmNone)
+    .push(.AmNone)
+    .push(.AmNone)
+  let peers = AdMathPeers { sin_fn: Some(2usize), cos_fn: Some(3usize), exp_fn: None, fn_ops }
+  var ctx = jvp_ctx_new(Vec.new(), peers)
+  assert_ok(ad_run_jvp_request(&p, &ctx, test_req(1usize, 5usize)))
+  assert_eq(ctx.entries.len, 1usize)
+  assert_eq(p.fns.len, 8usize)
+  assert_eq(p.fns[7usize].name.eq("dbl__jvp_7".as_bytes()), true)
+  assert_ok(ad_run_jvp_request(&p, &ctx, test_req(4usize, 6usize)))
+  assert_eq(test_count_prim(p.fns[6usize].body, "mul"), 1usize)
+}
+
+test "ad_run_jvp_request lifts AeRec loop-carried tangents and rejects invalid requests" {
+  let x_l = lid(0u32)
+  let acc_l = lid(1u32)
+  let nxt_l = lid(2u32)
+  let rec_body = AnfExpr.AeRec(
+    1u32,
+    Vec.new().push(AnfBind { local_id: acc_l.raw, kind: .AkVal }),
+    Vec.new().push(Atom.ALocal(x_l)),
+    None,
+    .AeLet(
+      nxt_l,
+      .AkVal,
+      .RPrim(
+        "add".as_bytes().to_vec(),
+        Vec.new().push(Arg.GVal(.ALocal(acc_l))).push(.GVal(.ALocal(x_l))),
+      ),
+      None,
+      .AeIf(
+        .AConst(.KBool(false), .TBool),
+        None,
+        .AeJump(0usize, Vec.new().push(Atom.ALocal(nxt_l)), false, None),
+        .AeVal(.ALocal(nxt_l), None),
+      ),
+    ),
+  )
+  let loop_fn = test_fn_stub(
+    0usize,
+    "loop_add",
+    Vec.new().push(Param { l: x_l, mode: 0u8 }),
+    .TF64,
+    Vec.new()
+      .push(test_local("x", .TF64))
+      .push(test_local("acc", .TF64))
+      .push(test_local("nxt", .TF64)),
+    rec_body,
+  )
+  let synth = test_fn_stub(1usize, "loop_add_jvp", Vec.new(), .TUnit, Vec.new(), .AeUnreach)
+  var p = test_empty_prog(Vec.new().push(loop_fn).push(synth))
+  var ctx = jvp_ctx_new(
+    Vec.new(),
+    AdMathPeers { sin_fn: None, cos_fn: None, exp_fn: None, fn_ops: Vec.new() },
+  )
+  assert_ok(ad_run_jvp_request(&p, &ctx, test_req(0usize, 1usize)))
+  if let .AeRec(_, ps, inits, _, _) = p.fns[1usize].body {
+    assert_eq(ps.len, 2usize)
+    assert_eq(inits.len, 2usize)
+  } else {
+    assert_ne(0u64, 0u64)
+  }
+  assert_err(ad_run_jvp_request(&p, &ctx, test_req(99usize, 1usize)))
+  assert_err(ad_run_jvp_request(&p, &ctx, test_req(0usize, 99usize)))
+}
+
+test "ad_run_jvp_request dispatches custom JVP rules, div/sqrt, AeJoin/AeAssign, and fuel errors" {
+  let x_l = lid(0u32)
+  let y_l = lid(1u32)
+  let z_l = lid(2u32)
+  let f0 = test_fn_stub(
+    0usize,
+    "custom_base",
+    Vec.new().push(Param { l: x_l, mode: 0u8 }),
+    .TF64,
+    Vec.new().push(test_local("x", .TF64)),
+    .AeVal(.ALocal(x_l), None),
+  )
+  let f1 = test_fn_stub(
+    1usize,
+    "custom_rule",
+    Vec.new().push(Param { l: x_l, mode: 0u8 }),
+    pair_ty(.TF64, .TF64),
+    Vec.new().push(test_local("x", .TF64)),
+    .AeUnreach,
+  )
+  let call_body = AnfExpr.AeCall(
+    y_l,
+    0usize,
+    Vec.new().push(Arg.GVal(.ALocal(x_l))),
+    None,
+    .AeLet(
+      z_l,
+      .AkCell,
+      .RPrim("sqrt".as_bytes().to_vec(), Vec.new().push(Arg.GVal(.ALocal(y_l)))),
+      None,
+      .AeAssign(
+        z_l,
+        .ALocal(y_l),
+        None,
+        .AeJoin(
+          .AjBlock(1u32, true),
+          Vec.new().push(AnfBind { local_id: y_l.raw, kind: .AkVal }),
+          None,
+          .AeVal(.ALocal(y_l), None),
+          .AeJump(0usize, Vec.new().push(Atom.ALocal(z_l)), false, None),
+        ),
+      ),
+    ),
+  )
+  let f2 = test_fn_stub(
+    2usize,
+    "wrap_custom",
+    Vec.new().push(Param { l: x_l, mode: 0u8 }),
+    .TF64,
+    Vec.new()
+      .push(test_local("x", .TF64))
+      .push(test_local("y", .TF64))
+      .push(test_local("z", .TF64)),
+    call_body,
+  )
+  let s3 = test_fn_stub(3usize, "wrap_custom_jvp", Vec.new(), .TUnit, Vec.new(), .AeUnreach)
+  var p = test_empty_prog(Vec.new().push(f0).push(f1).push(f2).push(s3))
+  let rules = Vec.new().push(AdCustomRule { primal_fn: 0usize, rule_kind: 0u8, rule_fn: 1usize })
+  var ctx = jvp_ctx_new(
+    rules,
+    AdMathPeers { sin_fn: None, cos_fn: None, exp_fn: None, fn_ops: Vec.new() },
+  )
+  assert_ok(ad_run_jvp_request(&p, &ctx, test_req(2usize, 3usize)))
+  assert_eq(ctx.entries.len, 0usize)
+  assert_eq(p.fns.len, 4usize)
+  assert_eq(test_count_prim(p.fns[3usize].body, "div"), 1usize)
+  assert_err(jvp_ensure_fn(&p, &ctx, 99usize, 1u64))
+  var st = JvpFnSt.new(Vec.new(), Vec.new(), 1u32)
+  assert_ok(jvp_expr(&p, &ctx, &st, .AeUnreach, .TF64, true))
+}

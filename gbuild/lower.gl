@@ -1,0 +1,1284 @@
+//! Polyglot hermetic action lowering for `gmk` targets.
+//!
+//! Translates evaluated `BzlGraph` targets (`godel_*`, `cc_*`, `py_*`, `sh_test`,
+//! `genrule`, `bootstrap`, `oci_image`, `filegroup`, `toolchain`) into canonical
+//! content-addressed `BzlActionSpec` descriptors with deterministic sorted staged
+//! inputs and hermetic build salts.
+module gbuild.lower
+import std.env.{Env}
+import std.format.{format}
+import std.gbuild.{Alloc, Env, IO}
+import std.sandbox as Sbx
+import std.seq
+import std.string
+import std.sys.{ArchAarch64, ArchX86_64, Sys}
+import gbuild.cas.{
+  BzlStagedInput,
+  blob_path,
+  bzl_file_name,
+  bzl_hex_encode32,
+  bzl_join_path,
+  bzl_read_all_file,
+  put_bytes,
+}
+import gbuild.deps.{
+  bzl_resolve_cas_toolchain_salt,
+  bzl_rewrite_consumer_imports,
+  bzl_rewrite_pkg_module_src,
+}
+import gbuild.graph.{BzlGraph, bzl_transitive_deps}
+import gbuild.label.{bzl_format_label, bzl_is_label_ref}
+import gbuild.remote_exec.{gmk_find_godel_compiler}
+import gbuild.remote_wire.{BzlActionSpec, BzlOutArtifact, bzl_compute_action_digest}
+import gbuild.scc_graph.{bzl_is_gl_rel}
+import gbuild.state.{
+  BzlExecOpts,
+  BzlServerState,
+  out_rel_base,
+  push_staged_uniq,
+  push_uniq_str,
+  sbx_pkg_dir,
+  sh_quote,
+  sort_staged_inputs,
+}
+import gbuild.target.{BzlTarget, TargetKind, TargetSpec}
+
+/// Find an upstream artifact whose `rel_path` exactly matches `want_rel`.
+@[allow(loop_clone)]
+fn find_upstream_artifact_exact(
+  up_outs: Vec<BzlOutArtifact>,
+  want_rel: String,
+) -> BzlOutArtifact? ! Alloc {
+  for art in up_outs {
+    if art.rel_path.eq(want_rel) {
+      return Some(art.clone())
+    }
+  }
+  None
+}
+
+/// Find an upstream artifact whose basename matches `want_leaf`.
+@[allow(loop_clone)]
+fn find_upstream_artifact_leaf(
+  up_outs: Vec<BzlOutArtifact>,
+  want_leaf: String,
+) -> BzlOutArtifact? ! Alloc {
+  for art in up_outs {
+    if bzl_file_name(art.rel_path).eq(want_leaf) {
+      return Some(art.clone())
+    }
+  }
+  None
+}
+
+/// Stage a single package-relative file `rel_item` into `ins`, preferring matching upstream
+/// artifacts before falling back to host disk ingestion into `cas_root`.
+fn stage_pkg_file(
+  mut st: BzlServerState,
+  cas_root: String,
+  t: BzlTarget,
+  spkg: String,
+  rel_item: String,
+  up_outs: Vec<BzlOutArtifact>,
+  mut ins: Vec<BzlStagedInput>,
+) -> Result<String, String> ! {IO, Alloc} {
+  let sbx_rel = bzl_join_path(spkg, rel_item)
+  if let Some(art) = find_upstream_artifact_exact(up_outs, sbx_rel) {
+    push_staged_uniq(&ins, { rel_path: sbx_rel.clone(), digest: art.digest, is_exec: art.is_exec })
+    return Ok(sbx_rel)
+  }
+  let host_p = bzl_join_path(t.pkg_dir, rel_item)
+  if Sbx.Sandbox.stat(host_p.as_bytes) != None {
+    let (dg, ex) = st.ingest_file(cas_root, host_p)?
+    push_staged_uniq(&ins, { rel_path: sbx_rel.clone(), digest: dg, is_exec: ex })
+    return Ok(sbx_rel)
+  }
+  if let Some(art) = find_upstream_artifact_leaf(up_outs, rel_item) {
+    push_staged_uniq(&ins, { rel_path: sbx_rel.clone(), digest: art.digest, is_exec: art.is_exec })
+    return Ok(sbx_rel)
+  }
+  let (dg, ex) = st.ingest_file(cas_root, host_p)?
+  push_staged_uniq(&ins, { rel_path: sbx_rel.clone(), digest: dg, is_exec: ex })
+  Ok(sbx_rel)
+}
+
+/// Collect transitive dependency artifacts, staged sources, and target indices for `tidx`.
+@[allow(loop_clone)]
+pub fn collect_dep_artifacts(
+  g: BzlGraph,
+  tidx: usize,
+  target_outs: Vec<Vec<BzlOutArtifact>>,
+  target_staged_srcs: Vec<Vec<BzlStagedInput>>,
+) -> (Vec<BzlOutArtifact>, Vec<BzlStagedInput>, Vec<usize>) ! Alloc {
+  let seeds = if tidx < g.targets.len {
+    bzl_transitive_deps(g, Vec.with_capacity(1).push(tidx))
+  } else {
+    Vec.new()
+  }
+  var up_outs: Vec<BzlOutArtifact> = Vec.new()
+  var up_srcs: Vec<BzlStagedInput> = Vec.new()
+  var dep_list: Vec<usize> = Vec.new()
+  for di in seeds {
+    if di != tidx and di < g.targets.len {
+      dep_list.push(di)
+      if di < target_outs.len {
+        target_outs[di].for_each(art => up_outs.push(art.clone()))
+      }
+      if di < target_staged_srcs.len {
+        target_staged_srcs[di].for_each(src => push_staged_uniq(&up_srcs, src.clone()))
+      }
+    }
+  }
+  (up_outs, up_srcs, dep_list)
+}
+
+/// Return the unique sandbox search directories (`.`, `spkg`, and all dependency package dirs).
+fn collect_path_dirs(g: BzlGraph, spkg: String, dep_list: Vec<usize>) -> Vec<String> ! Alloc {
+  var dirs: Vec<String> = Vec.new()
+  push_uniq_str(&dirs, ".".to_string())
+  let tgts = g.targets.as_slice
+  if not spkg.is_empty { push_uniq_str(&dirs, spkg) }
+  for d_idx in dep_list {
+    if d_idx < tgts.len {
+      let dp = sbx_pkg_dir(tgts[d_idx].label)
+      if not dp.is_empty { push_uniq_str(&dirs, dp) }
+    }
+  }
+  dirs
+}
+
+/// Find the first custom `cc` toolchain in `dep_list`, or default to `/usr/bin/cc`.
+@[allow(loop_clone)]
+fn find_custom_cc_toolchain(g: BzlGraph, dep_list: Vec<usize>) -> (String, Vec<String>) ! Alloc {
+  let tgts = g.targets.as_slice
+  for di in dep_list {
+    if di < tgts.len {
+      if let TargetSpec.Toolchain(compiler, tc_kind, _, flags, _) = tgts[di].spec {
+        if tc_kind.eq_str("cc") {
+          return (compiler.clone(), flags.map(f => f.clone()).to_vec)
+        }
+      }
+    }
+  }
+  ("/usr/bin/cc".to_string(), Vec.new())
+}
+
+/// Return `true` iff `rel` is the root library entry file of an external package named `orig_pkg`.
+fn is_ext_root_src(rel: String, orig_pkg: String) -> bool ! Alloc {
+  let pkg_gl = String { bytes: format(f"{orig_pkg}.gl") }
+  rel.eq_str("lib.gl") or rel.eq_str("src/lib.gl") or rel.eq(pkg_gl)
+}
+
+/// Rewrite direct external-dependency imports inside staged `.gl` sources of target `t`.
+@[allow(loop_clone)]
+fn rewrite_direct_ext_imports(
+  cas_root: String,
+  g: BzlGraph,
+  t: BzlTarget,
+  mut own_srcs: Vec<BzlStagedInput>,
+) -> Result<Unit, String> ! {IO, Alloc} {
+  let tgts = g.targets.as_slice
+  let rdeps = g.resolved_deps.as_slice
+  var direct_orig: Vec<String> = Vec.new()
+  var direct_alias: Vec<String> = Vec.new()
+  var direct_mangled: Vec<String> = Vec.new()
+  for d_idx in t.dep_indices {
+    if d_idx < tgts.len and tgts[d_idx].label.is_ext {
+      if let TargetSpec.GodelLib(_, _, em, eo, _, _) = tgts[d_idx].spec {
+        direct_orig.push(eo.clone())
+        direct_mangled.push(em.clone())
+        var found_al = String.new()
+        for rd in rdeps {
+          if rd.mangled_mod.eq(em) {
+            found_al = rd.alias.clone()
+            break
+          }
+        }
+        direct_alias.push(found_al)
+      }
+    }
+  }
+  if direct_orig.is_empty {
+    return Ok()
+  }
+  for oi in 0..own_srcs.len {
+    let rp = own_srcs[oi].rel_path
+    if bzl_is_gl_rel(rp) {
+      let bp = blob_path(cas_root, own_srcs[oi].digest, own_srcs[oi].is_exec)
+      if let Some(orig_bs) = bzl_read_all_file(bp) {
+        let rw_bs =
+          bzl_rewrite_consumer_imports(orig_bs, direct_orig, direct_alias, direct_mangled)?
+        let ndg = put_bytes(cas_root, rw_bs, own_srcs[oi].is_exec)?
+        own_srcs[oi] = { rel_path: rp.clone(), digest: ndg, is_exec: own_srcs[oi].is_exec }
+      }
+    }
+  }
+  Ok()
+}
+
+/// Stage a target's own source files into CAS (rewriting external dep imports if needed)
+/// and propagate the transitive staged source table to `target_staged_srcs[tidx]`.
+pub fn stage_target_own_srcs(
+  mut st: BzlServerState,
+  cas_root: String,
+  g: BzlGraph,
+  tidx: usize,
+  spkg: String,
+  up_outs: Vec<BzlOutArtifact>,
+  up_srcs: Vec<BzlStagedInput>,
+  mut target_staged_srcs: Vec<Vec<BzlStagedInput>>,
+) -> Result<(Vec<BzlStagedInput>, Vec<String>), String> ! {IO, Alloc}
+  requires tidx_ok: tidx < g.targets.as_slice.len
+{
+  let tgts = g.targets.as_slice
+  let t = tgts[tidx]
+  var own_srcs: Vec<BzlStagedInput> = Vec.new()
+  var sbx_srcs: Vec<String> = Vec.new()
+  if t.label.is_ext {
+    let (mangled, orig_pkg) = match t.spec {
+      TargetSpec.GodelLib(_, _, em, eo, _, _) => (em.clone(), eo.clone())
+      _ => (String.new(), String.new())
+    }
+    for rel in t.srcs {
+      let host_p = bzl_join_path(t.pkg_dir, rel)
+      let Some(raw_bs) = bzl_read_all_file(host_p) else {
+        return Err(String { bytes: format(f"external dep source missing: {host_p}") })
+      }
+      let rw_bs = bzl_rewrite_pkg_module_src(raw_bs, orig_pkg, mangled)
+      let dg = put_bytes(cas_root, rw_bs, false)?
+      let dst_rel = if t.srcs.len == 1 or is_ext_root_src(rel, orig_pkg) {
+        String { bytes: format(f"{mangled}.gl") }
+      } else {
+        bzl_join_path(mangled, rel)
+      }
+      @[allow(loop_clone)]
+      push_staged_uniq(&own_srcs, { rel_path: dst_rel.clone(), digest: dg, is_exec: false })
+      sbx_srcs.push(dst_rel)
+    }
+  } else {
+    for src in t.srcs {
+      let sr = stage_pkg_file(&st, cas_root, t, spkg, src, up_outs, &own_srcs)?
+      sbx_srcs.push(sr)
+    }
+    if t.kind is TargetKind.CcLib {
+      if let TargetSpec.Cc(hdrs, _, _) = t.spec {
+        for hdr in hdrs {
+          let _ = stage_pkg_file(&st, cas_root, t, spkg, hdr, up_outs, &own_srcs)?
+        }
+      }
+    }
+    let main_f = t.main_file
+    if not main_f.is_empty and not bzl_is_label_ref(main_f) {
+      let mr = stage_pkg_file(&st, cas_root, t, spkg, main_f, up_outs, &own_srcs)?
+      if sbx_srcs.len == 0 { sbx_srcs.push(mr) }
+    }
+    rewrite_direct_ext_imports(cas_root, g, t, &own_srcs)?
+  }
+  if tidx < target_staged_srcs.len {
+    var propagated: Vec<BzlStagedInput> = Vec.new()
+    @[allow(loop_clone)]
+    up_srcs.for_each(u => push_staged_uniq(&propagated, u.clone()))
+    @[allow(loop_clone)]
+    own_srcs.for_each(o => push_staged_uniq(&propagated, o.clone()))
+    target_staged_srcs[tidx] = propagated
+  }
+  Ok((own_srcs, sbx_srcs))
+}
+
+/// Compute the C-compiler-augmented action salt for `cc_lib` / `cc_bin` / `cc_test`.
+fn hash_cc_salt(mut st: BzlServerState, salt: String, cc_prog: String) -> String ! {IO, Alloc} {
+  let cc_dg = match st.hash_file_cached(cc_prog) {
+    Ok((d, _)) => bzl_hex_encode32(d)
+    Err(_) => cc_prog.clone()
+  }
+  String { bytes: format(f"{salt}|cc={cc_dg}") }
+}
+
+/// Lower a `genrule` target into a hermetic `/bin/sh` action.
+fn lower_genrule_target(
+  t: BzlTarget,
+  spkg: String,
+  sbx_srcs: Vec<String>,
+  own inputs: Vec<BzlStagedInput>,
+  salt: String,
+) -> BzlActionSpec ! Alloc {
+  let (cmd_s, gen_outs) = match t.spec {
+    TargetSpec.Genrule(c, o) => (c.clone(), o.clone())
+    _ => (String.new(), Vec.new())
+  }
+  var outs_rel: Vec<String> = Vec.with_capacity(gen_outs.len)
+  var outs_env = String.new()
+  for oi in 0..gen_outs.len {
+    let orp = bzl_join_path(spkg, gen_outs[oi])
+    if oi > 0 { outs_env.push_byte(b' ') }
+    outs_env.push_string(orp)
+    outs_rel.push(orp)
+  }
+  var srcs_env = String.new()
+  for si in 0..sbx_srcs.len {
+    if si > 0 { srcs_env.push_byte(b' ') }
+    srcs_env.push_string(sbx_srcs[si])
+  }
+  let out_dir = if not spkg.is_empty { spkg.clone() } else { ".".to_string() }
+  var env_v: Vec<String> = Vec.with_capacity(3)
+  env_v.push(String { bytes: format(f"SRCS={srcs_env}") })
+  env_v.push(String { bytes: format(f"OUTS={outs_env}") })
+  env_v.push(String { bytes: format(f"OUT_DIR={out_dir}") })
+  var args_v: Vec<String> = Vec.with_capacity(5)
+  args_v.push("-e".to_string())
+  args_v.push("-c".to_string())
+  args_v.push(cmd_s)
+  args_v.push("genrule".to_string())
+  args_v.push("$GODEL".to_string())
+  let prog = "/bin/sh".to_string()
+  let adg = bzl_compute_action_digest(salt.as_bytes, prog, args_v, env_v, inputs, outs_rel, true)
+  {
+    action_digest: adg,
+    program: prog,
+    args: args_v,
+    extra_env: env_v,
+    inputs,
+    output_paths: outs_rel,
+    hermetic: true,
+  }
+}
+
+/// Lower a `godel_lib` target into a `$GMK __gmk-lib` action producing `<out_base>.glib`.
+fn lower_godel_lib_target(
+  g: BzlGraph,
+  t: BzlTarget,
+  spkg: String,
+  own out_base: String,
+  dep_list: Vec<usize>,
+  sbx_srcs: Vec<String>,
+  own inputs: Vec<BzlStagedInput>,
+  salt: String,
+) -> Result<BzlActionSpec, String> ! Alloc {
+  if sbx_srcs.is_empty {
+    let lbl = bzl_format_label(t.label)
+    return Err(String { bytes: format(f"{lbl}: godel_lib requires at least one .gl file in srcs") })
+  }
+  let entry_gl = sbx_srcs[0].clone()
+  let stamp_out = String { bytes: format(f"{out_base}.glib") }
+  let path_dirs = collect_path_dirs(g, spkg, dep_list)
+  var args_v: Vec<String> = Vec.with_capacity(4 +% path_dirs.len *% 2)
+  args_v.push("__gmk-lib".to_string())
+  args_v.push(stamp_out.clone())
+  args_v.push(if t.is_proved { "1".to_string() } else { "0".to_string() })
+  args_v.push(entry_gl)
+  path_dirs.for_each(pd => {
+    args_v.push("--path".to_string())
+    args_v.push(pd.clone())
+  })
+  let outs_rel = Vec.with_capacity(1).push(stamp_out)
+  let prog = "$GMK".to_string()
+  let adg = bzl_compute_action_digest(
+    salt.as_bytes,
+    prog,
+    args_v,
+    Vec.new(),
+    inputs,
+    outs_rel,
+    true,
+  )
+  Ok({
+    action_digest: adg,
+    program: prog,
+    args: args_v,
+    extra_env: Vec.new(),
+    inputs,
+    output_paths: outs_rel,
+    hermetic: true,
+  })
+}
+
+/// Lower a monolithic `godel_bin` / `godel_test` / `godel_bench` target into `$GODEL` or
+/// `$GMK __gmk-bin-proved`.
+fn lower_godel_bin_target(
+  g: BzlGraph,
+  t: BzlTarget,
+  spkg: String,
+  own out_base: String,
+  dep_list: Vec<usize>,
+  up_outs: Vec<BzlOutArtifact>,
+  sbx_srcs: Vec<String>,
+  own inputs: Vec<BzlStagedInput>,
+  salt: String,
+  release_mode: bool,
+  target_triple: String,
+) -> Result<BzlActionSpec, String> ! Alloc {
+  let main_f = t.main_file
+  let entry_gl = if not main_f.is_empty {
+    bzl_join_path(spkg, main_f)
+  } else if not sbx_srcs.is_empty {
+    sbx_srcs[0].clone()
+  } else {
+    let lbl = bzl_format_label(t.label)
+    return Err(String { bytes: format(f"{lbl}: requires srcs or main") })
+  }
+  let path_dirs = collect_path_dirs(g, spkg, dep_list)
+  var args_v: Vec<String> = Vec.new()
+  let prog = if t.is_proved {
+    args_v.push("__gmk-bin-proved".to_string())
+    args_v.push(out_base.clone())
+    args_v.push(if t.is_unchecked { "1".to_string() } else { "0".to_string() })
+    args_v.push(entry_gl)
+    args_v.push(String { bytes: format(f"{path_dirs.len}") })
+    path_dirs.for_each(pd => args_v.push(pd.clone()))
+    up_outs.for_each(art => if art.rel_path.ends_with(".a") { args_v.push(art.rel_path.clone()) })
+    "$GMK".to_string()
+  } else {
+    args_v.push("build".to_string())
+    args_v.push(entry_gl)
+    up_outs.for_each(art => if art.rel_path.ends_with(".a") { args_v.push(art.rel_path.clone()) })
+    args_v.push("-q".to_string())
+    args_v.push("-o".to_string())
+    args_v.push(out_base.clone())
+    path_dirs.for_each(pd => {
+      args_v.push("--path".to_string())
+      args_v.push(pd.clone())
+    })
+    if t.is_unchecked { args_v.push("--unchecked".to_string()) }
+    "$GODEL".to_string()
+  }
+  if release_mode { args_v.push("--release".to_string()) }
+  if not target_triple.is_empty {
+    args_v.push("--target".to_string())
+    args_v.push(target_triple.clone())
+  }
+  let outs_rel = Vec.with_capacity(1).push(out_base)
+  let adg = bzl_compute_action_digest(
+    salt.as_bytes,
+    prog,
+    args_v,
+    Vec.new(),
+    inputs,
+    outs_rel,
+    true,
+  )
+  Ok({
+    action_digest: adg,
+    program: prog,
+    args: args_v,
+    extra_env: Vec.new(),
+    inputs,
+    output_paths: outs_rel,
+    hermetic: true,
+  })
+}
+
+/// Lower a `cc_lib` target into a deterministic static archive (`lib<name>.a`).
+fn lower_cc_lib_target(
+  mut st: BzlServerState,
+  g: BzlGraph,
+  t: BzlTarget,
+  spkg: String,
+  dep_list: Vec<usize>,
+  sbx_srcs: Vec<String>,
+  own inputs: Vec<BzlStagedInput>,
+  salt: String,
+) -> BzlActionSpec ! {IO, Alloc} {
+  let (cc_prog, tc_flags) = find_custom_cc_toolchain(g, dep_list)
+  let lib_dir = bzl_join_path("out".to_string(), spkg)
+  let ar_out = bzl_join_path(lib_dir, String { bytes: format(f"lib{t.label.name}.a") })
+  var inc_flags = " -I.".to_string()
+  if not spkg.is_empty {
+    let q = sh_quote(spkg)
+    inc_flags.bytes.write(f" -I{q}")
+  }
+  let tgts = g.targets.as_slice
+  for d_idx in dep_list {
+    if d_idx < tgts.len and tgts[d_idx].kind is TargetKind.CcLib {
+      let dp = sbx_pkg_dir(tgts[d_idx].label)
+      if not dp.is_empty {
+        let q = sh_quote(dp)
+        inc_flags.bytes.write(f" -I{q}")
+      }
+    }
+  }
+  for tf in tc_flags {
+    let q = sh_quote(tf)
+    inc_flags.bytes.write(f" {q}")
+  }
+  if let TargetSpec.Cc(_, cflags, _) = t.spec {
+    for cf in cflags {
+      let q = sh_quote(cf)
+      inc_flags.bytes.write(f" {q}")
+    }
+  }
+  let q_cc = sh_quote(cc_prog)
+  var script = "set -e\nmkdir -p tmp\n".to_string()
+  var objs = String.new()
+  for si in 0..sbx_srcs.len {
+    let obj_p = String { bytes: format(f"tmp/obj_{si}.o") }
+    let q_src = sh_quote(sbx_srcs[si])
+    let q_obj = sh_quote(obj_p)
+    script
+      .bytes
+      .write(f"{q_cc} -c -O2 -fno-ident -ffile-prefix-map=.={inc_flags} {q_src} -o {q_obj}\n")
+    if si > 0 { objs.push_byte(b' ') }
+    objs.push_string(q_obj)
+  }
+  let ar_cmd = if Sys.is_darwin() { "ZERO_AR_DATE=1 /usr/bin/ar rcs " } else { "/usr/bin/ar rcsD " }
+  let q_ar = sh_quote(ar_out)
+  if not objs.is_empty {
+    script.bytes.write(f"{ar_cmd}{q_ar} {objs}\n")
+  } else {
+    script.bytes.write(f"{ar_cmd}{q_ar}\n")
+  }
+  var args_v: Vec<String> = Vec.with_capacity(3)
+  args_v.push("-e".to_string())
+  args_v.push("-c".to_string())
+  args_v.push(script)
+  let cc_salt = hash_cc_salt(&st, salt, cc_prog)
+  let outs_rel = Vec.with_capacity(1).push(ar_out)
+  let prog = "/bin/sh".to_string()
+  let adg = bzl_compute_action_digest(
+    cc_salt.as_bytes,
+    prog,
+    args_v,
+    Vec.new(),
+    inputs,
+    outs_rel,
+    true,
+  )
+  {
+    action_digest: adg,
+    program: prog,
+    args: args_v,
+    extra_env: Vec.new(),
+    inputs,
+    output_paths: outs_rel,
+    hermetic: true,
+  }
+}
+
+/// Lower a `cc_bin` / `cc_test` target into a direct hermetic C compiler invocation.
+fn lower_cc_bin_target(
+  mut st: BzlServerState,
+  g: BzlGraph,
+  t: BzlTarget,
+  spkg: String,
+  own out_base: String,
+  dep_list: Vec<usize>,
+  up_outs: Vec<BzlOutArtifact>,
+  sbx_srcs: Vec<String>,
+  own inputs: Vec<BzlStagedInput>,
+  salt: String,
+) -> BzlActionSpec ! {IO, Alloc} {
+  let (cc_prog, tc_flags) = find_custom_cc_toolchain(g, dep_list)
+  var args_v: Vec<String> = Vec.new()
+  args_v.push("-O2".to_string())
+  args_v.push("-fno-ident".to_string())
+  args_v.push("-ffile-prefix-map=.=".to_string())
+  args_v.push("-I.".to_string())
+  if not spkg.is_empty {
+    args_v.push(String { bytes: format(f"-I{spkg}") })
+  }
+  let tgts = g.targets.as_slice
+  for d_idx in dep_list {
+    if d_idx < tgts.len and tgts[d_idx].kind is TargetKind.CcLib {
+      let dp = sbx_pkg_dir(tgts[d_idx].label)
+      if not dp.is_empty {
+        args_v.push(String { bytes: format(f"-I{dp}") })
+      }
+    }
+  }
+  tc_flags.for_each(tf => args_v.push(tf.clone()))
+  if let TargetSpec.Cc(_, cflags, _) = t.spec {
+    cflags.for_each(cf => args_v.push(cf.clone()))
+  }
+  sbx_srcs.for_each(s => args_v.push(s.clone()))
+  up_outs.for_each(art => if art.rel_path.ends_with(".a") { args_v.push(art.rel_path.clone()) })
+  if let TargetSpec.Cc(_, _, ldflags) = t.spec {
+    ldflags.for_each(lf => args_v.push(lf.clone()))
+  }
+  args_v.push("-o".to_string())
+  args_v.push(out_base.clone())
+  let cc_salt = hash_cc_salt(&st, salt, cc_prog)
+  let outs_rel = Vec.with_capacity(1).push(out_base)
+  let adg = bzl_compute_action_digest(
+    cc_salt.as_bytes,
+    cc_prog,
+    args_v,
+    Vec.new(),
+    inputs,
+    outs_rel,
+    true,
+  )
+  {
+    action_digest: adg,
+    program: cc_prog,
+    args: args_v,
+    extra_env: Vec.new(),
+    inputs,
+    output_paths: outs_rel,
+    hermetic: true,
+  }
+}
+
+/// Lower a `py_bin` / `py_test` target into a syntax-checked Python launcher script.
+fn lower_py_bin_target(
+  g: BzlGraph,
+  t: BzlTarget,
+  spkg: String,
+  own out_base: String,
+  dep_list: Vec<usize>,
+  own inputs: Vec<BzlStagedInput>,
+  salt: String,
+) -> BzlActionSpec ! Alloc {
+  let main_py = bzl_join_path(spkg, t.main_file)
+  let py_dirs = collect_path_dirs(g, spkg, dep_list)
+  var up_dots = "..".to_string()
+  if not spkg.is_empty {
+    up_dots.push_str("/..")
+    for b in spkg.as_bytes {
+      if b == b'/' { up_dots.push_str("/..") }
+    }
+  }
+  let q_main = sh_quote(main_py)
+  let q_out = sh_quote(out_base)
+  var script = String {
+    bytes: format(
+      f"set -e\n/usr/bin/python3 -B -s -m py_compile {q_main}\ncat > {q_out} << 'EOF_PY_LAUNCH'\n#!/bin/sh\nset -e\nROOT=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")/{up_dots}\" && pwd)\"\nexport PYTHONDONTWRITEBYTECODE=1\nexport PYTHONHASHSEED=0\nexport PYTHONPATH=\"$ROOT",
+    ),
+  }
+  for pd in py_dirs {
+    if not pd.eq_str(".") {
+      if let Some(r_nm) = pd.strip_prefix("external/") {
+        script.bytes.write(f":$ROOT/vendor/{r_nm}")
+      } else {
+        script.bytes.write(f":$ROOT/{pd}")
+      }
+    }
+  }
+  script
+    .bytes
+    .write(
+      f"\"\nexec /usr/bin/python3 -B \"$ROOT/{main_py}\" \"$@\"\nEOF_PY_LAUNCH\nchmod +x {q_out}\n",
+    )
+  var args_v: Vec<String> = Vec.with_capacity(3)
+  args_v.push("-e".to_string())
+  args_v.push("-c".to_string())
+  args_v.push(script)
+  let outs_rel = Vec.with_capacity(1).push(out_base)
+  let prog = "/bin/sh".to_string()
+  let adg = bzl_compute_action_digest(
+    salt.as_bytes,
+    prog,
+    args_v,
+    Vec.new(),
+    inputs,
+    outs_rel,
+    true,
+  )
+  {
+    action_digest: adg,
+    program: prog,
+    args: args_v,
+    extra_env: Vec.new(),
+    inputs,
+    output_paths: outs_rel,
+    hermetic: true,
+  }
+}
+
+/// Lower a `sh_test` target into an executable staged shell script.
+fn lower_sh_test_target(
+  t: BzlTarget,
+  spkg: String,
+  own out_base: String,
+  own inputs: Vec<BzlStagedInput>,
+  salt: String,
+) -> BzlActionSpec ! Alloc {
+  let main_sh = bzl_join_path(spkg, t.main_file)
+  let q_sh = sh_quote(main_sh)
+  let q_out = sh_quote(out_base)
+  let script = String { bytes: format(f"cp {q_sh} {q_out} && chmod +x {q_out}") }
+  var args_v: Vec<String> = Vec.with_capacity(3)
+  args_v.push("-e".to_string())
+  args_v.push("-c".to_string())
+  args_v.push(script)
+  let outs_rel = Vec.with_capacity(1).push(out_base)
+  let prog = "/bin/sh".to_string()
+  let adg = bzl_compute_action_digest(
+    salt.as_bytes,
+    prog,
+    args_v,
+    Vec.new(),
+    inputs,
+    outs_rel,
+    true,
+  )
+  {
+    action_digest: adg,
+    program: prog,
+    args: args_v,
+    extra_env: Vec.new(),
+    inputs,
+    output_paths: outs_rel,
+    hermetic: true,
+  }
+}
+
+/// Lower a multi-stage self-hosting `bootstrap` target with optional fixed-point verification.
+fn lower_bootstrap_target(
+  mut st: BzlServerState,
+  cas_root: String,
+  g: BzlGraph,
+  t: BzlTarget,
+  spkg: String,
+  own out_base: String,
+  dep_list: Vec<usize>,
+  up_outs: Vec<BzlOutArtifact>,
+  own inputs0: Vec<BzlStagedInput>,
+  salt: String,
+  release_mode: bool,
+  target_triple: String,
+) -> Result<BzlActionSpec, String> ! {IO, Alloc} {
+  var inputs = inputs0
+  let (entry_s, seed_s, stages, verify_fp) = match t.spec {
+    TargetSpec.Bootstrap(e, sd, stg, vf) => (e.clone(), sd.clone(), stg, vf)
+    _ => (String.new(), String.new(), 2 as u8, false)
+  }
+  let n_stages: usize = if stages < 2 { 2 } else { stages as usize }
+  let entry_gl = if bzl_is_label_ref(entry_s) {
+    entry_s.clone()
+  } else {
+    bzl_join_path(spkg, entry_s)
+  }
+  let _ = stage_pkg_file(&st, cas_root, t, spkg, entry_s, up_outs, &inputs)?
+  var seed_expr = "\"$1\"".to_string()
+  if not seed_s.is_empty and
+    not seed_s.eq_str("$GODEL") and not seed_s.starts_with("@") and not bzl_is_label_ref(seed_s) {
+    let sd_rel = stage_pkg_file(&st, cas_root, t, spkg, seed_s, up_outs, &inputs)?
+    seed_expr = sh_quote(sd_rel)
+  }
+  sort_staged_inputs(&inputs)
+  let has_staged_rt = inputs.any(i => i.rel_path.eq_str("godelc/codegen/rt.gl"))
+  let path_dirs = collect_path_dirs(g, spkg, dep_list)
+  var pflags = " --no-cache".to_string()
+  if has_staged_rt { pflags.push_str(" --root .") }
+  if release_mode { pflags.push_str(" --release") }
+  if not target_triple.is_empty {
+    let qt = sh_quote(target_triple)
+    pflags.bytes.write(f" --target {qt}")
+  }
+  for pd in path_dirs {
+    if pd.eq_str(".") {
+      pflags.push_str(" --path .")
+    } else {
+      let q = sh_quote(pd)
+      pflags.bytes.write(f" --path {q}")
+    }
+  }
+  let q_entry = sh_quote(entry_gl)
+  let q_out = sh_quote(out_base)
+  var script = "set -e\nmkdir -p tmp\n".to_string()
+  var prev_bin = seed_expr
+  for stg in 1..=n_stages {
+    let q_cur = sh_quote(String { bytes: format(f"tmp/stage_{stg}") })
+    script.bytes.write(f"{prev_bin} build {q_entry} -q -o {q_cur}{pflags}\n")
+    prev_bin = q_cur
+  }
+  if verify_fp and n_stages >= 2 {
+    let prev_p = sh_quote(String { bytes: format(f"tmp/stage_{n_stages - 1}") })
+    let last_p = sh_quote(String { bytes: format(f"tmp/stage_{n_stages}") })
+    script
+      .bytes
+      .write(
+        f"/usr/bin/cmp -s {prev_p} {last_p} || {{ echo 'bootstrap fixed-point mismatch between last two stages' >&2; exit 1; }}\n",
+      )
+  }
+  let final_p = sh_quote(String { bytes: format(f"tmp/stage_{n_stages}") })
+  script.bytes.write(f"cp {final_p} {q_out} && chmod +x {q_out}\n")
+  var args_v: Vec<String> = Vec.with_capacity(5)
+  args_v.push("-e".to_string())
+  args_v.push("-c".to_string())
+  args_v.push(script)
+  args_v.push("bootstrap".to_string())
+  args_v.push("$GODEL".to_string())
+  let outs_rel = Vec.with_capacity(1).push(out_base)
+  let prog = "/bin/sh".to_string()
+  let adg = bzl_compute_action_digest(
+    salt.as_bytes,
+    prog,
+    args_v,
+    Vec.new(),
+    inputs,
+    outs_rel,
+    true,
+  )
+  Ok({
+    action_digest: adg,
+    program: prog,
+    args: args_v,
+    extra_env: Vec.new(),
+    inputs,
+    output_paths: outs_rel,
+    hermetic: true,
+  })
+}
+
+/// Lower an `oci_image` target into a `$GMK __gmk-oci-pack` tarball builder action.
+fn lower_oci_image_target(
+  mut st: BzlServerState,
+  cas_root: String,
+  t: BzlTarget,
+  spkg: String,
+  own out_base: String,
+  target_outs: Vec<Vec<BzlOutArtifact>>,
+  up_outs: Vec<BzlOutArtifact>,
+  sbx_srcs: Vec<String>,
+  own inputs0: Vec<BzlStagedInput>,
+  salt: String,
+) -> Result<BzlActionSpec, String> ! {IO, Alloc} {
+  var inputs = inputs0
+  let (oci_tag, base_tar, oci_entry, oci_env) = match t.spec {
+    TargetSpec.OciImage(tg, bt, ep, ev) => (tg.clone(), bt.clone(), ep.clone(), ev.clone())
+    _ => (String.new(), String.new(), Vec.new(), Vec.new())
+  }
+  let out_tar = String { bytes: format(f"{out_base}.tar") }
+  let img_tag = if not oci_tag.is_empty {
+    oci_tag
+  } else {
+    String { bytes: format(f"{t.label.name}:latest") }
+  }
+  let arch_name = match Sys.arch() {
+    ArchX86_64 => "amd64"
+    _ => "arm64"
+  }
+  var base_rel = String.new()
+  if not base_tar.is_empty {
+    if bzl_is_label_ref(base_tar) {
+      var last_tar: usize? = None
+      for ui in 0..up_outs.len {
+        if up_outs[ui].rel_path.ends_with(".tar") {
+          last_tar = Some(ui)
+        }
+      }
+      if let Some(ti) = last_tar {
+        if ti < up_outs.len {
+          base_rel = up_outs[ti].rel_path.clone()
+        }
+      }
+    } else {
+      base_rel = stage_pkg_file(&st, cas_root, t, spkg, base_tar, up_outs, &inputs)?
+    }
+  }
+  var bin_rels: Vec<String> = Vec.new()
+  for bspec in t.deps_raw {
+    if bspec.eq_str("$GODEL") or
+      bspec.eq_str("$GBUILD_CLUSTER") or
+        bspec.eq_str("$GBUILD") or bspec.eq_str("$GMK_CLUSTER") or bspec.eq_str("$GMK") {
+      push_uniq_str(&bin_rels, bspec)
+    } else if bzl_is_label_ref(bspec) {
+      for didx in t.dep_indices {
+        if didx < target_outs.len {
+          for art in target_outs[didx] {
+            if art.is_exec { push_uniq_str(&bin_rels, art.rel_path) }
+          }
+        }
+      }
+    } else {
+      let local_b = stage_pkg_file(&st, cas_root, t, spkg, bspec, up_outs, &inputs)?
+      push_uniq_str(&bin_rels, local_b)
+    }
+  }
+  sort_staged_inputs(&inputs)
+  var args_v: Vec<String> = Vec.new()
+  args_v.push("__gmk-oci-pack".to_string())
+  args_v.push(out_tar.clone())
+  args_v.push(img_tag)
+  args_v.push(arch_name.to_string())
+  args_v.push(base_rel)
+  args_v.push(String { bytes: format(f"{oci_entry.len}") })
+  oci_entry.for_each(e => args_v.push(e.clone()))
+  args_v.push(String { bytes: format(f"{oci_env.len}") })
+  oci_env.for_each(v => args_v.push(v.clone()))
+  args_v.push(String { bytes: format(f"{bin_rels.len}") })
+  bin_rels.for_each(b => args_v.push(b.clone()))
+  args_v.push(String { bytes: format(f"{sbx_srcs.len}") })
+  sbx_srcs.for_each(s => args_v.push(s.clone()))
+  let outs_rel = Vec.with_capacity(1).push(out_tar)
+  let prog = "$GMK".to_string()
+  let adg = bzl_compute_action_digest(
+    salt.as_bytes,
+    prog,
+    args_v,
+    Vec.new(),
+    inputs,
+    outs_rel,
+    true,
+  )
+  Ok({
+    action_digest: adg,
+    program: prog,
+    args: args_v,
+    extra_env: Vec.new(),
+    inputs,
+    output_paths: outs_rel,
+    hermetic: true,
+  })
+}
+
+/// Construct the hermetic build `BzlActionSpec` (or direct pure outputs for
+/// `filegroup`/`toolchain`/`py_lib`) for target `tidx`.
+pub fn lower_target_build(
+  mut st: BzlServerState,
+  cas_root: String,
+  g: BzlGraph,
+  tidx: usize,
+  target_outs: Vec<Vec<BzlOutArtifact>>,
+  mut target_staged_srcs: Vec<Vec<BzlStagedInput>>,
+  salt: String,
+  release_mode: bool,
+  target_triple: String,
+) -> Result<(BzlActionSpec?, Vec<BzlOutArtifact>), String> ! {IO, Alloc} {
+  let tgts = g.targets.as_slice
+  if tidx >= tgts.len {
+    return Err("internal error: target index out of bounds".to_string())
+  }
+  let t = tgts[tidx]
+  let spkg = sbx_pkg_dir(t.label)
+  let out_base = out_rel_base(t.label)
+  let (up_outs, up_srcs, dep_list) = collect_dep_artifacts(g, tidx, target_outs, target_staged_srcs)
+  let (own_srcs, sbx_srcs) =
+    stage_target_own_srcs(&st, cas_root, g, tidx, spkg, up_outs, up_srcs, &target_staged_srcs)?
+  if t.kind is TargetKind.Toolchain {
+    return Ok((None, Vec.new()))
+  }
+  if t.kind is TargetKind.Filegroup {
+    let fg_outs = own_srcs
+      .map(s => {
+        BzlOutArtifact { rel_path: s.rel_path.clone(), digest: s.digest, is_exec: s.is_exec }
+      })
+      .to_vec
+    return Ok((None, fg_outs))
+  }
+  var inputs: Vec<BzlStagedInput> = Vec.new()
+  @[allow(loop_clone)]
+  up_srcs.for_each(u => push_staged_uniq(&inputs, u.clone()))
+  @[allow(loop_clone)]
+  own_srcs.for_each(o => push_staged_uniq(&inputs, o.clone()))
+  @[allow(loop_clone)]
+  up_outs.for_each(a => {
+    push_staged_uniq(
+      &inputs,
+      { rel_path: a.rel_path.clone(), digest: a.digest, is_exec: a.is_exec },
+    )
+  })
+  for dt in t.data_tools {
+    if not bzl_is_label_ref(dt) {
+      let _ = stage_pkg_file(&st, cas_root, t, spkg, dt, up_outs, &inputs)?
+    }
+  }
+  if t.kind is TargetKind.PyLib {
+    let py_outs = own_srcs
+      .map(s => {
+        BzlOutArtifact { rel_path: s.rel_path.clone(), digest: s.digest, is_exec: false }
+      })
+      .to_vec
+    return Ok((None, py_outs))
+  }
+  sort_staged_inputs(&inputs)
+  match t.kind {
+    TargetKind.Genrule => {
+      Ok((Some(lower_genrule_target(t, spkg, sbx_srcs, inputs, salt)), Vec.new()))
+    }
+    TargetKind.GodelLib => {
+      let act = lower_godel_lib_target(g, t, spkg, out_base, dep_list, sbx_srcs, inputs, salt)?
+      Ok((Some(act), Vec.new()))
+    }
+    TargetKind.GodelBin | TargetKind.GodelTest | TargetKind.GodelBench => {
+      let act = lower_godel_bin_target(
+        g,
+        t,
+        spkg,
+        out_base,
+        dep_list,
+        up_outs,
+        sbx_srcs,
+        inputs,
+        salt,
+        release_mode,
+        target_triple,
+      )?
+      Ok((Some(act), Vec.new()))
+    }
+    TargetKind.CcLib => {
+      Ok((Some(lower_cc_lib_target(&st, g, t, spkg, dep_list, sbx_srcs, inputs, salt)), Vec.new()))
+    }
+    TargetKind.CcBin | TargetKind.CcTest => {
+      Ok(
+        (
+          Some(
+            lower_cc_bin_target(
+              &st,
+              g,
+              t,
+              spkg,
+              out_base,
+              dep_list,
+              up_outs,
+              sbx_srcs,
+              inputs,
+              salt,
+            ),
+          ),
+          Vec.new(),
+        ),
+      )
+    }
+    TargetKind.PyBin | TargetKind.PyTest => {
+      Ok((Some(lower_py_bin_target(g, t, spkg, out_base, dep_list, inputs, salt)), Vec.new()))
+    }
+    TargetKind.ShTest => {
+      Ok((Some(lower_sh_test_target(t, spkg, out_base, inputs, salt)), Vec.new()))
+    }
+    TargetKind.Bootstrap => {
+      let act = lower_bootstrap_target(
+        &st,
+        cas_root,
+        g,
+        t,
+        spkg,
+        out_base,
+        dep_list,
+        up_outs,
+        inputs,
+        salt,
+        release_mode,
+        target_triple,
+      )?
+      Ok((Some(act), Vec.new()))
+    }
+    TargetKind.OciImage => {
+      let act = lower_oci_image_target(
+        &st,
+        cas_root,
+        t,
+        spkg,
+        out_base,
+        target_outs,
+        up_outs,
+        sbx_srcs,
+        inputs,
+        salt,
+      )?
+      Ok((Some(act), Vec.new()))
+    }
+    _ => {
+      let lbl = bzl_format_label(t.label)
+      Err(String { bytes: format(f"unsupported build rule kind on target {lbl}") })
+    }
+  }
+}
+
+/// Construct a hermetic test-runner `BzlActionSpec` for a `*_test` target after its build artifact
+/// exists.
+pub fn lower_target_test(
+  mut st: BzlServerState,
+  cas_root: String,
+  g: BzlGraph,
+  tidx: usize,
+  target_outs: Vec<Vec<BzlOutArtifact>>,
+  target_staged_srcs: Vec<Vec<BzlStagedInput>>,
+  salt: String,
+) -> Result<BzlActionSpec, String> ! {IO, Alloc} {
+  let tgts = g.targets.as_slice
+  if tidx >= tgts.len {
+    return Err("internal error: test target index out of bounds".to_string())
+  }
+  let t = tgts[tidx]
+  let spkg = sbx_pkg_dir(t.label)
+  let out_base = out_rel_base(t.label)
+  let ok_stamp = String { bytes: format(f"{out_base}.test.ok") }
+  let (up_outs, up_srcs, dep_list) = collect_dep_artifacts(g, tidx, target_outs, target_staged_srcs)
+  var inputs: Vec<BzlStagedInput> = Vec.new()
+  @[allow(loop_clone)]
+  up_srcs.for_each(u => push_staged_uniq(&inputs, u.clone()))
+  if tidx < target_staged_srcs.len {
+    @[allow(loop_clone)]
+    target_staged_srcs[tidx].for_each(o => push_staged_uniq(&inputs, o.clone()))
+  }
+  @[allow(loop_clone)]
+  up_outs.for_each(a => {
+    push_staged_uniq(
+      &inputs,
+      { rel_path: a.rel_path.clone(), digest: a.digest, is_exec: a.is_exec },
+    )
+  })
+  if tidx < target_outs.len {
+    @[allow(loop_clone)]
+    target_outs[tidx].for_each(s => {
+      push_staged_uniq(
+        &inputs,
+        { rel_path: s.rel_path.clone(), digest: s.digest, is_exec: s.is_exec },
+      )
+    })
+  }
+  for dt in t.data_tools {
+    if not bzl_is_label_ref(dt) {
+      let _ = stage_pkg_file(&st, cas_root, t, spkg, dt, up_outs, &inputs)?
+    }
+  }
+  sort_staged_inputs(&inputs)
+  var env_v: Vec<String> = Vec.new()
+  var args_v: Vec<String> = Vec.new()
+  args_v.push("__gmk-test-exec".to_string())
+  args_v.push(ok_stamp.clone())
+  if t.kind is TargetKind.PyTest {
+    let main_py = bzl_join_path(spkg, t.main_file)
+    var py_path = ".".to_string()
+    if not spkg.is_empty { py_path.bytes.write(f":{spkg}") }
+    for d_idx in dep_list {
+      if d_idx < tgts.len {
+        let dp = sbx_pkg_dir(tgts[d_idx].label)
+        if not dp.is_empty { py_path.bytes.write(f":{dp}") }
+      }
+    }
+    env_v.push(String { bytes: format(f"PYTHONPATH={py_path}") })
+    args_v.push("/usr/bin/python3".to_string())
+    args_v.push("-B".to_string())
+    args_v.push("-s".to_string())
+    args_v.push(main_py)
+  } else if t.kind is TargetKind.ShTest {
+    let main_sh = bzl_join_path(spkg, t.main_file)
+    args_v.push("/bin/sh".to_string())
+    args_v.push(main_sh)
+  } else {
+    args_v.push(String { bytes: format(f"./{out_base}") })
+  }
+  let test_args: Vec<String> = match t.spec {
+    TargetSpec.GodelExec(_, _, _, _, _, _, a) => a.clone()
+    TargetSpec.Py(_, a) => a.clone()
+    TargetSpec.ShTest(_, a) => a.clone()
+    TargetSpec.Cc(_, a, _) => a.clone()
+    _ => Vec.new()
+  }
+  test_args.for_each(a => args_v.push(a.clone()))
+  let outs_rel = Vec.with_capacity(1).push(ok_stamp)
+  let prog = "$GMK".to_string()
+  let adg = bzl_compute_action_digest(salt.as_bytes, prog, args_v, env_v, inputs, outs_rel, true)
+  Ok({
+    action_digest: adg,
+    program: prog,
+    args: args_v,
+    extra_env: env_v,
+    inputs,
+    output_paths: outs_rel,
+    hermetic: true,
+  })
+}
+
+/// Compute the global hermetic build salt with an optional explicit `godel_override` binary path,
+/// backed by `$GODEL_CAS/tc_stat_cache.bin` so repeated runs take `< 0.5 ms`.
+pub fn compute_build_salt_with_godel(
+  mut st: BzlServerState,
+  cas_root: String,
+  g: BzlGraph,
+  self_godel: String,
+  godel_override: String,
+  opts: BzlExecOpts,
+) -> (String, String, Vec<BzlStagedInput>) ! {IO, Alloc} {
+  var salt = "v3|".to_string()
+  let godel_tc = if not godel_override.is_empty {
+    godel_override.clone()
+  } else {
+    gmk_find_godel_compiler(self_godel)
+  }
+  if not godel_tc.is_empty {
+    if let Ok((gd, _)) = st.hash_tool_cached(cas_root, godel_tc) {
+      let hex = bzl_hex_encode32(gd)
+      salt.push_string(hex)
+    }
+  }
+  salt.push_byte(b'|')
+  if not self_godel.is_empty {
+    if let Ok((gm, _)) = st.hash_tool_cached(cas_root, self_godel) {
+      let hex = bzl_hex_encode32(gm)
+      salt.push_string(hex)
+    }
+  }
+  let host_tag = if Sys.is_darwin() {
+    "darwin-aarch64"
+  } else {
+    match Sys.arch() {
+      ArchAarch64 => "linux-aarch64"
+      ArchX86_64 => "linux-x86_64"
+      _ => "linux-unknown"
+    }
+  }
+  let triple = opts.target_triple
+  salt.bytes.write(f"|{host_tag}|tgt={triple}")
+  let rplat_ev = match Env.get_var("GBUILD_REMOTE_PLATFORM") {
+    Some(v) => if v.len > 0 { Some(v) } else { Env.get_var("GMK_REMOTE_PLATFORM") }
+    None => Env.get_var("GMK_REMOTE_PLATFORM")
+  }
+  if let Some(rp) = rplat_ev {
+    if rp.len > 0 { salt.bytes.write(f"|rplat={rp}") }
+  }
+  let (tc_pin_salt, _, _) = bzl_resolve_cas_toolchain_salt(g.ws_root, g.ws_cfg.toolchain_spec)
+  salt.push_string(tc_pin_salt)
+  let (sys_ins, sys_dg, has_sys) = st.load_sysroot_inputs(cas_root, godel_tc, self_godel)
+  if has_sys {
+    let shex = bzl_hex_encode32(sys_dg)
+    salt.bytes.write(f"|sys={shex}")
+  }
+  (salt, godel_tc, sys_ins)
+}
+
+/// Return `true` iff `kind` is one of the four Gödel rule kinds (`lib`, `bin`, `test`, `bench`).
+pub fn is_godel_target_kind(kind: TargetKind) -> bool = kind.is_godel
+
+/// Return `true` iff target `tidx` requires monolithic `$GODEL build` (custom `ldflags` or upstream
+/// `.a` archives).
+pub fn target_needs_monolithic_godel(
+  g: BzlGraph,
+  tidx: usize,
+  target_outs: Vec<Vec<BzlOutArtifact>>,
+) -> bool ! Alloc {
+  let tgts = g.targets.as_slice
+  if tidx >= tgts.len {
+    return true
+  }
+  let has_ld = match tgts[tidx].spec {
+    TargetSpec.Cc(_, _, ldf) => not ldf.is_empty
+    TargetSpec.OciImage(_, _, _, env) => not env.is_empty
+    _ => false
+  }
+  if has_ld {
+    return true
+  }
+  let seeds = bzl_transitive_deps(g, Vec.with_capacity(1).push(tidx))
+  seeds.any(di => {
+    di != tidx and di < target_outs.len and target_outs[di].any(a => a.rel_path.ends_with(".a"))
+  })
+}
+
+test "find_upstream_artifact_exact and find_upstream_artifact_leaf lookup" {
+  var d1: [u8; 32] = [0; 32]
+  d1[0] = 7
+  var d2: [u8; 32] = [0; 32]
+  d2[0] = 9
+  var outs: Vec<BzlOutArtifact> = Vec.new()
+  outs.push({ rel_path: "out/pkg/libfoo.a".to_string(), digest: d1, is_exec: false })
+  outs.push({ rel_path: "out/app/tool".to_string(), digest: d2, is_exec: true })
+  assert_some(find_upstream_artifact_exact(outs, "out/app/tool".to_string()))
+  assert_none(find_upstream_artifact_exact(outs, "out/app/missing".to_string()))
+  let leaf = find_upstream_artifact_leaf(outs, "libfoo.a".to_string())
+  assert_some(leaf)
+  if let Some(a) = leaf { assert_eq(a.digest[0], 7) }
+  assert_none(find_upstream_artifact_leaf(outs, "nope.a".to_string()))
+}
+
+test "is_ext_root_src and is_godel_target_kind classification" {
+  assert_eq(is_ext_root_src("lib.gl".to_string(), "foo".to_string()), true)
+  assert_eq(is_ext_root_src("src/lib.gl".to_string(), "foo".to_string()), true)
+  assert_eq(is_ext_root_src("foo.gl".to_string(), "foo".to_string()), true)
+  assert_eq(is_ext_root_src("sub/bar.gl".to_string(), "foo".to_string()), false)
+  assert_eq(is_godel_target_kind(TargetKind.GodelBin), true)
+  assert_eq(is_godel_target_kind(TargetKind.GodelLib), true)
+  assert_eq(is_godel_target_kind(TargetKind.CcBin), false)
+}

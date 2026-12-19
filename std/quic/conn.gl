@@ -1,0 +1,1828 @@
+//! RFC 9000 / RFC 9001 / RFC 9002 QUIC v1 datagram-in / datagram-out connection state machine.
+//!
+//! Pure, zero-allocation QUIC v1 transport engine and Connection ID router:
+//! - Steady-state 1-RTT path (`on_datagram` / `emit_datagram`) allocates zero heap memory,
+//!   backed by fixed Structure-of-Arrays pools (8 streams, 16-slot sent-packet ring, CID router).
+//! - Enforces RFC 9000 §8.1 3x anti-amplification budget before peer address validation
+//!   (`QuicConn.can_send_bytes`, `QuicConn.record_tx_bytes`, `QuicConn.anti_amplification_theorem`).
+//! - Per-space strictly monotonic packet numbers (`Initial`, `Handshake`, `App1Rtt`) and
+//!   pluggable `CRYPTO` byte-stream hooks for external TLS 1.3 handshake drivers.
+//! - Implements RFC 9002 loss detection / PTO retransmission, slow-start + AIMD congestion
+//!   control, NAT path validation (`PATH_CHALLENGE`/`PATH_RESPONSE`), and stream multiplexing.
+module std.quic.conn
+import std.bits
+import std.list
+import std.quic.crypto.{
+  CipherChacha20Poly1305,
+  QuicCrypto,
+  QuicPacketKeys,
+  QuicPktSpace,
+  QuicSpace,
+  SpaceApp1rtt,
+  SpaceHandshake,
+  SpaceInitial,
+}
+import std.quic.packet.{
+  FrameAck,
+  FrameConnectionClose,
+  FrameCrypto,
+  FrameErr,
+  FrameHandshakeDone,
+  FrameMaxData,
+  FrameMaxStreamData,
+  FrameNewConnectionId,
+  FrameOk,
+  FramePadding,
+  FramePathChallenge,
+  FramePathResponse,
+  FramePing,
+  FrameStream,
+  HdrErr,
+  HdrOk,
+  OpenErr,
+  OpenOk,
+  PktHandshake,
+  PktInitial,
+  PktShort1rtt,
+  QuicCid,
+  QuicFrame,
+  QuicPacket,
+  QuicPacketKind,
+}
+import std.quic.varint
+import std.secret.{Secret}
+import std.slice
+
+impl QuicConn {
+  /// Maximum UDP datagram payload size (`1200` bytes per RFC 9000).
+  pub const MAX_DATAGRAM: usize = 1200
+
+  /// Initial congestion window in bytes (`14720`).
+  pub const INIT_CWND: u64 = 14720
+
+  /// Minimum congestion window in bytes (`2400`).
+  pub const MIN_CWND: u64 = 2400
+
+  /// Per-encryption-level CRYPTO reassembly buffer capacity in bytes.
+  pub const CRYPTO_CAP: usize = 1024
+
+  /// Per-stream receive/send buffer capacity in bytes.
+  pub const STREAM_CAP: usize = 2048
+
+  /// Maximum concurrent QUIC streams tracked per connection.
+  pub const MAX_STREAMS: usize = 8
+
+  /// Maximum tracked in-flight packets in the sent-packet ring.
+  pub const SENT_CAP: usize = 16
+
+  /// Safe upper bound on received bytes for overflow-free `3 * bytes_received` checks.
+  pub const AMP_SAFE_MAX_RECV: u64 = 6000000000000000000
+
+  /// Bounds-checked `u8` slice read returning `0` if `i >= s.len`.
+  pub fn get_u8(s: Slice<u8>, i: usize) -> u8 {
+    if i < s.len { s[i] } else { 0 }
+  }
+
+  fn set_u8(mut s: Slice<u8>, i: usize, v: u8)
+    ensures len_eq: s.len == old(s).len
+  {
+    if i < s.len {
+      s[i] = v
+    }
+  }
+
+  fn get_usize(s: Slice<usize>, i: usize) -> usize {
+    if i < s.len { s[i] } else { 0 }
+  }
+
+  fn set_usize(mut s: Slice<usize>, i: usize, v: usize)
+    ensures len_eq: s.len == old(s).len
+  {
+    if i < s.len {
+      s[i] = v
+    }
+  }
+
+  /// Look up `u64` in `QuicConn`.
+  pub fn get_u64(s: Slice<u64>, i: usize) -> u64 {
+    if i < s.len { s[i] } else { 0 }
+  }
+
+  /// Set `u64` on `QuicConn`.
+  pub fn set_u64(mut s: Slice<u64>, i: usize, v: u64)
+    ensures len_eq: s.len == old(s).len
+  {
+    if i < s.len {
+      s[i] = v
+    }
+  }
+
+  fn copy_range_out(src: Slice<u8>, src_off: usize, len: usize, mut dst: Slice<u8>, dst_off: usize)
+    ensures len_eq: dst.len == old(dst).len
+  {
+    if src_off <= src.len and
+      src.len - src_off >= len and dst_off <= dst.len and dst.len - dst_off >= len {
+      QuicPacket.copy_into(&dst, dst_off, src[src_off..src_off + len])
+    }
+  }
+}
+
+/// Network peer address (IPv4 host byte order + UDP port) for path validation & migration.
+pub struct QuicAddr {
+  ip: u32
+  port: u16
+} deriving(Eq)
+
+/// Endpoint role in a QUIC connection (`RoleClient` or `RoleServer`).
+pub enum QuicRole {
+  RoleClient
+  RoleServer
+} deriving(Eq)
+
+/// Lifecycle state of a QUIC connection.
+pub enum QuicConnState {
+  ConnInitial
+  ConnHandshaking
+  ConnEstablished
+  ConnDraining
+  ConnClosed
+} deriving(Eq)
+
+/// Inline per-encryption-level CRYPTO stream buffer (zero heap allocation).
+@[large_copy]
+pub struct QuicCryptoBuf {
+  rx_data: [u8; 1024]
+  rx_len: usize
+  rx_read: usize
+  tx_data: [u8; 1024]
+  tx_len: usize
+  tx_sent: usize
+} deriving(Eq)
+
+impl QuicCryptoBuf {
+  /// Construct an empty `QuicCryptoBuf`.
+  pub fn empty() -> QuicCryptoBuf {
+    { rx_data: [0; 1024], rx_len: 0, rx_read: 0, tx_data: [0; 1024], tx_len: 0, tx_sent: 0 }
+  }
+}
+
+/// Structure-of-Arrays inline pool of 8 concurrent QUIC streams (`8 * 2048` B RX + TX).
+@[large_copy]
+pub struct QuicStreamPool {
+  in_use: [u8; 8]
+  ids: [u64; 8]
+  rx_data: [u8; 16384]
+  rx_len: [usize; 8]
+  rx_read: [usize; 8]
+  rx_fin: [u8; 8]
+  tx_data: [u8; 16384]
+  tx_len: [usize; 8]
+  tx_sent: [usize; 8]
+  tx_fin: [u8; 8]
+  tx_fin_sent: [u8; 8]
+  max_tx_data: [u64; 8]
+}
+
+impl QuicStreamPool {
+  /// Construct an empty `QuicStreamPool`.
+  pub fn empty() -> QuicStreamPool {
+    {
+      in_use: [0; 8],
+      ids: [0; 8],
+      rx_data: [0; 16384],
+      rx_len: [0; 8],
+      rx_read: [0; 8],
+      rx_fin: [0; 8],
+      tx_data: [0; 16384],
+      tx_len: [0; 8],
+      tx_sent: [0; 8],
+      tx_fin: [0; 8],
+      tx_fin_sent: [0; 8],
+      max_tx_data: [65536; 8],
+    }
+  }
+}
+
+/// Structure-of-Arrays 16-slot sent-packet tracking ring for ACK, RTT, and loss recovery.
+@[large_copy]
+pub struct QuicSentRing {
+  in_use: [u8; 16]
+  space_tag: [u8; 16]
+  pn: [u64; 16]
+  sent_ms: [u64; 16]
+  size: [usize; 16]
+  ack_eliciting: [u8; 16]
+  has_crypto: [u8; 16]
+  crypto_off: [usize; 16]
+  has_stream: [u8; 16]
+  stream_idx: [usize; 16]
+  stream_off: [usize; 16]
+  stream_fin: [u8; 16]
+}
+
+impl QuicSentRing {
+  /// Construct an empty `QuicSentRing`.
+  pub fn empty() -> QuicSentRing {
+    {
+      in_use: [0; 16],
+      space_tag: [0; 16],
+      pn: [0; 16],
+      sent_ms: [0; 16],
+      size: [0; 16],
+      ack_eliciting: [0; 16],
+      has_crypto: [0; 16],
+      crypto_off: [0; 16],
+      has_stream: [0; 16],
+      stream_idx: [0; 16],
+      stream_off: [0; 16],
+      stream_fin: [0; 16],
+    }
+  }
+}
+
+impl QuicConn {
+  fn space_to_tag(sp: QuicPktSpace) -> u8 {
+    match sp {
+      SpaceInitial => 0
+      SpaceHandshake => 1
+      SpaceApp1rtt => 2
+    }
+  }
+}
+
+/// Per-space receive tracking for packet-number reconstruction and ACK generation.
+pub struct QuicSpaceRx {
+  has_pkt: bool
+  largest_pn: u64
+  needs_ack: bool
+} deriving(Eq)
+
+impl QuicSpaceRx {
+  /// Construct an empty `QuicSpaceRx`.
+  pub fn empty() -> QuicSpaceRx = { has_pkt: false, largest_pn: 0, needs_ack: false }
+}
+
+/// Result of reading from a QUIC stream.
+pub struct QuicStreamRead {
+  len: usize
+  fin: bool
+} deriving(Eq)
+
+/// Summary of processing one incoming UDP datagram.
+pub struct QuicRxSummary {
+  packets_opened: usize
+  frames_processed: usize
+  crypto_bytes: usize
+  stream_bytes: usize
+  rejected: bool
+} deriving(Eq)
+
+/// Pure datagram-in / datagram-out QUIC v1 connection state machine.
+pub struct QuicConn {
+  role: QuicRole
+  state: QuicConnState
+  local_cid: QuicCid
+  remote_cid: QuicCid
+  orig_dcid: QuicCid
+  peer_addr: QuicAddr
+  pending_peer_addr: QuicAddr
+  peer_validated: bool
+  bytes_received: u64
+  bytes_sent: u64
+  migrating: bool
+  send_path_challenge: bool
+  path_challenge_data: [u8; 8]
+  send_path_response: bool
+  path_response_data: [u8; 8]
+  migrations_completed: u64
+  init_tx_keys: QuicPacketKeys
+  init_rx_keys: QuicPacketKeys
+  hs_keys_ready: bool
+  hs_tx_keys: QuicPacketKeys
+  hs_rx_keys: QuicPacketKeys
+  app_keys_ready: bool
+  app_tx_keys: QuicPacketKeys
+  app_rx_keys: QuicPacketKeys
+  sp_init: QuicSpace
+  sp_hs: QuicSpace
+  sp_app: QuicSpace
+  rx_init: QuicSpaceRx
+  rx_hs: QuicSpaceRx
+  rx_app: QuicSpaceRx
+  crypto_init: QuicCryptoBuf
+  crypto_hs: QuicCryptoBuf
+  send_handshake_done: bool
+  handshake_done: bool
+  sent: QuicSentRing
+  cwnd: u64
+  ssthresh: u64
+  bytes_in_flight: u64
+  smoothed_rtt_ms: u64
+  pto_ms: u64
+  packets_lost: u64
+  retransmissions: u64
+  local_max_data: u64
+  peer_max_data: u64
+  total_stream_tx: u64
+  total_stream_rx: u64
+  streams: QuicStreamPool
+  close_error: u64
+  close_is_app: bool
+  send_close: bool
+}
+
+impl QuicConn {
+  /// Pure scalar RFC 9000 Section 8.1 amplification gate.
+  fn amp_allows(validated: bool, sent: u64, recv: u64, dgram_len: u64) -> bool
+    ensures amp_safe: result ==> validated or sent + dgram_len <= 3 * recv
+  {
+    if validated {
+      true
+    } else if recv > 6000000000000000000 {
+      false
+    } else {
+      let budget: u64 = 3 * recv
+      dgram_len <= budget and sent <= budget - dgram_len
+    }
+  }
+
+  /// Check whether sending a datagram of `dgram_len` bytes obeys RFC 9000 Section 8.1
+  /// anti-amplification protection (zero overflow; exact `3 * bytes_received` ceiling).
+  pub fn can_send_bytes(self, dgram_len: u64) -> bool
+    ensures amp_safe: result ==>
+      self.peer_validated or self.bytes_sent + dgram_len <= 3 * self.bytes_received
+  {
+    QuicConn.amp_allows(self.peer_validated, self.bytes_sent, self.bytes_received, dgram_len)
+  }
+}
+
+/// RFC 9000 Section 8.1 anti-amplification bound: before peer address validation,
+/// any admitted datagram satisfies `bytes_sent + dgram_len <= 3 * bytes_received`.
+theorem QuicConn.anti_amplification_theorem(validated: bool, sent: Nat, recv: Nat, dgram_len: Nat)
+  requires not validated
+  requires validated or sent + dgram_len <= 3 * recv
+  ensures amp_bound: sent + dgram_len <= 3 * recv
+{ () }
+
+impl QuicConn {
+  /// Record `n` received bytes from the peer, preserving the RFC 9000 §8.1 anti-amplification
+  /// invariant.
+  fn record_rx_bytes(mut self, n: u64)
+    requires self.peer_validated == true or self.bytes_sent <= 3 * self.bytes_received
+    ensures pv: self.peer_validated == old(self).peer_validated
+    ensures bs: self.bytes_sent == old(self).bytes_sent
+    ensures br: self.bytes_received >= old(self).bytes_received
+    ensures hinv_out: self.peer_validated == true or self.bytes_sent <= 3 * self.bytes_received
+  {
+    if self.bytes_received > 6000000000000000000 or n > 65535 {
+      return ()
+    }
+    self.bytes_received = self.bytes_received + n
+  }
+
+  /// Record `dgram_len` transmitted bytes, enforcing RFC 9000 §8.1 and proving the
+  /// anti-amplification invariant (`peer_validated = true or bytes_sent <= 3 * bytes_received`)
+  /// holds after every transmission.
+  @[allow(bool_simplifiable)]
+  fn record_tx_bytes(mut self, dgram_len: u64) -> bool
+    ensures pv: self.peer_validated == old(self).peer_validated
+    ensures br: self.bytes_received == old(self).bytes_received
+    ensures hok_inv: result == true ==>
+      self.peer_validated == true or self.bytes_sent <= 3 * self.bytes_received
+  {
+    if self.peer_validated == true {
+      self.bytes_sent = self.bytes_sent +% dgram_len
+      return true
+    }
+    if self.bytes_received > 6000000000000000000 {
+      return false
+    }
+    let recv = self.bytes_received
+    let sent = self.bytes_sent
+    let budget: u64 = 3 * recv
+    if dgram_len <= budget and sent <= budget - dgram_len {
+      self.bytes_sent = sent + dgram_len
+      true
+    } else {
+      false
+    }
+  }
+
+  /// Create a new QUIC v1 connection with derived RFC 9001 §5.2 Initial keys.
+  pub fn new(
+    role: QuicRole,
+    local_cid: QuicCid,
+    remote_cid: QuicCid,
+    orig_dcid: QuicCid,
+    peer_addr: QuicAddr,
+  ) -> QuicConn {
+    var dcid_slice_buf: [u8; 20] = [0; 20]
+    let dlen = if orig_dcid.len <= 20 { orig_dcid.len } else { 0 }
+    let ob: Slice<u8> = orig_dcid.bytes
+    if dcid_slice_buf.len == 20 and dlen <= ob.len {
+      QuicPacket.copy_into(&dcid_slice_buf[..], 0, ob[0..dlen])
+    }
+    let ik = {
+      if dcid_slice_buf.len == 20 and dlen <= 20 {
+        QuicCrypto.derive_initial_keys(dcid_slice_buf[0..dlen])
+      } else {
+        let z: [u8; 0] = []
+        QuicCrypto.derive_initial_keys(z)
+      }
+    }
+    let tx_init = {
+      match role {
+        RoleClient => ik.client
+        RoleServer => ik.server
+      }
+    }
+    let rx_init = {
+      match role {
+        RoleClient => ik.server
+        RoleServer => ik.client
+      }
+    }
+    let validated = {
+      match role {
+        RoleClient => true
+        RoleServer => false
+      }
+    }
+    let zero_keys = QuicPacketKeys.zero(CipherChacha20Poly1305)
+    {
+      role,
+      state: ConnInitial,
+      local_cid,
+      remote_cid,
+      orig_dcid,
+      peer_addr,
+      pending_peer_addr: peer_addr,
+      peer_validated: validated,
+      bytes_received: 0,
+      bytes_sent: 0,
+      migrating: false,
+      send_path_challenge: false,
+      path_challenge_data: [0x51, 0x55, 0x49, 0x43, 0x50, 0x41, 0x54, 0x48],
+      send_path_response: false,
+      path_response_data: [0; 8],
+      migrations_completed: 0,
+      init_tx_keys: tx_init,
+      init_rx_keys: rx_init,
+      hs_keys_ready: false,
+      hs_tx_keys: zero_keys,
+      hs_rx_keys: zero_keys,
+      app_keys_ready: false,
+      app_tx_keys: zero_keys,
+      app_rx_keys: zero_keys,
+      sp_init: QuicSpace.new(SpaceInitial),
+      sp_hs: QuicSpace.new(SpaceHandshake),
+      sp_app: QuicSpace.new(SpaceApp1rtt),
+      rx_init: QuicSpaceRx.empty(),
+      rx_hs: QuicSpaceRx.empty(),
+      rx_app: QuicSpaceRx.empty(),
+      crypto_init: QuicCryptoBuf.empty(),
+      crypto_hs: QuicCryptoBuf.empty(),
+      send_handshake_done: false,
+      handshake_done: false,
+      sent: QuicSentRing.empty(),
+      cwnd: QuicConn.INIT_CWND,
+      ssthresh: 1048576,
+      bytes_in_flight: 0,
+      smoothed_rtt_ms: 50,
+      pto_ms: 100,
+      packets_lost: 0,
+      retransmissions: 0,
+      local_max_data: 1048576,
+      peer_max_data: 1048576,
+      total_stream_tx: 0,
+      total_stream_rx: 0,
+      streams: QuicStreamPool.empty(),
+      close_error: 0,
+      close_is_app: false,
+      send_close: false,
+    }
+  }
+
+  /// Install derived TLS 1.3 Handshake packet protection keys and enter `ConnHandshaking`.
+  pub fn install_handshake_keys(mut self, tx_keys: QuicPacketKeys, rx_keys: QuicPacketKeys) {
+    self.hs_tx_keys = tx_keys
+    self.hs_rx_keys = rx_keys
+    self.hs_keys_ready = true
+    if self.state == ConnInitial {
+      self.state = ConnHandshaking
+    }
+  }
+
+  /// Install derived TLS 1.3 1-RTT application packet protection keys.
+  pub fn install_app_keys(mut self, tx_keys: QuicPacketKeys, rx_keys: QuicPacketKeys) {
+    self.app_tx_keys = tx_keys
+    self.app_rx_keys = rx_keys
+    self.app_keys_ready = true
+  }
+
+  /// Mark the TLS handshake complete and transition to `ConnEstablished`.
+  pub fn mark_handshake_complete(mut self) {
+    self.handshake_done = true
+    self.peer_validated = true
+    self.state = ConnEstablished
+    match self.role {
+      RoleServer => {
+        self.send_handshake_done = true
+      }
+      RoleClient => ()
+    }
+  }
+
+  /// Queue outbound TLS handshake bytes onto the `CRYPTO` stream for `space`.
+  pub fn queue_crypto_tx(mut self, space: QuicPktSpace, data: Slice<u8>) -> bool {
+    match space {
+      SpaceInitial => {
+        let cur_len = self.crypto_init.tx_len
+        if cur_len > 1024 or 1024 - cur_len < data.len {
+          return false
+        }
+        QuicConn.copy_range_out(data, 0, data.len, &self.crypto_init.tx_data[..], cur_len)
+        self.crypto_init.tx_len = cur_len + data.len
+        true
+      }
+      SpaceHandshake => {
+        let cur_len = self.crypto_hs.tx_len
+        if cur_len > 1024 or 1024 - cur_len < data.len {
+          return false
+        }
+        QuicConn.copy_range_out(data, 0, data.len, &self.crypto_hs.tx_data[..], cur_len)
+        self.crypto_hs.tx_len = cur_len + data.len
+        true
+      }
+      SpaceApp1rtt => false
+    }
+  }
+
+  /// Drain buffered incoming `CRYPTO` stream bytes for `space` into `out`.
+  pub fn take_crypto_rx(mut self, space: QuicPktSpace, mut out: Slice<u8>) -> usize
+    ensures len_eq: out.len == old(out).len
+    ensures le_out: result <= out.len
+  {
+    match space {
+      SpaceInitial => {
+        let rpos = self.crypto_init.rx_read
+        let rlen = self.crypto_init.rx_len
+        if rpos >= rlen or rlen > 1024 {
+          return 0
+        }
+        let avail = rlen - rpos
+        let take = if avail < out.len { avail } else { out.len }
+        QuicConn.copy_range_out(self.crypto_init.rx_data, rpos, take, &out, 0)
+        self.crypto_init.rx_read = rpos + take
+        take
+      }
+      SpaceHandshake => {
+        let rpos = self.crypto_hs.rx_read
+        let rlen = self.crypto_hs.rx_len
+        if rpos >= rlen or rlen > 1024 {
+          return 0
+        }
+        let avail = rlen - rpos
+        let take = if avail < out.len { avail } else { out.len }
+        QuicConn.copy_range_out(self.crypto_hs.rx_data, rpos, take, &out, 0)
+        self.crypto_hs.rx_read = rpos + take
+        take
+      }
+      SpaceApp1rtt => 0
+    }
+  }
+
+  /// Initiate graceful connection closure by scheduling a `CONNECTION_CLOSE` frame.
+  pub fn close(mut self, is_app: bool, error_code: u64) {
+    self.close_is_app = is_app
+    self.close_error = error_code
+    self.send_close = true
+    self.state = ConnDraining
+  }
+
+  /// Return the slot index (`0..7`) of `stream_id`, or `8` if not active.
+  pub fn find_stream(self, stream_id: u64) -> usize
+    ensures bounded: result <= 8
+  {
+    var found: usize = 8
+    for i in 0..8 {
+      let u = QuicConn.get_u8(self.streams.in_use, i)
+      let sid = QuicConn.get_u64(self.streams.ids, i)
+      if found == 8 and u != 0 and sid == stream_id {
+        found = i
+      }
+    }
+    if found <= 8 { found } else { 8 }
+  }
+
+  /// Look up `stream_id` in the 8-slot stream pool, allocating a free slot if absent.
+  /// Returns `8` if the pool is full.
+  fn get_or_open_stream(mut self, stream_id: u64) -> usize
+    ensures bounded: result <= 8
+  {
+    let existing = QuicConn.find_stream(self, stream_id)
+    if existing < 8 {
+      return existing
+    }
+    var i: usize = 0
+    while i < 8
+        invariant hi: i <= 8
+        decreases 8 - i {
+      if QuicConn.get_u8(self.streams.in_use, i) == 0 {
+        QuicConn.set_u8(&self.streams.in_use[..], i, 1)
+        QuicConn.set_u64(&self.streams.ids[..], i, stream_id)
+        return i
+      }
+      i = i + 1
+    }
+    8
+  }
+
+  /// Queue application bytes and optional `FIN` on `stream_id`.
+  pub fn stream_send(mut self, stream_id: u64, data: Slice<u8>, fin: bool) -> bool {
+    let idx = QuicConn.get_or_open_stream(&self, stream_id)
+    if idx >= 8 {
+      return false
+    }
+    let cur = QuicConn.get_usize(self.streams.tx_len, idx)
+    if cur > 2048 or 2048 - cur < data.len {
+      return false
+    }
+    let base: usize = idx * 2048 + cur
+    QuicConn.copy_range_out(data, 0, data.len, &self.streams.tx_data[..], base)
+    QuicConn.set_usize(&self.streams.tx_len[..], idx, cur + data.len)
+    if fin {
+      QuicConn.set_u8(&self.streams.tx_fin[..], idx, 1)
+    }
+    true
+  }
+
+  /// Read buffered received bytes from `stream_id` into `out`.
+  pub fn stream_recv(mut self, stream_id: u64, mut out: Slice<u8>) -> QuicStreamRead
+    ensures len_eq: out.len == old(out).len
+  {
+    let idx = QuicConn.find_stream(self, stream_id)
+    if idx >= 8 {
+      return { len: 0, fin: false }
+    }
+    let rpos = QuicConn.get_usize(self.streams.rx_read, idx)
+    let rlen = QuicConn.get_usize(self.streams.rx_len, idx)
+    let rfin = QuicConn.get_u8(self.streams.rx_fin, idx) != 0
+    if rpos > rlen or rlen > 2048 {
+      return { len: 0, fin: rfin }
+    }
+    let avail = rlen - rpos
+    let take = if avail < out.len { avail } else { out.len }
+    let src_off: usize = idx * 2048 + rpos
+    if take > 0 {
+      QuicConn.copy_range_out(self.streams.rx_data, src_off, take, &out, 0)
+      QuicConn.set_usize(&self.streams.rx_read[..], idx, rpos + take)
+      let at_fin = rfin and rpos + take == rlen
+      { len: take, fin: at_fin }
+    } else {
+      { len: 0, fin: rfin and rpos == rlen }
+    }
+  }
+
+  /// True iff `stream_id` has unread bytes buffered for application consumption.
+  pub fn stream_readable(self, stream_id: u64) -> bool {
+    let idx = QuicConn.find_stream(self, stream_id)
+    if idx >= 8 {
+      return false
+    }
+    let rpos = QuicConn.get_usize(self.streams.rx_read, idx)
+    let rlen = QuicConn.get_usize(self.streams.rx_len, idx)
+    let rfin = QuicConn.get_u8(self.streams.rx_fin, idx) != 0
+    rpos < rlen or rfin
+  }
+}
+
+impl QuicSentRing {
+  /// Write sent-packet metadata into slot `slot` of the 16-entry tracking ring.
+  fn write_meta(mut self, slot: usize, stag: u8, pn: u64, now_ms: u64, size: usize, ack_el: u8) {
+    QuicConn.set_u8(&self.in_use[..], slot, 1)
+    QuicConn.set_u8(&self.space_tag[..], slot, stag)
+    QuicConn.set_u64(&self.pn[..], slot, pn)
+    QuicConn.set_u64(&self.sent_ms[..], slot, now_ms)
+    QuicConn.set_usize(&self.size[..], slot, size)
+    QuicConn.set_u8(&self.ack_eliciting[..], slot, ack_el)
+  }
+
+  fn write_payload(
+    mut self,
+    slot: usize,
+    hc: u8,
+    crypto_off: usize,
+    hs: u8,
+    stream_idx: usize,
+    stream_off: usize,
+    sfin: u8,
+  ) {
+    QuicConn.set_u8(&self.has_crypto[..], slot, hc)
+    QuicConn.set_usize(&self.crypto_off[..], slot, crypto_off)
+    QuicConn.set_u8(&self.has_stream[..], slot, hs)
+    QuicConn.set_usize(&self.stream_idx[..], slot, stream_idx)
+    QuicConn.set_usize(&self.stream_off[..], slot, stream_off)
+    QuicConn.set_u8(&self.stream_fin[..], slot, sfin)
+  }
+}
+
+impl QuicConn {
+  fn track_sent_pkt(
+    mut self,
+    space: QuicPktSpace,
+    pn: u64,
+    now_ms: u64,
+    size: usize,
+    ack_el: bool,
+    has_crypto: bool,
+    crypto_off: usize,
+    has_stream: bool,
+    stream_idx: usize,
+    stream_off: usize,
+    stream_fin: bool,
+  ) {
+    var slot: usize = 16
+    for i in 0..16
+        invariant hi: slot <= 16 {
+      if slot == 16 and QuicConn.get_u8(self.sent.in_use, i) == 0 {
+        slot = i
+      }
+    }
+    if slot == 16 {
+      slot = pn & 15 as usize
+    }
+    if slot >= 16 {
+      return ()
+    }
+    if QuicConn.get_u8(self.sent.in_use, slot) != 0 {
+      let old_sz = QuicConn.get_usize(self.sent.size, slot) as u64
+      if self.bytes_in_flight >= old_sz {
+        self.bytes_in_flight = self.bytes_in_flight - old_sz
+      } else {
+        self.bytes_in_flight = 0
+      }
+    }
+    QuicSentRing.write_meta(
+      &self.sent,
+      slot,
+      QuicConn.space_to_tag(space),
+      pn,
+      now_ms,
+      size,
+      if ack_el { 1 } else { 0 },
+    )
+    QuicSentRing.write_payload(
+      &self.sent,
+      slot,
+      if has_crypto { 1 } else { 0 },
+      crypto_off,
+      if has_stream { 1 } else { 0 },
+      stream_idx,
+      stream_off,
+      if stream_fin { 1 } else { 0 },
+    )
+    if ack_el {
+      self.bytes_in_flight = self.bytes_in_flight +% (size as u64)
+    }
+  }
+
+  fn requeue_lost(
+    mut self,
+    stag: u8,
+    has_crypto: bool,
+    crypto_off: usize,
+    has_stream: bool,
+    stream_idx: usize,
+    stream_off: usize,
+    stream_fin: bool,
+  ) {
+    if has_crypto {
+      if stag == 0 {
+        if crypto_off < self.crypto_init.tx_sent {
+          self.crypto_init.tx_sent = crypto_off
+        }
+      } else if stag == 1 and crypto_off < self.crypto_hs.tx_sent {
+        self.crypto_hs.tx_sent = crypto_off
+      }
+    }
+    if has_stream and stream_idx < 8 {
+      let cur_sent = QuicConn.get_usize(self.streams.tx_sent, stream_idx)
+      if stream_off < cur_sent {
+        QuicConn.set_usize(&self.streams.tx_sent[..], stream_idx, stream_off)
+      }
+      if stream_fin {
+        QuicConn.set_u8(&self.streams.tx_fin_sent[..], stream_idx, 0)
+      }
+    }
+  }
+
+  fn mark_slot_lost(mut self, i: usize)
+    requires i < 16
+  {
+    let stag = QuicConn.get_u8(self.sent.space_tag, i)
+    let psz = QuicConn.get_usize(self.sent.size, i) as u64
+    let ael = QuicConn.get_u8(self.sent.ack_eliciting, i) != 0
+    let hc = QuicConn.get_u8(self.sent.has_crypto, i) != 0
+    let coff = QuicConn.get_usize(self.sent.crypto_off, i)
+    let hs = QuicConn.get_u8(self.sent.has_stream, i) != 0
+    let sidx = QuicConn.get_usize(self.sent.stream_idx, i)
+    let soff = QuicConn.get_usize(self.sent.stream_off, i)
+    let sfin = QuicConn.get_u8(self.sent.stream_fin, i) != 0
+    QuicConn.set_u8(&self.sent.in_use[..], i, 0)
+    if ael {
+      if self.bytes_in_flight >= psz {
+        self.bytes_in_flight = self.bytes_in_flight - psz
+      } else {
+        self.bytes_in_flight = 0
+      }
+    }
+    self.packets_lost = self.packets_lost +% 1
+    self.retransmissions = self.retransmissions +% 1
+    QuicConn.requeue_lost(&self, stag, hc, coff, hs, sidx, soff, sfin)
+  }
+
+  fn on_ack_frame(
+    mut self,
+    space: QuicPktSpace,
+    largest_acked: u64,
+    first_ack_range: u64,
+    now_ms: u64,
+  ) {
+    let stag = QuicConn.space_to_tag(space)
+    let range_lo: u64 = {
+      if largest_acked >= first_ack_range { largest_acked - first_ack_range } else { 0 }
+    }
+    var newly_acked_bytes: u64 = 0
+    var any_lost: bool = false
+    var i: usize = 0
+    while i < 16
+        invariant hi: i <= 16
+        decreases 16 - i {
+      let u = QuicConn.get_u8(self.sent.in_use, i)
+      let t = QuicConn.get_u8(self.sent.space_tag, i)
+      if u != 0 and t == stag {
+        let pkt_pn = QuicConn.get_u64(self.sent.pn, i)
+        if pkt_pn >= range_lo and pkt_pn <= largest_acked {
+          let psz = QuicConn.get_usize(self.sent.size, i) as u64
+          let sm = QuicConn.get_u64(self.sent.sent_ms, i)
+          let ael = QuicConn.get_u8(self.sent.ack_eliciting, i) != 0
+          QuicConn.set_u8(&self.sent.in_use[..], i, 0)
+          if ael {
+            if self.bytes_in_flight >= psz {
+              self.bytes_in_flight = self.bytes_in_flight -% psz
+            } else {
+              self.bytes_in_flight = 0
+            }
+            newly_acked_bytes = newly_acked_bytes +% psz
+          }
+          if pkt_pn == largest_acked and now_ms >= sm {
+            let sample: u64 = now_ms - sm
+            let rtt = if sample == 0 { 1 } else { sample }
+            self.smoothed_rtt_ms = (self.smoothed_rtt_ms *% 7 +% rtt) >> 3
+            if self.smoothed_rtt_ms < 5 {
+              self.smoothed_rtt_ms = 5
+            }
+            self.pto_ms = self.smoothed_rtt_ms *% 3
+            if self.pto_ms < 30 {
+              self.pto_ms = 30
+            }
+          }
+        } else if largest_acked >= 3 and pkt_pn <= largest_acked - 3 {
+          any_lost = true
+          QuicConn.mark_slot_lost(&self, i)
+        }
+      }
+      i = i + 1
+    }
+    if any_lost {
+      let half = self.cwnd >> 1
+      self.ssthresh = if half < QuicConn.MIN_CWND { QuicConn.MIN_CWND } else { half }
+      self.cwnd = self.ssthresh
+    } else if newly_acked_bytes > 0 {
+      if self.cwnd < self.ssthresh {
+        self.cwnd = self.cwnd +% newly_acked_bytes
+      } else {
+        self.cwnd = self.cwnd +% 1200
+      }
+    }
+  }
+
+  /// Mark any in-flight ack-eliciting packets older than `self.pto_ms` as lost and return the count
+  /// expired.
+  pub fn on_timeout(mut self, now_ms: u64) -> usize {
+    var expired: usize = 0
+    var i: usize = 0
+    while i < 16
+        invariant hi: i <= 16
+        decreases 16 - i {
+      let u = QuicConn.get_u8(self.sent.in_use, i)
+      let ael = QuicConn.get_u8(self.sent.ack_eliciting, i) != 0
+      let sm = QuicConn.get_u64(self.sent.sent_ms, i)
+      if u != 0 and ael and now_ms >= sm and now_ms - sm >= self.pto_ms {
+        expired = expired +% 1
+        QuicConn.mark_slot_lost(&self, i)
+      }
+      i = i + 1
+    }
+    if expired > 0 {
+      let half = self.cwnd >> 1
+      self.ssthresh = if half < QuicConn.MIN_CWND { QuicConn.MIN_CWND } else { half }
+      self.cwnd = self.ssthresh
+    }
+    expired
+  }
+
+  /// Process a received `CRYPTO` frame slice into the per-space receive buffer.
+  fn ingest_crypto(mut self, space: QuicPktSpace, offset: u64, data: Slice<u8>) -> usize {
+    if offset > 1024 {
+      return 0
+    }
+    let off: usize = offset as usize
+    if off > 1024 or 1024 - off < data.len {
+      return 0
+    }
+    match space {
+      SpaceInitial => {
+        QuicConn.copy_range_out(data, 0, data.len, &self.crypto_init.rx_data[..], off)
+        let end_pos = off + data.len
+        if end_pos > self.crypto_init.rx_len {
+          self.crypto_init.rx_len = end_pos
+        }
+        data.len
+      }
+      SpaceHandshake => {
+        QuicConn.copy_range_out(data, 0, data.len, &self.crypto_hs.rx_data[..], off)
+        let end_pos = off + data.len
+        if end_pos > self.crypto_hs.rx_len {
+          self.crypto_hs.rx_len = end_pos
+        }
+        data.len
+      }
+      SpaceApp1rtt => 0
+    }
+  }
+
+  fn ingest_stream(mut self, stream_id: u64, offset: u64, fin: bool, data: Slice<u8>) -> usize {
+    if offset > 2048 {
+      return 0
+    }
+    let off: usize = offset as usize
+    if off > 2048 or 2048 - off < data.len {
+      return 0
+    }
+    let idx = QuicConn.get_or_open_stream(&self, stream_id)
+    if idx >= 8 {
+      return 0
+    }
+    let base: usize = idx * 2048 + off
+    QuicConn.copy_range_out(data, 0, data.len, &self.streams.rx_data[..], base)
+    let end_pos = off + data.len
+    if end_pos > QuicConn.get_usize(self.streams.rx_len, idx) {
+      QuicConn.set_usize(&self.streams.rx_len[..], idx, end_pos)
+    }
+    if fin {
+      QuicConn.set_u8(&self.streams.rx_fin[..], idx, 1)
+    }
+    self.total_stream_rx = self.total_stream_rx +% (data.len as u64)
+    data.len
+  }
+
+  fn eq_path8(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if a.len == 8 and b.len == 8 {
+      let m = Secret.ct_eq_slice(a, b)
+      m.mask == 255
+    } else {
+      false
+    }
+  }
+
+  /// Process one decoded QUIC frame in packet space `space`, updating connection state and
+  /// returning `[ack_eliciting, crypto_bytes, stream_bytes]`.
+  pub fn handle_frame(
+    mut self,
+    space: QuicPktSpace,
+    fr: QuicFrame,
+    payload: Slice<u8>,
+    now_ms: u64,
+  ) -> [usize; 3] {
+    match fr {
+      FramePadding(_) => [0, 0, 0]
+      FramePing => [1, 0, 0]
+      FrameAck(largest, _, first_range, _) => {
+        QuicConn.on_ack_frame(&self, space, largest, first_range, now_ms)
+        [0, 0, 0]
+      }
+      FrameCrypto(coff, doff, dlen) => {
+        if doff <= payload.len and payload.len - doff >= dlen {
+          let n = QuicConn.ingest_crypto(&self, space, coff, payload[doff..doff + dlen])
+          [1, n, 0]
+        } else {
+          [1, 0, 0]
+        }
+      }
+      FrameStream(sid, soff, fin, doff, dlen) => {
+        if doff <= payload.len and payload.len - doff >= dlen {
+          let n = QuicConn.ingest_stream(&self, sid, soff, fin, payload[doff..doff + dlen])
+          [1, 0, n]
+        } else {
+          [1, 0, 0]
+        }
+      }
+      FrameMaxData(md) => {
+        if md > self.peer_max_data {
+          self.peer_max_data = md
+        }
+        [1, 0, 0]
+      }
+      FrameMaxStreamData(sid, msd) => {
+        let idx = QuicConn.find_stream(self, sid)
+        if idx < 8 and msd > QuicConn.get_u64(self.streams.max_tx_data, idx) {
+          QuicConn.set_u64(&self.streams.max_tx_data[..], idx, msd)
+        }
+        [1, 0, 0]
+      }
+      FrameNewConnectionId(_, _, cid, _) => {
+        self.remote_cid = cid
+        [1, 0, 0]
+      }
+      FramePathChallenge(data) => {
+        self.path_response_data = data
+        self.send_path_response = true
+        [1, 0, 0]
+      }
+      FramePathResponse(data) => {
+        if self.migrating and QuicConn.eq_path8(data, self.path_challenge_data) {
+          self.peer_addr = self.pending_peer_addr
+          self.migrating = false
+          self.peer_validated = true
+          self.migrations_completed = self.migrations_completed +% 1
+        }
+        [1, 0, 0]
+      }
+      FrameConnectionClose(is_app, ecode, _, _, _) => {
+        self.close_is_app = is_app
+        self.close_error = ecode
+        self.state = ConnDraining
+        [0, 0, 0]
+      }
+      FrameHandshakeDone => {
+        self.handshake_done = true
+        self.peer_validated = true
+        self.state = ConnEstablished
+        [1, 0, 0]
+      }
+    }
+  }
+
+  fn record_rx_pn(mut self, space: QuicPktSpace, pn: u64, ack_eliciting: bool) {
+    match space {
+      SpaceInitial => {
+        if not self.rx_init.has_pkt or pn > self.rx_init.largest_pn {
+          self.rx_init.largest_pn = pn
+          self.rx_init.has_pkt = true
+        }
+        if ack_eliciting {
+          self.rx_init.needs_ack = true
+        }
+      }
+      SpaceHandshake => {
+        if not self.rx_hs.has_pkt or pn > self.rx_hs.largest_pn {
+          self.rx_hs.largest_pn = pn
+          self.rx_hs.has_pkt = true
+        }
+        if ack_eliciting {
+          self.rx_hs.needs_ack = true
+        }
+      }
+      SpaceApp1rtt => {
+        if not self.rx_app.has_pkt or pn > self.rx_app.largest_pn {
+          self.rx_app.largest_pn = pn
+          self.rx_app.has_pkt = true
+        }
+        if ack_eliciting {
+          self.rx_app.needs_ack = true
+        }
+      }
+    }
+  }
+
+  fn process_frames(
+    mut self,
+    space: QuicPktSpace,
+    pn: u64,
+    payload: Slice<u8>,
+    now_ms: u64,
+  ) -> [usize; 3] {
+    var cur: usize = 0
+    var frames: usize = 0
+    var cbytes: usize = 0
+    var sbytes: usize = 0
+    var ack_el: bool = false
+    while cur < payload.len
+        invariant hcur: cur <= payload.len
+        decreases payload.len - cur {
+      match QuicFrame.decode(payload, cur) {
+        FrameErr => {
+          cur = payload.len
+        }
+        FrameOk(fr, nxt) => {
+          if nxt <= cur or nxt > payload.len {
+            cur = payload.len
+          } else {
+            let r = QuicConn.handle_frame(&self, space, fr, payload, now_ms)
+            if r.len == 3 {
+              if r[0] > 0 {
+                ack_el = true
+              }
+              cbytes = cbytes +% r[1]
+              sbytes = sbytes +% r[2]
+            }
+            frames = frames +% 1
+            cur = nxt
+          }
+        }
+      }
+    }
+    QuicConn.record_rx_pn(&self, space, pn, ack_el)
+    [frames, cbytes, sbytes]
+  }
+
+  fn on_authenticated_hdr(
+    mut self,
+    kind: QuicPacketKind,
+    scid: QuicCid,
+    peer_addr: QuicAddr,
+    pn: u64,
+  ) {
+    match kind {
+      PktInitial => {
+        if self.role == RoleServer and self.state == ConnInitial {
+          self.remote_cid = scid
+        }
+      }
+      PktHandshake => {
+        if self.role == RoleServer {
+          self.peer_validated = true
+        }
+      }
+      PktShort1rtt => {
+        if peer_addr != self.peer_addr and not self.migrating {
+          self.pending_peer_addr = peer_addr
+          self.migrating = true
+          self.send_path_challenge = true
+          var ch: [u8; 8] = [0x51, 0x55, 0x49, 0x43, 0, 0, 0, 0]
+          if ch.len == 8 {
+            ch[4] = pn >> 24 as% u8
+            ch[5] = pn >> 16 as% u8
+            ch[6] = pn >> 8 as% u8
+            ch[7] = pn ^ (peer_addr.port as u64) as% u8
+          }
+          self.path_challenge_data = ch
+        }
+      }
+      _ => ()
+    }
+  }
+
+  fn process_one_packet(
+    mut self,
+    pkt_raw: Slice<u8>,
+    peer_addr: QuicAddr,
+    now_ms: u64,
+  ) -> [usize; 4] {
+    let short_len = if self.local_cid.len <= 20 { self.local_cid.len } else { 0 }
+    match QuicPacket.parse_header(pkt_raw, 0, short_len) {
+      HdrErr => [0, 0, 0, 0]
+      HdrOk(hdr, plen, pno) => {
+        if plen > 1500 or plen > pkt_raw.len {
+          return [0, 0, 0, 0]
+        }
+        var work: [u8; 1500] = [0; 1500]
+        var pt: [u8; 1500] = [0; 1500]
+        if work.len != 1500 or pt.len != 1500 {
+          return [0, 0, 0, 0]
+        }
+        QuicPacket.copy_into(&work[..], 0, pkt_raw[0..plen])
+        let space: QuicPktSpace = {
+          match hdr.kind {
+            PktInitial => SpaceInitial
+            PktHandshake => SpaceHandshake
+            PktShort1rtt => SpaceApp1rtt
+            _ => {
+              return [0, 0, 0, 0]
+            }
+          }
+        }
+        let keys_ok = {
+          match space {
+            SpaceInitial => true
+            SpaceHandshake => self.hs_keys_ready
+            SpaceApp1rtt => self.app_keys_ready
+          }
+        }
+        if not keys_ok {
+          return [0, 0, 0, 0]
+        }
+        let rx_keys = {
+          match space {
+            SpaceInitial => self.init_rx_keys
+            SpaceHandshake => self.hs_rx_keys
+            SpaceApp1rtt => self.app_rx_keys
+          }
+        }
+        let rx_st = {
+          match space {
+            SpaceInitial => self.rx_init
+            SpaceHandshake => self.rx_hs
+            SpaceApp1rtt => self.rx_app
+          }
+        }
+        match QuicPacket.open_packet(
+          &work[0..plen],
+          pno,
+          rx_keys,
+          rx_st.largest_pn,
+          rx_st.has_pkt,
+          &pt[..],
+        ) {
+          OpenErr => [0, 0, 0, 0]
+          OpenOk(pn, pt_len, _, _) => {
+            if pt_len > 1500 {
+              return [0, 0, 0, 0]
+            }
+            QuicConn.on_authenticated_hdr(&self, hdr.kind, hdr.scid, peer_addr, pn)
+            let fr_stats = QuicConn.process_frames(&self, space, pn, pt[0..pt_len], now_ms)
+            if fr_stats.len == 3 {
+              [1, fr_stats[0], fr_stats[1], fr_stats[2]]
+            } else {
+              [1, 0, 0, 0]
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Process an incoming UDP datagram (potentially containing coalesced QUIC packets).
+  pub fn on_datagram(
+    mut self,
+    rx_datagram: Slice<u8>,
+    peer_addr: QuicAddr,
+    now_ms: u64,
+  ) -> QuicRxSummary {
+    if rx_datagram.is_empty or rx_datagram.len > 65535 {
+      return {
+        packets_opened: 0,
+        frames_processed: 0,
+        crypto_bytes: 0,
+        stream_bytes: 0,
+        rejected: true,
+      }
+    }
+    if self.bytes_received <= QuicConn.AMP_SAFE_MAX_RECV {
+      self.bytes_received = self.bytes_received + (rx_datagram.len as u64)
+    }
+    var offs: [usize; 4] = [0; 4]
+    var lens: [usize; 4] = [0; 4]
+    let short_len = if self.local_cid.len <= 20 { self.local_cid.len } else { 0 }
+    if offs.len != 4 or lens.len != 4 {
+      return {
+        packets_opened: 0,
+        frames_processed: 0,
+        crypto_bytes: 0,
+        stream_bytes: 0,
+        rejected: true,
+      }
+    }
+    let cnt = QuicPacket.split_coalesced(rx_datagram, short_len, &offs[..], &lens[..])
+    var opened: usize = 0
+    var frames: usize = 0
+    var cbytes: usize = 0
+    var sbytes: usize = 0
+    var i: usize = 0
+    while i < cnt and i < 4
+        invariant hi: i <= 4 and offs.len == 4 and lens.len == 4
+        decreases 4 - i {
+      let po = offs[i]
+      let pl = lens[i]
+      if po <= rx_datagram.len and rx_datagram.len - po >= pl and pl > 0 {
+        let st = QuicConn.process_one_packet(&self, rx_datagram[po..po + pl], peer_addr, now_ms)
+        if st.len == 4 {
+          opened = opened +% st[0]
+          frames = frames +% st[1]
+          cbytes = cbytes +% st[2]
+          sbytes = sbytes +% st[3]
+        }
+      }
+      i = i + 1
+    }
+    {
+      packets_opened: opened,
+      frames_processed: frames,
+      crypto_bytes: cbytes,
+      stream_bytes: sbytes,
+      rejected: opened == 0,
+    }
+  }
+
+  /// Advance a payload cursor `ppos` by `n` bytes if `n > 0`.
+  fn advance_ppos(ppos: usize, n: usize) -> (usize, bool)
+    requires ppos <= 1100
+    ensures ok: result.0 <= 1100
+  {
+    if 1100 - ppos >= n { (ppos + n, true) } else { (ppos, false) }
+  }
+
+  fn pack_long_crypto(self, is_init: bool, mut pay: Slice<u8>, ppos0: usize) -> (usize, usize, bool)
+    requires pay.len == 1100
+    requires ppos0 <= 1100
+    ensures len_eq: pay.len == old(pay).len
+    ensures ok: result.0 <= 1100 and result.1 <= 900
+  {
+    let tx_len = if is_init { self.crypto_init.tx_len } else { self.crypto_hs.tx_len }
+    let tx_sent = if is_init { self.crypto_init.tx_sent } else { self.crypto_hs.tx_sent }
+    if tx_sent >= tx_len or tx_len > 1024 {
+      return (ppos0, 0, false)
+    }
+    let avail = tx_len - tx_sent
+    let chunk = if avail > 900 { 900 } else { avail }
+    var ctmp: [u8; 900] = [0; 900]
+    if ctmp.len == 900 and chunk <= 900 {
+      if is_init {
+        QuicConn.copy_range_out(self.crypto_init.tx_data, tx_sent, chunk, &ctmp[..], 0)
+      } else {
+        QuicConn.copy_range_out(self.crypto_hs.tx_data, tx_sent, chunk, &ctmp[..], 0)
+      }
+      match QuicFrame.encode_crypto(tx_sent as u64, ctmp[0..chunk], &pay, ppos0) {
+        Some(n) => {
+          let (np, ok) = QuicConn.advance_ppos(ppos0, n)
+          if ok { (np, chunk, true) } else { (ppos0, 0, false) }
+        }
+        None => (ppos0, 0, false)
+      }
+    } else {
+      (ppos0, 0, false)
+    }
+  }
+
+  fn pad_long_initial(mut pay: Slice<u8>, ppos0: usize) -> usize
+    requires pay.len == 1100
+    requires ppos0 <= 1100
+    ensures len_eq: pay.len == old(pay).len
+    ensures ok: result <= 1100
+  {
+    if ppos0 >= 1050 {
+      return ppos0
+    }
+    let pad_n: usize = 1050 - ppos0
+    match QuicFrame.encode_padding(pad_n, &pay, ppos0) {
+      Some(n) => QuicConn.advance_ppos(ppos0, n).0
+      None => ppos0
+    }
+  }
+
+  fn emit_long_space(mut self, space: QuicPktSpace, now_ms: u64, mut out: Slice<u8>) -> usize
+    ensures len_eq: out.len == old(out).len
+  {
+    let is_init = space == SpaceInitial
+    if not is_init and not self.hs_keys_ready {
+      return 0
+    }
+    let need_ack = if is_init { self.rx_init.needs_ack } else { self.rx_hs.needs_ack }
+    let tx_len = if is_init { self.crypto_init.tx_len } else { self.crypto_hs.tx_len }
+    let tx_sent = if is_init { self.crypto_init.tx_sent } else { self.crypto_hs.tx_sent }
+    let has_crypto = tx_sent < tx_len and tx_len <= 1024
+    if not need_ack and not has_crypto {
+      return 0
+    }
+    var pay: [u8; 1100] = [0; 1100]
+    if pay.len != 1100 {
+      return 0
+    }
+    var ppos: usize = 0
+    if need_ack {
+      let lpn = if is_init { self.rx_init.largest_pn } else { self.rx_hs.largest_pn }
+      match QuicFrame.encode_ack(lpn, 0, 0, &pay[..], ppos) {
+        Some(n) => {
+          ppos = QuicConn.advance_ppos(ppos, n).0
+        }
+        None => ()
+      }
+    }
+    let c_off: usize = tx_sent
+    let (ppos1, c_len, ack_el) = QuicConn.pack_long_crypto(self, is_init, &pay[..], ppos)
+    if ppos1 == 0 or ppos1 > 1100 {
+      return 0
+    }
+    let ppos2: usize = {
+      if is_init and self.role == RoleClient and out.len >= 1200 {
+        QuicConn.pad_long_initial(&pay[..], ppos1)
+      } else {
+        ppos1
+      }
+    }
+    if ppos2 == 0 or ppos2 > 1100 {
+      return 0
+    }
+    let pn_opt = {
+      if is_init {
+        QuicSpace.next_pkt_num(&self.sp_init)
+      } else {
+        QuicSpace.next_pkt_num(&self.sp_hs)
+      }
+    }
+    match pn_opt {
+      None => 0
+      Some(pn) => {
+        let keys = if is_init { self.init_tx_keys } else { self.hs_tx_keys }
+        let kind = if is_init { PktInitial } else { PktHandshake }
+        let empty_tok: [u8; 0] = []
+        let dcid = if is_init and self.role == RoleClient {
+          self.orig_dcid
+        } else {
+          self.remote_cid
+        }
+        var tmp: [u8; 1400] = [0; 1400]
+        if tmp.len != 1400 {
+          return 0
+        }
+        match QuicPacket.seal_long_packet(
+          kind,
+          dcid,
+          self.local_cid,
+          empty_tok,
+          pn,
+          2,
+          keys,
+          pay[0..ppos2],
+          &tmp[..],
+          0,
+        ) {
+          None => 0
+          Some(pkt_sz) => {
+            if pkt_sz > 1400 or pkt_sz > out.len {
+              return 0
+            }
+            if not QuicConn.record_tx_bytes(&self, pkt_sz as u64) {
+              return 0
+            }
+            QuicPacket.copy_into(&out, 0, tmp[0..pkt_sz])
+            if is_init {
+              self.rx_init.needs_ack = false
+              if c_len > 0 and c_off <= 1024 {
+                self.crypto_init.tx_sent = c_off + c_len
+              }
+            } else {
+              self.rx_hs.needs_ack = false
+              if c_len > 0 and c_off <= 1024 {
+                self.crypto_hs.tx_sent = c_off + c_len
+              }
+            }
+            QuicConn.track_sent_pkt(
+              &self,
+              space,
+              pn,
+              now_ms,
+              pkt_sz,
+              ack_el,
+              c_len > 0,
+              c_off,
+              false,
+              0,
+              0,
+              false,
+            )
+            pkt_sz
+          }
+        }
+      }
+    }
+  }
+
+  fn find_tx_stream(self) -> usize
+    ensures bounded: result <= 8
+  {
+    var found: usize = 8
+    for i in 0..8 {
+      let u = QuicConn.get_u8(self.streams.in_use, i)
+      let ts = QuicConn.get_usize(self.streams.tx_sent, i)
+      let tl = QuicConn.get_usize(self.streams.tx_len, i)
+      let tf = QuicConn.get_u8(self.streams.tx_fin, i)
+      let tfs = QuicConn.get_u8(self.streams.tx_fin_sent, i)
+      if found == 8 and u != 0 and (ts < tl or tf != 0 and tfs == 0) {
+        found = i
+      }
+    }
+    if found <= 8 { found } else { 8 }
+  }
+
+  fn pack_1rtt_step(
+    mut pay: Slice<u8>,
+    ppos: usize,
+    ack_el: usize,
+    encoded: usize?,
+    mark_ack: bool,
+  ) -> (usize, usize)
+    requires ppos <= 1100
+    ensures len_eq: pay.len == old(pay).len
+    ensures ok: result.0 <= 1100
+  {
+    match encoded {
+      Some(n) => {
+        let (np, ok) = QuicConn.advance_ppos(ppos, n)
+        if ok { (np, if mark_ack { 1 } else { ack_el }) } else { (ppos, ack_el) }
+      }
+      None => (ppos, ack_el)
+    }
+  }
+
+  fn pack_1rtt_control(self, mut pay: Slice<u8>) -> [usize; 2]
+    requires pay.len == 1100
+    ensures len_eq: pay.len == old(pay).len
+  {
+    var ppos: usize = 0
+    var ack_el: usize = 0
+    if self.rx_app.needs_ack {
+      let enc = QuicFrame.encode_ack(self.rx_app.largest_pn, 0, 0, &pay, ppos)
+      let (np, na) = QuicConn.pack_1rtt_step(&pay, ppos, ack_el, enc, false)
+      ppos = np
+      ack_el = na
+    }
+    if self.send_handshake_done {
+      let enc = QuicFrame.encode_handshake_done(&pay, ppos)
+      let (np, na) = QuicConn.pack_1rtt_step(&pay, ppos, ack_el, enc, true)
+      ppos = np
+      ack_el = na
+    }
+    if self.send_path_challenge {
+      let enc = QuicFrame.encode_path_challenge(self.path_challenge_data, &pay, ppos)
+      let (np, na) = QuicConn.pack_1rtt_step(&pay, ppos, ack_el, enc, true)
+      ppos = np
+      ack_el = na
+    }
+    if self.send_path_response {
+      let enc = QuicFrame.encode_path_response(self.path_response_data, &pay, ppos)
+      let (np, na) = QuicConn.pack_1rtt_step(&pay, ppos, ack_el, enc, true)
+      ppos = np
+      ack_el = na
+    }
+    if self.send_close {
+      let empty_r: [u8; 0] = []
+      let enc = QuicFrame.encode_connection_close(
+        self.close_is_app,
+        self.close_error,
+        0,
+        empty_r,
+        &pay,
+        ppos,
+      )
+      let (np, na) = QuicConn.pack_1rtt_step(&pay, ppos, ack_el, enc, false)
+      ppos = np
+      ack_el = na
+    }
+    [ppos, ack_el]
+  }
+
+  fn pack_1rtt_stream(self, sidx: usize, ppos: usize, mut pay: Slice<u8>) -> [usize; 5]
+    requires pay.len == 1100
+    ensures len_eq: pay.len == old(pay).len
+  {
+    if sidx >= 8 or ppos > 1100 {
+      return [ppos, 0, 0, 0, 0]
+    }
+    let sid = QuicConn.get_u64(self.streams.ids, sidx)
+    let soff = QuicConn.get_usize(self.streams.tx_sent, sidx)
+    let slen = QuicConn.get_usize(self.streams.tx_len, sidx)
+    let tfin = QuicConn.get_u8(self.streams.tx_fin, sidx) != 0
+    if soff > slen or slen > 2048 {
+      return [ppos, 0, 0, 0, 0]
+    }
+    let avail = slen - soff
+    let chunk = if avail > 900 { 900 } else { avail }
+    let send_fin = tfin and soff + chunk == slen
+    let base: usize = sidx * 2048 + soff
+    var stmp: [u8; 900] = [0; 900]
+    if stmp.len != 900 {
+      return [ppos, 0, 0, 0, 0]
+    }
+    QuicConn.copy_range_out(self.streams.tx_data, base, chunk, &stmp[..], 0)
+    match QuicFrame.encode_stream(sid, soff as u64, send_fin, stmp[0..chunk], &pay, ppos) {
+      None => [ppos, 0, 0, 0, 0]
+      Some(n) => {
+        if 1100 - ppos < n {
+          [ppos, 0, 0, 0, 0]
+        } else {
+          [ppos + n, 1, soff, chunk, if send_fin { 1 } else { 0 }]
+        }
+      }
+    }
+  }
+
+  fn emit_app_1rtt(mut self, now_ms: u64, mut out: Slice<u8>) -> usize
+    ensures len_eq: out.len == old(out).len
+  {
+    if not self.app_keys_ready {
+      return 0
+    }
+    let sidx = QuicConn.find_tx_stream(self)
+    let has_work = {
+      self.rx_app.needs_ack or
+        self.send_handshake_done or
+          self.send_path_challenge or
+            self.send_path_response or
+              self.send_close or sidx < 8 and self.bytes_in_flight < self.cwnd
+    }
+    if not has_work {
+      return 0
+    }
+    var pay: [u8; 1100] = [0; 1100]
+    if pay.len != 1100 {
+      return 0
+    }
+    let ctrl = QuicConn.pack_1rtt_control(self, &pay[..])
+    var ppos: usize = if ctrl.len == 2 { ctrl[0] } else { 0 }
+    var ack_el: bool = if ctrl.len == 2 { ctrl[1] > 0 } else { false }
+    var sent_stream: bool = false
+    var st_off: usize = 0
+    var st_len: usize = 0
+    var st_fin: bool = false
+    if sidx < 8 and self.bytes_in_flight < self.cwnd and pay.len == 1100 {
+      let sr = QuicConn.pack_1rtt_stream(self, sidx, ppos, &pay[..])
+      if sr.len == 5 and sr[1] > 0 {
+        ppos = sr[0]
+        sent_stream = true
+        st_off = sr[2]
+        st_len = sr[3]
+        st_fin = sr[4] > 0
+        ack_el = true
+      }
+    }
+    if ppos == 0 or ppos > 1100 or pay.len != 1100 {
+      return 0
+    }
+    match QuicSpace.next_pkt_num(&self.sp_app) {
+      None => 0
+      Some(pn) => {
+        var tmp: [u8; 1400] = [0; 1400]
+        if tmp.len != 1400 {
+          return 0
+        }
+        match QuicPacket.seal_short_packet(
+          self.remote_cid,
+          false,
+          pn,
+          2,
+          self.app_tx_keys,
+          pay[0..ppos],
+          &tmp[..],
+          0,
+        ) {
+          None => 0
+          Some(pkt_sz) => {
+            if pkt_sz > 1400 or pkt_sz > out.len {
+              return 0
+            }
+            if not QuicConn.record_tx_bytes(&self, pkt_sz as u64) {
+              return 0
+            }
+            QuicPacket.copy_into(&out, 0, tmp[0..pkt_sz])
+            self.rx_app.needs_ack = false
+            self.send_handshake_done = false
+            self.send_path_challenge = false
+            self.send_path_response = false
+            self.send_close = false
+            if sent_stream and sidx < 8 {
+              QuicConn.set_usize(&self.streams.tx_sent[..], sidx, st_off +% st_len)
+              if st_fin {
+                QuicConn.set_u8(&self.streams.tx_fin_sent[..], sidx, 1)
+              }
+              self.total_stream_tx = self.total_stream_tx +% (st_len as u64)
+            }
+            QuicConn.track_sent_pkt(
+              &self,
+              SpaceApp1rtt,
+              pn,
+              now_ms,
+              pkt_sz,
+              ack_el,
+              false,
+              0,
+              sent_stream,
+              sidx,
+              st_off,
+              st_fin,
+            )
+            pkt_sz
+          }
+        }
+      }
+    }
+  }
+
+  /// Emit the next protected QUIC datagram into `out`, enforcing RFC 9000 §8.1 anti-amplification.
+  pub fn emit_datagram(mut self, now_ms: u64, mut out: Slice<u8>) -> usize
+    ensures len_eq: out.len == old(out).len
+  {
+    let n_init = QuicConn.emit_long_space(&self, SpaceInitial, now_ms, &out)
+    if n_init > 0 {
+      return n_init
+    }
+    let n_hs = QuicConn.emit_long_space(&self, SpaceHandshake, now_ms, &out)
+    if n_hs > 0 {
+      return n_hs
+    }
+    QuicConn.emit_app_1rtt(&self, now_ms, &out)
+  }
+}
+
+/// Fixed-capacity Connection ID demultiplexing table routing incoming UDP datagrams to slots.
+@[large_copy]
+pub struct QuicEndpoint {
+  active: [u8; 8]
+  cid_lens: [usize; 8]
+  cid_bytes: [u8; 160]
+  short_dcid_len: usize
+} deriving(Eq)
+
+impl QuicEndpoint {
+  /// Create an empty QUIC endpoint router expecting `short_dcid_len`-byte 1-RTT DCIDs.
+  pub fn new(short_dcid_len: usize) -> QuicEndpoint {
+    { active: [0; 8], cid_lens: [0; 8], cid_bytes: [0; 160], short_dcid_len }
+  }
+
+  /// Register local Connection ID `cid` for connection slot `slot` (`0..7`).
+  pub fn register(mut self, slot: usize, cid: QuicCid) -> bool {
+    if slot >= 8 or cid.len > 20 {
+      return false
+    }
+    QuicConn.set_u8(&self.active[..], slot, 1)
+    QuicConn.set_usize(&self.cid_lens[..], slot, cid.len)
+    QuicConn.copy_range_out(cid.bytes, 0, cid.len, &self.cid_bytes[..], slot * 20)
+    true
+  }
+
+  /// Demultiplex `dgram` by its Destination Connection ID, returning slot `0..7` or `8` if unknown.
+  pub fn route_datagram(self, dgram: Slice<u8>) -> usize
+    ensures bounded: result <= 8
+  {
+    let slen = if self.short_dcid_len <= 20 { self.short_dcid_len } else { 0 }
+    match QuicPacket.parse_header(dgram, 0, slen) {
+      HdrErr => 8
+      HdrOk(hdr, _, _) => {
+        let dlen = hdr.dcid.len
+        if dlen > 20 {
+          return 8
+        }
+        var found: usize = 8
+        for i in 0..8
+            invariant hi: dlen <= 20 {
+          let act = QuicConn.get_u8(self.active, i)
+          let clen = QuicConn.get_usize(self.cid_lens, i)
+          if found == 8 and act != 0 and clen == dlen {
+            let base: usize = i * 20
+            var ctmp: [u8; 20] = [0; 20]
+            if ctmp.len == 20 {
+              QuicConn.copy_range_out(self.cid_bytes, base, dlen, &ctmp[..], 0)
+              if QuicPacket.prefix_eq(ctmp, hdr.dcid.bytes, dlen) {
+                found = i
+              }
+            }
+          }
+        }
+        if found <= 8 { found } else { 8 }
+      }
+    }
+  }
+}
+
+test "RFC 9000 §8.1 anti-amplification enforcement and endpoint CID routing" {
+  let c_cid = {
+    QuicCid.from_slice([0x01, 0x02, 0x03, 0x04]) ?: QuicCid.empty()
+  }
+  let s_cid = {
+    QuicCid.from_slice([0xaa, 0xbb, 0xcc, 0xdd]) ?: QuicCid.empty()
+  }
+  let addr: QuicAddr = { ip: 0x7f000001, port: 4433 }
+  var srv = QuicConn.new(RoleServer, s_cid, c_cid, s_cid, addr)
+  assert_eq(srv.peer_validated, false)
+  assert_eq(QuicConn.can_send_bytes(srv, 1), false)
+  assert_eq(QuicConn.can_send_bytes(srv, 1200), false)
+  srv.bytes_received = 100
+  assert_eq(QuicConn.can_send_bytes(srv, 300), true)
+  assert_eq(QuicConn.can_send_bytes(srv, 301), false)
+  assert_eq(QuicConn.record_tx_bytes(&srv, 200), true)
+  assert_eq(QuicConn.can_send_bytes(srv, 100), true)
+  assert_eq(QuicConn.can_send_bytes(srv, 101), false)
+  assert_eq(QuicConn.record_tx_bytes(&srv, 101), false)
+  var ep = QuicEndpoint.new(4)
+  assert_eq(QuicEndpoint.register(&ep, 3, s_cid), true)
+  let sec: [u8; 32] = [0x77; 32]
+  let keys = QuicCrypto.derive_packet_keys(CipherChacha20Poly1305, sec)
+  var dg: [u8; 64] = [0; 64]
+  let ping: [u8; 4] = [0x01, 0x00, 0x00, 0x00]
+  match QuicPacket.seal_short_packet(s_cid, false, 1, 1, keys, ping, &dg[..], 0) {
+    Some(n) => assert_eq(QuicEndpoint.route_datagram(ep, dg[0..n]), 3)
+    None => assert(false)
+  }
+}

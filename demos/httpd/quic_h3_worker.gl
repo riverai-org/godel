@@ -1,0 +1,892 @@
+//! Live Kernel UDP QUIC v1 (RFC 9000/9001) + HTTP/3 + QPACK (RFC 9114/9204)
+//! Server Engine & Cross-Worker Shared Telemetry / CID Forwarding Bus for
+//! Unified `demos/httpd/` 2.0.
+//!
+//! Architecture:
+//! - `SharedBus`: cross-worker atomic counters + `sync_lock_u32`-protected 64-slot
+//! UDP datagram forwarding ring so `SO_REUSEPORT` workers `1..W-1` seamlessly
+//! route migrated UDP packets (new ephemeral client port!) to the live `QuicConn`
+//! by Destination Connection ID (`QuicEndpoint.route_datagram`).
+//! - `QuicHub`: heap-allocated 8-connection QUIC v1 + HTTP/3 engine with real
+//! X25519 ECDHE + SHA-256 HKDF + ChaCha20-Poly1305 1-RTT encryption, RFC 9000
+//! §8.1 anti-amplification enforcement, RFC 9000 §9 `PATH_CHALLENGE`/`PATH_RESPONSE`
+//! live NAT port migration, RFC 9002 PTO loss-recovery retransmissions, stream
+//! slot recycling for unlimited sequential/multiplexed HTTP/3 requests, and
+//! `InvMutex SharedStats` accounting.
+module demos.httpd.quic_h3_worker
+import std.bits
+import std.digits.{UInt.digit_count, UInt.format}
+import std.http.h3.{
+  H3.ERR_FRAME_ERROR,
+  H3.ERR_GENERAL_PROTOCOL,
+  H3.FRAME_SETTINGS,
+  H3.STREAM_CONTROL,
+  H3.decode_frame,
+  H3.decode_request,
+  H3.decode_settings,
+  H3.encode_response,
+  H3.encode_settings_frame,
+  H3FrameErr,
+  H3FrameOk,
+  H3Settings.default,
+}
+import std.io
+import std.net.{Net}
+import std.net_fiber.{PeerAddr4, PeerAddr4.loopback, UdpSocket}
+import std.quic.conn.{
+  ConnClosed,
+  ConnDraining,
+  QuicAddr,
+  QuicConn,
+  QuicConn.close,
+  QuicConn.emit_datagram,
+  QuicConn.install_app_keys,
+  QuicConn.install_handshake_keys,
+  QuicConn.mark_handshake_complete,
+  QuicConn.new,
+  QuicConn.on_datagram,
+  QuicConn.on_timeout,
+  QuicConn.queue_crypto_tx,
+  QuicConn.stream_recv,
+  QuicConn.stream_send,
+  QuicConn.take_crypto_rx,
+  QuicEndpoint,
+  QuicEndpoint.new,
+  QuicEndpoint.register,
+  QuicEndpoint.route_datagram,
+  RoleServer,
+}
+import std.quic.crypto.{
+  CipherChacha20Poly1305,
+  QuicCrypto.derive_packet_keys,
+  QuicCrypto.hkdf_expand_label_ctx,
+  QuicCrypto.hkdf_extract,
+  QuicPacketKeys,
+  SpaceHandshake,
+  SpaceInitial,
+}
+import std.quic.packet.{
+  HdrErr,
+  HdrOk,
+  PktInitial,
+  QuicCid,
+  QuicCid.empty,
+  QuicCid.from_slice,
+  QuicPacket.parse_header,
+}
+import std.quic.varint.{QuicVarint.decode, QuicVarint.try_encode, VarintNone, VarintSome}
+import std.secret.{Secret.declassify_bool}
+import std.sha256.{HmacSha256.mac, HmacSha256.verify, Sha256.hash}
+import std.slice
+import std.sync.{
+  InvMutex,
+  InvMutex.with_lock,
+  atomic_fetch_add_u64,
+  atomic_load_u32,
+  atomic_load_u64,
+  atomic_store_u32,
+  atomic_store_u64,
+  sync_lock_u32,
+  sync_unlock_u32,
+}
+import std.text
+import std.x25519.{X25519.public_key, X25519.scalarmult}
+import demos.httpd.proto_mux.{
+  CidRouteTable,
+  CidRouteTable.empty,
+  CidRouteTable.pack_cid8,
+  CidRouteTable.upsert,
+  PROTOMUX_TAG_H3,
+  RouteClose,
+  RouteEcho,
+  RouteHome,
+  RouteItem,
+  RouteLarge,
+  RouteMigrated,
+  RouteNone,
+  RouteNotFound,
+  RouteStatic,
+  RouteStatus,
+  SharedStats,
+  SharedStats.new_mutex,
+  SharedStats.record_attack,
+  SharedStats.record_handshake,
+  SharedStats.record_migration,
+  SharedStats.record_req,
+  pm_classify_route,
+}
+import demos.httpd.site.{SITE_page}
+
+// 1. Cross-Worker SharedBus Layout & Telemetry Helpers
+pub const BUS_WORDS: usize = 32
+pub const BUS_QRING_SLOTS: u64 = 64
+pub const BUS_QRING_MASK: u64 = 63
+pub const BUS_QRING_STRIDE: u64 = 1536
+pub const BUS_QRING_BYTES: usize = 98304
+pub const BUS_SHUTDOWN: u64 = 0
+pub const BUS_H1_REQS: u64 = 1
+pub const BUS_H2C_REQS: u64 = 2
+pub const BUS_HTTPS1_REQS: u64 = 3
+pub const BUS_H2_REQS: u64 = 4
+pub const BUS_H3_REQS: u64 = 5
+pub const BUS_TLS_HANDSHAKES: u64 = 6
+pub const BUS_TLS_RESUMPTIONS: u64 = 7
+pub const BUS_QUIC_MIGRATIONS: u64 = 8
+pub const BUS_ATTACKS_REJECTED: u64 = 9
+pub const BUS_HTTP_PORT: u64 = 10
+pub const BUS_TLS_PORT: u64 = 11
+pub const BUS_QUIC_PORT: u64 = 12
+pub const BUS_WORKERS: u64 = 13
+pub const BUS_WAKE_PORT: u64 = 14
+pub const BUS_QRING_LOCK: u64 = 16
+pub const BUS_QRING_HEAD: u64 = 17
+pub const BUS_QRING_TAIL: u64 = 18
+pub const BUS_QRING_BUF_PTR: u64 = 19
+
+pub fn bus_inc(bus: u64, idx: u64) -> Unit ! FFI {
+  if bus != 0 {
+    let _ = atomic_fetch_add_u64(bus +% idx *% 8, 1)
+    ()
+  }
+}
+
+pub fn bus_get(bus: u64, idx: u64) -> u64 ! FFI {
+  if bus != 0 { atomic_load_u64(bus +% idx *% 8) } else { 0 }
+}
+
+pub fn bus_set(bus: u64, idx: u64, val: u64) -> Unit ! FFI {
+  if bus != 0 { atomic_store_u64(bus +% idx *% 8, val) }
+}
+
+pub fn bus_is_stopping(bus: u64) -> bool ! FFI = bus_get(bus, BUS_SHUTDOWN) != 0
+
+/// Format unsigned `v` in base 10 into `out[off..]` using `std.digits`.
+pub fn bus_write_u64_dec(v: u64, mut out: Slice<u8>, off: usize) -> usize {
+  let cnt = UInt.digit_count(v, 10)
+  if off > out.len or out.len - off < cnt {
+    return off
+  }
+  let _ = UInt.format(v, 10, &out[off..off + cnt])
+  off + cnt
+}
+
+/// Copy string literal `s` into `out[off..]` using `Slice.copy_from`.
+pub fn bus_append_str(s: str, mut out: Slice<u8>, off: usize) -> usize {
+  let b = s.as_bytes
+  if off > out.len or out.len - off < b.len {
+    return off
+  }
+  out[off..off + b.len].copy_from(b)
+  off + b.len
+}
+
+/// Format live cross-worker telemetry JSON for `GET /status` across all 4 protocols.
+pub fn bus_format_status_json(bus: u64, mut out: Slice<u8>) -> usize ! FFI {
+  var p: usize = 0
+  p = bus_append_str("{\"h1\":", &out, p)
+  p = bus_write_u64_dec(bus_get(bus, BUS_H1_REQS), &out, p)
+  p = bus_append_str(",\"h2c\":", &out, p)
+  p = bus_write_u64_dec(bus_get(bus, BUS_H2C_REQS), &out, p)
+  p = bus_append_str(",\"https1\":", &out, p)
+  p = bus_write_u64_dec(bus_get(bus, BUS_HTTPS1_REQS), &out, p)
+  p = bus_append_str(",\"h2\":", &out, p)
+  p = bus_write_u64_dec(bus_get(bus, BUS_H2_REQS), &out, p)
+  p = bus_append_str(",\"h3\":", &out, p)
+  p = bus_write_u64_dec(bus_get(bus, BUS_H3_REQS), &out, p)
+  p = bus_append_str(",\"tls_hs\":", &out, p)
+  p = bus_write_u64_dec(bus_get(bus, BUS_TLS_HANDSHAKES), &out, p)
+  p = bus_append_str(",\"tls_resumed\":", &out, p)
+  p = bus_write_u64_dec(bus_get(bus, BUS_TLS_RESUMPTIONS), &out, p)
+  p = bus_append_str(",\"quic_mig\":", &out, p)
+  p = bus_write_u64_dec(bus_get(bus, BUS_QUIC_MIGRATIONS), &out, p)
+  p = bus_append_str(",\"attacks_rejected\":", &out, p)
+  p = bus_write_u64_dec(bus_get(bus, BUS_ATTACKS_REJECTED), &out, p)
+  p = bus_append_str(",\"workers\":", &out, p)
+  p = bus_write_u64_dec(bus_get(bus, BUS_WORKERS), &out, p)
+  p = bus_append_str("}\n", &out, p)
+  p
+}
+
+/// Lock-protected enqueue of a received UDP datagram from any `SO_REUSEPORT` worker
+/// into the shared QUIC hub inbox ring (zero `Net` inside the lock!).
+fn bus_push_quic_dgram(bus: u64, dgram: Slice<u8>, peer: PeerAddr4) -> bool ! FFI {
+  if bus == 0 or dgram.is_empty or dgram.len > 1520 {
+    return false
+  }
+  let buf_ptr = atomic_load_u64(bus +% BUS_QRING_BUF_PTR *% 8)
+  if buf_ptr == 0 {
+    return false
+  }
+  let lock_addr = bus +% BUS_QRING_LOCK *% 8
+  sync_lock_u32(lock_addr)
+  let head = atomic_load_u64(bus +% BUS_QRING_HEAD *% 8)
+  let tail = atomic_load_u64(bus +% BUS_QRING_TAIL *% 8)
+  var pushed = false
+  if tail -% head < BUS_QRING_SLOTS {
+    let slot = tail & BUS_QRING_MASK
+    let base = buf_ptr +% slot *% BUS_QRING_STRIDE
+    let meta: u64 = dgram.len as u64 | ((peer.port as u64) << 16) | ((peer.addr as u64) << 32)
+    atomic_store_u64(base, meta)
+    let nwords = (dgram.len + 3) / 4
+    for wi in 0..nwords {
+      let o = wi * 4
+      let b0 = dgram[o] as u32
+      let b1 = if o + 1 < dgram.len { dgram[o + 1] as u32 } else { 0u32 }
+      let b2 = if o + 2 < dgram.len { dgram[o + 2] as u32 } else { 0u32 }
+      let b3 = if o + 3 < dgram.len { dgram[o + 3] as u32 } else { 0u32 }
+      atomic_store_u32(base +% 8 +% (o as u64), b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+    }
+    atomic_store_u64(bus +% BUS_QRING_TAIL *% 8, tail +% 1)
+    pushed = true
+  }
+  sync_unlock_u32(lock_addr)
+  pushed
+}
+
+/// Lock-protected dequeue of one forwarded UDP datagram into `out`.
+fn bus_pop_quic_dgram(bus: u64, mut out: Slice<u8>) -> (usize, PeerAddr4) ! FFI {
+  let zero_p: PeerAddr4 = { addr: 0, port: 0 }
+  if bus == 0 or out.len < 1520 {
+    return (0, zero_p)
+  }
+  let buf_ptr = atomic_load_u64(bus +% BUS_QRING_BUF_PTR *% 8)
+  if buf_ptr == 0 {
+    return (0, zero_p)
+  }
+  let lock_addr = bus +% BUS_QRING_LOCK *% 8
+  sync_lock_u32(lock_addr)
+  let head = atomic_load_u64(bus +% BUS_QRING_HEAD *% 8)
+  let tail = atomic_load_u64(bus +% BUS_QRING_TAIL *% 8)
+  var dlen: usize = 0
+  var peer: PeerAddr4 = zero_p
+  if head < tail {
+    let slot = head & BUS_QRING_MASK
+    let base = buf_ptr +% slot *% BUS_QRING_STRIDE
+    let meta = atomic_load_u64(base)
+    let n: usize = meta & 0xffff as usize
+    let port: u16 = (meta >> 16) & 0xffff as u16
+    let addr: u32 = (meta >> 32) & 0xffffffff as u32
+    if n <= out.len and n <= 1520 {
+      let nwords = (n + 3) / 4
+      for wi in 0..nwords {
+        let o = wi * 4
+        let w = atomic_load_u32(base +% 8 +% (o as u64))
+        out[o] = w & 0xff as u8
+        if o + 1 < n {
+          out[o + 1] = (w >> 8) & 0xff as u8
+        }
+        if o + 2 < n {
+          out[o + 2] = (w >> 16) & 0xff as u8
+        }
+        if o + 3 < n {
+          out[o + 3] = (w >> 24) & 0xff as u8
+        }
+      }
+      dlen = n
+      peer = { addr, port }
+    }
+    atomic_store_u64(bus +% BUS_QRING_HEAD *% 8, head +% 1)
+  }
+  sync_unlock_u32(lock_addr)
+  (dlen, peer)
+}
+
+// 2. QUIC v1 Key Derivation (RFC 9001 SHA-256 HKDF + ChaCha20-Poly1305)
+impl QuicHub {
+  fn derive_keys(shared_secret: Slice<u8>, transcript: Slice<u8>) -> [QuicPacketKeys; 4] {
+    let empty_salt: [u8; 0] = []
+    let hs_master = QuicCrypto.hkdf_extract(empty_salt, shared_secret)
+    let lbl_chs: [u8; 12] = [b'c', b' ', b'h', b's', b' ', b't', b'r', b'a', b'f', b'f', b'i', b'c']
+    let lbl_shs: [u8; 12] = [b's', b' ', b'h', b's', b' ', b't', b'r', b'a', b'f', b'f', b'i', b'c']
+    let lbl_cap: [u8; 12] = [b'c', b' ', b'a', b'p', b' ', b't', b'r', b'a', b'f', b'f', b'i', b'c']
+    let lbl_sap: [u8; 12] = [b's', b' ', b'a', b'p', b' ', b't', b'r', b'a', b'f', b'f', b'i', b'c']
+    var c_hs_sec: [u8; 32] = [0; 32]
+    var s_hs_sec: [u8; 32] = [0; 32]
+    var c_ap_sec: [u8; 32] = [0; 32]
+    var s_ap_sec: [u8; 32] = [0; 32]
+    QuicCrypto.hkdf_expand_label_ctx(hs_master, lbl_chs, transcript, &c_hs_sec[..])
+    QuicCrypto.hkdf_expand_label_ctx(hs_master, lbl_shs, transcript, &s_hs_sec[..])
+    QuicCrypto.hkdf_expand_label_ctx(hs_master, lbl_cap, transcript, &c_ap_sec[..])
+    QuicCrypto.hkdf_expand_label_ctx(hs_master, lbl_sap, transcript, &s_ap_sec[..])
+    [
+      QuicCrypto.derive_packet_keys(CipherChacha20Poly1305, c_hs_sec),
+      QuicCrypto.derive_packet_keys(CipherChacha20Poly1305, s_hs_sec),
+      QuicCrypto.derive_packet_keys(CipherChacha20Poly1305, c_ap_sec),
+      QuicCrypto.derive_packet_keys(CipherChacha20Poly1305, s_ap_sec),
+    ]
+  }
+
+  pub fn new() -> QuicHub ! Alloc {
+    var sp: [u8; 32] = [0; 32]
+    for i in 0..32 {
+      sp[i] = (i * 19 + 0x57) & 255 as% u8
+    }
+    let spub = X25519.public_key(sp)
+    let dummy_cid = QuicCid.empty()
+    let dummy_addr: QuicAddr = { ip: 0, port: 0 }
+    var conns: Vec<QuicConn> = Vec.with_capacity(8)
+    for _ in 0..8 {
+      conns.push(QuicConn.new(RoleServer, dummy_cid, dummy_cid, dummy_cid, dummy_addr))
+    }
+    {
+      ep: QuicEndpoint.new(8),
+      conns,
+      cid_table: CidRouteTable.empty(),
+      stats_mu: SharedStats.new_mutex(),
+      in_use: [0; 8],
+      hs_stage: [0; 8],
+      settings_sent: [0; 8],
+      s_priv: sp,
+      s_pub: spub,
+      hs_shared: [0; 256],
+      hs_sfin: [0; 264],
+      last_ms: [0; 8],
+      next_cid_seq: 1,
+    }
+  }
+
+  fn make_server_cid(seq: u64) -> QuicCid {
+    var raw: [u8; 8] = [0x51, 0x47, 0x32, 0x00, 0, 0, 0, 0]
+    raw[3] = (seq >> 32) & 255 as% u8
+    raw[4] = (seq >> 24) & 255 as% u8
+    raw[5] = (seq >> 16) & 255 as% u8
+    raw[6] = (seq >> 8) & 255 as% u8
+    raw[7] = seq & 255 as% u8
+    QuicCid.from_slice(raw) ?: QuicCid.empty()
+  }
+
+  fn alloc_slot(self) -> usize {
+    for i in 0..8 {
+      if self.in_use[i] == 0 {
+        return i
+      }
+    }
+    for i in 0..8 {
+      if self.conns[i].state == ConnDraining or self.conns[i].state == ConnClosed {
+        return i
+      }
+    }
+    var best: usize = 0
+    var best_ms: u64 = self.last_ms[0]
+    for i in 1..8 {
+      if self.last_ms[i] < best_ms {
+        best_ms = self.last_ms[i]
+        best = i
+      }
+    }
+    best
+  }
+
+  fn has_unacked_stream(c: QuicConn, sidx: usize) -> bool {
+    for i in 0..16 {
+      if c.sent.in_use[i] != 0 and c.sent.has_stream[i] != 0 and c.sent.stream_idx[i] == sidx {
+        return true
+      }
+    }
+    false
+  }
+
+  /// Recycle finished & acknowledged bidirectional stream slots so a single QUIC
+  /// connection can serve unlimited sequential/multiplexed HTTP/3 requests.
+  fn recycle_streams(mut c: QuicConn) -> Unit {
+    for sidx in 0..8 {
+      if c.streams.in_use[sidx] != 0 {
+        let sid = c.streams.ids[sidx]
+        if sid % 4 == 0 {
+          let rfin = c.streams.rx_fin[sidx] != 0
+          let rdone = c.streams.rx_read[sidx] == c.streams.rx_len[sidx]
+          let tfin_sent = c.streams.tx_fin_sent[sidx] != 0
+          let tdone = c.streams.tx_sent[sidx] == c.streams.tx_len[sidx]
+          if rfin and rdone and tfin_sent and tdone and not QuicHub.has_unacked_stream(c, sidx) {
+            c.streams.in_use[sidx] = 0
+            c.streams.ids[sidx] = 0
+            c.streams.rx_len[sidx] = 0
+            c.streams.rx_read[sidx] = 0
+            c.streams.rx_fin[sidx] = 0
+            c.streams.tx_len[sidx] = 0
+            c.streams.tx_sent[sidx] = 0
+            c.streams.tx_fin[sidx] = 0
+            c.streams.tx_fin_sent[sidx] = 0
+          }
+        }
+      }
+    }
+  }
+
+  /// Step the server-side X25519 + HKDF + HMAC-SHA256 QUIC CRYPTO handshake for `slot`.
+  fn step_handshake(mut self, slot: usize, bus: u64) -> Unit ! FFI {
+    if slot >= 8 {
+      return
+    }
+    if self.hs_stage[slot] == 0 {
+      var rx_ch: [u8; 64] = [0; 64]
+      let n = QuicConn.take_crypto_rx(&self.conns[slot], SpaceInitial, &rx_ch[..])
+      if n == 33 and rx_ch[0] == 0x01 {
+        let ss = X25519.scalarmult(self.s_priv, rx_ch[1..33])
+        var sh: [u8; 33] = [0; 33]
+        sh[0] = 0x02
+        for i in 0..32 {
+          sh[1 + i] = self.s_pub[i]
+        }
+        var tr: [u8; 66] = [0; 66]
+        for i in 0..33 {
+          tr[i] = rx_ch[i]
+          tr[33 + i] = sh[i]
+        }
+        let th1 = Sha256.hash(tr)
+        let ks = QuicHub.derive_keys(ss, th1)
+        QuicConn.install_handshake_keys(&self.conns[slot], ks[1], ks[0])
+        QuicConn.install_app_keys(&self.conns[slot], ks[3], ks[2])
+        let _ = QuicConn.queue_crypto_tx(&self.conns[slot], SpaceInitial, sh)
+        let s_mac = HmacSha256.mac(ss, th1)
+        var sfin: [u8; 33] = [0; 33]
+        sfin[0] = 0x14
+        for i in 0..32 {
+          sfin[1 + i] = s_mac[i]
+        }
+        let _ = QuicConn.queue_crypto_tx(&self.conns[slot], SpaceHandshake, sfin)
+        let sbase: usize = slot * 32
+        let fbase: usize = slot * 33
+        for i in 0..32 {
+          self.hs_shared[sbase + i] = ss[i]
+        }
+        for i in 0..33 {
+          self.hs_sfin[fbase + i] = sfin[i]
+        }
+        self.hs_stage[slot] = 1
+      }
+    }
+    if self.hs_stage[slot] == 1 {
+      var rx_cf: [u8; 64] = [0; 64]
+      let n = QuicConn.take_crypto_rx(&self.conns[slot], SpaceHandshake, &rx_cf[..])
+      if n == 33 and rx_cf[0] == 0x14 {
+        let sbase: usize = slot * 32
+        let fbase: usize = slot * 33
+        let ok_m = HmacSha256.verify(
+          self.hs_shared[sbase..sbase + 32],
+          self.hs_sfin[fbase..fbase + 33],
+          rx_cf[1..33],
+        )
+        for i in 0..32 {
+          self.hs_shared[sbase + i] = 0
+        }
+        if not Secret.declassify_bool(ok_m) {
+          QuicConn.close(&self.conns[slot], false, 0x010a)
+          self.hs_stage[slot] = 3
+          bus_inc(bus, BUS_ATTACKS_REJECTED)
+          let _ = InvMutex.with_lock(
+            &self.stats_mu,
+            (mut st: SharedStats) => {
+              SharedStats.record_attack(&st)
+              st.attacks_rejected
+            },
+          )
+        } else {
+          QuicConn.mark_handshake_complete(&self.conns[slot])
+          self.hs_stage[slot] = 2
+          bus_inc(bus, BUS_TLS_HANDSHAKES)
+          let _ = InvMutex.with_lock(
+            &self.stats_mu,
+            (mut st: SharedStats) => {
+              SharedStats.record_handshake(&st, false)
+              st.tls_handshakes
+            },
+          )
+          if self.settings_sent[slot] == 0 {
+            var cbuf: [u8; 64] = [0; 64]
+            match QuicVarint.try_encode(H3.STREAM_CONTROL, &cbuf[..], 0) {
+              Some(n0) => {
+                match H3.encode_settings_frame(H3Settings.default(), &cbuf[..], n0) {
+                  Some(n1) => {
+                    let _ = QuicConn.stream_send(&self.conns[slot], 3, cbuf[0..n0 + n1], false)
+                    self.settings_sent[slot] = 1
+                  }
+                  None => ()
+                }
+              }
+              None => ()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Serve all complete HTTP/3 request streams on `hub.conns[slot]`.
+  fn handle_h3_control(mut self, slot: usize, sid: u64, bus: u64) ! FFI {
+    var rbuf: [u8; 2048] = [0; 2048]
+    let rd = QuicConn.stream_recv(&self.conns[slot], sid, &rbuf[..])
+    if rd.len == 0 {
+      return
+    }
+    match QuicVarint.decode(rbuf[0..rd.len], 0) {
+      VarintNone => {
+        QuicConn.close(&self.conns[slot], true, H3.ERR_FRAME_ERROR)
+        bus_inc(bus, BUS_ATTACKS_REJECTED)
+      }
+      VarintSome(stype, n0) => {
+        if stype == H3.STREAM_CONTROL and n0 < rd.len {
+          match H3.decode_frame(rbuf[0..rd.len], n0) {
+            H3FrameErr => {
+              QuicConn.close(&self.conns[slot], true, H3.ERR_FRAME_ERROR)
+              bus_inc(bus, BUS_ATTACKS_REJECTED)
+            }
+            H3FrameOk(fr, _) => {
+              if fr.frame_type == H3.FRAME_SETTINGS and
+                fr.payload_off + fr.payload_len <= rd.len and
+                  H3.decode_settings(
+                    rbuf[fr.payload_off..fr.payload_off + fr.payload_len],
+                  ) is None {
+                QuicConn.close(&self.conns[slot], true, H3.ERR_GENERAL_PROTOCOL)
+                bus_inc(bus, BUS_ATTACKS_REJECTED)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fn handle_h3_request(mut self, slot: usize, sid: u64, bus: u64) ! FFI {
+    var rbuf: [u8; 2048] = [0; 2048]
+    var wbuf: [u8; 2048] = [0; 2048]
+    var sbuf: [u8; 512] = [0; 512]
+    let rd = QuicConn.stream_recv(&self.conns[slot], sid, &rbuf[..])
+    if rd.len == 0 {
+      return
+    }
+    let Some(req) = H3.decode_request(rbuf[0..rd.len]) else {
+      if let Some(wn) = H3.encode_response(
+        400,
+        "text/plain".as_bytes,
+        "bad request\n".as_bytes,
+        true,
+        &wbuf[..],
+        0,
+      ) {
+        let _ = QuicConn.stream_send(&self.conns[slot], sid, wbuf[0..wn], true)
+      }
+      bus_inc(bus, BUS_ATTACKS_REJECTED)
+      let _ = InvMutex.with_lock(
+        &self.stats_mu,
+        (mut st: SharedStats) => {
+          SharedStats.record_attack(&st)
+          st.attacks_rejected
+        },
+      )
+      return
+    }
+    let mlen = if req.method_len <= 16 { req.method_len } else { 16 }
+    let plen = if req.path_len <= 128 { req.path_len } else { 128 }
+    let blen = if req.body_len <= 1024 { req.body_len } else { 1024 }
+    let rid = pm_classify_route(req.method[0..mlen], req.path[0..plen])
+    let wlen: usize = match rid {
+      RouteHome => {
+        H3.encode_response(
+          200,
+          "text/plain".as_bytes,
+          "hello from godel\n".as_bytes,
+          true,
+          &wbuf[..],
+          0,
+        ) ?: 0
+      }
+      RouteStatic => {
+        H3.encode_response(200, "text/plain".as_bytes, SITE_page, true, &wbuf[..], 0) ?: 0
+      }
+      RouteEcho => {
+        H3.encode_response(200, "text/plain".as_bytes, req.body[0..blen], true, &wbuf[..], 0) ?: 0
+      }
+      RouteNone => H3.encode_response(204, "".as_bytes, "".as_bytes, true, &wbuf[..], 0) ?: 0
+      RouteStatus => {
+        let slen = bus_format_status_json(bus, &sbuf[..])
+        H3.encode_response(200, "application/json".as_bytes, sbuf[0..slen], true, &wbuf[..], 0) ?: 0
+      }
+      RouteLarge => {
+        H3.encode_response(200, "text/plain".as_bytes, SITE_page, true, &wbuf[..], 0) ?: 0
+      }
+      RouteMigrated => {
+        H3.encode_response(200, "text/plain".as_bytes, "MIGRATED_OK\n".as_bytes, true, &wbuf[..], 0) ?:
+          0
+      }
+      RouteItem => {
+        var ibuf: [u8; 160] = [0; 160]
+        var ip: usize = bus_append_str("item:", &ibuf[..], 0)
+        for k in 0..plen {
+          if ip < 158 {
+            ibuf[ip] = req.path[k]
+            ip += 1
+          }
+        }
+        ibuf[ip] = 10
+        ip += 1
+        H3.encode_response(200, "text/plain".as_bytes, ibuf[0..ip], true, &wbuf[..], 0) ?: 0
+      }
+      RouteClose => {
+        H3.encode_response(200, "text/plain".as_bytes, "bye\n".as_bytes, true, &wbuf[..], 0) ?: 0
+      }
+      RouteNotFound => {
+        H3.encode_response(404, "text/plain".as_bytes, "not found\n".as_bytes, true, &wbuf[..], 0) ?:
+          0
+      }
+    }
+    if wlen > 0 {
+      let _ = QuicConn.stream_send(&self.conns[slot], sid, wbuf[0..wlen], true)
+      bus_inc(bus, BUS_H3_REQS)
+      let _ = InvMutex.with_lock(
+        &self.stats_mu,
+        (mut st: SharedStats) => {
+          SharedStats.record_req(&st, PROTOMUX_TAG_H3)
+          st.total_reqs
+        },
+      )
+    }
+  }
+
+  fn step_h3_streams(mut self, slot: usize, bus: u64) -> Unit ! FFI {
+    if slot >= 8 or self.hs_stage[slot] != 2 {
+      return
+    }
+    QuicHub.recycle_streams(&self.conns[slot])
+    for sidx in 0..8 {
+      if self.conns[slot].streams.in_use[sidx] != 0 {
+        let sid = self.conns[slot].streams.ids[sidx]
+        if sid % 4 == 2 and
+          self.conns[slot].streams.rx_read[sidx] < self.conns[slot].streams.rx_len[sidx] {
+          QuicHub.handle_h3_control(&self, slot, sid, bus)
+        } else if sid % 4 == 0 and
+          self.conns[slot].streams.rx_fin[sidx] != 0 and
+            self.conns[slot].streams.tx_fin[sidx] == 0 {
+          QuicHub.handle_h3_request(&self, slot, sid, bus)
+        }
+      }
+    }
+  }
+
+  /// Emit all queued QUIC datagrams for `slot` over real UDP socket `udp`.
+  /// Uses `pending_peer_addr` during active RFC 9000 §9 NAT migration (`PATH_CHALLENGE`).
+  fn emit_slot(mut hub: QuicHub, slot: usize, now_ms: u64, udp: UdpSocket) -> Unit ! Net {
+    if slot >= 8 or hub.in_use[slot] == 0 {
+      return
+    }
+    var out: [u8; 1450] = [0; 1450]
+    var sent_n: usize = 0
+    while sent_n < 12
+        decreases 12 - sent_n {
+      let n = QuicConn.emit_datagram(&hub.conns[slot], now_ms, &out[..])
+      if n == 0 {
+        return
+      }
+      let qa = if hub.conns[slot].migrating {
+        hub.conns[slot].pending_peer_addr
+      } else {
+        hub.conns[slot].peer_addr
+      }
+      let dst: PeerAddr4 = { addr: qa.ip, port: qa.port }
+      let _ = udp.send_dgram(out[0..n], dst)
+      sent_n = sent_n + 1
+    }
+  }
+
+  /// Process one received UDP datagram on the QUIC server hub.
+  fn handle_dgram(
+    mut self,
+    dgram: Slice<u8>,
+    peer: PeerAddr4,
+    now_ms: u64,
+    bus: u64,
+    udp: UdpSocket,
+  ) -> Unit ! {Net, FFI} {
+    if dgram.is_empty or dgram.len > 1500 {
+      bus_inc(bus, BUS_ATTACKS_REJECTED)
+      return
+    }
+    let qpeer: QuicAddr = { ip: peer.addr, port: peer.port }
+    let existing = QuicEndpoint.route_datagram(self.ep, dgram)
+    if existing < 8 and self.in_use[existing] != 0 {
+      let old_mig = self.conns[existing].migrations_completed
+      let res = QuicConn.on_datagram(&self.conns[existing], dgram, qpeer, now_ms)
+      self.last_ms[existing] = now_ms
+      if res.rejected or res.packets_opened == 0 {
+        bus_inc(bus, BUS_ATTACKS_REJECTED)
+        let _ = InvMutex.with_lock(
+          &self.stats_mu,
+          (mut st: SharedStats) => {
+            SharedStats.record_attack(&st)
+            st.attacks_rejected
+          },
+        )
+        return
+      }
+      if self.conns[existing].migrations_completed > old_mig {
+        let ckey = CidRouteTable.pack_cid8(self.conns[existing].local_cid.bytes[0..8])
+        let _ = CidRouteTable.upsert(&self.cid_table, ckey, 0, existing as u8, peer.addr, peer.port)
+        bus_inc(bus, BUS_QUIC_MIGRATIONS)
+        let _ = InvMutex.with_lock(
+          &self.stats_mu,
+          (mut st: SharedStats) => {
+            SharedStats.record_migration(&st)
+            st.quic_migrations
+          },
+        )
+      }
+      QuicHub.step_handshake(&self, existing, bus)
+      QuicHub.step_h3_streams(&self, existing, bus)
+      QuicHub.emit_slot(&self, existing, now_ms, udp)
+      return
+    }
+    match QuicPacket.parse_header(dgram, 0, 8) {
+      HdrErr => {
+        bus_inc(bus, BUS_ATTACKS_REJECTED)
+        let _ = InvMutex.with_lock(
+          &self.stats_mu,
+          (mut st: SharedStats) => {
+            SharedStats.record_attack(&st)
+            st.attacks_rejected
+          },
+        )
+      }
+      HdrOk(hdr, _, _) => {
+        match hdr.kind {
+          PktInitial => {
+            if dgram.len < 1024 {
+              bus_inc(bus, BUS_ATTACKS_REJECTED)
+              let _ = InvMutex.with_lock(
+                &self.stats_mu,
+                (mut st: SharedStats) => {
+                  SharedStats.record_attack(&st)
+                  st.attacks_rejected
+                },
+              )
+              return
+            }
+            let slot = QuicHub.alloc_slot(self)
+            let scid = QuicHub.make_server_cid(self.next_cid_seq)
+            self.next_cid_seq = self.next_cid_seq +% 1
+            self.conns[slot] = QuicConn.new(RoleServer, scid, hdr.scid, hdr.dcid, qpeer)
+            let res = QuicConn.on_datagram(&self.conns[slot], dgram, qpeer, now_ms)
+            if res.rejected or res.packets_opened == 0 {
+              bus_inc(bus, BUS_ATTACKS_REJECTED)
+              let _ = InvMutex.with_lock(
+                &self.stats_mu,
+                (mut st: SharedStats) => {
+                  SharedStats.record_attack(&st)
+                  st.attacks_rejected
+                },
+              )
+              return
+            }
+            self.in_use[slot] = 1
+            self.hs_stage[slot] = 0
+            self.settings_sent[slot] = 0
+            self.last_ms[slot] = now_ms
+            let _ = QuicEndpoint.register(&self.ep, slot, scid)
+            let ckey = CidRouteTable.pack_cid8(scid.bytes[0..8])
+            let _ = CidRouteTable.upsert(&self.cid_table, ckey, 0, slot as u8, peer.addr, peer.port)
+            QuicHub.step_handshake(&self, slot, bus)
+            QuicHub.emit_slot(&self, slot, now_ms, udp)
+          }
+          _ => {
+            bus_inc(bus, BUS_ATTACKS_REJECTED)
+            let _ = InvMutex.with_lock(
+              &self.stats_mu,
+              (mut st: SharedStats) => {
+                SharedStats.record_attack(&st)
+                st.attacks_rejected
+              },
+            )
+          }
+        }
+      }
+    }
+  }
+
+  /// Drain all queued UDP packets from our local `UdpSocket` AND the cross-worker `SharedBus` ring.
+  pub fn drain_all(mut hub: QuicHub, udp: UdpSocket, now_ms: u64, bus: u64) -> Unit ! {Net, FFI} {
+    var rx: [u8; 1536] = [0; 1536]
+    var budget: usize = 128
+    while budget > 0
+        decreases budget {
+      let (n, peer) = udp.recv_dgram(&rx[..])
+      if n == 0 {
+        budget = 0
+      } else {
+        QuicHub.handle_dgram(&hub, rx[0..n], peer, now_ms, bus, udp)
+        budget = budget - 1
+      }
+    }
+    var fbudget: usize = 128
+    while fbudget > 0
+        decreases fbudget {
+      let (fn, fpeer) = bus_pop_quic_dgram(bus, &rx[..])
+      if fn == 0 {
+        fbudget = 0
+      } else {
+        QuicHub.handle_dgram(&hub, rx[0..fn], fpeer, now_ms, bus, udp)
+        fbudget = fbudget - 1
+      }
+    }
+  }
+
+  /// Fire RFC 9002 PTO timers across all active QUIC connections to recover lost UDP packets.
+  pub fn on_tick(mut self, now_ms: u64, udp: UdpSocket) -> Unit ! Net {
+    for slot in 0..8 {
+      if self.in_use[slot] != 0 and QuicConn.on_timeout(&self.conns[slot], now_ms) > 0 {
+        QuicHub.emit_slot(&self, slot, now_ms, udp)
+      }
+    }
+  }
+
+  /// Worker `1..W-1` UDP forwarder: drains its `SO_REUSEPORT` UDP socket into `SharedBus`
+  /// and sends a 1-byte loopback wake datagram to Worker 0's private wake port for 0 ms latency.
+  pub fn forward_worker_udp(udp: UdpSocket, wake_tx: UdpSocket, bus: u64) -> Unit ! {Net, FFI} {
+    var rx: [u8; 1536] = [0; 1536]
+    var forwarded = false
+    var budget: usize = 128
+    while budget > 0
+        decreases budget {
+      let (n, peer) = udp.recv_dgram(&rx[..])
+      if n == 0 {
+        budget = 0
+      } else {
+        let _ = bus_push_quic_dgram(bus, rx[0..n], peer)
+        forwarded = true
+        budget = budget - 1
+      }
+    }
+    if forwarded {
+      let wport = bus_get(bus, BUS_WAKE_PORT) as u16
+      if wport > 0 {
+        let ping: [u8; 1] = [1]
+        let _ = wake_tx.send_dgram(ping, PeerAddr4.loopback(wport))
+        ()
+      }
+    }
+  }
+}
+
+// 3. Heap-Allocated QUIC v1 + HTTP/3 Server Hub (`QuicHub`)
+pub struct QuicHub {
+  ep: QuicEndpoint
+  conns: Vec<QuicConn>
+  cid_table: CidRouteTable
+  stats_mu: InvMutex<SharedStats>
+  in_use: [u8; 8]
+  hs_stage: [u8; 8]
+  settings_sent: [u8; 8]
+  s_priv: [u8; 32]
+  s_pub: [u8; 32]
+  hs_shared: [u8; 256]
+  hs_sfin: [u8; 264]
+  last_ms: [u64; 8]
+  next_cid_seq: u64
+}
+
+test "Bus decimal formatter and status JSON builder handle zero bus cleanly" {
+  var buf: [u8; 256] = [0; 256]
+  let n = bus_write_u64_dec(4201u64, &buf[..], 0)
+  assert_eq(buf[0..n].eq("4201".as_bytes), true)
+  let jlen = bus_format_status_json(0, &buf[..])
+  assert_eq(jlen > 20usize, true)
+  assert_eq(buf[0], b'{')
+}

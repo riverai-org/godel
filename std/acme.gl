@@ -1,0 +1,817 @@
+//! Inbound TLS certificate lifecycle and RFC 8555 ACME protocol engine.
+//!
+//! - `CertSlot`: lock-free double-buffered `[Tls13Config; 2]` hot-swap using
+//!   a `SeqLock` parity protocol (even = stable, odd = writer active).
+//! - `AutoCert.dev_localhost`: ephemeral Ed25519 X.509v3 certificate for
+//!   `localhost` / `127.0.0.1`.
+//! - `TlsFleetIdentity`: zero-CA service-to-service mTLS via constant-time
+//!   SPKI SHA-256 pinning.
+//! - `Acme`: RFC 8555 state machine, RFC 7638 JWK thumbprints, flattened JWS
+//!   signing/verification (`ES256`, `EdDSA`), `HTTP-01` and `TLS-ALPN-01`
+//!   (RFC 8737) responders, overflow-free 2/3-lifetime renewal scheduling, and
+//!   crash-safe atomic persistence (`openat(0600)` + `write` + `fsync` + `renameat`).
+module std.acme
+import std.bits
+import std.ed25519.{Ed25519}
+import std.hex_base64.{Base64Url}
+import std.p256_rsa.{P256}
+import std.secret
+import std.sha256.{Sha256}
+import std.slice.*
+import std.sync.{
+  atomic_load_u64,
+  atomic_store_u64,
+  cpu_relax,
+  dmb_ish,
+  slice_mut_ptr,
+  slice_ptr,
+  tcb_self,
+}
+import std.sys.{
+  SYS_AT_FDCWD,
+  SYS_EINTR,
+  SYS_O_WR_CREAT_TRUNC,
+  Sys,
+  sys_close,
+  sys_fsync,
+  sys_openat,
+  sys_renameat,
+  sys_unlinkat,
+  sys_write,
+}
+import std.text
+import std.tls13.{Tls13Alpn, Tls13Config}
+import std.vec
+import std.x509.{Ed25519, X509}
+
+// Lock-free `SeqLock` double-buffered certificate hot-swap (`CertSlot`).
+impl CertSlot {
+  /// Proved SeqLock parity predicate: even sequence numbers indicate a consistent snapshot.
+  fn seq_is_even(seq: u64) -> bool
+    ensures even_iff: result <==> seq % 2 == 0
+  { seq % 2 == 0 }
+
+  /// Advance an even SeqLock sequence to odd (writer begins updating the inactive buffer).
+  fn begin_write_seq(s: u64) -> u64
+    requires s % 2 == 0
+    ensures odd_after: result % 2 == 1
+  {
+    if s >= 18446744073709551614 { 1 } else { s + 1 }
+  }
+
+  /// Commit an odd SeqLock sequence to the next even generation (new buffer becomes active).
+  fn commit_write_seq(s: u64) -> u64
+    requires s % 2 == 1
+    ensures even_after: result % 2 == 0
+  {
+    if s >= 18446744073709551615 { 0 } else { s + 1 }
+  }
+
+  /// Active double-buffer slot index (`0` or `1`) derived from an even SeqLock counter.
+  fn active_idx(seq: u64) -> usize
+    ensures bound: result < 2
+    ensures exact: result == (if seq / 2 % 2 == 0 { 0 } else { 1 })
+  {
+    if seq / 2 % 2 == 0 { 0 } else { 1 }
+  }
+
+  /// Inactive double-buffer slot index (`1 - active_idx`), always strictly disjoint from active.
+  fn inactive_idx(seq: u64) -> usize
+    ensures bound: result < 2
+    ensures exact: result == (if seq / 2 % 2 == 0 { 1 } else { 0 })
+  {
+    if seq / 2 % 2 == 0 { 1 } else { 0 }
+  }
+}
+
+/// Lock-free double-buffered certificate hot-swap slot (`SeqLock`-guarded).
+pub struct CertSlot {
+  seq: [u64; 1]
+  bufs: [Tls13Config; 2]
+}
+
+impl CertSlot {
+  /// Construct a new `CertSlot`.
+  pub fn new(initial: Tls13Config) -> CertSlot
+    ensures wf: result.seq.len == 1 and result.bufs.len == 2
+  { { seq: [0], bufs: [initial, initial] } }
+
+  /// Current monotonic certificate rotation generation (`seq / 2`).
+  pub fn generation(self) -> u64 {
+    if self.seq.len != 1 {
+      return 0
+    }
+    let s = if tcb_self() != 0 { atomic_load_u64(slice_ptr(self.seq)) } else { self.seq[0] }
+    s / 2
+  }
+
+  /// Wait-free optimistic `SeqLock` load of the currently active `Tls13Config` (`0` mutex locks).
+  pub fn load_active(slot: CertSlot) -> Tls13Config
+    requires slot.seq.len == 1 and slot.bufs.len == 2
+  {
+    if tcb_self() == 0 {
+      let idx = CertSlot.active_idx(slot.seq[0])
+      return slot.bufs[idx]
+    }
+    let sa = slice_ptr(slot.seq)
+    var spins: usize = 0
+    while spins < 100000
+        invariant hs: spins <= 100000 and slot.seq.len == 1 and slot.bufs.len == 2
+        decreases 100000 - spins {
+      let s1 = atomic_load_u64(sa)
+      if s1 % 2 == 0 {
+        let idx: usize = if s1 / 2 % 2 == 0 { 0 } else { 1 }
+        let cfg = slot.bufs[idx]
+        dmb_ish()
+        let s2 = atomic_load_u64(sa)
+        if s1 == s2 {
+          return cfg
+        }
+      } else {
+        cpu_relax()
+      }
+      spins += 1
+    }
+    slot.bufs[0]
+  }
+
+  /// Atomically hot-swap a new `Tls13Config` into `slot` with zero dropped connections.
+  /// Writes into the inactive slot, issues a full memory barrier, then advances `seq` by 2.
+  pub fn publish(mut slot: CertSlot, new_cfg: Tls13Config)
+    requires slot.seq.len == 1 and slot.bufs.len == 2
+    ensures wf: slot.seq.len == 1 and slot.bufs.len == 2
+  {
+    if tcb_self() != 0 {
+      let sa = slice_mut_ptr(&slot.seq[..])
+      let s0 = atomic_load_u64(sa)
+      let even_s0: u64 = if s0 % 2 == 0 {
+        s0
+      } else if s0 >= 18446744073709551615 {
+        0
+      } else {
+        s0 + 1
+      }
+      let next_idx: usize = if even_s0 / 2 % 2 == 0 { 1 } else { 0 }
+      let odd_s: u64 = if even_s0 >= 18446744073709551614 { 1 } else { even_s0 + 1 }
+      atomic_store_u64(sa, odd_s)
+      dmb_ish()
+      slot.bufs[next_idx] = new_cfg
+      dmb_ish()
+      let commit_s: u64 = if odd_s >= 18446744073709551615 { 0 } else { odd_s + 1 }
+      atomic_store_u64(sa, commit_s)
+    } else {
+      let s0 = slot.seq[0]
+      let even_s0: u64 = if s0 % 2 == 0 {
+        s0
+      } else if s0 >= 18446744073709551615 {
+        0
+      } else {
+        s0 + 1
+      }
+      let next_idx = CertSlot.inactive_idx(even_s0)
+      let odd_s = CertSlot.begin_write_seq(even_s0)
+      slot.seq[0] = odd_s
+      slot.bufs[next_idx] = new_cfg
+      slot.seq[0] = CertSlot.commit_write_seq(odd_s)
+    }
+  }
+}
+
+/// Ephemeral local-development certificate generators.
+pub struct AutoCert {
+}
+
+impl AutoCert {
+  /// One-line ephemeral self-signed Ed25519 TLS 1.3 server config for `localhost` / `127.0.0.1`.
+  pub fn dev_localhost(seed32: Slice<u8>, prefer_alpn: Tls13Alpn) -> Tls13Config
+    requires seed32.len == 32
+  {
+    let cn = "localhost"
+    Tls13Config.self_signed(seed32, cn.as_bytes, prefer_alpn)
+  }
+}
+
+/// 1-Line Fleet mTLS identity: holds a service's TLS 1.3 config and its 32-byte SPKI SHA-256 pin.
+pub struct TlsFleetIdentity {
+  tls_cfg: Tls13Config
+  spki_pin: [u8; 32]
+}
+
+impl TlsFleetIdentity {
+  /// Compute the 32-byte SHA-256 SPKI pin of any DER X.509 certificate.
+  pub fn spki_pin_of_der(cert_der: Slice<u8>) -> [u8; 32]? {
+    match X509.parse_cert(cert_der) {
+      Err(_) => None
+      Ok(cert) => X509.spki_sha256(cert_der, cert)
+    }
+  }
+}
+
+/// RFC 8555 ACME protocol helpers, challenge responders, and renewal checks.
+pub struct Acme {
+}
+
+impl Acme {
+  /// Constant-time equality over two byte slices (zero preconditions, constant-time when lengths
+  /// match).
+  fn eq_slice_ct(a: Slice<u8>, b: Slice<u8>) -> bool {
+    if a.len != b.len {
+      return false
+    }
+    let n = a.len
+    var diff: u8 = 0
+    for i in 0..n
+        invariant hi: a.len == n and b.len == n {
+      diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0
+  }
+
+  fn eq32_ct(a: [u8; 32], b: [u8; 32]) -> bool
+    requires a.len == 32
+    requires b.len == 32
+  {
+    var diff: u8 = 0
+    for i in 0..32
+        invariant hi: a.len == 32 and b.len == 32 {
+      diff = diff | (a[i] ^ b[i])
+    }
+    diff == 0
+  }
+}
+
+impl TlsFleetIdentity {
+  /// Create a 1-line Fleet mTLS service identity with automatic SPKI pin derivation.
+  pub fn create(seed32: Slice<u8>, service_cn: Slice<u8>, alpn: Tls13Alpn) -> TlsFleetIdentity?
+    requires seed32.len == 32
+    requires 1 <= service_cn.len and service_cn.len <= 64
+  {
+    var cert_buf: [u8; 2048] = [0; 2048]
+    if cert_buf.len != 2048 {
+      return None
+    }
+    let clen = Ed25519.build_self_signed_cert_der(seed32, service_cn, &cert_buf[..])
+    if clen < 1 {
+      return None
+    }
+    if clen > cert_buf.len {
+      return None
+    }
+    let der_slice = cert_buf[0..clen]
+    let cfg = Tls13Config.from_der(seed32, der_slice, alpn)
+    TlsFleetIdentity.spki_pin_of_der(der_slice).map(pin => { tls_cfg: cfg, spki_pin: pin })
+  }
+
+  /// Verify a peer's DER certificate against a fleet SPKI pin allowlist and wall-clock validity
+  /// window.
+  /// Avoids internal PKI CA rotation for service-to-service mTLS.
+  pub fn verify_peer(
+    peer_cert_der: Slice<u8>,
+    allowed_pins: Slice<[u8; 32]>,
+    now_unix_s: u64,
+  ) -> bool {
+    match X509.parse_cert(peer_cert_der) {
+      Err(_) => false
+      Ok(cert) => {
+        if now_unix_s < cert.not_before or now_unix_s > cert.not_after {
+          return false
+        }
+        match X509.spki_sha256(peer_cert_der, cert) {
+          None => false
+          Some(actual_pin) => {
+            if actual_pin.len != 32 {
+              return false
+            }
+            let n = allowed_pins.len
+            for i in 0..n
+                invariant hi: allowed_pins.len == n and actual_pin.len == 32 {
+              let cand = allowed_pins[i]
+              if cand.len == 32 {
+                if Acme.eq32_ct(actual_pin, cand) {
+                  return true
+                }
+              }
+            }
+            false
+          }
+        }
+      }
+    }
+  }
+}
+
+// RFC 8555 ACME protocol state machine and 2/3-lifetime renewal policy.
+/// Lifecycle phase of an ACME certificate issuance state machine.
+pub enum AcmePhase {
+  Init
+  DirectoryLoaded
+  AccountRegistered
+  OrderCreated
+  ChallengePending
+  ChallengeValidated
+  Finalizing
+  CertIssued
+  Failed
+} deriving(Eq)
+
+impl AcmePhase {
+  /// Strict RFC 8555 ACME protocol state transition guard.
+  pub fn can_transition(cur: AcmePhase, nxt: AcmePhase) -> bool {
+    if nxt == AcmePhase.Failed {
+      return true
+    }
+    if cur == AcmePhase.Init and nxt == AcmePhase.DirectoryLoaded {
+      return true
+    }
+    if cur == AcmePhase.DirectoryLoaded and nxt == AcmePhase.AccountRegistered {
+      return true
+    }
+    if cur == AcmePhase.AccountRegistered and nxt == AcmePhase.OrderCreated {
+      return true
+    }
+    if cur == AcmePhase.OrderCreated and nxt == AcmePhase.ChallengePending {
+      return true
+    }
+    if cur == AcmePhase.ChallengePending and nxt == AcmePhase.ChallengeValidated {
+      return true
+    }
+    if cur == AcmePhase.ChallengeValidated and nxt == AcmePhase.Finalizing {
+      return true
+    }
+    if cur == AcmePhase.Finalizing and nxt == AcmePhase.CertIssued {
+      return true
+    }
+    if cur == AcmePhase.CertIssued and nxt == AcmePhase.OrderCreated {
+      return true
+    }
+    false
+  }
+}
+
+impl Acme {
+  /// Overflow-free 2/3-lifetime automatic renewal predicate (RFC 8555 / Let's Encrypt best
+  /// practice):
+  /// Returns `true` when `now_s >= not_after` OR elapsed lifetime `>= 2/3` of total validity
+  /// window.
+  fn needs_renewal(not_before: u64, not_after: u64, now_s: u64) -> bool {
+    if not_after <= not_before {
+      return true
+    }
+    if now_s >= not_after {
+      return true
+    }
+    if now_s < not_before {
+      return false
+    }
+    let lifetime: u64 = not_after - not_before
+    let remaining: u64 = not_after - now_s
+    let threshold: u64 = lifetime / 3
+    remaining <= threshold
+  }
+
+  /// Compute RFC 7638 Base64Url JWK thumbprint for a P-256 uncompressed public key
+  /// (`0x04 || X || Y`).
+  pub fn jwk_thumbprint_es256(pub65: Slice<u8>) -> Vec<u8>? ! Alloc {
+    if pub65.len != 65 {
+      return None
+    }
+    if pub65[0] != 0x04 {
+      return None
+    }
+    let x_b64 = Base64Url.encode_no_pad(pub65[1..33])
+    let y_b64 = Base64Url.encode_no_pad(pub65[33..65])
+    var canon: Vec<u8> = Vec.with_capacity(160)
+    let p1 = "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\""
+    let p2 = "\",\"y\":\""
+    let p3 = "\"}"
+    Vec.extend_from_slice(&canon, p1.as_bytes)
+    Vec.extend_from_slice(&canon, x_b64)
+    Vec.extend_from_slice(&canon, p2.as_bytes)
+    Vec.extend_from_slice(&canon, y_b64)
+    Vec.extend_from_slice(&canon, p3.as_bytes)
+    let digest = Sha256.hash(canon)
+    Some(Base64Url.encode_no_pad(digest))
+  }
+
+  /// Compute RFC 7638 Base64Url JWK thumbprint for an Ed25519 32-byte public key (`OKP`).
+  fn jwk_thumbprint_eddsa(pub32: Slice<u8>) -> Vec<u8> ! Alloc
+    requires pub32.len == 32
+  {
+    let x_b64 = Base64Url.encode_no_pad(pub32)
+    var canon: Vec<u8> = Vec.with_capacity(128)
+    let p1 = "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\""
+    let p2 = "\"}"
+    Vec.extend_from_slice(&canon, p1.as_bytes)
+    Vec.extend_from_slice(&canon, x_b64)
+    Vec.extend_from_slice(&canon, p2.as_bytes)
+    let digest = Sha256.hash(canon)
+    Base64Url.encode_no_pad(digest)
+  }
+
+  /// Build the JWS signing input `b64url(protected) || "." || b64url(payload)`.
+  pub fn jws_signing_input(protected_b64: Slice<u8>, payload_b64: Slice<u8>) -> Vec<u8> ! Alloc {
+    var inp: Vec<u8> = Vec.with_capacity(protected_b64.len + 1 + payload_b64.len)
+    Vec.extend_from_slice(&inp, protected_b64)
+    inp.push(b'.')
+    Vec.extend_from_slice(&inp, payload_b64)
+    inp
+  }
+
+  /// Assemble an RFC 8555 §6.2 Flattened JSON Serialization JWS object.
+  fn format_jws_json(
+    prot_b64: Slice<u8>,
+    pay_b64: Slice<u8>,
+    sig_b64: Slice<u8>,
+  ) -> Vec<u8> ! Alloc {
+    var out: Vec<u8> = Vec.with_capacity(prot_b64.len + pay_b64.len + sig_b64.len + 64)
+    let a = "{\"protected\":\""
+    let b = "\",\"payload\":\""
+    let c = "\",\"signature\":\""
+    let d = "\"}"
+    Vec.extend_from_slice(&out, a.as_bytes)
+    Vec.extend_from_slice(&out, prot_b64)
+    Vec.extend_from_slice(&out, b.as_bytes)
+    Vec.extend_from_slice(&out, pay_b64)
+    Vec.extend_from_slice(&out, c.as_bytes)
+    Vec.extend_from_slice(&out, sig_b64)
+    Vec.extend_from_slice(&out, d.as_bytes)
+    out
+  }
+
+  /// Sign an RFC 8555 ACME request using `ES256` (ECDSA P-256 SHA-256), returning Flattened JWS
+  /// JSON.
+  pub fn sign_jws_es256(
+    priv32: Slice<u8>,
+    protected_json: Slice<u8>,
+    payload_json: Slice<u8>,
+  ) -> Vec<u8>? ! Alloc
+    requires priv32.len == 32
+  {
+    let prot_b64 = Base64Url.encode_no_pad(protected_json)
+    let pay_b64 = Base64Url.encode_no_pad(payload_json)
+    let signing_in = Acme.jws_signing_input(prot_b64, pay_b64)
+    match P256.ecdsa_sign_sha256(priv32, signing_in) {
+      None => None
+      Some(sig64) => {
+        if sig64.len != 64 {
+          return None
+        }
+        let sig_b64 = Base64Url.encode_no_pad(sig64)
+        Some(Acme.format_jws_json(prot_b64, pay_b64, sig_b64))
+      }
+    }
+  }
+
+  /// Sign an RFC 8555 ACME request using `EdDSA` (Ed25519), returning Flattened JWS JSON.
+  fn sign_jws_eddsa(
+    seed32: Slice<u8>,
+    protected_json: Slice<u8>,
+    payload_json: Slice<u8>,
+  ) -> Vec<u8> ! Alloc
+    requires seed32.len == 32
+  {
+    let prot_b64 = Base64Url.encode_no_pad(protected_json)
+    let pay_b64 = Base64Url.encode_no_pad(payload_json)
+    let signing_in = Acme.jws_signing_input(prot_b64, pay_b64)
+    let sig64 = Ed25519.sign(seed32, signing_in)
+    let sig_b64 = Base64Url.encode_no_pad(sig64)
+    Acme.format_jws_json(prot_b64, pay_b64, sig_b64)
+  }
+
+  /// Verify an `ES256` JWS `(prot_b64, pay_b64, sig64)` against P-256 public key `pub65`.
+  pub fn verify_jws_es256(
+    pub65: Slice<u8>,
+    prot_b64: Slice<u8>,
+    pay_b64: Slice<u8>,
+    sig64: Slice<u8>,
+  ) -> bool ! Alloc
+    requires sig64.len == 64
+  {
+    let signing_in = Acme.jws_signing_input(prot_b64, pay_b64)
+    P256.ecdsa_verify_sha256(pub65, signing_in, sig64[0..32], sig64[32..64])
+  }
+
+  /// Verify an `EdDSA` JWS `(prot_b64, pay_b64, sig64)` against Ed25519 public key `pub32`.
+  fn verify_jws_eddsa(
+    pub32: Slice<u8>,
+    prot_b64: Slice<u8>,
+    pay_b64: Slice<u8>,
+    sig64: Slice<u8>,
+  ) -> bool ! Alloc
+    requires pub32.len == 32
+    requires sig64.len == 64
+  {
+    let signing_in = Acme.jws_signing_input(prot_b64, pay_b64)
+    Ed25519.verify(pub32, signing_in, sig64)
+  }
+
+  /// Build RFC 8555 §8.1 key authorization string `token || "." || thumbprint`.
+  pub fn key_authorization(token: Slice<u8>, thumbprint: Slice<u8>) -> Vec<u8> ! Alloc {
+    var out: Vec<u8> = Vec.with_capacity(token.len + 1 + thumbprint.len)
+    Vec.extend_from_slice(&out, token)
+    out.push(b'.')
+    Vec.extend_from_slice(&out, thumbprint)
+    out
+  }
+
+  /// Validate an ACME challenge token (RFC 8555 §8.3: non-empty base64url bytes only, rejecting
+  /// path traversal).
+  pub fn is_valid_token(tok: Slice<u8>) -> bool {
+    let n = tok.len
+    if n == 0 or n > 128 {
+      return false
+    }
+    for i in 0..n
+        invariant hi: tok.len == n {
+      let b = tok[i]
+      let ok_u = 65 <= b and b <= 90
+      let ok_l = 97 <= b and b <= 122
+      let ok_d = 48 <= b and b <= 57
+      let ok_s = b == b'-' or b == b'_'
+      if not ok_u and not ok_l and not ok_d and not ok_s {
+        return false
+      }
+    }
+    true
+  }
+
+  fn http01_prefix() -> [u8; 28]
+    ensures hlen: result.len == 28
+  {
+    [
+      b'/', b'.', b'w', b'e', b'l', b'l', b'-', b'k', b'n', b'o', b'w', b'n', b'/', b'a', b'c',
+      b'm', b'e', b'-', b'c', b'h', b'a', b'l', b'l', b'e', b'n', b'g', b'e', b'/',
+    ]
+  }
+
+  /// Match an incoming HTTP-01 request path `/.well-known/acme-challenge/<token>` against
+  /// `expected_token`.
+  /// Strictly rejects invalid tokens, trailing slashes, and `..` traversal attempts.
+  pub fn match_http01_path(req_path: Slice<u8>, expected_token: Slice<u8>) -> bool {
+    if not Acme.is_valid_token(expected_token) {
+      return false
+    }
+    let pb = Acme.http01_prefix()
+    let rlen = req_path.len
+    let tlen = expected_token.len
+    if rlen < 28 {
+      return false
+    }
+    if rlen - 28 != tlen {
+      return false
+    }
+    for i in 0..28
+        invariant h1: req_path.len == rlen and 28 <= rlen and pb.len == 28 {
+      if req_path[i] != pb[i] {
+        return false
+      }
+    }
+    for j in 0..tlen
+        invariant h2: req_path.len == rlen and expected_token.len == tlen and 28 + tlen == rlen {
+      if req_path[28 + j] != expected_token[j] {
+        return false
+      }
+    }
+    true
+  }
+
+  /// Copy `src` into `out[pos..pos + src.len]` and return the updated write cursor `pos + src.len`.
+  pub fn put_bytes(mut out: Slice<u8>, pos: usize, src: Slice<u8>) -> usize
+    requires pos + src.len <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures res_eq: result == pos + src.len
+  {
+    let n = src.len
+    let olen = out.len
+    for i in 0..n
+        invariant hi: out.len == olen and src.len == n and pos + n <= olen {
+      out[pos + i] = src[i]
+    }
+    pos + n
+  }
+
+  fn put_tl_short(mut out: Slice<u8>, pos: usize, tag: u8, vlen: usize) -> usize
+    requires vlen < 128
+    requires pos + 2 <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures res_eq: result == pos + 2
+  {
+    out[pos] = tag
+    out[pos + 1] = vlen as% u8
+    pos + 2
+  }
+
+  /// Write X.509v3 `[3] Extensions` for RFC 8737 `TLS-ALPN-01` containing:
+  /// - SAN (`2.5.29.17`) with `dNSName(domain)` (`13 + domain.len` bytes)
+  /// - CRITICAL `id-pe-acmeIdentifier` (`1.3.6.1.5.5.7.1.31`) carrying `OCTET STRING(digest32)` (`51` bytes)
+  /// Exact byte length: `68 + domain.len` (`1 <= domain.len <= 61`, every inner length `< 128`).
+  fn der_put_alpn01_extensions(
+    mut out: Slice<u8>,
+    pos: usize,
+    domain: Slice<u8>,
+    digest32: Slice<u8>,
+  ) -> usize
+    requires 1 <= domain.len and domain.len <= 61
+    requires digest32.len == 32
+    requires pos + 68 + domain.len <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures res_eq: result == pos + 68 + domain.len
+  {
+    let dlen = domain.len
+    let san_oid: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x11]
+    let acme_hdr: [u8; 19] = [
+      0x30, 0x31, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f, 0x01, 0x01, 0xff,
+      0x04, 0x22, 0x04, 0x20,
+    ]
+    let inner_seq_len: usize = 64 + dlen
+    let ctx_len: usize = 2 + inner_seq_len
+    var p = Acme.put_tl_short(&out, pos, 0xa3, ctx_len)
+    p = Acme.put_tl_short(&out, p, 0x30, inner_seq_len)
+    p = Acme.put_tl_short(&out, p, 0x30, 11 + dlen)
+    p = Acme.put_bytes(&out, p, san_oid)
+    p = Acme.put_tl_short(&out, p, 0x04, 4 + dlen)
+    p = Acme.put_tl_short(&out, p, 0x30, 2 + dlen)
+    p = Acme.put_tl_short(&out, p, 0x82, dlen)
+    p = Acme.put_bytes(&out, p, domain)
+    p = Acme.put_bytes(&out, p, acme_hdr)
+    Acme.put_bytes(&out, p, digest32)
+  }
+
+  /// Build an RFC 8737 `TLS-ALPN-01` self-signed Ed25519 X.509v3 challenge certificate containing
+  /// `SAN = dNSName(domain)` and critical `id-pe-acmeIdentifier = SHA-256(key_auth)` into
+  /// `out[0..result)`.
+  pub fn build_tls_alpn01_cert_der(
+    seed32: Slice<u8>,
+    domain: Slice<u8>,
+    key_auth: Slice<u8>,
+    mut out: Slice<u8>,
+  ) -> usize
+    requires seed32.len == 32
+    requires 1 <= domain.len and domain.len <= 61
+    requires 512 <= out.len
+    ensures len_eq: out.len == old(out).len
+    ensures res_le: result <= out.len
+  {
+    let pub = Ed25519.public_key(seed32)
+    let digest = Sha256.hash(key_auth)
+    let dlen = domain.len
+    let alg_id: [u8; 7] = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]
+    let sig_hdr: [u8; 3] = [0x03, 0x41, 0x00]
+    let tbs_val_len: usize = 192 + 3 * dlen
+    let tbs_tl_sz: usize = Ed25519.der_tl_size(tbs_val_len)
+    if tbs_tl_sz > 16 {
+      return 0
+    }
+    let tbs_total: usize = tbs_tl_sz + tbs_val_len
+    let cert_val_len: usize = tbs_total + 74
+    var pos: usize = Ed25519.der_put_tl(&out, 0, 0x30, cert_val_len)
+    let tbs_start: usize = pos
+    if tbs_start < 2 {
+      return 0
+    }
+    pos = Ed25519.der_put_tl(&out, pos, 0x30, tbs_val_len)
+    pos = Ed25519.der_put_tbs_prefix(&out, pos, pub)
+    pos = Ed25519.der_put_cn_name(&out, pos, domain)
+    pos = Ed25519.der_put_validity(&out, pos)
+    pos = Ed25519.der_put_cn_name(&out, pos, domain)
+    pos = Ed25519.der_put_spki(&out, pos, pub)
+    if digest.len != 32 {
+      return 0
+    }
+    if pos < 4 or pos > out.len {
+      return 0
+    }
+    if 68 + dlen > out.len - pos {
+      return 0
+    }
+    pos = Acme.der_put_alpn01_extensions(&out, pos, domain, digest)
+    let tbs_end: usize = pos
+    if tbs_start > tbs_end {
+      return 0
+    }
+    if tbs_end > out.len {
+      return 0
+    }
+    if pos + 74 > out.len {
+      return 0
+    }
+    let sig = Ed25519.sign(seed32, out[tbs_start..tbs_end])
+    pos = Acme.put_bytes(&out, pos, alg_id)
+    pos = Acme.put_bytes(&out, pos, sig_hdr)
+    if pos + sig.len > out.len {
+      return 0
+    }
+    Acme.put_bytes(&out, pos, sig)
+  }
+
+  /// Verify an RFC 8737 `TLS-ALPN-01` challenge certificate against `domain` and
+  /// `expected_key_auth`.
+  /// Checks strict DER syntax, self-signature, SAN domain match, critical `id-pe-acmeIdentifier`,
+  /// and constant-time SHA-256 digest equality.
+  pub fn verify_tls_alpn01_cert(
+    cert_der: Slice<u8>,
+    domain: Slice<u8>,
+    expected_key_auth: Slice<u8>,
+  ) -> bool {
+    let expected_digest = Sha256.hash(expected_key_auth)
+    if expected_digest.len != 32 {
+      return false
+    }
+    X509.verify_acme_alpn01(cert_der, domain, expected_digest)
+  }
+
+  /// Atomically persist certificate or key bytes to `path` across Linux and macOS:
+  /// 1. Creates `<path>.tmp` with strict `0600` permissions via OS-portable `std.sys` flags,
+  /// 2. Writes all bytes (retrying `EINTR`) and calls `fsync` on Linux,
+  /// 3. Atomically replaces `path` via `sys_renameat` (unlinking `<path>.tmp` on any failure).
+  pub fn save_file_atomic(path: Slice<u8>, data: Slice<u8>) -> bool {
+    let plen = path.len
+    if plen == 0 or plen > 4000 {
+      return false
+    }
+    var dst_buf: [u8; 4096] = [0; 4096]
+    var tmp_buf: [u8; 4096] = [0; 4096]
+    if dst_buf.len != 4096 or tmp_buf.len != 4096 {
+      return false
+    }
+    for i in 0..plen
+        invariant hi: dst_buf.len == 4096 and
+          tmp_buf.len == 4096 and path.len == plen and plen <= 4000 {
+      if path[i] == 0 {
+        return false
+      }
+      dst_buf[i] = path[i]
+      tmp_buf[i] = path[i]
+    }
+    dst_buf[plen] = 0
+    tmp_buf[plen] = b'.'
+    tmp_buf[plen + 1] = b't'
+    tmp_buf[plen + 2] = b'm'
+    tmp_buf[plen + 3] = b'p'
+    tmp_buf[plen + 4] = 0
+    let tmp_ptr = slice_ptr(tmp_buf[0..plen + 5])
+    let dst_ptr = slice_ptr(dst_buf[0..plen + 1])
+    let fd_i = sys_openat(SYS_AT_FDCWD, tmp_ptr, SYS_O_WR_CREAT_TRUNC, 384)
+    if fd_i < 0 {
+      return false
+    }
+    let fd_u = fd_i as u64
+    let dptr = slice_ptr(data)
+    var off: usize = 0
+    var ok = true
+    var iters: usize = 0
+    while off < data.len and ok and iters < 1024
+        invariant ho: off <= data.len and iters <= 1024
+        decreases 1024 - iters {
+      let rem = data.len - off
+      let wr = sys_write(fd_u, dptr +% (off as u64), rem as u64)
+      if wr > 0 {
+        let wu = wr as usize
+        off = if wu > rem { data.len } else { off + wu }
+      } else if wr != SYS_EINTR {
+        ok = false
+      }
+      iters += 1
+    }
+    let fs_ok = if Sys.is_darwin() { true } else { sys_fsync(fd_u) >= 0 }
+    let _ = sys_close(fd_u)
+    if not ok or off != data.len or not fs_ok {
+      let _ = sys_unlinkat(SYS_AT_FDCWD, tmp_ptr, 0)
+      return false
+    }
+    let rr = sys_renameat(SYS_AT_FDCWD, tmp_ptr, SYS_AT_FDCWD, dst_ptr)
+    if rr != 0 {
+      let _ = sys_unlinkat(SYS_AT_FDCWD, tmp_ptr, 0)
+      return false
+    }
+    true
+  }
+}
+
+// RFC 7638 JWK thumbprints and RFC 8555 §6.2 JWS (`ES256`, `EdDSA`).
+// `HTTP-01` and `TLS-ALPN-01` (RFC 8737) challenge responders and verifiers.
+// Crash-safe atomic disk persistence (`tmp` + `fsync` + `renameat`).
+test "SeqLock CertSlot parity, ACME transitions, renewal policy, and HTTP-01 token guard" {
+  assert CertSlot.seq_is_even(0)
+  let odd1 = CertSlot.begin_write_seq(0)
+  assert not CertSlot.seq_is_even(odd1)
+  let even2 = CertSlot.commit_write_seq(odd1)
+  assert CertSlot.seq_is_even(even2)
+  assert_ne(CertSlot.active_idx(0), CertSlot.active_idx(even2))
+  assert AcmePhase.can_transition(AcmePhase.Init, AcmePhase.DirectoryLoaded)
+  assert not AcmePhase.can_transition(AcmePhase.Init, AcmePhase.CertIssued)
+  let nb: u64 = 1700000000
+  let na: u64 = nb + 90 * 86400
+  assert not Acme.needs_renewal(nb, na, nb + 10 * 86400)
+  assert Acme.needs_renewal(nb, na, nb + 65 * 86400)
+  assert Acme.needs_renewal(nb, na, na + 1)
+  let tok = "abcDEF012345-_xyz"
+  let good_path = "/.well-known/acme-challenge/abcDEF012345-_xyz"
+  let bad_path = "/.well-known/acme-challenge/../../etc/passwd"
+  assert Acme.match_http01_path(good_path.as_bytes, tok.as_bytes)
+  assert not Acme.match_http01_path(bad_path.as_bytes, tok.as_bytes)
+  let empty_path: [u8; 0] = []
+  let nul_path: [u8; 4] = [b'a', 0, b'b', b'c']
+  assert not Acme.save_file_atomic(empty_path, tok.as_bytes)
+  assert not Acme.save_file_atomic(nul_path, tok.as_bytes)
+}

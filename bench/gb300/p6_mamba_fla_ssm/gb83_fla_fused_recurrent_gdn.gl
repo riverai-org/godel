@@ -1,0 +1,401 @@
+module bench.gb300.p6_mamba_fla_ssm.gb83_fla_fused_recurrent_gdn
+import std.gpu.{DevMem, Gpu, Simt, Vec2U32, Vec4F32, Warp}
+import std.gpu.tensor.{TensorCore}
+
+/* GB300 Pack 6 — Deliverable GB83: Gated DeltaNet (Qwen3-Next / GDN) fused recurrent forward, exact
+   semantics of `fla.ops.gated_delta_rule.fused_recurrent_gated_delta_rule(q, k, v, g, beta, scale)`
+   (`[K, V]` state, head-wise `g` and `beta`, no initial / final state, `q`, `k` pre-normalized):
+
+     S' = exp(g_t) * S;   v_new = beta_t * (v_t - S'^T k_t);   S = S' + k_t v_new^T;   o_t = S^T (scale * q_t)
+
+   `q, k: [B = 8, T = 2048, H = 32, K = 128]`, `v, o: [B, T, H, V = 128]` BF16, `g, beta: [B, T, H]` FP32.
+
+   Register-resident recurrent design (`3` FP32 FMAs per state element per step, the algebraic minimum):
+     - One warp owns a `128 x 32` column slice of one head's state; lane `l` keeps the full `K = 128`
+       column `S[:, 32 * vs + l]` in `32` `Vec4F32` registers for all `2048` steps (zero SMEM state
+       traffic, zero cross-lane reductions: every dot product is lane-local).
+     - Lazy decay: the state is held as `S = c * R` with a warp-uniform scalar `c`; the decay
+       `S' = e * S` is the scalar update `c <- c * e`, so the rank-1 delta update is a single FMA
+       `R += k * (v_new / c)` per element. When `c < 1e-20`, `R` is rescaled by `c` (warp-uniform
+       branch, no divergence) so the representation never under/overflows.
+     - Fused sweep: the same pass over `R` that applies the update also accumulates `o_t = c R^T q_t`
+       and the next step's `R^T k_{t+1}` (4 independent accumulators each) — `3` FMAs and `0.75`
+       broadcast `ld.shared.v4.f32` per element per step.
+     - Inputs stream in blocks of `8` steps: `cp.async.cg` copies the next block's `k` (9 rows),
+       `q`, `v` rows into a double-buffered BF16 SMEM stage while the current block computes (no
+       loop-carried register rotation of in-flight loads, so the recurrence never waits on HBM);
+       per step each lane converts its `4` BF16 of `k_{t+1}` / `q_t` into a 4-slot FP32 ring
+       (one `bar.warp.sync`).
+     - `o` is packed lane-pair-wise to BF16x2 (`shfl.sync.down`) and stored as 32-bit words.
+     - Grid `1024` CTAs x `32` threads (`256` heads x `4` column slices). */
+/// Verified token-row index `(b * T + t) * H + h` (`T = 2048`, `H = 32`).
+@[gpu_device]
+fn gb83_row(b: u32, t: u32, h: u32) -> u32
+  requires b < 8
+  requires t < 2048
+  requires h < 32
+  ensures bound: result < 524288
+{ (b * 2048 + t) * 32 + h }
+
+/// Verified 32-bit word index of BF16 pair `(vs * 32 + l) / 2` of a `V = 128` row.
+@[gpu_device]
+fn gb83_v2(row: u32, vs: u32, l: u32) -> u32
+  requires row < 524288
+  requires vs < 4
+  requires l < 32
+  ensures bound: result < 33554432
+{ row * 64 + vs * 16 + l / 2 }
+
+/// Verified SMEM `Vec4F32` index of ring slot `t % 4` (`64` vectors per slot: `k` then `q`).
+@[gpu_device]
+fn gb83_slot(t: u32) -> u32
+  ensures bound: result < 256
+  ensures align: result % 64 == 0
+{ t % 4 * 64 }
+
+/// Verified byte offset of 16 B chunk `cc` of token row `row` of a `256 B` (`128` BF16) row tensor.
+@[gpu_device]
+fn gb83_row_b(row: u32, cc: u32) -> u32
+  requires row < 524288
+  requires cc < 16
+  ensures bound: result < 134217728
+{ row * 256 + cc * 16 }
+
+/// Verified SMEM byte offset of BF16 stage `sb` (`4928 B` each, after the `4096 B` FP32 ring):
+/// `k` rows `0..9` at `+0`, `q` rows `0..8` at `+2304`, `v` slices at `+4352`, `g`, `beta` at
+/// `+4864`.
+@[gpu_device]
+fn gb83_stage(sb: u32) -> u32
+  requires sb < 2
+  ensures bound: result + 4928 <= 13952
+  ensures align: result % 16 == 0
+{ 4096 + sb * 4928 }
+
+/// Verified (clamped) token index of row `r` of 8-step block `blk`: `min(8 * blk + r, T - 1)`.
+@[gpu_device]
+fn gb83_tok(blk: u32, r: u32) -> u32
+  requires blk < 258
+  requires r < 9
+  ensures bound: result < 2048
+{
+  let t = blk * 8 + r
+  if t < 2048 { t } else { 2047 }
+}
+
+/// `R + kk * w` on 4 lanes (rank-1 delta update in the lazily-decayed frame).
+@[gpu_device]
+fn gb83_axpy(r: Vec4F32, kk: Vec4F32, w: f32) -> Vec4F32 ! DevMem {
+  {
+    x: DevMem.fma_rn_f32(kk.x, w, r.x),
+    y: DevMem.fma_rn_f32(kk.y, w, r.y),
+    z: DevMem.fma_rn_f32(kk.z, w, r.z),
+    w: DevMem.fma_rn_f32(kk.w, w, r.w),
+  }
+}
+
+/// `acc + r . a` over 4 lanes.
+@[gpu_device]
+fn gb83_dacc(acc: f32, r: Vec4F32, a: Vec4F32) -> f32 ! DevMem {
+  DevMem.fma_rn_f32(
+    r.w,
+    a.w,
+    DevMem.fma_rn_f32(r.z, a.z, DevMem.fma_rn_f32(r.y, a.y, DevMem.fma_rn_f32(r.x, a.x, acc))),
+  )
+}
+
+@[gpu_device]
+fn gb83_scale(r: Vec4F32, c: f32) -> Vec4F32 = { x: r.x * c, y: r.y * c, z: r.z * c, w: r.w * c }
+
+/// Unpack 4 BF16 (an `8 B` pair of words) to FP32.
+@[gpu_device]
+fn gb83_unpack(p: Vec2U32) -> Vec4F32 ! TensorCore {
+  {
+    x: TensorCore.cvt_bf16_lo_to_f32(p.x),
+    y: TensorCore.cvt_bf16_hi_to_f32(p.x),
+    z: TensorCore.cvt_bf16_lo_to_f32(p.y),
+    w: TensorCore.cvt_bf16_hi_to_f32(p.y),
+  }
+}
+
+/// One BF16 value of a 32-bit pair, selected by lane parity.
+@[gpu_device]
+fn gb83_pick(word: u32, l: u32) -> f32 ! TensorCore {
+  let lo = TensorCore.cvt_bf16_lo_to_f32(word)
+  let hi = TensorCore.cvt_bf16_hi_to_f32(word)
+  if l % 2 == 0 { lo } else { hi }
+}
+
+@[gpu_kernel("sm_103a")]
+@[reqntid(32)]
+@[max_smem(13952)]
+@[maxnreg_hint(232)]
+fn gb83_fla_fused_recurrent_gdn(
+  q_ptr: u64,
+  k_ptr: u64,
+  v_ptr: u64,
+  g_ptr: u64,
+  beta_ptr: u64,
+  o_ptr: u64,
+  scale: f32,
+) -> Unit ! {Simt, Warp, DevMem, TensorCore} {
+  @[shared]
+  var ring: [f32; 3488] = [0.0; 3488]
+  let lane = Gpu.thread_x() % 32
+  let cta = Gpu.block_x() % 1024
+  let bh = cta / 4
+  let vs = cta % 4
+  let b = bh / 32
+  let h = bh % 32
+  var r0: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r1: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r2: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r3: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r4: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r5: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r6: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r7: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r8: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r9: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r10: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r11: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r12: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r13: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r14: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r15: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r16: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r17: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r18: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r19: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r20: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r21: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r22: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r23: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r24: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r25: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r26: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r27: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r28: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r29: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r30: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var r31: Vec4F32 = { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+  var c: f32 = 1.0
+  var kvn: f32 = 0.0
+  let gl = lane % 8
+  let ggb = if lane < 8 { g_ptr } else { beta_ptr }
+  var gcur: f32 = 0.0
+  var j: u32 = 0
+  while j < 257
+      invariant j <= 257
+      decreases 257 - j {
+    let stg_n = gb83_stage(j % 2)
+    for i in 0..4 {
+      let ck = lane + i * 32
+      let rowk = gb83_row(b, gb83_tok(j, ck / 16), h)
+      TensorCore.cp_async_cg_16b(stg_n +% ck *% 16, k_ptr, gb83_row_b(rowk, ck % 16))
+      TensorCore.cp_async_cg_16b(stg_n +% 2304 +% ck *% 16, q_ptr, gb83_row_b(rowk, ck % 16))
+    }
+    if lane < 16 {
+      TensorCore.cp_async_cg_16b(
+        stg_n +% 2048 +% lane *% 16,
+        k_ptr,
+        gb83_row_b(gb83_row(b, gb83_tok(j, 8), h), lane),
+      )
+    }
+    TensorCore.cp_async_cg_16b(
+      stg_n +% 4352 +% lane *% 16,
+      v_ptr,
+      gb83_row_b(gb83_row(b, gb83_tok(j, lane / 4), h), vs *% 4 +% lane % 4),
+    )
+    TensorCore.cp_async_commit()
+    let gnext = DevMem.ld_nc_f32(ggb, gb83_row(b, gb83_tok(j, gl), h))
+    if j > 0 {
+      TensorCore.cp_async_wait_1()
+      let jc = j - 1
+      let stg = gb83_stage(jc % 2)
+      if lane < 16 {
+        DevMem.st_shared_f32(stg / 4 + 1216 + lane, gcur)
+      }
+      Warp.sync(0xffffffff)
+      if jc == 0 {
+        let k0a = TensorCore.ld_shared_b_u32(stg +% lane *% 8)
+        let k0b = TensorCore.ld_shared_b_u32(stg +% lane *% 8 +% 4)
+        DevMem.st_shared_v4_f32(lane, gb83_unpack({ x: k0a, y: k0b }))
+      }
+      var s: u32 = 0
+      while s < 8
+          invariant s <= 8
+          decreases 8 - s {
+        let t = jc * 8 + s
+        let rs = gb83_slot(t)
+        let rn = gb83_slot(t + 1)
+        let ka = TensorCore.ld_shared_b_u32(stg +% (s +% 1) *% 256 +% lane *% 8)
+        let kb = TensorCore.ld_shared_b_u32(stg +% (s +% 1) *% 256 +% lane *% 8 +% 4)
+        let qa = TensorCore.ld_shared_b_u32(stg +% 2304 +% s *% 256 +% lane *% 8)
+        let qb = TensorCore.ld_shared_b_u32(stg +% 2304 +% s *% 256 +% lane *% 8 +% 4)
+        DevMem.st_shared_v4_f32(rn + lane, gb83_unpack({ x: ka, y: kb }))
+        DevMem.st_shared_v4_f32(rs + 32 + lane, gb83_unpack({ x: qa, y: qb }))
+        Warp.sync(0xffffffff)
+        let ag = DevMem.ld_shared_f32(stg / 4 +% 1216 +% s)
+        let ab = DevMem.ld_shared_f32(stg / 4 +% 1224 +% s)
+        let av = TensorCore.ld_shared_b_u32(stg +% 4352 +% s *% 64 +% lane / 2 *% 4)
+        let e = DevMem.exp2_ftz_f32(ag * 1.442695)
+        let vnew = ab * (gb83_pick(av, lane) - e * (c * kvn))
+        let ce = c * e
+        if ce < 0.00000000000000000001 {
+          r0 = gb83_scale(r0, ce)
+          r1 = gb83_scale(r1, ce)
+          r2 = gb83_scale(r2, ce)
+          r3 = gb83_scale(r3, ce)
+          r4 = gb83_scale(r4, ce)
+          r5 = gb83_scale(r5, ce)
+          r6 = gb83_scale(r6, ce)
+          r7 = gb83_scale(r7, ce)
+          r8 = gb83_scale(r8, ce)
+          r9 = gb83_scale(r9, ce)
+          r10 = gb83_scale(r10, ce)
+          r11 = gb83_scale(r11, ce)
+          r12 = gb83_scale(r12, ce)
+          r13 = gb83_scale(r13, ce)
+          r14 = gb83_scale(r14, ce)
+          r15 = gb83_scale(r15, ce)
+          r16 = gb83_scale(r16, ce)
+          r17 = gb83_scale(r17, ce)
+          r18 = gb83_scale(r18, ce)
+          r19 = gb83_scale(r19, ce)
+          r20 = gb83_scale(r20, ce)
+          r21 = gb83_scale(r21, ce)
+          r22 = gb83_scale(r22, ce)
+          r23 = gb83_scale(r23, ce)
+          r24 = gb83_scale(r24, ce)
+          r25 = gb83_scale(r25, ce)
+          r26 = gb83_scale(r26, ce)
+          r27 = gb83_scale(r27, ce)
+          r28 = gb83_scale(r28, ce)
+          r29 = gb83_scale(r29, ce)
+          r30 = gb83_scale(r30, ce)
+          r31 = gb83_scale(r31, ce)
+        }
+        c = if ce < 0.00000000000000000001 { 1.0 } else { ce }
+        let w = vnew * DevMem.rcp_f32(c)
+        var oa: f32 = 0.0
+        var ob: f32 = 0.0
+        var oc: f32 = 0.0
+        var od: f32 = 0.0
+        var na: f32 = 0.0
+        var nb: f32 = 0.0
+        var nc: f32 = 0.0
+        var nd: f32 = 0.0
+        r0 = gb83_axpy(r0, DevMem.ld_shared_v4_f32(rs), w)
+        oa = gb83_dacc(oa, r0, DevMem.ld_shared_v4_f32(rs + 32))
+        na = gb83_dacc(na, r0, DevMem.ld_shared_v4_f32(rn))
+        r1 = gb83_axpy(r1, DevMem.ld_shared_v4_f32(rs + 1), w)
+        ob = gb83_dacc(ob, r1, DevMem.ld_shared_v4_f32(rs + 33))
+        nb = gb83_dacc(nb, r1, DevMem.ld_shared_v4_f32(rn + 1))
+        r2 = gb83_axpy(r2, DevMem.ld_shared_v4_f32(rs + 2), w)
+        oc = gb83_dacc(oc, r2, DevMem.ld_shared_v4_f32(rs + 34))
+        nc = gb83_dacc(nc, r2, DevMem.ld_shared_v4_f32(rn + 2))
+        r3 = gb83_axpy(r3, DevMem.ld_shared_v4_f32(rs + 3), w)
+        od = gb83_dacc(od, r3, DevMem.ld_shared_v4_f32(rs + 35))
+        nd = gb83_dacc(nd, r3, DevMem.ld_shared_v4_f32(rn + 3))
+        r4 = gb83_axpy(r4, DevMem.ld_shared_v4_f32(rs + 4), w)
+        oa = gb83_dacc(oa, r4, DevMem.ld_shared_v4_f32(rs + 36))
+        na = gb83_dacc(na, r4, DevMem.ld_shared_v4_f32(rn + 4))
+        r5 = gb83_axpy(r5, DevMem.ld_shared_v4_f32(rs + 5), w)
+        ob = gb83_dacc(ob, r5, DevMem.ld_shared_v4_f32(rs + 37))
+        nb = gb83_dacc(nb, r5, DevMem.ld_shared_v4_f32(rn + 5))
+        r6 = gb83_axpy(r6, DevMem.ld_shared_v4_f32(rs + 6), w)
+        oc = gb83_dacc(oc, r6, DevMem.ld_shared_v4_f32(rs + 38))
+        nc = gb83_dacc(nc, r6, DevMem.ld_shared_v4_f32(rn + 6))
+        r7 = gb83_axpy(r7, DevMem.ld_shared_v4_f32(rs + 7), w)
+        od = gb83_dacc(od, r7, DevMem.ld_shared_v4_f32(rs + 39))
+        nd = gb83_dacc(nd, r7, DevMem.ld_shared_v4_f32(rn + 7))
+        r8 = gb83_axpy(r8, DevMem.ld_shared_v4_f32(rs + 8), w)
+        oa = gb83_dacc(oa, r8, DevMem.ld_shared_v4_f32(rs + 40))
+        na = gb83_dacc(na, r8, DevMem.ld_shared_v4_f32(rn + 8))
+        r9 = gb83_axpy(r9, DevMem.ld_shared_v4_f32(rs + 9), w)
+        ob = gb83_dacc(ob, r9, DevMem.ld_shared_v4_f32(rs + 41))
+        nb = gb83_dacc(nb, r9, DevMem.ld_shared_v4_f32(rn + 9))
+        r10 = gb83_axpy(r10, DevMem.ld_shared_v4_f32(rs + 10), w)
+        oc = gb83_dacc(oc, r10, DevMem.ld_shared_v4_f32(rs + 42))
+        nc = gb83_dacc(nc, r10, DevMem.ld_shared_v4_f32(rn + 10))
+        r11 = gb83_axpy(r11, DevMem.ld_shared_v4_f32(rs + 11), w)
+        od = gb83_dacc(od, r11, DevMem.ld_shared_v4_f32(rs + 43))
+        nd = gb83_dacc(nd, r11, DevMem.ld_shared_v4_f32(rn + 11))
+        r12 = gb83_axpy(r12, DevMem.ld_shared_v4_f32(rs + 12), w)
+        oa = gb83_dacc(oa, r12, DevMem.ld_shared_v4_f32(rs + 44))
+        na = gb83_dacc(na, r12, DevMem.ld_shared_v4_f32(rn + 12))
+        r13 = gb83_axpy(r13, DevMem.ld_shared_v4_f32(rs + 13), w)
+        ob = gb83_dacc(ob, r13, DevMem.ld_shared_v4_f32(rs + 45))
+        nb = gb83_dacc(nb, r13, DevMem.ld_shared_v4_f32(rn + 13))
+        r14 = gb83_axpy(r14, DevMem.ld_shared_v4_f32(rs + 14), w)
+        oc = gb83_dacc(oc, r14, DevMem.ld_shared_v4_f32(rs + 46))
+        nc = gb83_dacc(nc, r14, DevMem.ld_shared_v4_f32(rn + 14))
+        r15 = gb83_axpy(r15, DevMem.ld_shared_v4_f32(rs + 15), w)
+        od = gb83_dacc(od, r15, DevMem.ld_shared_v4_f32(rs + 47))
+        nd = gb83_dacc(nd, r15, DevMem.ld_shared_v4_f32(rn + 15))
+        r16 = gb83_axpy(r16, DevMem.ld_shared_v4_f32(rs + 16), w)
+        oa = gb83_dacc(oa, r16, DevMem.ld_shared_v4_f32(rs + 48))
+        na = gb83_dacc(na, r16, DevMem.ld_shared_v4_f32(rn + 16))
+        r17 = gb83_axpy(r17, DevMem.ld_shared_v4_f32(rs + 17), w)
+        ob = gb83_dacc(ob, r17, DevMem.ld_shared_v4_f32(rs + 49))
+        nb = gb83_dacc(nb, r17, DevMem.ld_shared_v4_f32(rn + 17))
+        r18 = gb83_axpy(r18, DevMem.ld_shared_v4_f32(rs + 18), w)
+        oc = gb83_dacc(oc, r18, DevMem.ld_shared_v4_f32(rs + 50))
+        nc = gb83_dacc(nc, r18, DevMem.ld_shared_v4_f32(rn + 18))
+        r19 = gb83_axpy(r19, DevMem.ld_shared_v4_f32(rs + 19), w)
+        od = gb83_dacc(od, r19, DevMem.ld_shared_v4_f32(rs + 51))
+        nd = gb83_dacc(nd, r19, DevMem.ld_shared_v4_f32(rn + 19))
+        r20 = gb83_axpy(r20, DevMem.ld_shared_v4_f32(rs + 20), w)
+        oa = gb83_dacc(oa, r20, DevMem.ld_shared_v4_f32(rs + 52))
+        na = gb83_dacc(na, r20, DevMem.ld_shared_v4_f32(rn + 20))
+        r21 = gb83_axpy(r21, DevMem.ld_shared_v4_f32(rs + 21), w)
+        ob = gb83_dacc(ob, r21, DevMem.ld_shared_v4_f32(rs + 53))
+        nb = gb83_dacc(nb, r21, DevMem.ld_shared_v4_f32(rn + 21))
+        r22 = gb83_axpy(r22, DevMem.ld_shared_v4_f32(rs + 22), w)
+        oc = gb83_dacc(oc, r22, DevMem.ld_shared_v4_f32(rs + 54))
+        nc = gb83_dacc(nc, r22, DevMem.ld_shared_v4_f32(rn + 22))
+        r23 = gb83_axpy(r23, DevMem.ld_shared_v4_f32(rs + 23), w)
+        od = gb83_dacc(od, r23, DevMem.ld_shared_v4_f32(rs + 55))
+        nd = gb83_dacc(nd, r23, DevMem.ld_shared_v4_f32(rn + 23))
+        r24 = gb83_axpy(r24, DevMem.ld_shared_v4_f32(rs + 24), w)
+        oa = gb83_dacc(oa, r24, DevMem.ld_shared_v4_f32(rs + 56))
+        na = gb83_dacc(na, r24, DevMem.ld_shared_v4_f32(rn + 24))
+        r25 = gb83_axpy(r25, DevMem.ld_shared_v4_f32(rs + 25), w)
+        ob = gb83_dacc(ob, r25, DevMem.ld_shared_v4_f32(rs + 57))
+        nb = gb83_dacc(nb, r25, DevMem.ld_shared_v4_f32(rn + 25))
+        r26 = gb83_axpy(r26, DevMem.ld_shared_v4_f32(rs + 26), w)
+        oc = gb83_dacc(oc, r26, DevMem.ld_shared_v4_f32(rs + 58))
+        nc = gb83_dacc(nc, r26, DevMem.ld_shared_v4_f32(rn + 26))
+        r27 = gb83_axpy(r27, DevMem.ld_shared_v4_f32(rs + 27), w)
+        od = gb83_dacc(od, r27, DevMem.ld_shared_v4_f32(rs + 59))
+        nd = gb83_dacc(nd, r27, DevMem.ld_shared_v4_f32(rn + 27))
+        r28 = gb83_axpy(r28, DevMem.ld_shared_v4_f32(rs + 28), w)
+        oa = gb83_dacc(oa, r28, DevMem.ld_shared_v4_f32(rs + 60))
+        na = gb83_dacc(na, r28, DevMem.ld_shared_v4_f32(rn + 28))
+        r29 = gb83_axpy(r29, DevMem.ld_shared_v4_f32(rs + 29), w)
+        ob = gb83_dacc(ob, r29, DevMem.ld_shared_v4_f32(rs + 61))
+        nb = gb83_dacc(nb, r29, DevMem.ld_shared_v4_f32(rn + 29))
+        r30 = gb83_axpy(r30, DevMem.ld_shared_v4_f32(rs + 30), w)
+        oc = gb83_dacc(oc, r30, DevMem.ld_shared_v4_f32(rs + 62))
+        nc = gb83_dacc(nc, r30, DevMem.ld_shared_v4_f32(rn + 30))
+        r31 = gb83_axpy(r31, DevMem.ld_shared_v4_f32(rs + 31), w)
+        od = gb83_dacc(od, r31, DevMem.ld_shared_v4_f32(rs + 63))
+        nd = gb83_dacc(nd, r31, DevMem.ld_shared_v4_f32(rn + 31))
+        kvn = na + nb + (nc + nd)
+        let o = (oa + ob + (oc + od)) * c * scale
+        let o_up = Warp.shfl_down(0xffffffff, o, 1)
+        if lane % 2 == 0 {
+          DevMem.st_global_u32(
+            o_ptr,
+            gb83_v2(gb83_row(b, t, h), vs, lane),
+            TensorCore.cvt_f32x2_to_bf16x2(o, o_up),
+          )
+        }
+        s = s + 1
+      }
+      Warp.sync(0xffffffff)
+    }
+    gcur = gnext
+    j = j + 1
+  }
+}
