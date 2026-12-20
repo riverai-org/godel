@@ -108,6 +108,13 @@ FORBIDDEN_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("extern_c", re.compile(r"@\[\s*extern_c\b")),
 )
 
+# A `sorry` that is the *name* of a declared function (e.g. `fn sorry(span) -> PrecWarning`,
+# the constructor `godelc/front/prec_lint.gl` uses to build its own `sorry`-placeholder lint
+# finding) is not a proof placeholder. Only the identifier in declaration-name position is
+# exempted: every use of `sorry` as an expression (`let _ = sorry`, `proof { sorry }`, ...) is
+# still reported, as is `sorry` in any other position.
+DECL_NAME_SORRY_RE = re.compile(r"(?:pub\s+|inline\s+)*fn\s+$")
+
 DIV_RE = re.compile(r"!\s*[A-Za-z0-9_,\s]*\bDiv\b")
 
 PROVED_SUMMARY_RE = re.compile(
@@ -254,6 +261,9 @@ def scan_file_static(root: pathlib.Path, rel_str: str) -> Tuple[str, List[str], 
     for label, rx in FORBIDDEN_PATTERNS:
         for m in rx.finditer(code):
             lineno = code[: m.start()].count("\n") + 1
+            line_start = code.rfind("\n", 0, m.start()) + 1
+            if label == "sorry" and DECL_NAME_SORRY_RE.search(code[line_start : m.start()]):
+                continue  # `fn sorry(...)`: a declaration named `sorry`, not a placeholder
             snippet = m.group(0).strip().replace("\n", " ")
             hits.append(f"{rel_str}:{lineno}: forbidden `{label}` construct ({snippet!r})")
     div_count = len(DIV_RE.findall(code))
