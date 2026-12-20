@@ -2,9 +2,9 @@
 """End-to-end verification suite for H1: Pure-Godel TLS 1.3, HKDF, AES-128-GCM & Ed25519.
 
 Runs:
-  1. ./bin/godel prove --no-cache across lib/{hkdf,aes_gcm,ed25519,tls13}.gdl (gkernel-checked, 0 open VCs)
-  2. ./bin/godel test across lib/{hkdf,aes_gcm,ed25519,tls13}.gdl
-  3. ./bin/godel build --verify-ct --print-stack on tests/tls13/ct_gate.gdl (14 CT roots, 0 divs/secret-br/secret-mem)
+  1. ./bin/godel prove --no-cache across std/{hkdf,aes_gcm,ed25519,tls13}.gl (gkernel-checked, 0 open VCs)
+  2. ./bin/godel test across std/{hkdf,aes_gcm,ed25519,tls13}.gl
+  3. ./bin/godel build --verify-ct --print-stack on tests/tls13/ct_gate.gl (14 CT roots, 0 divs/secret-br/secret-mem)
   4. Native RFC 5869 / RFC 8448 / RFC 8032 / FIPS 197 / SP 800-38D / hostile fuzzing tests
   5. Live loopback TCP interop against real /usr/bin/openssl s_client & /usr/bin/curl + hostile TCP attacker suite
 """
@@ -18,15 +18,15 @@ import sys
 import tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-GODEL = os.path.join(ROOT, "bin", "godel")
+GODEL = os.environ.get("GODEL", os.path.join(ROOT, "bin", "godel"))
 OPENSSL = "/usr/bin/openssl"
 CURL = "/usr/bin/curl"
 
 LIB_MODULES = [
-    "lib/hkdf.gdl",
-    "lib/aes_gcm.gdl",
-    "lib/ed25519.gdl",
-    "lib/tls13.gdl",
+    "std/hkdf.gl",
+    "std/aes_gcm.gl",
+    "std/ed25519.gl",
+    "std/tls13.gl",
 ]
 
 
@@ -66,7 +66,7 @@ def step_unit_tests():
 def step_ct_gate(tmpdir):
     print("\n=== [3/5] Machine-Level Constant-Time Audit (--verify-ct --print-stack) ===")
     bin_path = os.path.join(tmpdir, "tls13_ct_gate")
-    r = run_cmd([GODEL, "build", "tests/tls13/ct_gate.gdl", "--verify-ct", "--print-stack", "-o", bin_path], timeout=120)
+    r = run_cmd([GODEL, "build", "tests/tls13/ct_gate.gl", "--verify-ct", "--print-stack", "-o", bin_path], timeout=120)
     if r.returncode != 0:
         print(r.stdout)
         print(r.stderr, file=sys.stderr)
@@ -90,7 +90,7 @@ def step_ct_gate(tmpdir):
 def step_vectors(tmpdir):
     print("\n=== [4/5] Native RFC 5869 / 8448 / 8032 / FIPS 197 / SP 800-38D / Fuzz Suite ===")
     bin_path = os.path.join(tmpdir, "tls13_vectors")
-    r = run_cmd([GODEL, "build", "tests/tls13/test_vectors.gdl", "-o", bin_path], timeout=120)
+    r = run_cmd([GODEL, "build", "tests/tls13/test_vectors.gl", "-o", bin_path], timeout=120)
     if r.returncode != 0:
         print(r.stdout)
         print(r.stderr, file=sys.stderr)
@@ -189,7 +189,7 @@ def run_hostile_tcp_attacks(port):
 def step_live_interop(tmpdir):
     print("\n=== [5/5] Live Loopback TCP Interop (OpenSSL 3.0.13 + curl 8.5.0 + Hostile Suite) ===")
     srv_bin = os.path.join(tmpdir, "https_test_server")
-    r = run_cmd([GODEL, "build", "tests/tls13/https_test_server.gdl", "-o", srv_bin], timeout=120)
+    r = run_cmd([GODEL, "build", "tests/tls13/https_test_server.gl", "-o", srv_bin], timeout=120)
     if r.returncode != 0:
         print(r.stdout)
         print(r.stderr, file=sys.stderr)
