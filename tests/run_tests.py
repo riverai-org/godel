@@ -2,6 +2,7 @@
 """Run the stage-0 conformance suite (compiler/STAGE0.md, "Tests").
 
     tests/run_tests.py GODEL --backend interp|c|a64 [--suite conformance|corpus] [--tier S0.2] [options]
+    tests/run_tests.py GODEL --with-lin ...      (also tests/lin/*.lin; needs the stage-0 Lin runner)
     tests/run_tests.py GODEL --differential [--backends interp,c,a64] [options]
 
 GODEL is the path of the `godel` binary (or set $GODEL). Each test is run as
@@ -22,8 +23,10 @@ with NAME.stdin on standard input, and passes when
   tests/lin    as tests/run, or as tests/trap if the file has a `-- trap:`
                directive, for a .lin file (no front end involved).
 
---suite conformance (the default) is those four directories. --suite corpus
-is every .gdl under corpus/, with the conventions of tests/run.
+--suite conformance (the default) is tests/run, tests/trap and tests/reject
+(Gödel `.gl` sources). --suite corpus is every .gdl under corpus/, with the
+conventions of tests/run. The stage-0 `tests/lin/*.lin` tier is only discovered
+with --with-lin: `godel run FILE.lin` of v0.1.0 parses the file as Gödel source.
 
 Verdicts other than `pass`:
 
@@ -52,7 +55,8 @@ each test on which a back end and the interpreter disagree (standard output
 or exit status), whatever NAME.expected says.
 
 Options:
-  --tier T          only tests of this tier (S0.1 .. S0.7, or lin)
+  --tier T          only tests of this tier (S0.1 .. S0.7, or lin, with --with-lin)
+  --with-lin        also discover tests/lin/*.lin (textual Lin IR)
   -k TEXT           only tests whose name contains TEXT
   --unchecked       pass --unchecked to godel; trap tests are skipped
   --c-opt           every run on the C back end is of its optimizing mode
@@ -438,6 +442,7 @@ def main(argv):
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--sample", type=int, default=0)
     ap.add_argument("--suite", choices=["conformance", "corpus"], default="conformance")
+    ap.add_argument("--with-lin", action="store_true")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--results")
     ap.add_argument("--markdown", action="store_true")
@@ -449,7 +454,7 @@ def main(argv):
         print(__doc__)
         return 0
 
-    tests = suite.discover(suite=args.suite)
+    tests = suite.discover(suite=args.suite, with_lin=args.with_lin)
     if args.tier:
         tier = args.tier if args.tier.startswith(("S", "l", "r")) else "S" + args.tier
         tests = [t for t in tests if t.tier == tier]

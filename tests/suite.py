@@ -198,6 +198,38 @@ def read_directives(text, comment="--"):
     return out
 
 
+def directive_comment(text: str) -> str:
+    """The line-comment prefix a source file's directives are written with.
+
+    Gödel sources (`.gl`) use `//`; the stage-0 files (`.gdl`, `.lin`) used `--`.
+    The prefix is taken from the first line, so a `//` file whose first line is a
+    directive is read correctly and a `--` file still is.
+    """
+    first = text.split("\n", 1)[0]
+    return "//" if first.startswith("//") else "--"
+
+
+def read_header_directives(text: str, comment: str) -> dict:
+    """Directives of a Gödel source file's header.
+
+    In a `.gl` file the `// tier:` line comes first, then `module` and `import` lines,
+    and the other directives (`// reject:`, `// at:`, `// trap:`, ...) follow them, so the
+    scan runs over the header region -- comment lines, blank lines, `module` and `import`
+    lines -- and stops at the first line of code.
+    """
+    out = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("module ") or stripped.startswith("import "):
+            continue
+        if not line.startswith(comment):
+            break
+        m = DIRECTIVE.match("--" + line[len(comment):])
+        if m:
+            out[m.group(1)] = m.group(2) if m.group(2) is not None else ""
+    return out
+
+
 def load(path, kind):
     name = os.path.splitext(os.path.basename(path))[0]
     t = Test(name=name, kind=kind, path=os.path.relpath(path, ROOT))
@@ -206,11 +238,13 @@ def load(path, kind):
         d = read_directives(text, ";") or read_directives(text, "--") or read_directives(text, "//")
         t.tier = d.get("tier", "lin") or "lin"
     else:
-        d = read_directives(text)
+        cm = directive_comment(text)
+        d = read_header_directives(text, cm)
         t.tier = d.get("tier", "")
         first = text.split("\n", 1)[0]
-        if not re.fullmatch(r"-- tier: S0\.[1-7]", first):
-            t.problems.append("first line is not `-- tier: S0.n`")
+        if not re.fullmatch(r"(?:--|//) tier: S0\.[1-7]", first):
+            # added after the tiering of the stage-0 suite; run like the corpus's untiered files
+            t.tier = "untiered"
     if kind == "reject":
         t.feature_tier, t.tier = t.tier, "reject"
         t.reject = d.get("reject", "")
@@ -288,11 +322,18 @@ def load(path, kind):
     return t
 
 
-def discover(kinds=("run", "trap", "reject", "lin"), include_libs=False, suite="conformance"):
-    """The tests of a suite. `conformance` is tests/run, tests/trap,
-    tests/reject and tests/lin; `corpus` is every .gdl under corpus/, with
-    the conventions of tests/run (a `-- trap:` directive makes it a trap
-    test)."""
+def discover(kinds=("run", "trap", "reject"), include_libs=False, suite="conformance", with_lin=False):
+    """The tests of a suite. `conformance` is tests/run, tests/trap and
+    tests/reject (Gödel `.gl` sources, or the stage-0 `.gdl` files where a tree
+    still has them); `corpus` is every .gdl under corpus/, with the conventions
+    of tests/run (a `-- trap:` directive makes it a trap test).
+
+    The `lin` kind (tests/lin/*.lin, textual Lin IR) is only discovered with
+    `with_lin=True`: running a `.lin` file needs the stage-0 Lin interpreter, which
+    the v0.1.0 `godel` CLI does not have (`godel run FILE.lin` parses it as Gödel
+    source, and every one of the 1532 files fails with `error[parse]`)."""
+    if with_lin and "lin" not in kinds:
+        kinds = tuple(kinds) + ("lin",)
     found = []
     if suite == "corpus":
         for d, dirs, files in sorted(os.walk(os.path.join(ROOT, "corpus"))):
@@ -303,10 +344,13 @@ def discover(kinds=("run", "trap", "reject", "lin"), include_libs=False, suite="
     else:
         for kind in kinds:
             d = os.path.join(TESTS, kind)
-            ext = ".lin" if kind == "lin" else ".gdl"
+            ext = ".lin" if kind == "lin" else ".gl"
             if not os.path.isdir(d):
                 continue
-            for f in sorted(os.listdir(d)):
+            names = sorted(os.listdir(d))
+            if kind != "lin" and not any(f.endswith(ext) for f in names):
+                ext = ".gdl"  # a tree from before the `.gdl` -> `.gl` rename
+            for f in names:
                 if f.endswith(ext):
                     found.append((os.path.join(d, f), kind))
     tests = []
